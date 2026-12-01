@@ -7,8 +7,8 @@ import {
 import { api, fmtBytes, fmtDuration, fmtTime, timeAgo, type Host, type TaskRow } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, CopyButton, EmptyState, Field, KV, Modal, Progress,
-  ProjectMark, Spinner, StatusPill, Toggle, useToast,
+  Badge, Card, CardHeader, CopyButton, EmptyState, Field, HostLinkBadge, KV, Modal,
+  Progress, ProjectMark, Spinner, StatusPill, Toggle, useToast,
 } from '../components/ui'
 import { TaskDrawer } from '../components/ActionRunner'
 
@@ -79,7 +79,8 @@ export default function HostDetail() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="truncate text-base font-semibold">{data.name}</h1>
-                {data.online ? <Badge tone="ok" dot>在线</Badge> : <Badge tone="bad" dot>离线</Badge>}
+                <HostLinkBadge online={data.online} lastScanAt={data.last_scan_at}
+                  transport={data.transport} reason={data.online_reason} />
                 {data.kind === 'local' && <Badge tone="accent">本机</Badge>}
                 {!data.enabled && <Badge tone="warn">已禁用</Badge>}
               </div>
