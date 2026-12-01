@@ -2,12 +2,12 @@
 
 **一个管理入口，四个独立内核，一个独立分享服务 —— 全部通过适配器调用原项目已有功能。**
 
-Proxy Control Center 是个人代理基础设施的统一控制中心：服务端 + Agent + Web UI。
+Proxy Control Center 是个人代理基础设施的统一控制中心：服务端 + Web UI + 执行器。
 它**不是**第五个代理内核，也**不是**四套旧项目的代码分叉。协议生成、配置校验、服务管理
 仍然由原项目完成，本项目管理中心只负责统一控制、展示、操作、监控与审计。
 
 ```
-Web UI  →  Adapter  →  原项目脚本 / 原项目服务  →  结果回传
+Web UI  →  Adapter  →  执行器（本机 argv / SSH / PTY）  →  原项目脚本 / 原项目服务  →  结果回传
 ```
 
 ---
@@ -42,16 +42,16 @@ Web UI  →  Adapter  →  原项目脚本 / 原项目服务  →  结果回传
 bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)
 ```
 
-菜单里选 **1（安装服务端）** 或 **3（服务端 + 本机 Agent）**。
-在需要被管理的其它机器上运行同一个脚本，选 **2（安装客户端 Agent）**，
-填入控制中心地址与注册令牌。
+菜单里选 **1（安装服务端）**。被管理的其它服务器**什么都不用装**：
+在 Web UI 里加主机、执行方式选 SSH 即可（目标机只需要能免密登录）。
+内网客户端机如果要用一次性密钥拉配置，选 **2（安装一次性拉取客户端）**。
 
 安装完成后：
 
 - Web 入口：默认 `https://<host>:8788`（首次安装自动生成自签证书）
-- 命令行入口：`proxyctl`
+- 命令行入口：`proxyctl` / `pcc-pull`
 - 服务端单元：`pcc-server.service`
-- Agent 单元：`pcc-agent.service`
+- 被管理机器上：**没有任何常驻组件**
 
 > 默认监听 `127.0.0.1`。要远程访问，请用 SSH 隧道或反向代理，**不要把管理 API 直接暴露到公网**。
 > 安装器在 `--bind 0.0.0.0` 时会提示这一点。
@@ -63,12 +63,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 bash install.sh --mode server --bind 127.0.0.1 --port 8788 \
   --admin-user admin --admin-pass '你的强密码'
 
-# 只装 Agent（令牌在 Web UI「主机管理 → 令牌」或 proxyctl t 生成）
-bash install.sh --mode agent --server https://cc.example:8788 \
-  --token <TOKEN> --host-id <HOST_ID> --pin <服务端证书 SHA256>
+# 内网客户端机：一次性拉取客户端（单个脚本，无守护进程）
+bash install.sh --mode pull-client --server https://cc.example:8788 --pin <证书SHA256>
 
-# 单机部署（服务端 + 本机 Agent）
-bash install.sh --mode both
+# 把一台服务器纳入管理：只需在控制中心这台机器上配好免密 SSH
+bash install.sh --mode ssh-host        # 打印步骤
 
 # 运维
 bash install.sh --mode update-server
@@ -80,16 +79,17 @@ bash install.sh --mode uninstall-server --purge   # 连数据库一起删
 
 ---
 
-## 三种部署模式
+## 执行架构（不再有常驻 Agent）
 
-| 模式 | 装什么 | 适用 |
+| 被管机器 | 执行方式 | 目标机需要什么 |
 |---|---|---|
-| **A** | 仅服务端（Web/API/DB）+ 本机受限执行 Agent | 有独立管理机 |
-| **B** | 仅 Agent | 已有控制中心，纳管更多机器 |
-| **C** | 服务端 + Agent（同机，逻辑仍独立） | 只有一台 VPS |
+| 控制中心所在机器 | PCC 本机执行器（argv 直接执行，不经过 shell） | 无 |
+| 其它服务器 | SSH 远程执行器（Key 认证 + 强制 BatchMode + 程序白名单） | 一条可用的 SSH 公钥 |
+| 内网客户端机 | 一次性密钥拉配置（`pcc-pull`，无常驻进程） | 无 |
 
-Agent 永远只发起**出站**连接（HTTPS 长轮询），被管理机器不需要开放任何管理端口。
-以后把 Agent 拆到别的机器不需要改架构。
+早期设计里的「每台机器装一个常驻 Agent」已整体取消：动作、参数校验、日志与审计
+都在控制中心完成，SSH 只负责把 argv 送到目标机。详见
+[docs/08-execution-architecture.md](docs/08-execution-architecture.md)。
 
 ---
 
@@ -114,8 +114,8 @@ Agent 永远只发起**出站**连接（HTTPS 长轮询），被管理机器不�
 ### 2. Manifest 驱动的有限命令面
 
 `manifests/projects/*.json` 是唯一描述「怎么调用原项目」的地方。
-Agent 只执行清单里登记的动作，参数按清单 schema 校验，命令以 **argv 数组**执行，
-从不拼接 shell 字符串。清单里没有的动作，Agent 一律拒绝。
+执行侧（本机 / SSH / 网页终端）只执行清单里登记的动作，参数按清单 schema 校验，
+命令以 **argv 数组**执行，从不拼接 shell 字符串。清单里没有的动作一律拒绝。
 
 每个动作都带 `confidence`：`verified` / `experimental` / `unverified`。
 原项目只能靠交互式菜单完成的操作会被标成 `experimental`，UI 上同样标出，
@@ -123,14 +123,15 @@ Agent 只执行清单里登记的动作，参数按清单 schema 校验，命令
 
 ### 3. 客户端用一次性密钥主动拉取
 
-面板上生成一条密钥 → 客户端执行 `proxyctl pull <key>` → 一次拉走四个内核的客户端配置。
-密钥严格一次性，用完即作废；服务端只留一条拉取日志。详见
-[docs/07-config-pull.md](docs/07-config-pull.md)。
+面板上生成一条密钥 → 客户端执行 `pcc-pull --key <key>`（或 `proxyctl pull <key>`）
+→ 一次拉走四个内核的客户端配置。密钥严格一次性，用完即作废；服务端只留一条拉取日志。
+详见 [docs/07-config-pull.md](docs/07-config-pull.md)。
 
 ```bash
-proxyctl pull <key>                    # 四个内核一起拉
-proxyctl pull <key> --kernels xray     # 只拉 Xray
-proxyctl pull <key> --apply            # 顺带调用原项目导入命令（Xray 已支持）
+pcc-pull --key <key>                    # 四个内核一起拉
+pcc-pull --key <key> --kernels xray     # 只拉 Xray
+pcc-pull --key <key> --apply            # 另外放进各原项目的 out/ 目录
+pcc-pull --key <key> --pin <指纹>       # 自签证书时固定指纹
 ```
 
 客户端机上的局域网分发（`xbd-share` / `sb-client-sub` / `config-share`）
@@ -156,8 +157,8 @@ API 做启停/撤销，**不重建数据库、不改 token、不动订阅地址*
 - 密码：scrypt 加盐（`hashlib.scrypt`），会话只存 token 哈希
 - 会话：HttpOnly + SameSite=Lax Cookie，写操作需要 `X-CSRF-Token`
 - 登录失败锁定、审计日志、敏感字段脱敏
-- Agent：32 字节共享密钥 + HMAC-SHA256 请求签名（时间戳 + nonce 防重放）
-- Agent 密钥在服务端用主密钥派生的密钥流包装后存库，不落明文
+- SSH 执行器：只用 Key 认证 + `BatchMode=yes`（绝不交互索取密码），带目标主机与程序白名单
+- 每次执行都写审计（谁、哪台机、什么动作、参数脱敏、退出码）
 - TLS：支持系统 CA 校验、自签 + 指纹固定（`--pin`）、或不校验（仅实验）
 - 无第三方 Python 依赖 —— 只用标准库，安装面最小
 
@@ -173,11 +174,10 @@ proxy-control-center/
 │   ├── main.py
 │   └── pcc/
 │       ├── config.py web.py security.py db.py auth.py hub.py actions.py
-│       └── api_auth.py api_hosts.py api_agent.py api_tasks.py api_system.py api_pull.py
-├── agent/                  # 被管理主机上的 Agent（纯标准库 Python）
-│   ├── main.py
-│   └── pcc_agent/
-│       ├── config.py signing.py executor.py builtins.py readers.py proc.py
+│       ├── spec.py runner.py readers.py proc.py builtins.py inventory.py
+│       ├── transport.py exec/（base/local/ssh）pty/（session/manager）clients/（四内核适配器）
+│       └── api_auth.py api_hosts.py api_tasks.py api_system.py api_pull.py api_clients.py api_pty.py
+├── client/pcc-pull.py     # 一次性拉取客户端（单文件，无常驻进程）
 ├── manifests/projects/     # 能力清单：调用什么、参数是什么、置信度多少
 ├── web/                    # React + TypeScript + Tailwind 前端
 │   ├── src/                # 源码

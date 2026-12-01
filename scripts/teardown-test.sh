@@ -22,7 +22,7 @@ die() { printf '%s[错误]%s %s\n' "$E" "$R" "$*" >&2; exit 1; }
 [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "需要 root"
 
 echo "将要删除："
-echo "  单元   : pcc-server.service pcc-agent.service"
+echo "  单元   : pcc-server.service（+ 旧架构残留 pcc-agent.service）"
 echo "  程序   : $SRV_ROOT  $AGT_ROOT"
 echo "  凭据   : $AGT_ETC"
 [[ $PURGE -eq 1 ]] && echo "  ${E}$DATA_DIR  $ETC_DIR  $AGT_STATE （--purge）$R"
@@ -32,7 +32,7 @@ echo
 read -r -p "确认继续？[y/N] " a || true
 [[ "$a" =~ ^[Yy]$ ]] || { info "已取消"; exit 0; }
 
-systemctl stop pcc-server pcc-agent 2>/dev/null || true
+systemctl stop pcc-server pcc-agent 2>/dev/null || true   # pcc-agent 仅清理旧架构残留
 systemctl disable pcc-server pcc-agent 2>/dev/null || true
 rm -f /etc/systemd/system/pcc-server.service /etc/systemd/system/pcc-agent.service
 systemctl daemon-reload

@@ -5,18 +5,19 @@
 ```
 ┌──────────────────────────────────────────────────────────────────┐
 │                        Control Center Server                     │
-│  Web UI (React/Tailwind, 静态)   REST API   SSE   SQLite         │
+│  Web UI (React/Tailwind, 静态)   REST API   SSE   WebSocket      │
 │  ┌────────────────────────────────────────────────────────────┐  │
 │  │ 用户认证 · 主机管理 · 任务调度 · 节点索引 · 审计 · 指标    │  │
 │  │ Manifest Registry（有限命令面 / 参数校验 / 风险分级）      │  │
+│  │ 执行器：本机 argv · SSH · PTY（forkpty + xterm.js）        │  │
 │  └────────────────────────────────────────────────────────────┘  │
 └───────────────▲──────────────────────────┬───────────────────────┘
-                │ HTTPS 长轮询（出站）      │ 反向代理 / SSH 隧道（建议）
-                │ 签名 + nonce              │
-   ┌────────────┴───────────┐   ┌───────────┴────────────┐
-   │   Agent (host: rn)     │   │   Agent (host: cc)     │
-   │  readers / executor    │   │  readers / executor    │
-   └────────────┬───────────┘   └───────────┬────────────┘
+                │ HTTPS（浏览器）           │ SSH（Key + BatchMode）
+                │                          │
+   ┌────────────┴───────────┐   ┌──────────┴─────────────┐
+   │ 本机执行器 (host: rn)  │   │ SSH 执行器 (host: cc)  │
+   │  argv / pty 同进程     │   │  ssh -T / ssh -tt 远端  │
+   └────────────┬───────────┘   └──────────┬─────────────┘
                 │ 调用原项目入口             │
       ┌─────────┴─────────┐        ┌────────┴────────┐
       │ Xray  Mihomo      │        │ Xray client     │
@@ -26,6 +27,8 @@
 ```
 
 四个被管理的代理内核与分享服务**始终独立运行**，管理中心不代理流量、不碰内核实现。
+被管理机器上**没有任何常驻组件**：早期设计中的常驻 Agent 已整体取消
+（见 [docs/08-execution-architecture.md](08-execution-architecture.md)）。
 
 ---
 
@@ -33,8 +36,8 @@
 
 | 概念 | 部署位置 | 职责 |
 |---|---|---|
-| **Control Center Server** | 一台机器（模式 A/C） | Web UI、API、DB、任务、索引、审计 |
-| **Control Center Agent** | 每台被管理机器（模式 B/C） | 探测、执行、上报 |
+| **Control Center Server** | 一台机器 | Web UI、API、DB、任务、索引、审计、执行 |
+| **Executor**（本机 / SSH / PTY） | 控制中心内 | 把 argv 送到目标机器并回收输出 |
 | **Proxy Core Server** | 任意机器 | 原项目的服务端角色 |
 | **Proxy Core Client** | 任意机器 | 原项目的客户端角色 |
 
@@ -43,31 +46,20 @@
 
 ---
 
-## 3. 通信协议
+## 3. 执行与通信
 
-Agent 只做**出站**连接，避免为每台机器开放管理端口。
-
-| 端点 | 方法 | 用途 |
+| 场景 | 通道 | 关键约束 |
 |---|---|---|
-| `/api/agent/enroll` | POST | 用一次性令牌换取 `agent_id` + 32 字节密钥（令牌在有效期内可重试） |
-| `/api/agent/poll` | POST | 长轮询取任务（默认挂起 25s） |
-| `/api/agent/task/{id}/start` | POST | 声明开始 |
-| `/api/agent/task/{id}/log` | POST | 批量日志（客户端 0.4s / 40 行聚合） |
-| `/api/agent/task/{id}/progress` | POST | 进度 |
-| `/api/agent/task/{id}/finish` | POST | 终态 + 结果 |
-| `/api/agent/inventory` | POST | 内核 / 节点 / 分享 / 指标快照 |
-| `/api/agent/rotate` | POST | 自助轮换密钥 |
+| 浏览器 ↔ 服务端 | HTTPS + Cookie 会话 + `X-CSRF-Token` | 写操作必须带 CSRF |
+| 任务状态/日志 | SSE `GET /api/events` | 断线重连按游标补发 |
+| 网页终端 | WebSocket（RFC6455，手写）+ PTY | 票据 120s 一次性，会话绑定主机 |
+| 服务端 → 本机 | 进程内 argv 执行 | 不经过 shell；`start_new_session`；超时 124 |
+| 服务端 → 远程 | `ssh -T -o BatchMode=yes` | Key 认证、主机白名单、程序白名单、`shlex.join` 保 argv 边界 |
+| 远程交互菜单 | `ssh -tt` 包一层 PTY | 真实 TTY，`stty size` 生效，`^C` 送 SIGINT |
+| 客户端拉配置 | `GET /api/pull/<一次性密钥>` | 原子消费（ready→used），拉一次即作废 |
 
-每个请求都带：
-
-```
-X-PCC-Agent:  agent_id
-X-PCC-Ts:     unix 秒（±300s 内有效）
-X-PCC-Nonce:  随机数（服务端 10 分钟内去重，防重放）
-X-PCC-Sig:    base64(HMAC-SHA256(secret, METHOD\nPATH\nTS\nNONCE\nsha256(body)))
-```
-
-签名覆盖方法、路径、时间戳、nonce 与 body 哈希，因此路径篡改、重放、body 篡改都会失败。
+主机的「在线」= 执行器可达（本机恒可达；SSH 看最近 5 分钟内成功扫描），
+不再依赖任何 Agent 心跳。
 
 ### 浏览器侧
 
@@ -81,7 +73,7 @@ X-PCC-Sig:    base64(HMAC-SHA256(secret, METHOD\nPATH\nTS\nNONCE\nsha256(body)))
 
 `manifests/projects/<id>.json`（由 `scripts/build_manifests.py` 生成）。
 
-> **为什么是 JSON 而不是 YAML**：服务端与 Agent 都坚持零第三方依赖，
+> **为什么是 JSON 而不是 YAML**：服务端坚持零第三方依赖，
 > 而标准库没有 YAML 解析器。字段名与最初设想的 YAML schema 一一对应，
 > 用 JSON 换取「安装即用、不需要 pip」。如需 YAML，可加一层转换而不改 schema。
 
@@ -140,15 +132,15 @@ X-PCC-Sig:    base64(HMAC-SHA256(secret, METHOD\nPATH\nTS\nNONCE\nsha256(body)))
 |---|---|---|
 | `argv` | 直接 `exec` 一个程序 | `systemctl <op> <unit>` |
 | `script` | `interpreter path args…` | `bash {_scripts}/src/conf/all.sh --quick` |
-| `builtin` | Agent 内的 Python 组合逻辑 | `config.validate`、`project.sync`、`share.list` |
+| `builtin` | 服务端内置的 Python 组合逻辑 | `config.validate`、`project.sync`、`share.list` |
 | `pty` | 驱动交互式菜单（脚本化 keystroke） | `hy2-panel-b.sh` 的 `1 → 1 → 2` |
 
 **所有 `argv` / `script` 都以数组传递，从不经过 shell。** 参数占位符 `{name}` 只做字符串
 替换（已按 schema 校验），因此不存在命令注入面。
 
-内置占位符由 Agent 注入：
+内置占位符由执行器注入：
 
-- `{_scripts}` → Agent 维护的原项目源码缓存 `/var/lib/proxy-control-center-agent/projects/<id>`
+- `{_scripts}` → 控制中心维护的原项目源码缓存（本机 `PCC_LOCAL_SCRIPTS_BASE`，SSH 用 `PCC_REMOTE_SCRIPTS_BASE`）
 - `{_install_dir}` → 探测到的安装目录
 - `{_service}` → 探测到的 systemd 单元
 
@@ -171,7 +163,7 @@ X-PCC-Sig:    base64(HMAC-SHA256(secret, METHOD\nPATH\nTS\nNONCE\nsha256(body)))
 
 ### dry-run
 
-所有变更类动作都声明 `dry_run` 参数。Agent 会打印**即将执行的完整 argv 与环境变量**并直接返回，
+所有变更类动作都声明 `dry_run` 参数。执行器会打印**即将执行的完整 argv 与环境变量**并直接返回，
 不执行任何命令。这是验证参数映射、以及在不需要动生产的前提下审查动作的主要手段。
 
 ---
@@ -183,7 +175,6 @@ X-PCC-Sig:    base64(HMAC-SHA256(secret, METHOD\nPATH\nTS\nNONCE\nsha256(body)))
 | `users` / `sessions` | 账户与会话 | 会话只存 token 哈希 |
 | `hosts` | 主机 | `name` 唯一；`kind` = local/remote |
 | `enroll_tokens` | 注册令牌 | 只存哈希；有效期可重试 |
-| `agents` | Agent 凭据 | 密钥包装后存储；按 host 轮换 |
 | `cores` | 内核实例 | `UNIQUE(host_id, project_id, role)` |
 | `nodes` | 节点**索引** | `UNIQUE(host_id, project_id, role, node_key)` |
 | `shares` | 分享**索引** | 由 Share-Service 镜像而来，只读 |
@@ -195,7 +186,7 @@ X-PCC-Sig:    base64(HMAC-SHA256(secret, METHOD\nPATH\nTS\nNONCE\nsha256(body)))
 **`nodes` 不是第二份真实配置。** 它只保存展示字段与 `source_config_ref`（指向原项目文件），
 `PATCH /api/nodes/{id}` 只允许改显示名与备注。
 
-节点索引的同步规则：Agent 的 inventory 会带上 `enumerated: [{project_id, role}]`，
+节点索引的同步规则：扫描（inventory）会带上 `enumerated: [{project_id, role}]`，
 服务端**只对本次真正枚举过的 (项目, 角色) 做删除对齐**，不会因为某个项目探测失败就清空它的节点。
 
 ---
@@ -208,8 +199,8 @@ queued → dispatched → running → succeeded | failed | cancelled | timeout
 
 - 服务端 `POST /api/actions` 是**唯一**创建任务的入口：校验主机在线 → 校验动作存在 →
   校验角色 → 校验参数 → 风险确认 → 并发检查 → 入库
-- Agent 侧再校验一次（同一份 manifest），因此服务端被攻破也不能让 Agent 执行清单外的命令
-- 超时由服务端 reaper 兜底（默认 3600s），进程由 Agent 按 `task_max_runtime` 与动作 `timeout` 双重限制
+- 执行器侧再校验一次（同一份 manifest），因此即使参数被篡改也不会执行清单外的命令
+- 超时由服务端 reaper 兜底（默认 3600s），进程由 runner 按 `task_max_runtime` 与动作 `timeout` 双重限制
 - 日志逐行入库并推 SSE；`task_logs.seq` 让断线重连不丢日志
 
 ---
@@ -222,7 +213,7 @@ queued → dispatched → running → succeeded | failed | cancelled | timeout
 | 登录 | 失败计数 + 锁定窗口；未知用户也走一次假校验，避免时序侧信道 |
 | 会话 | 随机 32 字节、DB 存哈希、绝对过期 + 空闲过期、改密即全失效 |
 | CSRF | 每会话 token + 写方法强制校验 |
-| Agent 身份 | HMAC 签名 + 时间戳 + nonce 去重 |
+| 远程身份 | SSH Key（BatchMode，禁止交互口令） |
 | 密钥静态存储 | 主密钥（`/etc/proxy-control-center/server.secret`, 0600）派生的 HMAC 密钥流包装 |
 | 主密钥创建 | `O_EXCL` 原子创建，避免安装器与服务并发创建出两把不同的钥匙 |
 | 命令执行 | manifest 白名单 + 参数 schema + argv 数组 + 无 shell |
@@ -233,10 +224,10 @@ queued → dispatched → running → succeeded | failed | cancelled | timeout
 
 ### 已知的安全边界（如实说明）
 
-- Agent 以 root 运行（它必须能调用原项目的安装器），因此**控制中心一旦被攻破，
+- 执行器以 root 运行（它必须能调用原项目的安装器），因此**控制中心一旦被攻破，
   等价于获得被管理主机的 root**。缓解：默认只监听回环、强密码、审计、最小动作面。
 - 注册令牌在有效期内可重复使用（为了在网络丢包时能重试）。
-  每次使用都会吊销该主机旧的 Agent 凭据，因此同一时刻只有一个密钥有效。
+  目标机的可达范围等于该 SSH 账号的权限；建议控制中心单独使用一把专用密钥。
 - `--insecure` 仅用于实验；生产建议 `--pin`（指纹固定）或真实证书。
 - pty 动作本质上是「按脚本敲键盘」，原项目菜单顺序变化会导致它失败。
   所以它们全部标为 `experimental` 并保留完整转录。

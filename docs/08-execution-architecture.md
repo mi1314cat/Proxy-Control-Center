@@ -91,12 +91,42 @@ curl → program not in SSH allowlist
 | 主机/程序白名单拒绝 | ✅ 已验证 |
 | SSH Key 之外的认证方式 | ❌ 未支持（按要求只用 Key） |
 | SSH 交互 TTY（PTY over SSH） | ⏳ Phase 3 |
-| Agent 代码实际删除 | ⏳ 等审计报告确认边界后执行 |
-| 把 readers/builtins 迁到服务端本机执行 | ⏳ Phase 2 后续 |
+| Agent 代码实际删除 | ✅ 已完成（agent/ 整包、api_agent、agents/enroll_tokens 表、签名接口） |
+| 把 readers/builtins 迁到服务端本机执行 | ✅ 已完成（server/pcc/{readers,proc,builtins,spec}.py） |
+| 无 Agent 时真实任务执行 | ✅ 已验证（rn 上 config.validate → Configuration OK，exit 0） |
+| dry_run 只预览不执行 | ✅ 已验证（node.create dry-run 只打印 argv/env，节点数不变） |
 
 ## 6. 单测
 
 `tests/test_exec.py`（20 个用例）：argv 校验、控制字符拒绝、shell 元字符不解释、
 退出码透传、超时、env、stdin、白名单、Registry、ssh 参数形状。
 
-全量：**78 个测试通过**。
+全量：**129 个测试通过**（含 host_reachable 的 Row/dict 回归）。
+
+---
+
+## 7. 取消 Agent 的最终落地（实施记录）
+
+原先设计里「每台被管理机器装一个常驻 Agent」已整体移除。落地后的执行面只有四条路径：
+
+| 路径 | 代码 | 说明 |
+|---|---|---|
+| 本机非交互 | `pcc.runner` + `pcc.proc` + `pcc.builtins` | argv 直执行（`start_new_session`，超时 124），builtin 在进程内实现 |
+| 远程非交互 | `pcc.exec.ssh.SSHExecutor` | `ssh -T`，`shlex.join` 保证远端 argv 边界，BatchMode |
+| 交互菜单 | `pcc.pty.*` + `pcc/ws.py` | 本机 `forkpty`；SSH 主机用本地 `ssh -tt` 包一层，浏览器 xterm.js 直连 |
+| 一键拉取 | `client/pcc-pull.py` | 零依赖单文件，一次性密钥，TLS 指纹固定 |
+
+同一个动作规格（`pcc/spec.py`）被三处共用：`runner`（任务）、`pty/manager`（交互菜单）、
+`api_tasks`（下发前的参数校验）。因此不存在「网页能跑、任务不能跑」的两套语义。
+
+删除清单（可核对 `git log 1c45eee`）：
+
+- `agent/`（main.py、pcc_agent/{config,signing,executor,readers,builtins,proc}.py）
+- `server/pcc/api_agent.py`；`hub.next_task_for/agent_started/agent_online`；`security.agent_sign*`
+- `auth.enroll_agent/authenticate_agent/revoke_agent/rotate_agent/issue_enroll_token`
+- `agents`、`enroll_tokens` 两张表（升级时 `DROP TABLE IF EXISTS` 自动清理）
+- `POST /api/hosts/{id}/enroll-token`、`…/agents/*` 接口；前端「令牌 / 轮换密钥」弹窗与 Agent 标签页
+
+`online` 的语义随之改变：不再看 Agent 心跳，而是执行器可达性
+（本机恒可达；SSH 主机看最近 5 分钟内的成功扫描）。`util.host_reachable` 返回
+`(可达, 原因)`，UI 直接展示原因。
