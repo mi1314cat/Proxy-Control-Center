@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import Layout from './components/Layout'
 import { useStore } from './lib/store'
@@ -19,7 +19,7 @@ import Settings from './pages/Settings'
 import Pull from './pages/Pull'
 import Clients from './pages/Clients'
 import LanDistribution from './pages/LanDistribution'
-import NodeConsole from './pages/NodeConsole'
+const NodeConsole = React.lazy(() => import('./pages/NodeConsole'))
 
 export default function App() {
   const { me, loading } = useStore()
@@ -46,7 +46,11 @@ export default function App() {
         <Route path="/pull" element={<Pull />} />
         <Route path="/clients" element={<Clients />} />
         <Route path="/lan" element={<LanDistribution />} />
-        <Route path="/console" element={<NodeConsole />} />
+        <Route path="/console" element={
+          <Suspense fallback={<div className="p-6 text-sm text-muted">加载终端组件…</div>}>
+            <NodeConsole />
+          </Suspense>
+        } />
         <Route path="/studio" element={<Studio />} />
         <Route path="/create" element={<Create />} />
         <Route path="/operations" element={<Operations />} />

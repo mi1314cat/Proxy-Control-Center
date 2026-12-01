@@ -102,7 +102,7 @@ export default function Dashboard() {
                       if (!c || !c.installed) {
                         // 未安装保持安静：只一个灰色占位，细节放到 title
                         return <td key={h.id} className="td text-center">
-                          <span className="text-[11px] text-muted/45" title="未安装">—</span>
+                          <span className="text-[11px] text-muted/60" title="未安装">—</span>
                         </td>
                       }
                       return (

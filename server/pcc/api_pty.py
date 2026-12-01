@@ -42,6 +42,7 @@ def register(router, ctx: Ctx) -> None:
                     "kind": proj.kind,
                     "action_id": act.id, "title": act.title,
                     "role": act.role, "risk": act.risk,
+                    "requires_confirm": act.requires_confirm,
                     "description": act.description,
                     "params": {k: v for k, v in act.params.items()},
                 })
