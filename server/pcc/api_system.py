@@ -173,8 +173,8 @@ def register(router, ctx: Ctx) -> None:
         where, args = [], []
         where.append("n.project_id IN (" + ",".join("?" for _ in kernels) + ")")
         args.extend(kernels)
-        if req.q("role"):
-            where.append("n.role=?")
+        # role 只由下面这个循环统一处理一次；重复 append 会导致
+        # WHERE 里两个占位符却只绑定一个参数 → sqlite3 ProgrammingError → HTTP 500
         for field in ("host_id", "project_id", "role", "protocol"):
             v = req.q(field)
             if v:

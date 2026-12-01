@@ -206,3 +206,21 @@ class ExecutorTemplateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DuplicateActionTests(unittest.TestCase):
+    """审计发现：同一 manifest 内重复 action id 会让后者覆盖前者（推荐档被静默覆盖）。"""
+
+    def test_no_duplicate_action_ids_in_any_manifest(self):
+        from collections import Counter
+        reg = actions.Registry(MANIFEST_DIR)
+        for p in reg.projects():
+            counts = Counter(a.id for a in p.actions())
+            dups = {k: v for k, v in counts.items() if v > 1}
+            self.assertEqual(dups, {}, f"{p.id} has duplicate action ids: {dups}")
+
+    def test_xray_batch_uses_preset_batch(self):
+        reg = actions.Registry(MANIFEST_DIR)
+        act = reg.project("xray").action("node.batch_create")
+        self.assertEqual(act.exec.get("name"), "xray.preset_batch")
+        self.assertIn("tier", act.params)
