@@ -1,9 +1,10 @@
 """Manifest loading and the action catalogue.
 
 Manifests are the single place that describes *how* the original projects are
-invoked. The server uses them to validate and authorise a request; the agent
-re-validates against its own copy before executing anything. Nothing outside a
-manifest can be dispatched, which is what makes the command surface finite.
+invoked. The server validates and authorises a request, and the execution layer
+(pcc/spec.py) validates the parameters a second time before anything runs.
+Nothing outside a manifest can be dispatched, which is what makes the command
+surface finite.
 
 Manifest format: JSON (deliberate deviation from the suggested YAML - see
 docs/02-architecture.md, "Why JSON manifests"). Field names mirror the
