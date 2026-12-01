@@ -183,19 +183,28 @@ def unauthorized(msg: str = "unauthorized") -> ApiError:
     return ApiError(401, "unauthorized", msg)
 
 
-def host_reachable(host: dict, now_fn=None) -> tuple[bool, str]:
+def _hget(host, key: str, default=None):
+    """sqlite3.Row 没有 .get()，这里统一取字段，兼容 Row 与 dict。"""
+    try:
+        if isinstance(host, dict):
+            return host.get(key, default)
+        val = host[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if val is None else val
+
+
+def host_reachable(host, now: float | None = None) -> tuple[bool, str]:
     """主机是否可被控制中心触达（不再依赖 Agent 心跳）。
 
     local → 恒可达（PCC 自己就在这台机器上）
     ssh   → 最近一次成功扫描在 5 分钟内算可达（否则提示先扫描一次）
     """
-    now = (now_fn or now)() if callable(now_fn) else (now_fn if isinstance(now_fn, float) else None)
-    ts = now if now is not None else __import__("time").time()
-    tr = (host.get("transport") or "local").strip().lower()
-    if tr == "local":
-        return True, "local executor"
-    last = float(host.get("last_scan_at") or 0)
+    ts = time.time() if now is None else float(now)
+    tr = str(_hget(host, "transport", "local") or "local").strip().lower()
+    if tr != "ssh":
+        return True, "本机执行器"
+    last = float(_hget(host, "last_scan_at", 0) or 0)
     if last and ts - last < 300:
-        return True, "ssh executor (recent scan)"
-    return False, ("ssh host has no recent successful scan; "
-                   "click 扫描 once so the control center knows it is reachable")
+        return True, "SSH 执行器（最近一次扫描成功）"
+    return False, "该 SSH 主机还没有最近的成功扫描；请先点一次「扫描」确认可达"

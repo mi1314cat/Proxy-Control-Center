@@ -55,9 +55,12 @@ export interface Metrics {
   net_rx: number | null; net_tx: number | null; load1: number | null
   uptime: number | null; ts: number
 }
-export interface AgentInfo {
-  id: string; version: string | null; platform: string | null
-  last_seen: number | null; last_ip?: string | null; revoked_at?: number | null
+/** 执行方式说明：本机执行器 / SSH 远程执行器（不再有常驻 Agent） */
+export interface ExecInfo {
+  transport: 'local' | 'ssh'
+  reachable_via: string
+  detail: string
+  key?: string
 }
 export interface CoreState {
   id?: number; host_id: string; project_id: string; role: Role; installed: boolean
@@ -72,7 +75,9 @@ export interface Host {
   id: string; name: string; kind: 'local' | 'remote'; enabled: boolean
   online: boolean; os: string | null; arch: string | null; address: string | null
   ipv4: string | null; ipv6: string | null
-  agent: AgentInfo | null; cores: CoreState[]
+  transport?: 'local' | 'ssh'; ssh_user?: string | null; ssh_port?: number | null
+  ssh_key?: string | null; scripts_base?: string | null; last_scan_at?: number | null
+  exec?: ExecInfo | null; cores: CoreState[]
   metrics: Metrics | null; node_total?: number
   notes?: string | null; created_at?: number; updated_at?: number
   pending_tasks?: number

@@ -31,7 +31,7 @@ def register(router, ctx: Ctx) -> None:
         alerts = []
         for h in hosts:
             hid = h["id"]
-            online = util.host_reachable(h)
+            online, _why = util.host_reachable(h)
             m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))
             cores = ctx.db.q("SELECT * FROM cores WHERE host_id=?", (hid,))
             host_out.append({
@@ -154,7 +154,7 @@ def register(router, ctx: Ctx) -> None:
             d = _core_public(r)
             host = host_rows.get(r["host_id"])
             d["host_name"] = host["name"] if host else None
-            d["online"] = util.host_reachable(host) if host else False
+            d["online"] = util.host_reachable(host)[0] if host else False
             out.append(d)
         return {"cores": out}
 

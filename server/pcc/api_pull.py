@@ -52,10 +52,10 @@ def register(router, ctx: Ctx) -> None:
         if not host_id:
             raise conflict("no host has any proxy core server installed yet")
         host = ctx.host_or_404(host_id)
-        if not util.host_reachable(host):
+        reachable, why = util.host_reachable(host)
+        if not reachable:
             raise ApiError(409, "host_unreachable",
-                           f"主机 {host['name']} 当前不可达（执行器无法运行），"
-                           "无法立即生成一键拉取包；请先确认 SSH/本机执行器可用。")
+                           f"主机 {host['name']} 当前不可达（执行器无法运行）：{why}")
 
         key = util.new_token(32)
         kid = util.new_id("pull", 10)

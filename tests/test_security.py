@@ -124,3 +124,42 @@ class MasterKeyWhitespaceTests(unittest.TestCase):
             with open(path, "wb") as fh:
                 fh.write(key + b"\n")
             self.assertEqual(security.load_or_create_master_key(path), key)
+
+
+class HostReachableTests(unittest.TestCase):
+    """在线判定属于执行器可达性：必须同时支持 dict 与 sqlite3.Row。
+
+    回归：曾经用 host.get() 读 Row 导致 /api/dashboard、/api/cores 直接 500。
+    """
+
+    def _row(self, **kw):
+        import sqlite3
+        cols = list(kw)
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE h (" + ",".join(f"{c}" for c in cols) + ")")
+        conn.execute("INSERT INTO h VALUES (" + ",".join("?" for _ in cols) + ")",
+                     [kw[c] for c in cols])
+        return conn.execute("SELECT * FROM h").fetchone()
+
+    def test_local_is_always_reachable(self):
+        self.assertEqual(util.host_reachable({"transport": "local"}), (True, "本机执行器"))
+        self.assertTrue(util.host_reachable(self._row(transport="local", last_scan_at=None))[0])
+
+    def test_ssh_needs_recent_scan(self):
+        ok, why = util.host_reachable({"transport": "ssh", "last_scan_at": 0})
+        self.assertFalse(ok)
+        self.assertIn("扫描", why)
+        ok, why = util.host_reachable({"transport": "ssh", "last_scan_at": 1000.0}, now=1100.0)
+        self.assertTrue(ok)
+        ok, _why = util.host_reachable({"transport": "ssh", "last_scan_at": 1000.0}, now=2000.0)
+        self.assertFalse(ok)
+
+    def test_sqlite_row_without_get(self):
+        row = self._row(transport="ssh", last_scan_at=500.0)
+        self.assertFalse(hasattr(row, "get"))
+        ok, _why = util.host_reachable(row, now=600.0)
+        self.assertTrue(ok)
+
+    def test_missing_transport_defaults_to_local(self):
+        self.assertTrue(util.host_reachable({})[0])

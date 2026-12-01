@@ -17,14 +17,8 @@ def register(router, ctx: Ctx) -> None:
     def host_public(row) -> dict:
         h = to_dict(row)
         hid = h["id"]
-        # online 现在表示「执行器可达」，不再依赖 Agent 心跳：
-        #   local 主机恒为在线；ssh 主机看最近一次成功扫描（5 分钟内算在线）
-        tr = (h.get("transport") or "local").strip().lower()
-        if tr == "local":
-            online = True
-        else:
-            last = h.get("last_scan_at") or 0
-            online = bool(last) and (util.now() - float(last) < 300)
+        # online 现在表示「执行器可达」，不再依赖 Agent 心跳
+        online, online_why = util.host_reachable(h)
         cores = ctx.db.q("SELECT project_id, role, installed, service_status, engine_version, "
                          "project_version, node_count FROM cores WHERE host_id=?", (hid,))
         m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))
@@ -32,6 +26,7 @@ def register(router, ctx: Ctx) -> None:
         h.update({
             "exec": _tr.describe(h),
             "online": online,
+            "online_reason": online_why,
             "cores": [dict(c) for c in cores],
             "metrics": to_dict(m) if m else None,
             "pending_tasks": int(ctx.db.scalar(
@@ -168,10 +163,9 @@ def register(router, ctx: Ctx) -> None:
     def check_host(req: Request, host_id: str):
         """Queue a host-level diagnostic round-trip through the executor."""
         host = ctx.host_or_404(host_id)
-        if not util.host_reachable(host):
-            return {"ok": False, "online": False,
-                    "message": "该主机当前不可达（本机执行器或 SSH 连接不可用），"
-                               "只显示最后一次采集到的状态。"}
+        reachable, why = util.host_reachable(host)
+        if not reachable:
+            return {"ok": False, "online": False, "message": why}
         tid = ctx.hub.create_task("system.ping", host_id, None, None, {},
                                   title="Connectivity check",
                                   created_by=req.ctx["user"]["username"])

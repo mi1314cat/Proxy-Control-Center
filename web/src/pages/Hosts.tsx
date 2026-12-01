@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
-import { KeyRound, Plus, RefreshCw, Server, Trash2, Wifi, WifiOff } from 'lucide-react'
+import { Plus, RefreshCw, Server, Terminal, Trash2, Wifi, WifiOff } from 'lucide-react'
 import { api, fmtBytes, fmtDuration, timeAgo, type Host } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
@@ -17,7 +17,7 @@ export default function Hosts() {
   const [address, setAddress] = useState('')
   const [notes, setNotes] = useState('')
   const [busy, setBusy] = useState(false)
-  const [enroll, setEnroll] = useState<{ host: Host; data: EnrollData } | null>(null)
+  const [access, setAccess] = useState<Host | null>(null)
   const [loading, setLoading] = useState(false)
 
   const reload = async () => {
@@ -34,27 +34,27 @@ export default function Hosts() {
       push('ok', `主机 ${h.name} 已创建`)
       setAddOpen(false); setName(''); setAddress(''); setNotes('')
       await reload()
-      void issueToken(h)
+      setAccess(h)
     } catch (e) {
       push('err', e instanceof Error ? e.message : String(e))
     } finally { setBusy(false) }
   }
 
-  const issueToken = async (h: Host) => {
+  const setTransport = async (h: Host, which: 'local' | 'ssh') => {
     try {
-      const data = await api.post<EnrollData>(`/api/hosts/${h.id}/enroll-token`, {})
-      setEnroll({ host: h, data })
-    } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
-    }
+      await api.patch(`/api/hosts/${h.id}`, { transport: which })
+      push('ok', which === 'ssh' ? '已切换为 SSH 执行器' : '已切换为本机执行器')
+      await reload()
+      setAccess({ ...h, transport: which })
+    } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
   }
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-[12px] text-muted">
-          {hosts.length} 台主机 · {hosts.filter((h) => h.online).length} 在线。
-          Agent 主动出站连接，被管理机器不需要开放管理端口。
+          {hosts.length} 台主机 · {hosts.filter((h) => h.online).length} 可达。
+          本机命令在本地执行，远程主机通过 SSH 执行；被管机器不需要安装任何组件。
         </div>
         <div className="flex gap-2">
           <button className="btn-outline btn-sm" onClick={() => void reload()} disabled={loading}>
@@ -69,7 +69,7 @@ export default function Hosts() {
       <Card>
         {hosts.length === 0 ? (
           <EmptyState icon={<Server size={18} />} title="还没有主机"
-            hint="添加一台主机，然后把它生成的注册令牌交给 Agent 安装脚本。"
+            hint="添加一台服务器，在详情里把执行方式设为 SSH 即可纳管。"
             action={<button className="btn-primary btn-sm" onClick={() => setAddOpen(true)}>添加主机</button>} />
         ) : (
           <div className="table-wrap">
@@ -81,7 +81,7 @@ export default function Hosts() {
                   <th className="th">系统</th>
                   <th className="th">已安装内核</th>
                   <th className="th">资源</th>
-                  <th className="th">Agent</th>
+                  <th className="th">执行方式</th>
                   <th className="th text-right">操作</th>
                 </tr>
               </thead>
@@ -141,16 +141,16 @@ export default function Hosts() {
                     </td>
                     <td className="td">
                       <div className="text-[11px]">
-                        {h.agent?.version ? `v${h.agent.version}` : '未注册'}
+                        {h.transport === 'ssh' ? 'SSH 远程' : '本机'}
                       </div>
                       <div className="text-[10.5px] text-muted">
-                        {h.agent?.last_seen ? timeAgo(h.agent.last_seen) : '—'}
+                        {h.last_scan_at ? timeAgo(h.last_scan_at) : '尚未采集'}
                       </div>
                     </td>
                     <td className="td">
                       <div className="flex justify-end gap-1.5">
-                        <button className="btn-outline btn-sm" onClick={() => void issueToken(h)}>
-                          <KeyRound size={12} /> 令牌
+                        <button className="btn-outline btn-sm" onClick={() => setAccess(h)}>
+                          <Terminal size={12} /> 接入
                         </button>
                         <Link className="btn-ghost btn-sm" to={`/hosts/${h.id}`}>详情</Link>
                       </div>
@@ -186,41 +186,36 @@ export default function Hosts() {
         </div>
       </Modal>
 
-      <Modal open={!!enroll} onClose={() => setEnroll(null)} title="Agent 注册令牌" width="lg"
-        footer={<button className="btn-primary" onClick={() => setEnroll(null)}>完成</button>}>
-        {enroll && (
+      <Modal open={!!access} onClose={() => setAccess(null)} title="接入方式" width="lg"
+        footer={<button className="btn-primary" onClick={() => setAccess(null)}>完成</button>}>
+        {access && (
           <div className="space-y-3">
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-relaxed text-amber-300">
-              令牌只显示这一次，服务端仅保存其哈希。有效期 {Math.round(enroll.data.expires_in / 60)} 分钟。
+            <div className="grid gap-2 sm:grid-cols-2">
+              <button className="btn-outline btn-sm" onClick={() => void setTransport(access, 'local')}>
+                本机执行器
+              </button>
+              <button className="btn-outline btn-sm" onClick={() => void setTransport(access, 'ssh')}>
+                SSH 远程执行器
+              </button>
             </div>
-            <Field label="注册令牌">
-              <div className="flex gap-2">
-                <input className="input font-mono text-[11.5px]" readOnly value={enroll.data.token} />
-                <CopyButton text={enroll.data.token} />
-              </div>
-            </Field>
-            <Field label="在该主机上执行" hint="需要先把项目源码放到主机（或使用 GitHub 安装命令）">
+            <Field label="SSH 目标"
+              hint="在主机详情里填写 SSH 用户 / 端口 / 私钥路径，然后点「重新扫描」">
               <div className="rounded-lg bg-[#08090d] p-3">
                 <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-emerald-300">
-{enroll.data.manual_command}
+{`# 1) 在控制中心这台机器上分发公钥
+ssh-copy-id -i ~/.ssh/id_ed25519.pub root@${access.address ?? '目标IP'}
+# 2) 验证免密（返回 0 才算通）
+ssh -o BatchMode=yes -i /root/.ssh/id_ed25519 root@${access.address ?? '目标IP'} true`}
                 </pre>
-                <div className="mt-2 flex justify-end">
-                  <CopyButton text={enroll.data.manual_command} label="复制命令" />
-                </div>
               </div>
             </Field>
             <div className="text-[11px] leading-relaxed text-muted">
-              Agent 会主动向控制中心建立出站连接，首次连接时会固定服务端证书指纹（TOFU）。
-              若服务端使用自签证书，可在 enroll 时加 <span className="mono">--insecure</span> 仅用于实验环境。
+              目标机不需要安装任何组件：控制中心直接用 SSH 运行原项目的脚本与菜单。
+              只允许 manifest 里登记的动作，SSH 强制 BatchMode 且带程序白名单，每次执行都写审计。
             </div>
           </div>
         )}
       </Modal>
     </div>
   )
-}
-
-interface EnrollData {
-  token: string; host_id: string; expires_in: number
-  install_command: string; manual_command: string; note: string
 }

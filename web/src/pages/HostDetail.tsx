@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Activity, CheckCircle2, KeyRound, RefreshCw, RotateCcw, Server, Trash2, Wifi, WifiOff,
+  Activity, CheckCircle2, KeyRound, RefreshCw, Server, Terminal, Trash2, Wifi, WifiOff,
 } from 'lucide-react'
 import { api, fmtBytes, fmtDuration, fmtTime, timeAgo, type Host, type TaskRow } from '../lib/api'
 import { useStore } from '../lib/store'
@@ -14,8 +14,6 @@ import { TaskDrawer } from '../components/ActionRunner'
 
 interface HostDetailData extends Host {
   tasks: TaskRow[]
-  enroll_tokens: { id: string; created_at: number; expires_at: number | null
-    used_at: number | null; revoked_at: number | null; label: string | null }[]
 }
 
 export default function HostDetail() {
@@ -23,10 +21,8 @@ export default function HostDetail() {
   const { refreshHosts } = useStore()
   const { push } = useToast()
   const [data, setData] = useState<HostDetailData | null>(null)
-  const [tab, setTab] = useState<'overview' | 'tasks' | 'agents' | 'metrics'>('overview')
+  const [tab, setTab] = useState<'overview' | 'tasks' | 'access' | 'metrics'>('overview')
   const [taskId, setTaskId] = useState<string | null>(null)
-  const [enroll, setEnroll] = useState<{ token: string; manual_command: string; expires_in: number } | null>(null)
-  const [rotated, setRotated] = useState<{ secret: string; agent_id: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [metrics, setMetrics] = useState<{ points: MetricsPoint[] } | null>(null)
 
@@ -48,12 +44,7 @@ export default function HostDetail() {
     const r = await api.post<{ ok: boolean; online: boolean; task_id?: string; message?: string }>(
       `/api/hosts/${id}/check`)
     if (r.task_id) { setTaskId(r.task_id); push('ok', '已下发连通性检查') }
-    else push('err', r.message ?? 'Agent 离线')
-  }
-  const token = async () => {
-    const r = await api.post<{ token: string; manual_command: string; expires_in: number }>(
-      `/api/hosts/${id}/enroll-token`)
-    setEnroll(r)
+    else push('err', r.message ?? '执行器不可达')
   }
   const toggleEnabled = async () => {
     try {
@@ -73,24 +64,6 @@ export default function HostDetail() {
       window.dispatchEvent(new PopStateEvent('popstate'))
     } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
   }
-  const rotate = async () => {
-    if (!data.agent) return
-    if (!window.confirm('轮换 Agent 密钥？旧密钥立即失效，需要把新密钥写入主机后端重启 Agent。')) return
-    try {
-      const r = await api.post<{ secret: string; agent_id: string }>(
-        `/api/hosts/${id}/agents/${data.agent.id}/rotate`)
-      setRotated(r); await load()
-    } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
-  }
-  const revoke = async () => {
-    if (!data.agent) return
-    if (!window.confirm('撤销该 Agent？撤销后主机将无法上报，必须重新注册。')) return
-    try {
-      await api.post(`/api/hosts/${id}/agents/${data.agent.id}/revoke`)
-      push('ok', 'Agent 已撤销'); await load()
-    } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
-  }
-
   const m = data.metrics
 
   return (
@@ -118,9 +91,8 @@ export default function HostDetail() {
           </div>
           <div className="flex flex-wrap gap-1.5">
             <button className="btn-outline btn-sm" onClick={() => void check()}><Activity size={12} /> 检查连接</button>
-            <button className="btn-outline btn-sm" onClick={() => void token()}><KeyRound size={12} /> 令牌</button>
-            <button className="btn-ghost btn-sm" onClick={() => void rotate()} disabled={!data.agent}>
-              <RotateCcw size={12} /> 轮换密钥
+            <button className="btn-outline btn-sm" onClick={() => setTab('access')}>
+              {data.transport === 'ssh' ? <Terminal size={12} /> : <Server size={12} />} 接入方式
             </button>
             <button className="btn-ghost btn-sm" onClick={() => void toggleEnabled()}>
               {data.enabled ? '禁用' : '启用'}
@@ -135,8 +107,9 @@ export default function HostDetail() {
 
         {!data.online && (
           <div className="border-t border-amber-500/25 bg-amber-500/8 px-4 py-2.5 text-[11.5px] leading-relaxed text-amber-300">
-            Agent 离线 — 下表显示的是最后一次上报的状态，不代表当前实时情况。
-            {data.agent?.last_seen && ` 最近通信：${timeAgo(data.agent.last_seen)}。`}
+            执行器不可达 — 下表显示的是最后一次采集到的状态，不代表当前实时情况。
+            {data.last_scan_at && ` 最近一次采集：${timeAgo(data.last_scan_at)}。`}
+            {data.transport === 'ssh' && ' 请确认 SSH 免密登录可用（ssh -o BatchMode=yes … true 返回 0）。'}
           </div>
         )}
 
@@ -154,7 +127,7 @@ export default function HostDetail() {
 
       {/* tabs */}
       <div className="flex gap-1 border-b border-line">
-        {([['overview', '内核'], ['tasks', '任务'], ['agents', 'Agent'], ['metrics', '资源趋势']] as const).map(([k, label]) => (
+        {([['overview', '内核'], ['tasks', '任务'], ['access', '接入方式'], ['metrics', '资源趋势']] as const).map(([k, label]) => (
           <button key={k} onClick={() => setTab(k)}
             className={clsx('-mb-px border-b-2 px-3 py-2 text-[13px] font-medium transition-colors',
               tab === k ? 'border-accent text-accent' : 'border-transparent text-muted hover:text-ink')}>
@@ -167,7 +140,7 @@ export default function HostDetail() {
         <Card>
           <CardHeader title="内核实例" subtitle="服务端与客户端是独立对象，分别检测" />
           {data.cores.length === 0 ? (
-            <EmptyState title="尚未检测到任何内核" hint="Agent 上报后会自动出现。也可以到「内核管理」发起安装。" />
+            <EmptyState title="尚未检测到任何内核" hint="点右上角「重新扫描」后会出现。也可以到「内核管理」发起安装。" />
           ) : (
             <div className="divide-y divide-line/70">
               {data.cores.map((c) => (
@@ -223,48 +196,52 @@ export default function HostDetail() {
         </Card>
       )}
 
-      {tab === 'agents' && (
+      {tab === 'access' && (
         <Card>
-          <CardHeader title="Agent 凭据" subtitle="密钥只以包装形式存于控制中心；轮换后需在主机端更新" />
-          {data.agent ? (
-            <div className="space-y-3 p-4">
-              <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
-                <KV k="Agent ID" v={data.agent.id} mono />
-                <KV k="版本" v={data.agent.version ?? '—'} />
-                <KV k="平台" v={data.agent.platform ?? '—'} />
-                <KV k="最近 IP" v={data.agent.last_ip ?? '—'} mono />
-                <KV k="最近通信" v={fmtTime(data.agent.last_seen)} />
-                <KV k="注册时间" v={fmtTime((data.agent as any).created_at)} />
-                <KV k="状态" v={data.agent.revoked_at
-                  ? <Badge tone="bad">已撤销</Badge> : <Badge tone="ok">有效</Badge>} />
-              </div>
-              <div className="flex gap-2">
-                <button className="btn-outline btn-sm" onClick={() => void rotate()}>轮换密钥</button>
-                <button className="btn-danger btn-sm" onClick={() => void revoke()}>撤销 Agent</button>
-              </div>
+          <CardHeader title="接入方式"
+            subtitle="被管机器上不装任何常驻组件：本机直接执行，远程用 SSH 执行器" />
+          <div className="space-y-3 p-4">
+            <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
+              <KV k="执行方式" v={data.transport === 'ssh'
+                ? <Badge tone="accent">SSH 远程执行器</Badge>
+                : <Badge tone="info">PCC 本机执行器</Badge>} />
+              <KV k="目标" v={data.exec?.detail ?? '—'} mono />
+              {data.transport === 'ssh' && <KV k="SSH 密钥" v={data.exec?.key || '—'} mono />}
+              {data.transport === 'ssh' && <KV k="脚本根目录" v={data.scripts_base || '（默认）'} mono />}
+              <KV k="最近一次采集" v={data.last_scan_at ? timeAgo(data.last_scan_at) : '尚未采集'} />
+              <KV k="当前可达" v={data.online
+                ? <Badge tone="ok">可执行</Badge> : <Badge tone="bad">不可达</Badge>} />
             </div>
-          ) : (
-            <EmptyState title="尚未注册 Agent"
-              hint="生成注册令牌并在主机上安装 Agent。"
-              action={<button className="btn-primary btn-sm" onClick={() => void token()}>生成令牌</button>} />
-          )}
-          {data.enroll_tokens.length > 0 && (
-            <div className="border-t border-line/70 px-4 py-3">
-              <div className="label mb-2">注册令牌历史</div>
-              <div className="space-y-1">
-                {data.enroll_tokens.map((t) => (
-                  <div key={t.id} className="flex items-center justify-between text-[11px]">
-                    <span className="font-mono text-muted">{t.id}</span>
-                    <span className="text-muted">
-                      {t.used_at ? `已使用 ${timeAgo(t.used_at)}`
-                        : t.revoked_at ? '已撤销'
-                          : t.expires_at && t.expires_at < Date.now() / 1000 ? '已过期' : '未使用'}
-                    </span>
-                  </div>
-                ))}
+
+            {data.transport === 'ssh' ? (
+              <div className="rounded-lg border border-line/70 bg-elevated/40 p-3">
+                <div className="label mb-2">排查 SSH</div>
+                <div className="rounded-lg bg-[#08090d] p-3">
+                  <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-300">{`ssh -o BatchMode=yes -i ${data.exec?.key && data.exec.key !== '—' ? '<私钥路径>' : '/root/.ssh/id_ed25519'} -p ${data.ssh_port ?? 22} ${data.ssh_user ?? 'root'}@${data.address} true`}</pre>
+                </div>
+                <p className="mt-2 text-[11px] leading-relaxed text-muted">
+                  返回 0 表示免密登录可用。控制中心只用 Key 认证并且强制 BatchMode，
+                  绝不会交互索取密码；执行的动作必须在 manifest 白名单内，程序也有白名单。
+                </p>
               </div>
+            ) : (
+              <div className="rounded-lg border border-line/70 bg-elevated/40 p-3 text-[11.5px] leading-relaxed text-muted">
+                这台就是控制中心所在的机器，动作直接在本地以 argv 方式执行（不经过 shell）。
+                系统诊断、内核启停、配置校验、以及网页终端里的交互菜单都可用。
+              </div>
+            )}
+
+            <div className="rounded-lg border border-line/70 bg-elevated/40 p-3">
+              <div className="label mb-2">把另一台服务器纳入管理</div>
+              <ol className="list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-muted">
+                <li>在这台控制中心上生成并分发公钥：
+                  <span className="mono"> ssh-copy-id -i ~/.ssh/id_ed25519.pub root@目标IP</span></li>
+                <li>验证免密：<span className="mono">ssh -o BatchMode=yes root@目标IP true</span>（返回 0）</li>
+                <li>「主机管理」→ 添加主机，执行方式选 ssh，填用户 / 端口 / 私钥路径</li>
+                <li>点「重新扫描」读取该机四个内核的状态、节点与证书</li>
+              </ol>
             </div>
-          )}
+          </div>
         </Card>
       )}
 
@@ -284,48 +261,6 @@ export default function HostDetail() {
           </div>
         </Card>
       )}
-
-      <Modal open={!!enroll} onClose={() => setEnroll(null)} title="Agent 注册令牌" width="lg"
-        footer={<button className="btn-primary" onClick={() => setEnroll(null)}>完成</button>}>
-        {enroll && (
-          <div className="space-y-3">
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-300">
-              令牌只显示一次，有效期 {Math.round(enroll.expires_in / 60)} 分钟。
-            </div>
-            <Field label="令牌">
-              <div className="flex gap-2">
-                <input className="input font-mono text-[11.5px]" readOnly value={enroll.token} />
-                <CopyButton text={enroll.token} />
-              </div>
-            </Field>
-            <Field label="在目标主机执行">
-              <div className="rounded-lg bg-[#08090d] p-3">
-                <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-300">
-{enroll.manual_command}
-                </pre>
-              </div>
-            </Field>
-          </div>
-        )}
-      </Modal>
-
-      <Modal open={!!rotated} onClose={() => setRotated(null)} title="新的 Agent 密钥" width="lg"
-        footer={<button className="btn-primary" onClick={() => setRotated(null)}>我已保存</button>}>
-        {rotated && (
-          <div className="space-y-3">
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11.5px] text-red-300">
-              旧密钥已立即失效。把下面的内容写入主机
-              <span className="mono"> /etc/proxy-control-center-agent/agent.secret</span>（权限 0600），
-              然后重启 pcc-agent。
-            </div>
-            <div className="flex gap-2">
-              <input className="input font-mono text-[11px]" readOnly value={rotated.secret} />
-              <CopyButton text={rotated.secret} />
-            </div>
-            <div className="font-mono text-[11px] text-muted">agent_id: {rotated.agent_id}</div>
-          </div>
-        )}
-      </Modal>
 
       <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)} />
     </div>
