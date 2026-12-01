@@ -17,21 +17,46 @@ import threading
 import time
 import traceback
 
+from . import builtins as _bi
+from . import proc as _proc
+from . import spec as _spec
 from . import transport, util
 from .exec.base import ExecError, interpolate
 
-_AGENT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__)))), "agent")
+
+def _truthy(v) -> bool:
+    """manifest 的 bool 参数经校验后是字符串 "0"/"1"，不能直接用真值判断。"""
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _agent_modules():
-    """复用已存在的参数校验与 builtin 实现（不重复造一份）。"""
-    if _AGENT_DIR not in sys.path:
-        sys.path.insert(0, _AGENT_DIR)
-    from pcc_agent import builtins as bi      # noqa: PLC0415
-    from pcc_agent import executor as ex      # noqa: PLC0415
-    from pcc_agent import proc                # noqa: PLC0415
-    return bi, ex, proc
+def dry_run_plan(act, clean: dict, exec_desc: dict) -> list[str]:
+    """dry_run 时给用户看的"将要执行什么"；本函数不执行任何命令。"""
+    kind = (act.exec or {}).get("kind")
+    lines = [f"动作 {act.project_id}/{act.id}（{kind}）",
+             "参数: " + json.dumps({k: v for k, v in clean.items() if k != "dry_run"},
+                                   ensure_ascii=False, sort_keys=True)]
+    if kind == "builtin":
+        name = (act.exec or {}).get("name", "")
+        lines.append(f"builtin: {name}（在控制中心本机执行，不经过 shell）")
+        return lines
+    if kind == "pty":
+        steps = (act.exec or {}).get("steps") or []
+        lines.append(f"交互式动作：实际执行会打开网页终端，按顺序驱动原菜单"
+                     f"（{len(steps)} 步），这里只列出脚本。")
+        lines.append("script: " + str((act.exec or {}).get("path", "")))
+        return lines
+    spec = act if isinstance(act, _spec.ActionSpec) else \
+        _spec.ActionSpec(act.project_id, act.raw)
+    argv, env, cwd = _spec.build_argv(spec, {**clean, **exec_desc})
+    lines.append("$ " + " ".join(argv))
+    if cwd:
+        lines.append(f"cwd: {cwd}")
+    extra = {k: v for k, v in (env or {}).items() if not k.startswith("PCC_PARAM_")}
+    if extra:
+        lines.append("env: " + json.dumps(extra, ensure_ascii=False, sort_keys=True))
+    return lines
 
 
 class Runner:
@@ -104,7 +129,6 @@ class Runner:
             params = util.loads(task["params"], {}) or {}
             self._log(task_id, "meta", f"runner: {task['action']} "
                                        f"on host {task['host_id']}")
-            ctx.hub.agent_started(task_id, task["host_id"]) if False else None
             ctx.db.update("tasks", "id", task_id,
                           {"state": "running", "started_at": util.now()})
 
@@ -127,10 +151,9 @@ class Runner:
                     task_id, "该动作是交互式的，请在网页终端中执行"
                              "（节点创建/删除/安装等菜单类操作）")
 
-            _bi, ex_mod, proc = _agent_modules()
             try:
-                clean = ex_mod.validate_params(
-                    ex_mod.ActionSpec(proj.id, act.raw), params)
+                clean = _spec.validate_params(
+                    _spec.ActionSpec(proj.id, act.raw), params)
             except Exception as e:  # noqa: BLE001
                 return self._fail(task_id, f"参数校验失败: {e}")
 
@@ -138,6 +161,11 @@ class Runner:
             self._log(task_id, "meta",
                       f"exec context: _scripts={exec_desc['_scripts']} "
                       f"_install_dir={exec_desc['_install_dir']}")
+
+            if _truthy(clean.get("dry_run")):
+                for line in dry_run_plan(act, clean, exec_desc):
+                    self._log(task_id, "meta", "[dry-run] " + line)
+                return self._finish(task_id, {"exit_code": 0, "dry_run": True})
 
             tr = (host["transport"] or "local").strip().lower()
             if tr == "ssh":
@@ -147,9 +175,9 @@ class Runner:
             # ---------------- 本机
             if kind == "builtin":
                 return self._run_builtin_local(task_id, act, clean)
-            argv, env, cwd = self._build_argv(ex_mod, act, clean, exec_desc)
+            argv, env, cwd = self._build_argv(act, clean, exec_desc)
             self._log(task_id, "meta", "$ " + " ".join(argv))
-            res = proc.run_stream(argv, lambda s, l: self._log(task_id, s, l),
+            res = _proc.run_stream(argv, lambda s, l: self._log(task_id, s, l),
                                   timeout=act.timeout, env_extra=env, cwd=cwd)
             return self._finish(task_id, res)
 
@@ -164,9 +192,8 @@ class Runner:
 
     # ------------------------------------------------------------------ 各形态
     def _run_builtin_local(self, task_id: str, act, clean: dict) -> None:
-        bi, _ex, _proc = _agent_modules()
         name = (act.exec or {}).get("name", "")
-        fn = bi.BUILTINS.get(name)
+        fn = _bi.BUILTINS.get(name)
         if fn is None:
             return self._fail(task_id, f"unknown builtin: {name}")
         call = dict(clean)
@@ -199,8 +226,7 @@ class Runner:
                 task_id,
                 "远程主机上的 builtin 动作暂未支持（需把实现投递到目标机执行）；"
                 "请在本机执行，或改用 ssh-host 手动操作")
-        ex_mod = _agent_modules()[1]
-        argv, env, cwd = self._build_argv(ex_mod, act, clean, exec_desc)
+        argv, env, cwd = self._build_argv(act, clean, exec_desc)
         self._log(task_id, "meta", "$ " + " ".join(argv) + "   (via ssh)")
         res = ex.run(argv, env=env, cwd=cwd, timeout=act.timeout)
         for line in (res.stdout or "").splitlines():
@@ -214,11 +240,11 @@ class Runner:
         })
 
     # ------------------------------------------------------------------ 构造 argv
-    def _build_argv(self, ex_mod, act, clean: dict, exec_desc: dict):
-        spec = ex_mod.ActionSpec(act.project_id, act.raw)
+    def _build_argv(self, act, clean: dict, exec_desc: dict):
+        spec = _spec.ActionSpec(act.project_id, act.raw)
         ctx = dict(clean)
         ctx.update(exec_desc)
-        return ex_mod.build_argv(spec, ctx)
+        return _spec.build_argv(spec, ctx)
 
     def _exec_context(self, host, project_id: str, act) -> dict:
         from .config import CONFIG

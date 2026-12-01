@@ -74,34 +74,6 @@ class SecretWrapTests(unittest.TestCase):
         self.assertIsNone(security.unwrap_secret(master, "agent:abc", security.b64e(bytes(raw))))
 
 
-class AgentSignatureTests(unittest.TestCase):
-    def test_sign_verify(self):
-        secret = os.urandom(32)
-        body = b'{"hello":"world"}'
-        ts = int(time.time())
-        sig = security.agent_sign(secret, "POST", "/api/agent/poll", ts, "n1", body)
-        self.assertTrue(security.agent_verify(
-            secret, "POST", "/api/agent/poll", ts, "n1", body, sig))
-
-    def test_body_change_breaks_signature(self):
-        secret = os.urandom(32)
-        ts = int(time.time())
-        sig = security.agent_sign(secret, "POST", "/api/agent/poll", ts, "n1", b"a")
-        self.assertFalse(security.agent_verify(
-            secret, "POST", "/api/agent/poll", ts, "n1", b"b", sig))
-
-    def test_path_change_breaks_signature(self):
-        secret = os.urandom(32)
-        ts = int(time.time())
-        sig = security.agent_sign(secret, "POST", "/api/agent/poll", ts, "n1", b"")
-        self.assertFalse(security.agent_verify(
-            secret, "POST", "/api/agent/inventory", ts, "n1", b"", sig))
-
-    def test_stale_timestamp_rejected(self):
-        self.assertFalse(security.ts_fresh(int(time.time()) - 10_000))
-        self.assertTrue(security.ts_fresh(int(time.time())))
-
-
 class UtilTests(unittest.TestCase):
     def test_safe_join_blocks_traversal(self):
         with tempfile.TemporaryDirectory() as d:

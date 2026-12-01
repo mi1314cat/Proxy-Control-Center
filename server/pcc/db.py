@@ -67,32 +67,6 @@ CREATE TABLE IF NOT EXISTS hosts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_hosts_name ON hosts(name);
 
-CREATE TABLE IF NOT EXISTS enroll_tokens (
-  id          TEXT PRIMARY KEY,
-  host_id     TEXT REFERENCES hosts(id) ON DELETE CASCADE,
-  token_hash  TEXT NOT NULL,
-  label       TEXT,
-  created_at  REAL NOT NULL,
-  expires_at  REAL,
-  used_at     REAL,
-  revoked_at  REAL
-);
-
-CREATE TABLE IF NOT EXISTS agents (
-  id             TEXT PRIMARY KEY,
-  host_id        TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
-  secret_wrapped TEXT NOT NULL,
-  version        TEXT,
-  platform       TEXT,
-  capabilities   TEXT,
-  created_at     REAL NOT NULL,
-  last_seen      REAL,
-  last_ip        TEXT,
-  revoked_at     REAL,
-  rotated_at     REAL
-);
-CREATE INDEX IF NOT EXISTS idx_agents_host ON agents(host_id);
-
 CREATE TABLE IF NOT EXISTS cores (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   host_id          TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
@@ -317,6 +291,9 @@ class Database:
             if row is None:
                 c.execute("INSERT INTO meta(key,value) VALUES('schema_version',?)",
                           (str(SCHEMA_VERSION),))
+            # Agent 架构已取消：清掉遗留的注册/凭据表（升级自旧版本时才会存在）
+            for legacy in ("agents", "enroll_tokens"):
+                c.execute(f"DROP TABLE IF EXISTS {legacy}")
             # heal any task that was running when the process died
             c.execute(
                 "UPDATE tasks SET state='failed', error=COALESCE(error,'server restarted while task was in flight'),"

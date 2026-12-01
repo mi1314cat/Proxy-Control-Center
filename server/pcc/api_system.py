@@ -31,7 +31,7 @@ def register(router, ctx: Ctx) -> None:
         alerts = []
         for h in hosts:
             hid = h["id"]
-            online = ctx.hub.agent_online(hid)
+            online = util.host_reachable(h)
             m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))
             cores = ctx.db.q("SELECT * FROM cores WHERE host_id=?", (hid,))
             host_out.append({
@@ -148,12 +148,13 @@ def register(router, ctx: Ctx) -> None:
         if where:
             sql += " WHERE " + " AND ".join(where)
         rows = ctx.db.q(sql + " ORDER BY host_id, project_id, role", args)
-        hosts = {h["id"]: h["name"] for h in ctx.db.q("SELECT id, name FROM hosts")}
+        host_rows = {h["id"]: h for h in ctx.db.q("SELECT * FROM hosts")}
         out = []
         for r in rows:
             d = _core_public(r)
-            d["host_name"] = hosts.get(r["host_id"])
-            d["online"] = ctx.hub.agent_online(r["host_id"])
+            host = host_rows.get(r["host_id"])
+            d["host_name"] = host["name"] if host else None
+            d["online"] = util.host_reachable(host) if host else False
             out.append(d)
         return {"cores": out}
 
@@ -303,8 +304,10 @@ def register(router, ctx: Ctx) -> None:
         action = _action_for(ctx, "share-service", None, "share.manage")
         if action is None:
             raise forbidden("the share-service manifest does not expose share.manage")
-        if not ctx.hub.agent_online(row["host_id"]):
-            raise ApiError(409, "agent_offline", "Agent for that host is offline")
+        _h = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (row["host_id"],))
+        _ok, _why = util.host_reachable(to_dict(_h) if _h else {})
+        if not _ok:
+            raise ApiError(409, "host_unreachable", _why)
         tid = ctx.hub.create_task(action.id, row["host_id"], "share-service", None,
                                   {"share_id": row["share_id"], "op": op},
                                   title=f"Share {op}",
@@ -346,7 +349,6 @@ def register(router, ctx: Ctx) -> None:
             "counts": {
                 "users": ctx.auth.user_count(),
                 "hosts": int(ctx.db.scalar("SELECT COUNT(*) FROM hosts", (), 0) or 0),
-                "agents": int(ctx.db.scalar("SELECT COUNT(*) FROM agents", (), 0) or 0),
                 "nodes": int(ctx.db.scalar("SELECT COUNT(*) FROM nodes", (), 0) or 0),
                 "shares": int(ctx.db.scalar("SELECT COUNT(*) FROM shares", (), 0) or 0),
                 "tasks": int(ctx.db.scalar("SELECT COUNT(*) FROM tasks", (), 0) or 0),
@@ -391,9 +393,11 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
             skipped.append({"project_id": project_id, "role": role,
                             "reason": "no machine-callable node delete entrypoint in manifest"})
             continue
-        if not ctx.hub.agent_online(host_id):
+        _host = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
+        _ok, _why = util.host_reachable(to_dict(_host) if _host else {})
+        if not _ok:
             skipped.append({"project_id": project_id, "role": role,
-                            "reason": "agent offline"})
+                            "reason": _why})
             continue
         if act.requires_confirm and confirm != act.id:
             raise ApiError(428, "confirmation_required",

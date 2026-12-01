@@ -33,10 +33,10 @@ def register(router, ctx: Ctx) -> None:
         host = ctx.host_or_404(host_id)
         if not host["enabled"]:
             raise forbidden("host is disabled")
-        if not ctx.hub.agent_online(host_id):
-            raise ApiError(409, "agent_offline",
-                           "Agent is offline. The task was not queued because it could not "
-                           "be executed; bring the agent back first.")
+        # 不再看 Agent 心跳：本机恒可达；SSH 主机看最近一次成功扫描
+        reachable, why = util.host_reachable(host)
+        if not reachable:
+            raise ApiError(409, "host_unreachable", why)
 
         proj = ctx.project_or_404(project_id)
         action = proj.action(action_id)
@@ -50,7 +50,8 @@ def register(router, ctx: Ctx) -> None:
             raise bad_request(f"project '{project_id}' does not support role '{role}'")
 
         clean = action.validate_params(params)
-        is_dry = bool(clean.get("dry_run"))
+        # bool 参数校验后是字符串 "0"/"1"，bool("0") 为真 —— 必须显式判断
+        is_dry = str(clean.get("dry_run", "0")).strip().lower() in ("1", "true", "yes", "on")
 
         # high-risk operations need an explicit, action-specific confirmation token
         if action.requires_confirm and not is_dry and confirm != action.id:

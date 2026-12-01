@@ -1,10 +1,8 @@
-"""Request authentication: browser sessions and signed agent requests."""
+"""请求认证：只处理浏览器会话（已取消 Agent 的签名认证）。"""
 from __future__ import annotations
 
-import secrets
 import threading
 import time
-import urllib.parse
 from typing import TYPE_CHECKING
 
 from . import security, util
@@ -22,8 +20,6 @@ class AuthManager:
     def __init__(self, db: Database):
         self.db = db
         self.master = security.load_or_create_master_key(CONFIG.secret_path)
-        self._nonce_lock = threading.Lock()
-        self._nonces: dict[str, float] = {}
         self._fail_lock = threading.Lock()
 
     # ------------------------------------------------------------------ users
@@ -143,9 +139,6 @@ class AuthManager:
     def check_csrf(self, req) -> None:
         if req.method not in STATE_CHANGING:
             return
-        # agents authenticate by signature; browsers need the double-submit token
-        if req.ctx.get("agent"):
-            return
         sess = req.ctx.get("session")
         if not sess:
             raise util.unauthorized("authentication required")
@@ -156,110 +149,3 @@ class AuthManager:
                 token = req.form().get("_csrf", "")
         if not token or not security.const_eq(token, sess["csrf"]):
             raise ApiError(403, "csrf", "missing or invalid CSRF token")
-
-    # ------------------------------------------------------------------ agents
-    def enroll_agent(self, token: str, host_id: str, version: str, platform: str,
-                     capabilities: dict) -> dict:
-        h = security.sha256_hex(token)
-        row = self.db.q1("SELECT * FROM enroll_tokens WHERE token_hash=?", (h,))
-        if row is None or row["revoked_at"]:
-            raise util.unauthorized("invalid enrollment token")
-        if row["expires_at"] and row["expires_at"] < util.now():
-            raise util.unauthorized("enrollment token expired")
-        # A token stays valid until it expires, so that a lost response on an
-        # unreliable link can be retried. Re-use rotates the agent credentials
-        # and revokes the previous ones, so only the newest secret works.
-        if row["host_id"] != host_id:
-            raise util.unauthorized("enrollment token is not valid for this host")
-        secret = secrets.token_bytes(32)
-        agent_id = util.new_id("agent", 10)
-        now = util.now()
-        wrapped = security.wrap_secret(self.master, f"agent:{agent_id}", secret)
-        # revoke previous credentials FIRST so the new agent is not the one revoked
-        self.db.execute(
-            "UPDATE agents SET revoked_at=? WHERE host_id=? AND revoked_at IS NULL",
-            (now, host_id))
-        self.db.insert("agents", {
-            "id": agent_id, "host_id": host_id, "secret_wrapped": wrapped,
-            "version": version, "platform": platform,
-            "capabilities": util.dumps(capabilities or {}), "created_at": now,
-            "last_seen": now,
-        })
-        self.db.execute("UPDATE enroll_tokens SET used_at=COALESCE(used_at,?) WHERE id=?",
-                        (now, row["id"]))
-        self.db.audit(f"agent:{agent_id}", "agent.enroll", target=host_id)
-        return {"agent_id": agent_id, "secret": security.b64e(secret),
-                "host_id": host_id, "server_time": now}
-
-    def _nonce_ok(self, nonce: str) -> bool:
-        now = util.now()
-        with self._nonce_lock:
-            if len(self._nonces) > 20000:
-                for k, ts in list(self._nonces.items()):
-                    if ts < now - 600:
-                        del self._nonces[k]
-            if nonce in self._nonces:
-                return False
-            self._nonces[nonce] = now
-        return True
-
-    def authenticate_agent(self, req) -> None:
-        agent_id = req.header("x-pcc-agent")
-        ts_raw = req.header("x-pcc-ts")
-        nonce = req.header("x-pcc-nonce")
-        sig = req.header("x-pcc-sig")
-        if not (agent_id and ts_raw and nonce and sig):
-            raise util.unauthorized("missing agent signature headers")
-        try:
-            ts = int(ts_raw)
-        except Exception:
-            raise util.unauthorized("bad timestamp")
-        if not security.ts_fresh(ts):
-            raise ApiError(401, "stale", "clock skew too large; check host time")
-        row = self.db.q1("SELECT a.*, h.name AS host_name FROM agents a "
-                         "JOIN hosts h ON h.id=a.host_id WHERE a.id=?", (agent_id,))
-        if row is None or row["revoked_at"]:
-            raise util.unauthorized("unknown or revoked agent")
-        secret = security.unwrap_secret(self.master, f"agent:{agent_id}", row["secret_wrapped"])
-        if secret is None:
-            raise util.unauthorized("agent credentials unusable")
-        path = urllib.parse.urlsplit(req.raw_path).path
-        if not security.agent_verify(secret, req.method, path, ts, nonce, req.body, sig):
-            self.db.audit(f"agent:{agent_id}", "agent.auth", result="failed",
-                          detail={"path": path})
-            raise util.unauthorized("bad signature")
-        if not self._nonce_ok(f"{agent_id}:{nonce}"):
-            raise ApiError(401, "replay", "nonce reused")
-        host = self.db.q1("SELECT * FROM hosts WHERE id=?", (row["host_id"],))
-        if host is None:
-            raise util.unauthorized("orphan agent")
-        if not host["enabled"]:
-            raise util.forbidden("host is disabled in the control center")
-        req.ctx["agent"] = dict(row)
-        req.ctx["host"] = dict(host)
-        req.ctx["secret"] = secret
-        # heartbeat bookkeeping (throttled)
-        if not row["last_seen"] or row["last_seen"] + 20 < util.now():
-            self.db.execute("UPDATE agents SET last_seen=?, last_ip=? WHERE id=?",
-                            (util.now(), req.client_ip, agent_id))
-            self.db.execute("UPDATE hosts SET updated_at=? WHERE id=?",
-                            (util.now(), row["host_id"]))
-
-    def revoke_agent(self, agent_id: str) -> None:
-        self.db.execute("UPDATE agents SET revoked_at=? WHERE id=?", (util.now(), agent_id))
-
-    def rotate_agent(self, agent_id: str) -> str:
-        raw = secrets.token_bytes(32)
-        wrapped = security.wrap_secret(self.master, f"agent:{agent_id}", raw)
-        self.db.execute("UPDATE agents SET secret_wrapped=?, rotated_at=? WHERE id=?",
-                        (wrapped, util.now(), agent_id))
-        return security.b64e(raw)
-
-    def issue_enroll_token(self, host_id: str, ttl: int = 3600, label: str = "") -> str:
-        token = util.new_token(32)
-        self.db.insert("enroll_tokens", {
-            "id": util.new_id("enr", 8), "host_id": host_id,
-            "token_hash": security.sha256_hex(token), "label": label,
-            "created_at": util.now(), "expires_at": util.now() + ttl,
-        })
-        return token

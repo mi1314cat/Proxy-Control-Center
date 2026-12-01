@@ -3,7 +3,7 @@
 #
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)
 #
-# 这个脚本只管理系统中心本身（服务端 / Agent），
+# 这个脚本只管理系统中心本身（服务端 / 一次性拉取客户端），
 # 不会安装、修改或卸载四个代理内核 —— 那些在 Web UI 里按需操作。
 set -euo pipefail
 
@@ -15,11 +15,13 @@ RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 TBALL_URL="https://codeload.github.com/${REPO_SLUG}/tar.gz/refs/heads/main"
 
 SRV_ROOT="${PCC_ROOT:-/opt/proxy-control-center}"
-AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"
+CLIENT_ROOT="${PCC_CLIENT_PREFIX:-/opt/proxy-control-center-client}"
 DATA_DIR="${PCC_DATA_DIR:-/var/lib/proxy-control-center}"
 ETC_DIR="${PCC_ETC_DIR:-/etc/proxy-control-center}"
-AGT_ETC="${PCC_AGENT_ETC:-/etc/proxy-control-center-agent}"
-AGT_STATE="${PCC_AGENT_STATE:-/var/lib/proxy-control-center-agent}"
+CLIENT_ETC="${PCC_CLIENT_ETC:-/etc/proxy-control-center-client}"
+CLIENT_STATE="${PCC_CLIENT_STATE:-/var/lib/pcc-client}"
+# 旧架构遗留（只用于清理，不再安装）
+AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"
 SRV_UNIT="pcc-server.service"
 AGT_UNIT="pcc-agent.service"
 
@@ -34,8 +36,6 @@ ADMIN_USER="admin"
 ADMIN_PASS=""
 WANT_TLS="auto"
 SERVER_URL=""
-ENROLL_TOKEN=""
-HOST_ID=""
 TLS_PIN=""
 INSECURE=0
 
@@ -304,180 +304,44 @@ print_server_summary() {
     say "  或限制来源 IP：ufw allow from <你的IP> to any port $PORT${C_RESET}"
   fi
   say "──────────────────────────────────────────────"
-  say "  下一步：proxyctl  →  3) 安装本机 Agent（模式 C）"
+  say "  下一步：打开 Web UI，主机列表会自动出现本机（local）；"
+  say "          其它服务器在「主机管理」里用 SSH 纳管。"
   say "──────────────────────────────────────────────"
-}
-
-# ---------------------------------------------------------------- agent install
-install_agent() {
-  need_root; check_python
-  step "安装管理中心客户端 Agent"
-
-  [[ -n "$SERVER_URL" ]] || die "缺少 --server（控制中心地址）"
-  [[ -n "$ENROLL_TOKEN" ]] || die "缺少 --token（注册令牌）"
-  [[ "$ENROLL_TOKEN" =~ ^[A-Za-z0-9_-]{16,}$ ]] || die "注册令牌格式不正确"
-
-  mkdir -p "$AGT_ROOT" "$AGT_ETC" "$AGT_STATE"/{projects,backups}
-  chmod 700 "$AGT_ETC" "$AGT_STATE"
-
-  info "复制 Agent 到 $AGT_ROOT"
-  rm -rf "$AGT_ROOT/pcc_agent" "$AGT_ROOT/manifests" "$AGT_ROOT/main.py"
-  cp -a "$SRC_DIR/agent/pcc_agent" "$AGT_ROOT/pcc_agent"
-  cp -a "$SRC_DIR/agent/main.py" "$AGT_ROOT/main.py"
-  cp -a "$SRC_DIR/manifests" "$AGT_ROOT/manifests"
-  find "$AGT_ROOT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
-
-  cat > "$AGT_ETC/agent.env" <<EOF
-# Proxy Control Center Agent (managed by install.sh)
-PCC_SERVER_URL=$SERVER_URL
-PCC_MANIFESTS=$AGT_ROOT/manifests
-PCC_ALLOW_PTY=1
-PCC_POLL_WAIT=25
-EOF
-  chmod 600 "$AGT_ETC/agent.env"
-
-  info "向控制中心注册"
-  local args=(enroll --server "$SERVER_URL" --token "$ENROLL_TOKEN" --force)
-  [[ -n "$HOST_ID" ]] && args+=(--host-id "$HOST_ID")
-  [[ "$INSECURE" == "1" ]] && args+=(--insecure)
-  [[ -n "$TLS_PIN" ]] && args+=(--pin "$TLS_PIN")
-  if ! python3 "$AGT_ROOT/main.py" "${args[@]}"; then
-    die "注册失败。请确认控制中心可达、令牌未过期。"
-  fi
-
-  install -m 0644 /dev/stdin "/etc/systemd/system/$AGT_UNIT" <<EOF
-[Unit]
-Description=Proxy Control Center Agent
-Documentation=$REPO_URL
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 $AGT_ROOT/main.py run
-EnvironmentFile=-$AGT_ETC/agent.env
-Environment=PYTHONUNBUFFERED=1
-Restart=always
-RestartSec=5
-# The agent must be able to drive the original projects' installers.
-NoNewPrivileges=no
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-  systemctl daemon-reload
-  systemctl enable "$AGT_UNIT" >/dev/null 2>&1 || true
-  systemctl restart "$AGT_UNIT"
-  sleep 1.5
-  if systemctl is-active --quiet "$AGT_UNIT"; then
-    ok "Agent 已启动: $AGT_UNIT"
-  else
-    journalctl -u "$AGT_UNIT" -n 25 --no-pager || true
-    die "Agent 启动失败，请查看上面的日志"
-  fi
-  ok "Agent 已连接 $SERVER_URL"
-  write_tag "agent"
-}
-
-# ---------------------------------------------------------------- local agent (mode C)
-install_local_agent() {
-  step "注册本机 Agent（模式 C）"
-  local proto="http"
-  [[ -n "${TLS_CERT:-}" && -n "${TLS_KEY:-}" ]] && proto="https"
-  local local_url
-  if [[ "$proto" == "https" ]]; then
-    local_url="https://127.0.0.1:$PORT"
-    local pin=""
-    [[ -f "$ETC_DIR/tls/server.crt" ]] && pin="$(openssl x509 -in "$ETC_DIR/tls/server.crt" \
-      -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')"
-  else
-    local_url="http://127.0.0.1:$PORT"
-    local pin=""
-  fi
-
-  # create (or reuse) the local host record
-  local hid
-  hid="$( cd "$SRV_ROOT" && python3 - <<PY
-import sys
-sys.path.insert(0, "server")
-from pcc.config import CONFIG
-CONFIG.ensure_dirs()
-from pcc.db import Database
-from pcc import util
-db = Database(CONFIG.db_path); db.init()
-row = db.q1("SELECT id FROM hosts WHERE kind='local' LIMIT 1")
-if row:
-    print(row["id"])
-else:
-    hid = util.new_id("host", 10)
-    now = util.now()
-    db.insert("hosts", {"id": hid, "name": "local", "kind": "local", "enabled": 1,
-                        "address": "127.0.0.1", "created_at": now, "updated_at": now,
-                        "notes": "control center host (mode C)"})
-    print(hid)
-PY
-)"
-  [[ -n "$hid" ]] || die "无法创建本机主机记录"
-  info "本机主机 ID: $hid"
-
-  local tok
-  tok="$( cd "$SRV_ROOT" && python3 - <<PY
-import sys
-sys.path.insert(0, "server")
-from pcc.config import CONFIG
-CONFIG.ensure_dirs()
-from pcc.db import Database
-from pcc import auth
-db = Database(CONFIG.db_path); db.init()
-am = auth.AuthManager(db)
-print(am.issue_enroll_token("$hid", ttl=1800, label="local agent install"))
-PY
-)"
-  [[ -n "$tok" ]] || die "无法签发注册令牌"
-
-  SERVER_URL="$local_url"; ENROLL_TOKEN="$tok"; HOST_ID="$hid"
-  TLS_PIN="$pin"
-  if [[ "$proto" == "https" ]]; then INSECURE=1; fi   # loopback + pinned
-  install_agent
 }
 
 # ---------------------------------------------------------------- pull-only client
 install_pull_client() {
   need_root; check_python
-  step "安装拉取客户端（仅 CLI，不装守护进程）"
+  step "安装一次性拉取客户端（单个脚本，无守护进程）"
+  [[ -f "$SRC_DIR/client/pcc-pull.py" ]] || die "源码里缺少 client/pcc-pull.py"
 
-  mkdir -p "$AGT_ROOT" "$AGT_ETC" "$AGT_STATE"/{projects,backups}
-  cp -a "$SRC_DIR/agent/pcc_agent" "$AGT_ROOT/pcc_agent"
-  cp -a "$SRC_DIR/agent/main.py" "$AGT_ROOT/main.py"
-  cp -a "$SRC_DIR/manifests" "$AGT_ROOT/manifests"
-  find "$AGT_ROOT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
-
+  mkdir -p "$CLIENT_ROOT" "$CLIENT_ETC" "$CLIENT_STATE"
+  chmod 700 "$CLIENT_ETC" "$CLIENT_STATE"
+  install -m 0755 "$SRC_DIR/client/pcc-pull.py" "$CLIENT_ROOT/pcc-pull.py"
+  install -m 0755 "$SRC_DIR/client/pcc-pull.py" /usr/local/bin/pcc-pull
   [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
 
   if [[ -n "${SERVER_URL:-}" ]]; then
-    cat > "$AGT_ETC/agent.env" <<ENVEOF
-# Pull-only client (no daemon). Managed by install.sh
+    cat > "$CLIENT_ETC/client.env" <<ENVEOF
+# 一次性拉取客户端（无常驻服务）。由 install.sh 写入。
 PCC_SERVER_URL=$SERVER_URL
-PCC_MANIFESTS=$AGT_ROOT/manifests
 ENVEOF
-    chmod 600 "$AGT_ETC/agent.env"
+    chmod 600 "$CLIENT_ETC/client.env"
   fi
-  [[ -n "${TLS_PIN:-}" ]] && python3 -c "
-import sys; sys.path.insert(0, '$AGT_ROOT')
-from pcc_agent.config import AgentConfig
-c = AgentConfig(); c.save_pin('$TLS_PIN')
-print('pinned server certificate')
-"
+  if [[ -n "${TLS_PIN:-}" ]]; then
+    printf 'PCC_TLS_PIN=%s\n' "$TLS_PIN" >> "$CLIENT_ETC/client.env"
+    chmod 600 "$CLIENT_ETC/client.env"
+  fi
   write_tag "pull-client"
   printf '\n'
   say "──────────────────────────────────────────────"
   say "${C_BOLD}拉取客户端已就绪${C_RESET}"
-  say "  在控制中心生成一条密钥，然后执行："
-  say "    ${C_ACC}proxyctl pull <密钥>${C_RESET}"
-  say "  只拉某个内核：${C_DIM}proxyctl pull <密钥> --kernels xray${C_RESET}"
-  say "  使用说明：    ${C_DIM}proxyctl pull --help${C_RESET}"
-  say "  ${C_DIM}本机不安装守护进程、不注册 Agent；局域网分发仍由原项目自己负责。${C_RESET}"
+  say "  在控制中心「拉取配置」生成一条一次性密钥，然后执行："
+  say "    ${C_ACC}pcc-pull --key <密钥>${C_RESET}          # 四个内核一起拉"
+  say "  只拉某个内核：${C_DIM}pcc-pull --key <密钥> --kernels xray${C_RESET}"
+  say "  使用说明：    ${C_DIM}pcc-pull --help${C_RESET}"
+  say "  ${C_DIM}本机不安装守护进程、不注册任何 Agent；"
+  say "  密钥拉一次即作废；局域网分发仍由各原项目自己负责。${C_RESET}"
   say "──────────────────────────────────────────────"
 }
 
@@ -509,15 +373,11 @@ HINT
 update_pull_client() {
   need_root
   step "更新拉取客户端"
-  [[ -d "$AGT_ROOT" ]] || die "未检测到拉取客户端（$AGT_ROOT）"
-  rm -rf "$AGT_ROOT/pcc_agent.new"
-  cp -a "$SRC_DIR/agent/pcc_agent" "$AGT_ROOT/pcc_agent.new"
-  rm -rf "$AGT_ROOT/pcc_agent" && mv "$AGT_ROOT/pcc_agent.new" "$AGT_ROOT/pcc_agent"
-  cp -a "$SRC_DIR/agent/main.py" "$AGT_ROOT/main.py"
-  rm -rf "$AGT_ROOT/manifests" && cp -a "$SRC_DIR/manifests" "$AGT_ROOT/manifests"
+  [[ -f "$SRC_DIR/client/pcc-pull.py" ]] || die "源码里缺少 client/pcc-pull.py"
+  install -m 0755 "$SRC_DIR/client/pcc-pull.py" "$CLIENT_ROOT/pcc-pull.py"
+  install -m 0755 "$SRC_DIR/client/pcc-pull.py" /usr/local/bin/pcc-pull
   [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
-  find "$AGT_ROOT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
-  ok "拉取客户端已更新（无常驻服务）"
+  ok "拉取客户端已更新（无常驻服务，密钥配置保持不变）"
 }
 
 # ---------------------------------------------------------------- update / uninstall
@@ -552,25 +412,6 @@ update_server() {
   ok "服务端已更新 ${old_ver:-?} → $PCC_VERSION（数据库与配置未改动）"
 }
 
-update_agent() {
-  need_root
-  step "更新管理中心客户端 Agent"
-  [[ -d "$AGT_ROOT" ]] || die "未检测到 Agent 安装（$AGT_ROOT）"
-  local was_active=0
-  systemctl is-active --quiet "$AGT_UNIT" && was_active=1
-  local old_env=""
-  [[ -f "$AGT_ETC/agent.env" ]] && old_env="$(cat "$AGT_ETC/agent.env")"
-  rm -rf "$AGT_ROOT/pcc_agent.new"
-  cp -a "$SRC_DIR/agent/pcc_agent" "$AGT_ROOT/pcc_agent.new"
-  rm -rf "$AGT_ROOT/pcc_agent" && mv "$AGT_ROOT/pcc_agent.new" "$AGT_ROOT/pcc_agent"
-  cp -a "$SRC_DIR/agent/main.py" "$AGT_ROOT/main.py"
-  rm -rf "$AGT_ROOT/manifests" && cp -a "$SRC_DIR/manifests" "$AGT_ROOT/manifests"
-  [[ -n "$old_env" ]] && printf '%s\n' "$old_env" > "$AGT_ETC/agent.env" && chmod 600 "$AGT_ETC/agent.env"
-  find "$AGT_ROOT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
-  if (( was_active )); then systemctl restart "$AGT_UNIT"; fi
-  ok "Agent 已更新（注册凭据保持不变）"
-}
-
 uninstall_server() {
   need_root
   step "卸载管理中心服务端"
@@ -598,25 +439,32 @@ uninstall_server() {
   else
     ok "服务端已卸载；数据库保留在 $DATA_DIR"
   fi
-  # never touches the agent, the four proxy cores, or the share service
+  # 不碰四个代理内核，也不碰分享服务
   say "  ${C_DIM}四个代理内核与分享服务未受影响${C_RESET}"
 }
 
 uninstall_agent() {
   need_root
-  step "卸载管理中心客户端 Agent"
+  step "清理旧架构遗留的常驻 Agent"
   local purge=0
   [[ "${1:-}" == "--purge" ]] && purge=1
+  if [[ ! -d "$AGT_ROOT" && ! -f "/etc/systemd/system/$AGT_UNIT" ]]; then
+    ok "本机没有旧架构 Agent，无需清理"
+    return 0
+  fi
   say "  将停止并删除: $AGT_UNIT, $AGT_ROOT"
   (( purge )) && say "  ${C_ERR}--purge: 凭据与本地备份也会删除${C_RESET}"
-  confirm "继续卸载 Agent？" || { info "已取消"; return 0; }
+  confirm "继续清理旧 Agent？" || { info "已取消"; return 0; }
   systemctl stop "$AGT_UNIT" 2>/dev/null || true
   systemctl disable "$AGT_UNIT" 2>/dev/null || true
   rm -f "/etc/systemd/system/$AGT_UNIT"
   systemctl daemon-reload
   rm -rf "$AGT_ROOT"
-  if (( purge )); then rm -rf "$AGT_ETC" "$AGT_STATE"; fi
-  ok "Agent 已卸载"
+  if (( purge )); then
+    rm -rf "${PCC_AGENT_ETC:-/etc/proxy-control-center-agent}" \
+           "${PCC_AGENT_STATE:-/var/lib/proxy-control-center-agent}"
+  fi
+  ok "旧 Agent 已清理（管理改用本机脚本执行器 + SSH 远程执行器）"
   say "  ${C_DIM}本机的四个代理内核完全未受影响${C_RESET}"
 }
 
@@ -667,10 +515,11 @@ diag_all() {
     say "  ${C_BOLD}服务端自检${C_RESET}"
     ( cd "$SRV_ROOT" && python3 server/main.py diag 2>&1 | sed 's/^/    /' ) || warn "自检失败"
   fi
-  if [[ -d "$AGT_ROOT" ]]; then
+  if [[ -d "$CLIENT_ROOT" || -x /usr/local/bin/pcc-pull ]]; then
     say ""
-    say "  ${C_BOLD}Agent 自检${C_RESET}"
-    ( cd "$AGT_ROOT" && python3 main.py diag 2>&1 | sed 's/^/    /' ) || warn "Agent 自检失败"
+    say "  ${C_BOLD}拉取客户端${C_RESET}"
+    say "    命令: $(command -v pcc-pull || echo 缺失)"
+    [[ -f "$CLIENT_ETC/client.env" ]] && sed 's/^/    /' "$CLIENT_ETC/client.env"
   fi
   say ""
   say "  ${C_DIM}提示：这里只看管理中心自身。四个代理内核的状态在 Web UI 的「内核管理」。${C_RESET}"
@@ -735,17 +584,17 @@ Proxy Control Center 安装管理器 v$PCC_VERSION
 服务端选项:
   --bind ADDR        监听地址（默认 127.0.0.1；远程访问请用反向代理）
   --port PORT        监听端口（默认 8788）
-  --public-url URL   对外访问地址（写入 Agent 注册命令）
+  --public-url URL   对外访问地址（展示给浏览器/拉取链接用）
   --admin-user NAME  管理员用户名（默认 admin）
   --admin-pass PASS  管理员密码（不填则随机生成并显示一次）
   --no-tls           不生成自签证书（纯 HTTP，仅建议配合反向代理/隧道）
 
-Agent 选项:
+拉取客户端选项:
   --server URL       控制中心地址（必填）
-  --token TOKEN      注册令牌（必填）
-  --host-id ID       绑定到已存在的主机记录
   --pin SHA256       固定服务端证书指纹（推荐）
-  --insecure         跳过 TLS 校验（仅实验环境）
+
+（独立常驻 Agent 架构已取消：被管服务器通过 SSH 纳管，不需要安装任何东西。）
+  --insecure         跳过 TLS 校验（仅实验环境，配合 pcc-pull 使用）
 
 通用:
   --tag NAME         给本次部署打标记，便于测试后清理
@@ -765,8 +614,6 @@ while [[ $# -gt 0 ]]; do
     --admin-user) ADMIN_USER="$2"; shift 2 ;;
     --admin-pass) ADMIN_PASS="$2"; shift 2 ;;
     --server) SERVER_URL="$2"; shift 2 ;;
-    --token) ENROLL_TOKEN="$2"; shift 2 ;;
-    --host-id) HOST_ID="$2"; shift 2 ;;
     --pin) TLS_PIN="$2"; shift 2 ;;
     --tag) DEPLOY_TAG="$2"; shift 2 ;;
     --src) PCC_SRC="$2"; export PCC_SRC; shift 2 ;;

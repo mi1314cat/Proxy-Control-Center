@@ -10,10 +10,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server"))
-sys.path.insert(0, os.path.join(ROOT, "agent"))
-
-from pcc import actions  # noqa: E402
-from pcc_agent import executor as ex  # noqa: E402
+from pcc import actions, spec as ex  # noqa: E402
 
 MANIFEST_DIR = os.path.join(ROOT, "manifests")
 VALID_EXEC = {"argv", "script", "builtin", "pty"}
@@ -124,21 +121,22 @@ class KernelVsServiceTests(unittest.TestCase):
             self.assertEqual(act.exec.get("kind"), "builtin")
 
 
-class AgentManifestTests(unittest.TestCase):
-    def test_agent_sees_the_same_actions(self):
+class ManifestContractTests(unittest.TestCase):
+    """服务端 spec 与 manifest 必须看到同一批动作（不再有独立的 Agent 副本）。"""
+
+    def test_spec_sees_the_same_actions(self):
         m = ex.Manifests(MANIFEST_DIR)
         self.assertEqual(m.errors, [])
         reg = actions.Registry(MANIFEST_DIR)
         for p in reg.projects():
             for a in p.actions():
                 self.assertIsNotNone(m.get(p.id, a.id),
-                                     f"agent cannot see {p.id}/{a.id}")
+                                     f"spec cannot see {p.id}/{a.id}")
 
     def test_unknown_action_is_refused(self):
         m = ex.Manifests(MANIFEST_DIR)
-        e = ex.Executor(m)
-        with self.assertRaises(ex.ExecError):
-            e.run("xray", "../../etc/passwd", {})
+        self.assertIsNone(m.get("xray", "../../etc/passwd"))
+        self.assertIsNone(ex.Manifests(MANIFEST_DIR).get("nope", "anything"))
 
     def test_param_validation_rejects_unknown(self):
         m = ex.Manifests(MANIFEST_DIR)
@@ -167,17 +165,31 @@ class AgentManifestTests(unittest.TestCase):
             ex.validate_params(spec, {"protocol": "Reality", "name": "x; rm -rf /"})
 
     def test_dry_run_never_executes(self):
+        """dry_run 只列出将要执行的命令，绝不真的执行。"""
+        from pcc import runner as rn
         m = ex.Manifests(MANIFEST_DIR)
-        e = ex.Executor(m)
-        lines = []
-        res = e.run("sing-box", "node.create",
-                    {"protocol": "anytls", "port": 39091,
-                     "server_addr": "203.0.113.9", "dry_run": True},
-                    log_cb=lambda s, l: lines.append(l))
-        self.assertTrue(res.get("dry_run"))
-        self.assertTrue(any("anytls.sh" in x for x in lines),
-                        f"dry-run should show the command, got {lines}")
+        act = m.get("sing-box", "node.create")
+        clean = ex.validate_params(act, {"protocol": "anytls", "port": 39091,
+                                         "server_addr": "203.0.113.9",
+                                         "dry_run": True})
+        plan = rn.dry_run_plan(act, clean,
+                               {"_scripts": "/srv/sing-box", "_install_dir": "/opt/sb"})
+        text = "\n".join(plan)
+        self.assertIn("anytls", text)
+        self.assertNotIn("True", text.split("参数: ")[1].split("\n")[0],
+                         "dry_run 本身不该出现在展示参数里")
         self.assertFalse(os.path.exists("/root/catmi/sing-box/config/pcc-test.json"))
+
+    def test_dry_run_flag_parsing(self):
+        """manifest 的 bool 默认值是字符串 "0"，不能被当成真值。"""
+        from pcc import runner as rn
+        self.assertFalse(rn._truthy("0"))
+        self.assertTrue(rn._truthy("1"))
+        self.assertTrue(rn._truthy(True))
+        m = ex.Manifests(MANIFEST_DIR)
+        act = m.get("xray", "service.restart")
+        clean = ex.validate_params(act, {})
+        self.assertFalse(rn._truthy(clean.get("dry_run", "0")))
 
 
 class ExecutorTemplateTests(unittest.TestCase):

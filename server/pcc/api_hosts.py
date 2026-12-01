@@ -1,4 +1,4 @@
-"""Host management: registration, enrollment tokens, agent credentials, metrics."""
+"""主机管理：注册、扫描、SSH 执行器配置、指标（不再有 Agent 凭据）。"""
 from __future__ import annotations
 
 import secrets
@@ -17,9 +17,6 @@ def register(router, ctx: Ctx) -> None:
     def host_public(row) -> dict:
         h = to_dict(row)
         hid = h["id"]
-        agent = ctx.db.q1(
-            "SELECT id, version, platform, last_seen, last_ip, revoked_at, created_at, rotated_at "
-            "FROM agents WHERE host_id=? ORDER BY created_at DESC LIMIT 1", (hid,))
         # online 现在表示「执行器可达」，不再依赖 Agent 心跳：
         #   local 主机恒为在线；ssh 主机看最近一次成功扫描（5 分钟内算在线）
         tr = (h.get("transport") or "local").strip().lower()
@@ -35,7 +32,6 @@ def register(router, ctx: Ctx) -> None:
         h.update({
             "exec": _tr.describe(h),
             "online": online,
-            "agent": to_dict(agent) if agent else None,
             "cores": [dict(c) for c in cores],
             "metrics": to_dict(m) if m else None,
             "pending_tasks": int(ctx.db.scalar(
@@ -81,10 +77,6 @@ def register(router, ctx: Ctx) -> None:
         h["tasks"] = [dict(t) for t in ctx.db.q(
             "SELECT id, action, title, state, progress, created_at, ended_at FROM tasks "
             "WHERE host_id=? ORDER BY created_at DESC LIMIT 20", (host_id,))]
-        h["enroll_tokens"] = [
-            {k: v for k, v in dict(t).items() if k != "token_hash"}
-            for t in ctx.db.q("SELECT * FROM enroll_tokens WHERE host_id=? "
-                              "ORDER BY created_at DESC LIMIT 10", (host_id,))]
         return h
 
     @router.patch("/api/hosts/{host_id}")
@@ -149,77 +141,6 @@ def register(router, ctx: Ctx) -> None:
                      ip=req.client_ip, detail={"name": row["name"]})
         return {"ok": True}
 
-    # ------------------------------------------------------------------ enrollment
-    @router.post("/api/hosts/{host_id}/enroll-token")
-    def enroll_token(req: Request, host_id: str):
-        ctx.host_or_404(host_id)
-        body = req.json()
-        ttl = int(body.get("ttl") or 3600)
-        ttl = max(300, min(ttl, 7 * 86400))
-        token = ctx.auth.issue_enroll_token(host_id, ttl=ttl,
-                                           label=str(body.get("label") or "")[:200])
-        ctx.db.audit(req.ctx["user"]["username"], "host.enroll_token", target=host_id,
-                     ip=req.client_ip)
-        base = CONFIG.public_base_url or ""
-        cmd = (f"bash install.sh --mode agent --server {base or 'https://<server>'}"
-               f" --token {token} --host-id {host_id}")
-        return {
-            "token": token, "host_id": host_id, "expires_in": ttl,
-            "install_command": cmd,
-            "manual_command": (f"pcc-agent enroll --server <server-url> "
-                               f"--token {token} --host-id {host_id}"),
-            "note": "The token is shown once and stored only as a hash.",
-        }
-
-    @router.delete("/api/hosts/{host_id}/enroll-tokens")
-    def revoke_enroll_tokens(req: Request, host_id: str):
-        ctx.host_or_404(host_id)
-        n = ctx.db.execute("UPDATE enroll_tokens SET revoked_at=? WHERE host_id=? "
-                           "AND used_at IS NULL AND revoked_at IS NULL", (util.now(), host_id))
-        ctx.db.audit(req.ctx["user"]["username"], "host.revoke_enroll_tokens",
-                     target=host_id, ip=req.client_ip, detail={"count": n})
-        return {"ok": True, "revoked": n}
-
-    @router.get("/api/hosts/{host_id}/agents")
-    def list_agents(req: Request, host_id: str):
-        ctx.host_or_404(host_id)
-        rows = ctx.db.q("SELECT id, version, platform, last_seen, last_ip, revoked_at, "
-                        "created_at, rotated_at FROM agents WHERE host_id=? "
-                        "ORDER BY created_at DESC", (host_id,))
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["online"] = (not d["revoked_at"] and d["last_seen"]
-                           and util.now() - d["last_seen"] < CONFIG.agent_offline_after)
-            out.append(d)
-        return {"agents": out}
-
-    @router.post("/api/hosts/{host_id}/agents/{agent_id}/revoke")
-    def revoke_agent(req: Request, host_id: str, agent_id: str):
-        ctx.host_or_404(host_id)
-        row = ctx.db.q1("SELECT * FROM agents WHERE id=? AND host_id=?", (agent_id, host_id))
-        if row is None:
-            raise not_found("unknown agent")
-        ctx.auth.revoke_agent(agent_id)
-        ctx.db.audit(req.ctx["user"]["username"], "agent.revoke", target=agent_id,
-                     ip=req.client_ip)
-        return {"ok": True}
-
-    @router.post("/api/hosts/{host_id}/agents/{agent_id}/rotate")
-    def rotate_agent(req: Request, host_id: str, agent_id: str):
-        ctx.host_or_404(host_id)
-        row = ctx.db.q1("SELECT * FROM agents WHERE id=? AND host_id=?", (agent_id, host_id))
-        if row is None:
-            raise not_found("unknown agent")
-        secret = ctx.auth.rotate_agent(agent_id)
-        ctx.db.audit(req.ctx["user"]["username"], "agent.rotate", target=agent_id,
-                     ip=req.client_ip)
-        return {
-            "ok": True, "agent_id": agent_id, "secret": secret,
-            "hint": "Write this to /etc/proxy-control-center-agent/agent.secret on the host "
-                    "(mode 0600), then restart pcc-agent. Shown once.",
-        }
-
     @router.get("/api/hosts/{host_id}/certs")
     def certs(req: Request, host_id: str):
         ctx.host_or_404(host_id)
@@ -245,11 +166,12 @@ def register(router, ctx: Ctx) -> None:
     # ------------------------------------------------------------------ reachability
     @router.post("/api/hosts/{host_id}/check")
     def check_host(req: Request, host_id: str):
-        """Queue a host-level diagnostic round-trip through the agent."""
-        ctx.host_or_404(host_id)
-        if not ctx.hub.agent_online(host_id):
+        """Queue a host-level diagnostic round-trip through the executor."""
+        host = ctx.host_or_404(host_id)
+        if not util.host_reachable(host):
             return {"ok": False, "online": False,
-                    "message": "Agent is offline - showing last known state only."}
+                    "message": "该主机当前不可达（本机执行器或 SSH 连接不可用），"
+                               "只显示最后一次采集到的状态。"}
         tid = ctx.hub.create_task("system.ping", host_id, None, None, {},
                                   title="Connectivity check",
                                   created_by=req.ctx["user"]["username"])

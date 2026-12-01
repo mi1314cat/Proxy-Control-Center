@@ -175,27 +175,3 @@ def unwrap_secret(master: bytes, context: str, blob: str) -> bytes | None:
         return None
     ks = _keystream(master, context.encode(), len(ct))
     return bytes(a ^ b for a, b in zip(ct, ks))
-
-
-# --------------------------------------------------------------------------- agent signatures
-def agent_signing_string(method: str, path: str, ts: int, nonce: str, body: bytes) -> bytes:
-    return b"\n".join([
-        method.upper().encode(),
-        path.encode(),
-        str(int(ts)).encode(),
-        nonce.encode(),
-        hashlib.sha256(body or b"").hexdigest().encode(),
-    ])
-
-
-def agent_sign(secret: bytes, method: str, path: str, ts: int, nonce: str, body: bytes) -> str:
-    msg = agent_signing_string(method, path, ts, nonce, body)
-    return b64e(hmac.new(secret, msg, hashlib.sha256).digest())
-
-
-def agent_verify(secret: bytes, method: str, path: str, ts: int, nonce: str, body: bytes, signature: str) -> bool:
-    return const_eq(agent_sign(secret, method, path, ts, nonce, body), signature or "")
-
-
-def ts_fresh(ts: int, window: int = 300) -> bool:
-    return abs(time.time() - int(ts)) <= window

@@ -84,41 +84,7 @@ class Hub:
         self.bus.publish("task", to_dict(row))
         self._notify()
 
-    # ------------------------------------------------------------------ agent side
-    def next_task_for(self, host_id: str, wait: int | None = None) -> dict | None:
-        """Long-poll: immediately return a queued task, else wait up to `wait` s."""
-        deadline = time.time() + (CONFIG.agent_poll_timeout if wait is None else wait)
-        with self._cv:
-            start_version = self._task_version
-            while True:
-                row = self.db.q1(
-                    "SELECT * FROM tasks WHERE host_id=? AND state='queued' "
-                    "ORDER BY created_at ASC LIMIT 1", (host_id,))
-                if row is not None:
-                    self.db.execute(
-                        "UPDATE tasks SET state='dispatched', dispatched_at=? WHERE id=? "
-                        "AND state='queued'", (util.now(), row["id"]))
-                    fresh = self.db.q1("SELECT * FROM tasks WHERE id=?", (row["id"],))
-                    self.bus.publish("task", to_dict(fresh))
-                    return to_dict(fresh)
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    return None
-                self._cv.wait(timeout=min(remaining, 5.0))
-                if self._task_version == start_version and time.time() >= deadline:
-                    return None
-
-    def agent_started(self, task_id: str, host_id: str) -> dict:
-        row = self.db.q1("SELECT * FROM tasks WHERE id=?", (task_id,))
-        if row is None or row["host_id"] != host_id:
-            raise util.not_found("unknown task")
-        if row["state"] in TERMINAL_STATES:
-            raise util.conflict("task already finished")
-        self.db.update("tasks", "id", task_id, {"state": "running", "started_at": util.now()})
-        out = to_dict(self.db.q1("SELECT * FROM tasks WHERE id=?", (task_id,)))
-        self.bus.publish("task", out)
-        return out
-
+    # ------------------------------------------------------------------ 日志
     def append_logs(self, task_id: str, entries: list[dict]) -> int:
         """entries: [{stream, line}] in order. Returns new sequence number."""
         row = self.db.q1("SELECT host_id FROM tasks WHERE id=?", (task_id,))
@@ -203,10 +169,3 @@ class Hub:
             "ORDER BY seq ASC LIMIT ?", (task_id, int(after), int(limit)))
         return [dict(r) for r in rows]
 
-    def agent_online(self, host_id: str) -> bool:
-        row = self.db.q1(
-            "SELECT last_seen FROM agents WHERE host_id=? AND revoked_at IS NULL "
-            "ORDER BY last_seen DESC LIMIT 1", (host_id,))
-        if row is None or not row["last_seen"]:
-            return False
-        return util.now() - row["last_seen"] < CONFIG.agent_offline_after

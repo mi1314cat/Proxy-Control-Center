@@ -181,3 +181,21 @@ def conflict(msg: str, detail=None) -> ApiError:
 
 def unauthorized(msg: str = "unauthorized") -> ApiError:
     return ApiError(401, "unauthorized", msg)
+
+
+def host_reachable(host: dict, now_fn=None) -> tuple[bool, str]:
+    """主机是否可被控制中心触达（不再依赖 Agent 心跳）。
+
+    local → 恒可达（PCC 自己就在这台机器上）
+    ssh   → 最近一次成功扫描在 5 分钟内算可达（否则提示先扫描一次）
+    """
+    now = (now_fn or now)() if callable(now_fn) else (now_fn if isinstance(now_fn, float) else None)
+    ts = now if now is not None else __import__("time").time()
+    tr = (host.get("transport") or "local").strip().lower()
+    if tr == "local":
+        return True, "local executor"
+    last = float(host.get("last_scan_at") or 0)
+    if last and ts - last < 300:
+        return True, "ssh executor (recent scan)"
+    return False, ("ssh host has no recent successful scan; "
+                   "click 扫描 once so the control center knows it is reachable")

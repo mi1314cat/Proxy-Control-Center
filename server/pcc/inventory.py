@@ -1,6 +1,6 @@
 """主机清点（Phase 2 的最后一环）：不用 Agent 也能拿到四内核状态与节点。
 
-两种后端，同一份探测逻辑（`agent/pcc_agent/readers.py`，纯只读、仅标准库）：
+两种后端，同一份探测逻辑（`server/pcc/readers.py`，纯只读、仅标准库）：
   * 本机：直接 import 调用 `detect_all()`
   * SSH ：把 readers 模块源码 + 一段驱动通过 stdin 喂给远端 `python3 -`
           —— 一次性执行，**不需要在目标机安装或常驻任何东西**。

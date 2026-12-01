@@ -5,7 +5,8 @@
 set -uo pipefail
 
 SRV_ROOT="${PCC_ROOT:-/opt/proxy-control-center}"
-AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"
+CLIENT_ROOT="${PCC_CLIENT_PREFIX:-/opt/proxy-control-center-client}"
+AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"   # 旧架构，仅用于清理
 ETC_DIR="${PCC_ETC_DIR:-/etc/proxy-control-center}"
 SRV_UNIT="pcc-server.service"
 AGT_UNIT="pcc-agent.service"
@@ -28,9 +29,10 @@ die()  { err "$*"; exit 1; }
 need_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "需要 root 权限"; }
 
 server_installed() { [[ -f "/etc/systemd/system/$SRV_UNIT" ]]; }
-agent_installed()  { [[ -f "/etc/systemd/system/$AGT_UNIT" ]]; }
+client_installed() { [[ -x /usr/local/bin/pcc-pull || -d "$CLIENT_ROOT" ]]; }
+legacy_agent()     { [[ -f "/etc/systemd/system/$AGT_UNIT" || -d "$AGT_ROOT" ]]; }
 server_active()    { systemctl is-active --quiet "$SRV_UNIT" 2>/dev/null; }
-agent_active()     { systemctl is-active --quiet "$AGT_UNIT" 2>/dev/null; }
+
 
 srv_bind() { sed -n 's/^PCC_BIND=//p' "$ETC_DIR/server.env" 2>/dev/null; }
 srv_port() { sed -n 's/^PCC_PORT=//p' "$ETC_DIR/server.env" 2>/dev/null; }
@@ -63,42 +65,24 @@ reset_password() {
     && ok "密码已更新，旧会话全部失效"
 }
 
-issue_token() {
-  need_root
+host_onboard_hint() {
   server_installed || die "服务端未安装"
-  local hid
-  read -r -p "  主机 ID（留空列出全部）: " hid
-  ( cd "$SRV_ROOT" && python3 - <<PY
-import sys, time
-sys.path.insert(0, "server")
-from pcc.config import CONFIG
-CONFIG.ensure_dirs()
-from pcc.db import Database
-from pcc import auth, util
-db = Database(CONFIG.db_path); db.init()
-am = auth.AuthManager(db)
-hid = "$hid".strip()
-if not hid:
-    rows = db.q("SELECT id, name, kind FROM hosts ORDER BY name")
-    if not rows:
-        print("还没有主机记录，请先在 Web UI 添加主机")
-        raise SystemExit(1)
-    for r in rows:
-        print(f"  {r['id']}  {r['name']:<20} {r['kind']}")
-    raise SystemExit(0)
-row = db.q1("SELECT * FROM hosts WHERE id=? OR name=?", (hid, hid))
-if not row:
-    print(f"找不到主机: {hid}"); raise SystemExit(1)
-tok = am.issue_enroll_token(row["id"], ttl=3600, label="proxyctl")
-print()
-print(f"主机: {row['name']} ({row['id']})")
-print(f"令牌: {tok}")
-print(f"有效期: 1 小时（只显示这一次）")
-print()
-print("在该主机上执行:")
-print(f"  bash install.sh --mode agent --server <控制中心地址> --token {tok} --host-id {row['id']}")
-PY
-  )
+  cat <<HINT
+  把一台服务器（四个代理内核所在的机器）纳入管理：
+
+    1) 在控制中心的这台机器上，准备免密登录目标机：
+         ssh-keygen -t ed25519 -N "" -f /root/.ssh/id_ed25519   # 已有可跳过
+         ssh-copy-id -i /root/.ssh/id_ed25519.pub root@<目标IP>
+         ssh -o BatchMode=yes root@<目标IP> true                # 返回 0 才算通
+
+    2) 打开 Web UI → 主机管理 → 添加主机（填名称与地址），
+       在主机详情里把执行方式设为 ssh，填 SSH 用户 / 端口 / 私钥路径。
+
+    3) 点「扫描」：读取该机的四个内核状态、节点与证书。
+       之后所有动作（启动/停止/校验/PTY 交互菜单）都通过 SSH 在目标机执行。
+
+  目标机不需要安装任何组件；本机（控制中心所在机器）自动出现在主机列表里。
+HINT
 }
 
 show_logs() {
@@ -157,7 +141,14 @@ EOF
     printf '%s' "$R"
     say ""
     status_line "服务端" "$SRV_UNIT" "$SRV_ROOT"
-    status_line "客户端 Agent" "$AGT_UNIT" "$AGT_ROOT"
+    if client_installed; then
+      printf '  %-14s %s已安装%s  %s(pcc-pull)%s\n' "拉取客户端" "$G" "$R" "$D" "$R"
+    else
+      printf '  %-14s %s未安装%s\n' "拉取客户端" "$D" "$R"
+    fi
+    if legacy_agent; then
+      printf '  %-14s %s旧架构残留%s  %s(建议用 7 清理)%s\n' "常驻 Agent" "$W" "$R" "$D" "$R"
+    fi
     if server_installed; then
       say "  ${D}监听 $(srv_bind):$(srv_port)${R}"
     fi
@@ -165,19 +156,19 @@ EOF
     say "  ${B}管理中心安装与管理${R}"
     say ""
     say "  1. 安装管理中心服务端（Web UI + API）"
-    say "  2. 安装管理中心客户端（Agent）"
-    say "  3. 同时安装服务端 + 客户端"
+    say "  2. 安装一次性拉取客户端（内网客户端机）"
+    say "  3. SSH 纳管一台服务器的步骤说明"
     say "  4. 更新管理中心服务端"
-    say "  5. 更新管理中心客户端"
+    say "  5. 更新拉取客户端"
     say "  6. 卸载管理中心服务端"
-    say "  7. 卸载管理中心客户端"
+    say "  7. 清理旧架构残留的常驻 Agent"
     say "  8. 查看管理中心状态"
     say "  9. 系统诊断"
     say ""
     say "  ${D}── 日常操作 ──${R}"
     say "  w. 显示 Web 入口 / SSH 隧道命令"
     say "  p. 重置管理员密码"
-    say "  t. 生成 Agent 注册令牌"
+    say "  s. SSH 纳管说明"
     say "  b. 备份数据库与配置"
     say "  l. 查看日志"
     say ""
@@ -187,23 +178,19 @@ EOF
     read -r -p "  请选择: " c || exit 0
     case "$c" in
       1) run_installer --mode server ;;
-      2) run_installer --mode agent ;;
-      3) run_installer --mode both ;;
+      2) run_installer --mode pull-client ;;
+      3) host_onboard_hint ;;
       4) run_installer --mode update-server ;;
-      5) run_installer --mode update-agent ;;
+      5) run_installer --mode update-client ;;
       6) run_installer --mode uninstall-server ;;
       7) run_installer --mode uninstall-agent ;;
       8) run_installer --mode status ;;
       9) run_installer --mode diag ;;
       w|W) open_web ;;
       p|P) reset_password ;;
-      t|T) issue_token ;;
+      s|S) host_onboard_hint ;;
       b|B) backup_data ;;
-      l|L)
-        say "  1) 服务端  2) Agent"
-        local w; read -r -p "  选择: " w
-        [[ "$w" == "2" ]] && show_logs "$AGT_UNIT" 100 || show_logs "$SRV_UNIT" 120
-        ;;
+      l|L) show_logs "$SRV_UNIT" 120 ;;
       0|q|Q) exit 0 ;;
       *) warn "无效选项" ;;
     esac
@@ -220,13 +207,13 @@ proxyctl - Proxy Control Center 命令行管理
   proxyctl                 交互式管理菜单
   proxyctl status          查看状态
   proxyctl web             显示 Web 入口与隧道命令
-  proxyctl token           生成 Agent 注册令牌
   proxyctl passwd          重置管理员密码
   proxyctl backup          备份数据库与配置
-  proxyctl logs [server|agent]
+  proxyctl logs [server]
+  proxyctl hosts           如何用 SSH 把一台服务器纳入管理
   proxyctl pull <密钥> [--kernels xray] [--apply]   一次性拉取四个内核的客户端配置
   proxyctl diag            系统诊断
-  proxyctl update [server|agent]
+  proxyctl update [server|client]
   proxyctl version
 EOF
 }
@@ -235,17 +222,19 @@ case "${1:-}" in
   "") menu ;;
   status) run_installer --mode status ;;
   web) open_web ;;
-  token|enroll) issue_token ;;
+  hosts|host) host_onboard_hint ;;
   passwd|password) reset_password ;;
   backup) backup_data ;;
-  logs) show_logs "$([[ "${2:-server}" == agent ]] && echo "$AGT_UNIT" || echo "$SRV_UNIT")" 150 ;;
+  logs) show_logs "$SRV_UNIT" 150 ;;
   pull)
     need_root
     shift
-    [[ $# -ge 1 ]] || die "用法: proxyctl pull <一次性密钥> [--kernels xray] [--apply]"
-    python3 "$AGT_ROOT/main.py" pull "$@" ;;
+    [[ $# -ge 1 ]] || die "用法: proxyctl pull <一次性密钥> [--kernels xray] [--apply] [--server URL]"
+    command -v pcc-pull >/dev/null || die "未安装 pcc-pull（bash install.sh --mode pull-client）"
+    key="$1"; shift
+    pcc-pull --key "$key" "$@" ;;
   pull-status)
-    python3 "$AGT_ROOT/main.py" diag | sed -n '1,12p' ;;
+    pcc-pull --help | sed -n '1,12p' ;;
   diag) run_installer --mode diag ;;
   update) run_installer --mode "update-${2:-server}" ;;
   start) need_root; systemctl start "$SRV_UNIT"; ok "服务端已启动" ;;

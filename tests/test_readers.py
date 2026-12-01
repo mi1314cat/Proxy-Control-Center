@@ -10,9 +10,9 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "agent"))
+sys.path.insert(0, os.path.join(ROOT, "server"))
 
-from pcc_agent import readers  # noqa: E402
+from pcc import readers  # noqa: E402
 
 
 class MihomoListenerParserTests(unittest.TestCase):
