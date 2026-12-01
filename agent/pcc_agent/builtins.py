@@ -680,6 +680,18 @@ def _project_sync(params, log_cb, progress_cb):
                               log_cb, timeout=600, env_extra=env)
         if res["exit_code"] != 0:
             raise RuntimeError(f"git clone failed ({res['exit_code']}) for {repo}")
+    # git 克隆可能丢掉执行位；原项目脚本必须可执行（pty 直接 exec）
+    import glob as _g
+    fixed = 0
+    for f in _g.glob(os.path.join(dest, "**", "*.sh"), recursive=True):
+        try:
+            if not os.access(f, os.X_OK):
+                os.chmod(f, os.stat(f).st_mode | 0o111)
+                fixed += 1
+        except OSError:
+            pass
+    if fixed:
+        log_cb("meta", f"已为 {fixed} 个脚本补上执行位")
     commit = _git(dest, ["rev-parse", "HEAD"])
     when = _git(dest, ["log", "-1", "--format=%ci"])
     progress_cb(100, "done")

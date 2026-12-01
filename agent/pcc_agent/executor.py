@@ -115,6 +115,9 @@ class Manifests:
 # --------------------------------------------------------------------------- params
 def _coerce(spec: dict, value):
     kind = spec.get("kind", "string")
+    # 空默认值不能被当成数字/端口；否则 int("") 直接崩掉整个动作
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ""
     if kind == "int":
         return str(int(value))
     if kind == "port":
@@ -261,7 +264,12 @@ class Executor:
             raise ExecError(f"action '{action_id}' is not in the agent manifest "
                             f"for '{project_id or 'host'}' - refusing to run it")
         clean = validate_params(spec, params)
-        if clean.pop("dry_run", False):
+        # 注意：bool 参数经 _coerce 后是字符串 "0"/"1"，
+        # 直接用真值判断会把 "0" 当成 True —— 实测导致所有动作静默变成 dry-run。
+        _dry = clean.pop("dry_run", False)
+        if isinstance(_dry, str):
+            _dry = _dry.strip().lower() in ("1", "true", "yes", "on")
+        if _dry:
             dry_run = True
         ctx = self._context(spec, clean)
         kind = (spec.exec or {}).get("kind")
@@ -367,6 +375,9 @@ class Executor:
         ex = spec.exec or {}
         path = interpolate(ex.get("path", ""), params)
         interpreter = ex.get("interpreter") or ""
+        # 脚本没有执行位时用 bash 兜底，避免 pty 直接 exec 失败
+        if not interpreter and os.path.isfile(path) and not os.access(path, os.X_OK):
+            interpreter = "bash"
         argv = ([interpreter] if interpreter else []) + [path]
         argv += [interpolate(str(a), params) for a in (ex.get("args") or [])]
         steps = ex.get("steps") or []
