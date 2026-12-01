@@ -215,7 +215,7 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
       ws.onclose = () => {
         if (disposed) return
         setStatus('closed')
-        if (!gotExit) setMessage('连接已断开')
+        if (!gotExit) setMessage((prev) => prev || '连接已断开')
       }
     }, 0)
 
