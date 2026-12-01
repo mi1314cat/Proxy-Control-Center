@@ -1,0 +1,279 @@
+"""服务端任务执行器（Phase 2 收尾）。
+
+取消常驻 Agent 后，`POST /api/actions` 创建的任务不再有人取走执行。
+本模块用后台线程消费 `tasks` 队列，按主机的 transport 选择执行后端：
+  * local → 在 PCC 本机执行
+  * ssh   → 在目标主机执行（Key 认证、程序白名单、BatchMode）
+
+动作仍来自 manifest（白名单），参数二次校验，执行全程写日志与审计。
+`pty` 类型**不在这里执行** —— 它走网页终端（/api/pty/sessions）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+
+from . import transport, util
+from .exec.base import ExecError, interpolate
+
+_AGENT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), "agent")
+
+
+def _agent_modules():
+    """复用已存在的参数校验与 builtin 实现（不重复造一份）。"""
+    if _AGENT_DIR not in sys.path:
+        sys.path.insert(0, _AGENT_DIR)
+    from pcc_agent import builtins as bi      # noqa: PLC0415
+    from pcc_agent import executor as ex      # noqa: PLC0415
+    from pcc_agent import proc                # noqa: PLC0415
+    return bi, ex, proc
+
+
+class Runner:
+    """后台任务执行器。
+
+    Runner(ctx, poll_interval=1.5, max_parallel=2)
+    """
+
+    def __init__(self, ctx, poll_interval: float = 1.5, max_parallel: int = 2):
+        self.ctx = ctx
+        self.poll_interval = poll_interval
+        self.max_parallel = max_parallel
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._inflight: set[str] = set()
+        self._lock = threading.Lock()
+        self._seq_thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------ 生命周期
+    def start(self) -> None:
+        self._seq_thread = threading.Thread(target=self._loop, name="pcc-runner",
+                                            daemon=True)
+        self._seq_thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._seq_thread is not None:
+            self._seq_thread.join(timeout=5)
+
+    # ------------------------------------------------------------------ 调度
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._tick()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+            self._stop.wait(self.poll_interval)
+
+    def _tick(self) -> None:
+        with self._lock:
+            if len(self._inflight) >= self.max_parallel:
+                return
+        rows = self.ctx.db.q(
+            "SELECT * FROM tasks WHERE state='queued' ORDER BY created_at ASC LIMIT 5")
+        for row in rows:
+            with self._lock:
+                if len(self._inflight) >= self.max_parallel:
+                    return
+                if row["id"] in self._inflight:
+                    continue
+                # 原子抢占，避免重复执行
+                n = self.ctx.db.execute(
+                    "UPDATE tasks SET state='dispatched', dispatched_at=? "
+                    "WHERE id=? AND state='queued'", (util.now(), row["id"]))
+                if n == 0:
+                    continue
+                self._inflight.add(row["id"])
+            t = threading.Thread(target=self._run_one, args=(row["id"],),
+                                 name=f"task-{row['id'][-6:]}", daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    # ------------------------------------------------------------------ 执行
+    def _run_one(self, task_id: str) -> None:
+        ctx = self.ctx
+        try:
+            task = ctx.db.q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+            if task is None:
+                return
+            params = util.loads(task["params"], {}) or {}
+            self._log(task_id, "meta", f"runner: {task['action']} "
+                                       f"on host {task['host_id']}")
+            ctx.hub.agent_started(task_id, task["host_id"]) if False else None
+            ctx.db.update("tasks", "id", task_id,
+                          {"state": "running", "started_at": util.now()})
+
+            host = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (task["host_id"],))
+            if host is None:
+                return self._fail(task_id, "unknown host")
+            if not host["enabled"]:
+                return self._fail(task_id, "host is disabled in the control center")
+
+            proj = ctx.reg.project(task["project_id"] or "")
+            if proj is None:
+                return self._fail(task_id, f"unknown project {task['project_id']}")
+            act = proj.action(task["action"])
+            if act is None:
+                return self._fail(task_id, f"action {task['action']} not in manifest")
+
+            kind = (act.exec or {}).get("kind")
+            if kind == "pty":
+                return self._fail(
+                    task_id, "该动作是交互式的，请在网页终端中执行"
+                             "（节点创建/删除/安装等菜单类操作）")
+
+            _bi, ex_mod, proc = _agent_modules()
+            try:
+                clean = ex_mod.validate_params(
+                    ex_mod.ActionSpec(proj.id, act.raw), params)
+            except Exception as e:  # noqa: BLE001
+                return self._fail(task_id, f"参数校验失败: {e}")
+
+            exec_desc = self._exec_context(host, proj.id, act)
+            self._log(task_id, "meta",
+                      f"exec context: _scripts={exec_desc['_scripts']} "
+                      f"_install_dir={exec_desc['_install_dir']}")
+
+            tr = (host["transport"] or "local").strip().lower()
+            if tr == "ssh":
+                ex = transport.executor_for_host(dict(host))
+                return self._run_remote(task_id, act, clean, exec_desc, ex)
+
+            # ---------------- 本机
+            if kind == "builtin":
+                return self._run_builtin_local(task_id, act, clean)
+            argv, env, cwd = self._build_argv(ex_mod, act, clean, exec_desc)
+            self._log(task_id, "meta", "$ " + " ".join(argv))
+            res = proc.run_stream(argv, lambda s, l: self._log(task_id, s, l),
+                                  timeout=act.timeout, env_extra=env, cwd=cwd)
+            return self._finish(task_id, res)
+
+        except ExecError as e:
+            self._fail(task_id, f"执行器拒绝: {e}")
+        except Exception as e:  # noqa: BLE001
+            self._log(task_id, "stderr", traceback.format_exc())
+            self._fail(task_id, f"{type(e).__name__}: {e}")
+        finally:
+            with self._lock:
+                self._inflight.discard(task_id)
+
+    # ------------------------------------------------------------------ 各形态
+    def _run_builtin_local(self, task_id: str, act, clean: dict) -> None:
+        bi, _ex, _proc = _agent_modules()
+        name = (act.exec or {}).get("name", "")
+        fn = bi.BUILTINS.get(name)
+        if fn is None:
+            return self._fail(task_id, f"unknown builtin: {name}")
+        call = dict(clean)
+        call.update((act.exec or {}).get("args") or {})
+        call.setdefault("_project", act.project_id)
+        call.setdefault("_role", act.role if act.role != "any" else "server")
+        t0 = time.time()
+        try:
+            result = fn(call,
+                        lambda s, l: self._log(task_id, s, l),
+                        lambda pct, note="": self._progress(task_id, pct, note)) or {}
+        except Exception as e:  # noqa: BLE001
+            self._log(task_id, "stderr", traceback.format_exc())
+            return self._fail(task_id, f"builtin {name} 失败: {e}")
+        code = result.get("exit_code")
+        ok = result.get("ok", True) if code is None else (code == 0)
+        self.ctx.hub.finish_task(
+            task_id, "succeeded" if ok else "failed",
+            exit_code=code if code is not None else (0 if ok else 1),
+            error="" if ok else str(result.get("error") or f"builtin {name} 未成功"),
+            result=result)
+        self._log(task_id, "meta", f"builtin {name} 完成 "
+                                   f"({time.time() - t0:.1f}s), ok={ok}")
+
+    def _run_remote(self, task_id: str, act, clean: dict, exec_desc: dict, ex) -> None:
+        kind = (act.exec or {}).get("kind")
+        if kind == "builtin":
+            # 远程 builtin 需要把实现送过去执行；当前如实拒绝而不是在控制中心跑错机器
+            return self._fail(
+                task_id,
+                "远程主机上的 builtin 动作暂未支持（需把实现投递到目标机执行）；"
+                "请在本机执行，或改用 ssh-host 手动操作")
+        ex_mod = _agent_modules()[1]
+        argv, env, cwd = self._build_argv(ex_mod, act, clean, exec_desc)
+        self._log(task_id, "meta", "$ " + " ".join(argv) + "   (via ssh)")
+        res = ex.run(argv, env=env, cwd=cwd, timeout=act.timeout)
+        for line in (res.stdout or "").splitlines():
+            self._log(task_id, "stdout", line)
+        for line in (res.stderr or "").splitlines():
+            self._log(task_id, "stderr", line)
+        return self._finish(task_id, {
+            "exit_code": res.exit_code, "duration_sec": res.duration,
+            "timed_out": res.timed_out,
+            "stdout_tail": (res.stdout or "").splitlines()[-40:],
+        })
+
+    # ------------------------------------------------------------------ 构造 argv
+    def _build_argv(self, ex_mod, act, clean: dict, exec_desc: dict):
+        spec = ex_mod.ActionSpec(act.project_id, act.raw)
+        ctx = dict(clean)
+        ctx.update(exec_desc)
+        return ex_mod.build_argv(spec, ctx)
+
+    def _exec_context(self, host, project_id: str, act) -> dict:
+        from .config import CONFIG
+        tr = (host["transport"] or "local").strip().lower()
+        if tr == "ssh":
+            base = (host["scripts_base"] or "").strip() or CONFIG.remote_scripts_base
+        else:
+            base = (host["scripts_base"] or "").strip() or CONFIG.local_scripts_base
+        install_dir = ""
+        try:
+            role = act.role if act.role != "any" else "server"
+            probe = self.ctx.probes.get((project_id, role))
+            if probe is not None:
+                rep = probe()
+                install_dir = getattr(rep, "install_dir", "") or ""
+        except Exception:
+            pass
+        return {"_scripts": f"{base.rstrip('/')}/{project_id}",
+                "_install_dir": install_dir,
+                "_config_path": "", "_service": ""}
+
+    # ------------------------------------------------------------------ 收尾
+    def _finish(self, task_id: str, res: dict) -> None:
+        code = res.get("exit_code")
+        if res.get("timed_out"):
+            state = "timeout"
+        else:
+            state = "succeeded" if code == 0 else "failed"
+        err = ""
+        if state == "failed":
+            err = f"命令退出码 {code}"
+            tail = res.get("stdout_tail") or []
+            if tail:
+                err += f"；输出尾部: {tail[-1][:200]}"
+        self.ctx.hub.finish_task(task_id, state, exit_code=code, error=err,
+                                 result=res)
+        self._log(task_id, "meta", f"任务结束: {state} (exit={code})")
+
+    def _fail(self, task_id: str, message: str) -> None:
+        self._log(task_id, "stderr", f"失败: {message}")
+        self.ctx.hub.finish_task(task_id, "failed", error=message)
+        try:
+            self.ctx.db.audit("runner", "task.run.failed", target=task_id,
+                              result="failed", detail={"reason": message})
+        except Exception:
+            pass
+
+    def _log(self, task_id: str, stream: str, line: str) -> None:
+        try:
+            self.ctx.hub.append_logs(task_id, [{"stream": stream, "line": line}])
+        except Exception:
+            pass
+
+    def _progress(self, task_id: str, pct: int, note: str = "") -> None:
+        try:
+            self.ctx.hub.set_progress(task_id, pct, note)
+        except Exception:
+            pass

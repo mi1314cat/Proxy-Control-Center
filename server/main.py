@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc import (actions, api_agent, api_auth, api_clients, api_hosts, api_pty,
                  api_pull, api_system, api_tasks, auth, hub, inventory, util, version)
-from pcc.pty.manager import PtyManager  # noqa: E402
+from pcc.pty.manager import PtyManager
+from pcc.runner import Runner  # noqa: E402
 from pcc.config import CONFIG  # noqa: E402
 from pcc.context import Ctx  # noqa: E402
 from pcc.db import Database  # noqa: E402
@@ -62,6 +63,15 @@ def build_app(ctx: Ctx) -> App:
 
 
 # --------------------------------------------------------------------------- reaper
+def start_runner(ctx: Ctx) -> Runner:
+    """消费任务队列：没有常驻 Agent 后，由服务端自己按 transport 执行。"""
+    r = Runner(ctx)
+    ctx.runner = r
+    r.start()
+    print("[pcc] task runner started", flush=True)
+    return r
+
+
 def start_reaper(ctx: Ctx) -> threading.Thread:
     def loop():
         last_prune = 0.0
@@ -106,6 +116,7 @@ def cmd_serve(args) -> int:
 
     app = build_app(ctx)
     start_reaper(ctx)
+    start_runner(ctx)
 
     tls = None
     if CONFIG.tls_cert and CONFIG.tls_key:
