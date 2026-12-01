@@ -7,6 +7,11 @@
     "accent": "#10b981",
     "repository": "https://github.com/mi1314cat/sing-box-core",
     "summary": "Sing-box 服务端/客户端（JSON、-C 配置目录、批量生成）",
+    "script_roots": [
+      "{_install_dir}",
+      "{_scripts}",
+      "{_scripts_base}"
+    ],
     "roles": {
       "server": {
         "supported": true,
@@ -72,7 +77,7 @@
     "capabilities": {
       "install_server": {
         "status": "experimental",
-        "invoke": "bash install.sh server",
+        "invoke": "bash install.sh server（装完进面板）",
         "defect": "install.sh:317 undefined $ARROW under set -u"
       },
       "install_client": {
@@ -85,11 +90,11 @@
       },
       "update_project_scripts": {
         "status": "supported",
-        "invoke": "git fetch in agent cache"
+        "invoke": "git fetch in source cache"
       },
       "update_kernel": {
         "status": "supported",
-        "invoke": "src/conf/core.sh"
+        "invoke": "面板 1；非交互: bash conf/core.sh install"
       },
       "service_management": {
         "status": "supported",
@@ -480,7 +485,7 @@
       "role": "any",
       "group": "lifecycle",
       "risk": "medium",
-      "description": "git fetch of the original repository into the agent cache; the project's own scripts are never modified",
+      "description": "git fetch of the original repository into the source cache; the project's own scripts are never modified",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -499,7 +504,7 @@
       "role": "any",
       "group": "system",
       "risk": "low",
-      "description": "Agent round-trip; proves the host is reachable right now",
+      "description": "Executor round-trip; proves the host is reachable right now",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -518,7 +523,7 @@
       "role": "any",
       "group": "system",
       "risk": "low",
-      "description": "Collects system, unit and agent state from the host",
+      "description": "Collects system, unit and executor state from the host",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -557,18 +562,26 @@
     },
     {
       "id": "core.install.server",
-      "title": "安装 Sing-box 服务端",
+      "title": "安装 Sing-box 服务端（交互）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "install.sh server is the documented argv entry, but the audited revision aborts at install.sh:317 (undefined $ARROW under set -u) after writing the unit file. Use core.repair_install to finish.",
+      "description": "install.sh server → do_server（install.sh:281+），结尾直接 `bash sing-box.sh` 进面板（install.sh 末尾）。已知 install.sh:317 的 $ARROW 缺陷仍可能中断安装，之后用 core.repair_install 补齐。",
       "params": {},
       "exec": {
-        "kind": "script",
+        "kind": "pty",
         "path": "{_scripts}/install.sh",
-        "interpreter": "bash",
+        "steps": [],
         "args": [
           "server"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "install.sh"
+        ],
+        "search_globs": [
+          "install*.sh"
         ]
       },
       "requires_confirm": true,
@@ -580,18 +593,26 @@
     },
     {
       "id": "core.install.client",
-      "title": "安装 Sing-box 客户端",
+      "title": "安装 Sing-box 客户端（交互）",
       "role": "client",
       "group": "lifecycle",
       "risk": "high",
-      "description": "",
+      "description": "install.sh client → do_client（install.sh:383+），装完进客户端面板。",
       "params": {},
       "exec": {
-        "kind": "script",
+        "kind": "pty",
         "path": "{_scripts}/install.sh",
-        "interpreter": "bash",
+        "steps": [],
         "args": [
           "client"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "install.sh"
+        ],
+        "search_globs": [
+          "install*.sh"
         ]
       },
       "requires_confirm": true,
@@ -622,11 +643,42 @@
     },
     {
       "id": "core.update_kernel",
-      "title": "更新 Sing-box 内核",
+      "title": "更新 Sing-box 内核（面板菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "",
+      "description": "打开 sing-box.sh 主菜单（show_menu：1) 安装 / 内核），在终端里选内核管理。非交互更新用 core.update_kernel.batch。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/sing-box.sh",
+        "steps": [],
+        "args": [
+          "menu"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "sing-box.sh"
+        ],
+        "search_globs": [
+          "sing-box*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.update_kernel.batch",
+      "title": "更新 Sing-box 内核（非交互）",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "high",
+      "description": "conf/core.sh install（conf/core.sh 末尾 CLI 分派）；该脚本唯一的 read 在卸载流程（conf/core.sh:207），安装/更新是非交互的。",
       "params": {},
       "exec": {
         "kind": "script",
@@ -634,6 +686,13 @@
         "interpreter": "bash",
         "args": [
           "install"
+        ],
+        "path_candidates": [
+          "src/conf/core.sh",
+          "conf/core.sh"
+        ],
+        "search_globs": [
+          "core.sh"
         ]
       },
       "requires_confirm": true,
@@ -645,7 +704,7 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Sing-box 服务端",
+      "title": "卸载 Sing-box 服务端（交互菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
@@ -657,7 +716,14 @@
         "steps": [],
         "args": [],
         "env": {},
-        "initial_wait": 2.5
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "src/conf/uninstall.sh",
+          "conf/uninstall.sh"
+        ],
+        "search_globs": [
+          "uninstall.sh"
+        ]
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -668,11 +734,127 @@
     },
     {
       "id": "node.create",
-      "title": "创建 Sing-box 节点",
+      "title": "创建 Sing-box 节点（交互菜单）",
       "role": "server",
       "group": "nodes",
       "risk": "medium",
-      "description": "The audited SB_BATCH environment contract is the only way to create a node with a real server address (lib.sh:426).",
+      "description": "直接打开该协议的交互菜单（conf/vless.sh 末尾：不带参数 → 菜单 1) 添加节点），在终端里按提示填写。非交互批量用 node.create.batch。",
+      "params": {
+        "protocol": {
+          "kind": "enum",
+          "default": "vless",
+          "values": [
+            "vless",
+            "vmess",
+            "trojan",
+            "shadowsocks",
+            "hysteria2",
+            "tuic",
+            "anytls",
+            "shadowtls",
+            "naive"
+          ],
+          "hint": "只用于选菜单脚本；具体参数以终端里面板的提问为准",
+          "presets": {
+            "vless": "VLESS+Reality",
+            "vmess": "VMess+WS",
+            "trojan": "Trojan+TLS",
+            "shadowsocks": "SS2022",
+            "hysteria2": "Hysteria2（QUIC）",
+            "tuic": "TUIC v5",
+            "anytls": "AnyTLS",
+            "shadowtls": "ShadowTLS",
+            "naive": "NaiveProxy"
+          }
+        }
+      },
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/conf/{protocol}.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "conf/{protocol}.sh",
+          "src/conf/{protocol}.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.delete",
+      "title": "删除节点（交互菜单）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
+      "description": "sing-box.sh node → add_node_menu（sing-box.sh 末尾 CLI 分派），在终端里选协议与节点；删除会吊销分享令牌并移除 nginx 站点。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/sing-box.sh",
+        "steps": [],
+        "args": [
+          "node"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "sing-box.sh"
+        ],
+        "search_globs": [
+          "sing-box*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.batch_create",
+      "title": "一键全协议生成（交互菜单）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
+      "description": "打开 conf/batch.sh 的菜单（末尾 case：无参数 → main，0-4 选项）；非交互批量用 node.batch_create.batch。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/conf/batch.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "conf/batch.sh",
+          "src/conf/batch.sh"
+        ],
+        "search_globs": [
+          "batch.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 3600,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.create.batch",
+      "title": "批量创建 Sing-box 节点（非交互）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "medium",
+      "description": "SB_BATCH=1 + conf/<proto>.sh add（lib.sh:426 的 SB_BATCH 环境契约），一条命令建一个节点。",
       "params": {
         "protocol": {
           "kind": "enum",
@@ -687,18 +869,7 @@
             "anytls",
             "shadowtls",
             "naive"
-          ],
-          "presets": {
-            "vless": "VLESS+Reality",
-            "vmess": "VMess+WS",
-            "trojan": "Trojan+TLS",
-            "shadowsocks": "SS2022",
-            "hysteria2": "Hysteria2（QUIC）",
-            "tuic": "TUIC v5",
-            "anytls": "AnyTLS",
-            "shadowtls": "ShadowTLS",
-            "naive": "NaiveProxy"
-          }
+          ]
         },
         "port": {
           "kind": "port",
@@ -733,7 +904,11 @@
           "SB_BATCH_PORT_END": "{port}",
           "SB_BATCH_CERT_DOMAIN": "{domain}",
           "SB_ROOT": "{_install_dir}"
-        }
+        },
+        "path_candidates": [
+          "conf/{protocol}.sh",
+          "src/conf/{protocol}.sh"
+        ]
       },
       "requires_confirm": false,
       "requires_backup": false,
@@ -743,37 +918,12 @@
       "supports_progress": true
     },
     {
-      "id": "node.delete",
-      "title": "删除节点（交互菜单）",
+      "id": "node.batch_create.batch",
+      "title": "一键全协议生成（非交互）",
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "打开 sing-box 自己的节点菜单（sing-box.sh node），在网页终端里选协议与节点；删除会吊销分享令牌并移除 nginx 站点。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_install_dir}/sing-box.sh",
-        "steps": [
-          "node"
-        ],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.5
-      },
-      "requires_confirm": true,
-      "requires_backup": false,
-      "confidence": "experimental",
-      "timeout": 900,
-      "scope": "core",
-      "supports_progress": true
-    },
-    {
-      "id": "node.batch_create",
-      "title": "一键全协议生成",
-      "role": "server",
-      "group": "nodes",
-      "risk": "high",
-      "description": "调用 sing-box 原项目的 conf/batch.sh（SB_BATCH_* 环境变量族），生成后用 sing-box.sh check 判定成功（batch.sh 自己总是 exit 0）。",
+      "description": "调用 sing-box 原项目 conf/batch.sh（SB_BATCH_* 环境变量族），生成后用 sing-box.sh check 判定成功（batch.sh 自己总是 exit 0）。",
       "params": {
         "port_start": {
           "kind": "port",

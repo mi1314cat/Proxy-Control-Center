@@ -7,6 +7,11 @@
     "accent": "#8b5cf6",
     "repository": "https://github.com/mi1314cat/xray--core",
     "summary": "Xray 服务端/客户端管理（XHTTP、Reality、Browser Dialer）",
+    "script_roots": [
+      "{_install_dir}",
+      "{_scripts}",
+      "{_scripts_base}"
+    ],
     "roles": {
       "server": {
         "supported": true,
@@ -64,8 +69,7 @@
     "capabilities": {
       "install_server": {
         "status": "experimental",
-        "invoke": "bash bin/xray_install.sh",
-        "evidence": "xray_install.sh:148-153"
+        "invoke": "bash install.sh server → 面板 7→1；自动安装: bash bin/xray_install.sh"
       },
       "install_client": {
         "status": "experimental",
@@ -73,7 +77,7 @@
       },
       "uninstall_server": {
         "status": "experimental",
-        "invoke": "bash uninstall_xray.sh --keep-data"
+        "invoke": "bash uninstall_xray.sh --keep-data（需输入 yes）"
       },
       "uninstall_client": {
         "status": "supported",
@@ -81,11 +85,11 @@
       },
       "update_project_scripts": {
         "status": "supported",
-        "invoke": "git fetch in agent cache"
+        "invoke": "git fetch in source cache"
       },
       "update_kernel": {
         "status": "experimental",
-        "note": "no dedicated verb in the audited revision"
+        "invoke": "面板 7→1；非交互: bash bin/xray_install.sh"
       },
       "service_management": {
         "status": "supported",
@@ -93,15 +97,15 @@
       },
       "node_create": {
         "status": "experimental",
-        "invoke": "bash conf/<proto>.sh add (X_BATCH=1, EOF stdin)"
+        "invoke": "bash conf/<proto>.sh（菜单 2）；非交互: X_BATCH=1 bash conf/<proto>.sh add"
       },
       "node_delete": {
         "status": "experimental",
-        "invoke": "bash conf/node.sh delete"
+        "invoke": "bash conf/node.sh → 3"
       },
       "batch_generate": {
         "status": "experimental",
-        "invoke": "bash conf/batch.sh --auto"
+        "invoke": "bash conf/batch.sh（菜单）；非交互: tools/preset_batch.sh --recommended"
       },
       "config_validate": {
         "status": "supported",
@@ -476,7 +480,7 @@
       "role": "any",
       "group": "lifecycle",
       "risk": "medium",
-      "description": "git fetch of the original repository into the agent cache; the project's own scripts are never modified",
+      "description": "git fetch of the original repository into the source cache; the project's own scripts are never modified",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -495,7 +499,7 @@
       "role": "any",
       "group": "system",
       "risk": "low",
-      "description": "Agent round-trip; proves the host is reachable right now",
+      "description": "Executor round-trip; proves the host is reachable right now",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -514,7 +518,7 @@
       "role": "any",
       "group": "system",
       "risk": "low",
-      "description": "Collects system, unit and agent state from the host",
+      "description": "Collects system, unit and executor state from the host",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -553,16 +557,28 @@
     },
     {
       "id": "core.install.server",
-      "title": "安装 Xray 服务端",
+      "title": "安装 Xray 服务端（交互面板）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "bin/xray_install.sh with no arguments runs the project's full 6-step unattended install (xray_install.sh:148-153).",
+      "description": "install.sh server → run_server（install.sh:463-526）最终 exec 面板；进面板后按提示选 7) 安装 / 更新内核 → 1) 安装 / 更新。全自动安装请用 core.install.server.batch。",
       "params": {},
       "exec": {
-        "kind": "script",
-        "path": "{_scripts}/bin/xray_install.sh",
-        "interpreter": "bash"
+        "kind": "pty",
+        "path": "{_scripts}/install.sh",
+        "steps": [],
+        "args": [
+          "server"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "install.sh",
+          ".panel/install.sh"
+        ],
+        "search_globs": [
+          "install*.sh"
+        ]
       },
       "requires_confirm": true,
       "requires_backup": false,
@@ -573,18 +589,28 @@
     },
     {
       "id": "core.install.client",
-      "title": "安装 Xray 客户端",
+      "title": "安装 Xray 客户端（交互安装器）",
       "role": "client",
       "group": "lifecycle",
       "risk": "high",
-      "description": "Client/RUN.sh --yes installs the browser-dialer client stack.",
+      "description": "Client/l.sh 是原项目的一键客户端安装器（下载 xbd-client 包后调用 RUN.sh）；不带 --yes 时逐项提问，所以在网页终端里跑。已安装的客户端目录里同样保留了这个脚本（/opt/xray-browser-dialer/l.sh），因此不依赖源码缓存。全自动安装请用 core.install.client.batch。",
       "params": {},
       "exec": {
-        "kind": "script",
-        "path": "{_scripts}/Client/RUN.sh",
-        "interpreter": "bash",
-        "args": [
-          "--yes"
+        "kind": "pty",
+        "path": "{_scripts}/Client/l.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "Client/l.sh",
+          "l.sh",
+          "Client/RUN.sh",
+          "RUN.sh"
+        ],
+        "search_globs": [
+          "l*.sh",
+          "RUN*.sh"
         ]
       },
       "requires_confirm": true,
@@ -595,42 +621,30 @@
       "supports_progress": true
     },
     {
-      "id": "core.update_panel",
-      "title": "更新面板脚本副本",
-      "role": "server",
-      "group": "lifecycle",
-      "risk": "medium",
-      "description": "install.sh update-panel refreshes $SRV_ROOT/.panel from the source checkout.",
-      "params": {},
-      "exec": {
-        "kind": "script",
-        "path": "{_scripts}/install.sh",
-        "interpreter": "bash",
-        "args": [
-          "update-panel"
-        ]
-      },
-      "requires_confirm": false,
-      "requires_backup": false,
-      "confidence": "verified",
-      "timeout": 900,
-      "scope": "core",
-      "supports_progress": true
-    },
-    {
       "id": "core.update_kernel",
-      "title": "更新 Xray 内核",
+      "title": "更新 Xray 内核（面板菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "The audited repo exposes no dedicated kernel-update verb; re-running the installer is the documented path.",
+      "description": "打开原项目面板；脚本自己提示「7) 安装 / 更新内核 → 1) 安装 / 更新」（install.sh:469-473）。XRAY_NO_UPDATE=1 跳过进面板前的联网检查。无交互更新用 core.update_kernel.batch。",
       "params": {},
       "exec": {
-        "kind": "script",
-        "path": "{_scripts}/bin/xray_install.sh",
-        "interpreter": "bash",
+        "kind": "pty",
+        "path": "{_scripts}/install.sh",
+        "steps": [],
         "args": [
-          "--update"
+          "server"
+        ],
+        "env": {
+          "XRAY_NO_UPDATE": "1"
+        },
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "install.sh",
+          ".panel/install.sh"
+        ],
+        "search_globs": [
+          "install*.sh"
         ]
       },
       "requires_confirm": true,
@@ -642,11 +656,11 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Xray 服务端",
+      "title": "卸载 Xray 服务端（交互确认）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "uninstall_xray.sh always preserves certificates (/root/catmi/certs and the project's own certs).",
+      "description": "uninstall_xray.sh 默认保留证书与节点配置；脚本会要求输入 yes 二次确认（uninstall_xray.sh:133-145），终端里按提示输入即可。",
       "params": {
         "keep_data": {
           "kind": "bool",
@@ -654,11 +668,19 @@
         }
       },
       "exec": {
-        "kind": "script",
+        "kind": "pty",
         "path": "{_scripts}/uninstall_xray.sh",
-        "interpreter": "bash",
+        "steps": [],
         "args": [
           "--keep-data"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "uninstall_xray.sh"
+        ],
+        "search_globs": [
+          "uninstall*.sh"
         ]
       },
       "requires_confirm": true,
@@ -670,11 +692,127 @@
     },
     {
       "id": "node.create",
-      "title": "创建 Xray 服务端节点",
+      "title": "创建 Xray 服务端节点（交互菜单）",
       "role": "server",
       "group": "nodes",
       "risk": "medium",
-      "description": "conf/<proto>.sh add with X_BATCH=1; the audited scripts still contain unguarded reads, so this runs with /dev/null stdin.",
+      "description": "直接打开该协议的交互菜单（conf/Reality.sh:586：不带参数 → config_menu），在终端里选 2) 新增配置，脚本自己询问端口/伪装域名/加密方式。非交互批量建节点用 node.create.batch。",
+      "params": {
+        "protocol": {
+          "kind": "enum",
+          "default": "Reality",
+          "values": [
+            "Reality",
+            "Trojan",
+            "Shadowsocks",
+            "hysteria2",
+            "vlessxhttpecn",
+            "vlessecn",
+            "GDargo",
+            "http",
+            "sock5",
+            "tunnel"
+          ],
+          "hint": "只用于选择要打开哪个协议的菜单；具体参数以终端里面板的提问为准",
+          "presets": {
+            "Reality": "VLESS+Reality（xtls-rprx-vision）",
+            "Trojan": "Trojan+TLS",
+            "Shadowsocks": "SS2022（AES-128-GCM）",
+            "hysteria2": "Hysteria2（QUIC+TLS）",
+            "vlessxhttpecn": "VLESS+XHTTP（可套 CDN）",
+            "vlessecn": "VLESS Encryption（后量子）",
+            "GDargo": "Argo CDN 隧道（Cloudflare）",
+            "http": "HTTP 代理（裸）",
+            "sock5": "SOCKS5 代理（裸）",
+            "tunnel": "隧道中转"
+          }
+        }
+      },
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/conf/{protocol}.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "conf/{protocol}.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 1800,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.delete",
+      "title": "删除节点（交互菜单）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
+      "description": "打开节点管理菜单（conf/node.sh:846-875），选 3) 删除节点；原项目会先校验配置、成功后才吊销分享令牌。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/conf/node.sh",
+        "steps": [],
+        "args": [
+          "menu"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "conf/node.sh"
+        ],
+        "search_globs": [
+          "conf/node*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.batch_create",
+      "title": "一键全协议生成（交互菜单）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
+      "description": "打开 conf/batch.sh 的批量菜单（0-4，回车=快速生成），在终端里选档位与端口区间。非交互预置批量用 node.batch_create.batch。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/conf/batch.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "conf/batch.sh"
+        ],
+        "search_globs": [
+          "conf/batch*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 3600,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.create.batch",
+      "title": "批量创建 Xray 节点（非交互）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "medium",
+      "description": "conf/<proto>.sh add + X_BATCH=1（conf/lib/proto_ui.sh:51-53 的批处理守卫：非 TTY 直接取默认值）；一条命令建一个节点，不弹菜单。",
       "params": {
         "protocol": {
           "kind": "enum",
@@ -690,19 +828,7 @@
             "http",
             "sock5",
             "tunnel"
-          ],
-          "presets": {
-            "Reality": "VLESS+Reality（xtls-rprx-vision）",
-            "Trojan": "Trojan+TLS",
-            "Shadowsocks": "SS2022（AES-128-GCM）",
-            "hysteria2": "Hysteria2（QUIC+TLS）",
-            "vlessxhttpecn": "VLESS+XHTTP（XHTTP 传输，可套 CDN）",
-            "vlessecn": "VLESS Encryption（后量子加密）",
-            "GDargo": "Argo CDN 隧道（Cloudflare）",
-            "http": "HTTP 代理（裸）",
-            "sock5": "SOCKS5 代理（裸）",
-            "tunnel": "隧道中转"
-          }
+          ]
         },
         "port": {
           "kind": "port"
@@ -727,7 +853,10 @@
           "X_BATCH": "1",
           "XRAY_BASE": "{_install_dir}",
           "X_BATCH_DOMAIN": "{domain}"
-        }
+        },
+        "path_candidates": [
+          "conf/{protocol}.sh"
+        ]
       },
       "requires_confirm": false,
       "requires_backup": false,
@@ -737,37 +866,12 @@
       "supports_progress": true
     },
     {
-      "id": "node.delete",
-      "title": "删除节点（交互菜单）",
+      "id": "node.batch_create.batch",
+      "title": "一键全协议生成（非交互）",
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "打开 Xray 自己的 conf/node.sh delete 菜单，在网页终端里选节点并确认；原项目会同步清理分享引用与 nginx CDN 站点。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/conf/node.sh",
-        "steps": [
-          "delete"
-        ],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0
-      },
-      "requires_confirm": true,
-      "requires_backup": false,
-      "confidence": "experimental",
-      "timeout": 900,
-      "scope": "core",
-      "supports_progress": true
-    },
-    {
-      "id": "node.batch_create",
-      "title": "一键全协议生成",
-      "role": "server",
-      "group": "nodes",
-      "risk": "high",
-      "description": "完整复刻面板「添加节点 → 预置批量生成 → 推荐全协议」：调用 tools/preset_batch.sh --recommended 展开 core+cdn 档位，域名与 REALITY 密钥按面板做法复用。",
+      "description": "调用 tools/preset_batch.sh --recommended 展开 core+cdn 档位；完全非交互，复用面板「预置批量生成」的同一套脚本。",
       "params": {
         "tier": {
           "kind": "enum",
@@ -778,7 +882,7 @@
           ],
           "default": "recommended",
           "presets": {
-            "recommended": "推荐全协议（core+cdn 自动展开，含 VMess/CDN/XHTTP）",
+            "recommended": "推荐全协议（core+cdn 自动展开）",
             "base": "基础档（batch.sh 的 4 个最高配置协议）",
             "custom": "自定义预置 spec"
           }
@@ -813,6 +917,120 @@
       "requires_backup": false,
       "confidence": "verified",
       "timeout": 3600,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.install.server.batch",
+      "title": "安装 Xray 服务端（非交互）",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "high",
+      "description": "bin/xray_install.sh 不带参数 = 完整 6 步无人值守安装（bin/xray_install.sh:13-19,143-148；只有 rollback 子命令会 read）。",
+      "params": {},
+      "exec": {
+        "kind": "script",
+        "path": "{_scripts}/bin/xray_install.sh",
+        "interpreter": "bash",
+        "path_candidates": [
+          "bin/xray_install.sh"
+        ],
+        "search_globs": [
+          "xray_install*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 1800,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.install.client.batch",
+      "title": "安装 Xray 客户端（非交互）",
+      "role": "client",
+      "group": "lifecycle",
+      "risk": "high",
+      "description": "Client/RUN.sh --yes 是全自动安装入口（RUN.sh:15-17 文档化参数）；已安装机器上 Client/l.sh 同样接受 --yes。",
+      "params": {},
+      "exec": {
+        "kind": "script",
+        "path": "{_scripts}/Client/RUN.sh",
+        "interpreter": "bash",
+        "args": [
+          "--yes"
+        ],
+        "path_candidates": [
+          "Client/RUN.sh",
+          "RUN.sh",
+          "l.sh"
+        ],
+        "search_globs": [
+          "RUN*.sh",
+          "l*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 1800,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.update_kernel.batch",
+      "title": "更新 Xray 内核（非交互）",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "high",
+      "description": "不带参数重跑 bin/xray_install.sh 即幂等更新内核（头注释：内核已是最新则跳过下载，可直接当更新脚本）。注意旧动作传的 --update 会被该脚本当成未知参数 exit 2（bin/xray_install.sh:143-148）。",
+      "params": {},
+      "exec": {
+        "kind": "script",
+        "path": "{_scripts}/bin/xray_install.sh",
+        "interpreter": "bash",
+        "path_candidates": [
+          "bin/xray_install.sh"
+        ],
+        "search_globs": [
+          "xray_install*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 1800,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.update_panel",
+      "title": "更新面板脚本副本（非交互）",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "medium",
+      "description": "install.sh update-panel 是文档化子命令（install.sh:707-711），落地/备份/语法检查/回滚只有一份实现。",
+      "params": {},
+      "exec": {
+        "kind": "script",
+        "path": "{_scripts}/install.sh",
+        "interpreter": "bash",
+        "args": [
+          "update-panel"
+        ],
+        "path_candidates": [
+          ".panel/install.sh",
+          "install.sh"
+        ],
+        "search_globs": [
+          "install*.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
       "scope": "core",
       "supports_progress": true
     },

@@ -17,7 +17,7 @@ import json
 import secrets
 import threading
 
-from . import transport, util
+from . import scripts, transport, util
 from .context import Ctx
 from .db import to_dict
 from .exec.base import ExecError
@@ -82,6 +82,12 @@ def register(router, ctx: Ctx) -> None:
                          ip=req.client_ip, result="denied", detail={"reason": str(e)})
             raise ApiError(403, "pty_denied", str(e))
 
+        from .pty.manager import ensure_pty_action
+        try:
+            ensure_pty_action(act.exec, where=f"{project_id}/{action_id}")
+        except PtyDenied as e:
+            raise ApiError(getattr(e, "status", 403), "pty_denied", str(e))
+
         # 高风险动作必须显式确认（与 /api/actions 同一语义，不能从终端绕过）
         confirm = body.get("confirm")
         if act.requires_confirm and confirm != act.id:
@@ -100,8 +106,28 @@ def register(router, ctx: Ctx) -> None:
         install_dir = getattr(paths, "install_dir", "") or ""
         exec_desc = _exec_context(host, project_id, install_dir)
 
+        # 脚本类动作先解析出**目标机上真实存在**的脚本路径：
+        # manifest 只声明候选相对路径，绝不把拼出来的绝对路径直接交给 bash。
+        # 远端路径检查由执行器在该主机上完成（ExecutorProbe），不在本机猜。
+        exec_spec = dict(act.exec or {})
+        resolved_note = ""
+        if (exec_spec.get("kind") or "") in ("pty", "script"):
+            try:
+                resolved = _resolve_target_script(ctx, host, project_id, act,
+                                                  {**clean, **exec_desc})
+                exec_spec = scripts.apply_resolved(exec_spec, resolved)
+                resolved_note = (f"{resolved.root_kind}:{resolved.path}"
+                                 f" on {resolved.target}")
+            except scripts.ScriptNotFound as e:
+                ctx.db.audit(req.ctx["user"]["username"], "pty.script_missing",
+                             target=f"{host_id}/{project_id}/{action_id}",
+                             ip=req.client_ip, result="failed",
+                             detail={"reason": str(e)[:2000]})
+                raise ApiError(409, "script_not_found", str(e))
+
+                # 解析成功后用真实路径重建 act.exec，argv 仍走原来的插值实现
         try:
-            argv, env = mgr.build_argv(act, clean, ctx=exec_desc)
+            argv, env = mgr.build_argv(_with_exec(act, exec_spec), clean, ctx=exec_desc)
         except PtyDenied as e:
             raise ApiError(400, "argv_invalid", str(e))
         except ExecError as e:
@@ -109,6 +135,7 @@ def register(router, ctx: Ctx) -> None:
 
         try:
             sid = mgr.create(actor=req.ctx["user"]["username"], host=host["name"],
+                             exec_desc=exec_spec,
                              project_id=project_id, action_id=action_id,
                              argv=argv, env=env, cols=cols, rows=rows,
                              host_row=host)
@@ -117,13 +144,17 @@ def register(router, ctx: Ctx) -> None:
         except OSError as e:
             raise ApiError(500, "spawn_failed", f"无法启动终端: {e}")
 
-        ticket = secrets.token_urlsafe(24)
-        entry = mgr.get(sid)
-        entry["ticket"] = ticket
+        try:
+            ticket = mgr.issue_ticket(sid, req.ctx["user"]["username"])
+        except PtyDenied:
+            ticket = secrets.token_urlsafe(24)
+            entry = mgr.get(sid)
+            entry["ticket"] = ticket
         who = transport.pty_supported(host)
         ctx.db.audit(req.ctx["user"]["username"], "pty.create",
                      target=f"{host_id}/{project_id}/{action_id}", ip=req.client_ip,
-                     detail={"session": sid, "argv": argv, "where": who[1]})
+                     detail={"session": sid, "argv": argv, "where": who[1],
+                             "script": resolved_note or "as-declared"})
         return {"session_id": sid, "ticket": ticket,
                 "ws": f"/api/pty/sessions/{sid}/ws?ticket={ticket}",
                 "cols": cols, "rows": rows,
@@ -135,6 +166,14 @@ def register(router, ctx: Ctx) -> None:
     @router.get("/api/pty/sessions")
     def list_sessions(req: Request):
         return {"sessions": mgr.list_for(req.ctx["user"]["username"])}
+
+    @router.get("/api/pty/sessions/{sid}")
+    def session_info(req: Request, sid: str):
+        """会话元数据：掉线/刷新后 UI 用它决定「重连」还是显示已结束原因。"""
+        try:
+            return mgr.reconnect_hint(sid, req.ctx["user"]["username"])
+        except PtyDenied as e:
+            raise ApiError(getattr(e, "status", 404), "not_found", str(e))
 
     @router.delete("/api/pty/sessions/{sid}")
     def close_session(req: Request, sid: str):
@@ -164,20 +203,15 @@ def register(router, ctx: Ctx) -> None:
 
         q_ticket = (req.query.get("ticket") or [""])[0]
         actor = req.ctx.get("user", {}).get("username", "")
+        from .pty.manager import PtyTicketError
         try:
-            entry = mgr.get(sid, actor)
+            entry = mgr.consume_ticket(sid, q_ticket, actor)
+        except PtyTicketError as e:
+            _reject(handler, 403, str(e))
+            return True
         except PtyDenied as e:
             _reject(handler, 403, str(e))
             return True
-        if not q_ticket or not entry.get("ticket") or \
-                not secrets.compare_digest(entry["ticket"], q_ticket):
-            _reject(handler, 403, "invalid or already used session ticket")
-            return True
-        # ticket 有效期 120s（创建后必须尽快连上）
-        if util.now() - float(entry.get("created_at") or 0) > 120:
-            _reject(handler, 403, "session ticket expired (120s)")
-            return True
-        entry["ticket"] = ""     # 一次性
 
         try:
             wsmod.handshake(handler, "pcc.pty.v1")
@@ -197,6 +231,7 @@ def register(router, ctx: Ctx) -> None:
         rows = _clamp((req.query.get("rows") or [sess.rows])[0], 5, 300, sess.rows)
         try:
             sess.resize(cols, rows)
+            sess.flush_resize(0.5)   # 让窗口大小在首屏输出前就到达远端 PTY
         except Exception:
             pass
         conn.send_text(json.dumps({"t": "hello", "session": sid,
@@ -211,6 +246,31 @@ def register(router, ctx: Ctx) -> None:
 
 
 # --------------------------------------------------------------------------- helpers
+def _with_exec(act, exec_spec: dict):
+    """返回一个 exec 被替换过的动作副本（不修改 registry 里的原始对象）。"""
+    raw = dict(getattr(act, "raw", None) or {})
+    raw["exec"] = dict(exec_spec or {})
+    try:
+        return type(act)(act.project_id, raw)
+    except Exception:  # noqa: BLE001 - 兜底：退原对象（路径已是真路径时等价）
+        return act
+
+
+def _resolve_target_script(ctx: Ctx, host: dict, project_id: str, act, context: dict):
+    """在**目标机**上定位脚本；本机用 LocalProbe，SSH 用 ExecutorProbe。"""
+    from .exec.local import LocalExecutor
+    from .scripts import make_probe, resolve_script
+    if (host.get("transport") or "local").strip().lower() == "ssh":
+        ex = transport.executor_for_host(host)
+    else:
+        ex = LocalExecutor()
+    probe = make_probe(ex)
+    project = ctx.reg.project(project_id)
+    raw_project = getattr(project, "raw", None) if project is not None else None
+    return resolve_script(project_id, act.exec or {}, context, probe,
+                          project=raw_project, action_id=act.id,
+                          executor=ex, manifests_dir=ctx.reg.dir,
+                          allow_sync=True)
 def _exec_context(host: dict, project_id: str, install_dir: str) -> dict:
     """按主机解析占位符。
 
@@ -254,8 +314,13 @@ def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:
         finally:
             code = sess.exit_code if sess.exit_code is not None else 1
             try:
+                try:
+                    meta = sess.meta()
+                except Exception:  # noqa: BLE001
+                    meta = {}
                 conn.send_text(json.dumps({"t": "exit", "code": code,
-                                           "signal": sess.exit_signal}))
+                                           "signal": sess.exit_signal,
+                                           "reason": meta.get("reason") or ""}))
                 conn.send_close(1000, "pty exited")
             except Exception:
                 pass
@@ -313,6 +378,6 @@ def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:
         if not done.wait(1.5):
             done.wait(1.5)
         try:
-            mgr.close(sid)
+            mgr.reap(sid)
         except Exception:
             pass

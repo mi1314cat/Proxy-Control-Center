@@ -1,8 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, {
+  forwardRef, useEffect, useImperativeHandle, useRef, useState,
+} from 'react'
 import clsx from 'clsx'
+import { RotateCcw } from 'lucide-react'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
+import { fitTerminal } from '../lib/terminalFit'
+import { Spinner } from './ui'
 
 /* ------------------------------------------------------------------ types */
 /** 服务端升级成功后下发的第一条 text 帧。 */
@@ -15,6 +20,23 @@ export interface PtyHello {
   rows: number
 }
 
+export type TerminalStatus = 'connecting' | 'connected' | 'closed'
+
+export interface TerminalCopyResult {
+  ok: boolean
+  chars: number
+}
+
+/** 页面通过 ref 调用：清屏 / 复制 / 聚焦 / 重新 fit / 断开 / 全屏。 */
+export interface TerminalHandle {
+  clear: () => void
+  copy: () => Promise<TerminalCopyResult>
+  focus: () => void
+  fit: () => void
+  disconnect: () => void
+  fullscreen: () => Promise<boolean>
+}
+
 export interface TerminalProps {
   /** 创建会话时后端返回的 ws 路径（已带一次性 ticket）。 */
   wsUrl: string
@@ -22,14 +44,15 @@ export interface TerminalProps {
   onError?: (msg: string) => void
   /** hello 帧回调：页面用它展示真实 pid / cols / rows。 */
   onHello?: (hello: PtyHello) => void
-}
-
-type Status = 'connecting' | 'connected' | 'closed'
-
-const STATUS_UI: Record<Status, { label: string; dot: string }> = {
-  connecting: { label: '连接中', dot: 'bg-amber-400 live-dot' },
-  connected: { label: '已连接', dot: 'bg-emerald-500 live-dot' },
-  closed: { label: '会话已结束', dot: 'bg-red-500' },
+  /** 连接状态变化（页面顶部工具栏 / 底部状态栏使用）。 */
+  onStatusChange?: (status: TerminalStatus) => void
+  /** fit 之后的真实 cols/rows。 */
+  onResize?: (cols: number, rows: number) => void
+  /** 断线横幅上的「重新连接」；由页面负责创建一条全新会话。 */
+  onReconnect?: () => void
+  reconnectBusy?: boolean
+  /** 全屏目标：默认是终端自身，页面可传整个工作区以便保留底部操作栏。 */
+  fullscreenTarget?: React.RefObject<HTMLElement>
 }
 
 const THEME = {
@@ -59,17 +82,40 @@ const THEME = {
 const FONT_STACK =
   'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace'
 
+/** 常见信号：退出码 128+N 时补一个可读的信号名。 */
+function signalHint(code: number): string {
+  if (code < 129 || code > 128 + 31) return ''
+  const sig = code - 128
+  const names: Record<number, string> = {
+    1: 'SIGHUP', 2: 'SIGINT', 3: 'SIGQUIT', 6: 'SIGABRT',
+    9: 'SIGKILL', 13: 'SIGPIPE', 15: 'SIGTERM',
+  }
+  return names[sig] ? `（${names[sig]}）` : `（信号 ${sig}）`
+}
+
 /* ------------------------------------------------------------------ component */
-export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalProps) {
+const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
+  {
+    wsUrl, onExit, onError, onHello, onStatusChange, onResize,
+    onReconnect, reconnectBusy, fullscreenTarget,
+  },
+  ref,
+) {
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
-  const cbRef = useRef({ onExit, onError, onHello })
-  cbRef.current = { onExit, onError, onHello }
+  const termRef = useRef<XTerm | null>(null)
+  const fitRef = useRef<FitAddon | null>(null)
+  const fitNowRef = useRef<() => void>(() => {})
+  const manualCloseRef = useRef(false)
+  const cbRef = useRef({ onExit, onError, onHello, onStatusChange, onResize })
+  cbRef.current = { onExit, onError, onHello, onStatusChange, onResize }
 
-  const [status, setStatus] = useState<Status>('connecting')
+  const [status, setStatus] = useState<TerminalStatus>('connecting')
   const [exitCode, setExitCode] = useState<number | null>(null)
   const [message, setMessage] = useState('')
 
+  /* ---------------------------------------------------------------- lifecycle */
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
@@ -78,6 +124,7 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
     let gotExit = false
     let resizeTimer: number | undefined
     let raf = 0
+    manualCloseRef.current = false
 
     setStatus('connecting')
     setExitCode(null)
@@ -101,18 +148,43 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
     const fit = new FitAddon()
     term.loadAddon(fit)
     term.open(host)
+    termRef.current = term
+    fitRef.current = fit
 
-    const fitNow = () => {
+    /** 只在容器真的具备宽高时 fit；ResizeObserver 的每次回调都走这里。 */
+    const doFit = () => {
       if (disposed) return
-      try {
-        const dims = fit.proposeDimensions()
-        if (dims && dims.cols > 1 && dims.rows > 1) fit.fit()
-      } catch {
-        /* 容器还没布局好（隐藏/零尺寸）时忽略 */
-      }
+      const rect = host.getBoundingClientRect()
+      fitTerminal(fit, rect.width, rect.height)
     }
-    fitNow()
-    raf = window.requestAnimationFrame(fitNow)
+    fitNowRef.current = doFit
+
+    /* 先等一帧让 flex/grid 布局结算，再首次 fit，避免拿到 0 高度。 */
+    raf = window.requestAnimationFrame(() => {
+      doFit()
+      raf = window.requestAnimationFrame(doFit)
+    })
+
+    /** ResizeObserver 可能高频触发：合并到 60ms 一次，避免 fit 抖动。 */
+    const scheduleFit = () => {
+      if (disposed) return
+      if (resizeTimer) window.clearTimeout(resizeTimer)
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = undefined
+        doFit()
+      }, 60)
+    }
+
+    const ro = new ResizeObserver(scheduleFit)
+    ro.observe(host)
+    /* 全屏切换 / 浏览器缩放 / 侧栏折叠不一定改变 host 的 border-box，
+       窗口 resize 作为兜底（ResizeObserver 仍是主路径）。 */
+    window.addEventListener('resize', scheduleFit)
+    if (document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!disposed) scheduleFit()
+      })
+    }
 
     const sendResize = () => {
       const ws = wsRef.current
@@ -120,14 +192,11 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
       ws.send(JSON.stringify({ t: 'resize', cols: term.cols, rows: term.rows }))
     }
 
-    const ro = new ResizeObserver(() => {
-      if (resizeTimer) window.clearTimeout(resizeTimer)
-      resizeTimer = window.setTimeout(() => {
-        fitNow()
-        sendResize()
-      }, 80)
+    /* fit 只要真的改变了行列数就会触发 onResize —— 统一从这里同步给后端。 */
+    const sizeSub = term.onResize(({ cols, rows }) => {
+      cbRef.current.onResize?.(cols, rows)
+      sendResize()
     })
-    ro.observe(host)
 
     const dataSub = term.onData((data) => {
       const ws = wsRef.current
@@ -163,14 +232,14 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
       wsRef.current = ws
 
       ws.onopen = () => {
-        if (disposed) return
+        if (disposed || wsRef.current !== ws) return
         setStatus('connected')
-        fitNow()
+        doFit()
         sendResize()
       }
 
       ws.onmessage = (ev: MessageEvent) => {
-        if (disposed) return
+        if (disposed || wsRef.current !== ws) return
         /* 控制帧一律是 text：hello / exit */
         if (typeof ev.data === 'string') {
           let msg: unknown
@@ -184,7 +253,7 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
           if (frame.t === 'hello') {
             setStatus('connected')
             cbRef.current.onHello?.(msg as PtyHello)
-            fitNow()
+            doFit()
             sendResize()
           } else if (frame.t === 'exit') {
             gotExit = true
@@ -206,16 +275,18 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
       }
 
       ws.onerror = () => {
-        if (disposed) return
+        if (disposed || wsRef.current !== ws) return
         setStatus('closed')
-        setMessage('终端连接异常')
+        setMessage((prev) => prev || '终端连接异常')
         cbRef.current.onError?.('终端连接异常，会话已结束')
       }
 
       ws.onclose = () => {
-        if (disposed) return
+        if (disposed || wsRef.current !== ws) return
         setStatus('closed')
-        if (!gotExit) setMessage((prev) => prev || '连接已断开')
+        if (!gotExit && !manualCloseRef.current) {
+          setMessage((prev) => prev || '连接已断开')
+        }
       }
     }, 0)
 
@@ -224,8 +295,10 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
       window.clearTimeout(connectTimer)
       if (resizeTimer) window.clearTimeout(resizeTimer)
       window.cancelAnimationFrame(raf)
+      window.removeEventListener('resize', scheduleFit)
       ro.disconnect()
       dataSub.dispose()
+      sizeSub.dispose()
 
       const ws = wsRef.current
       wsRef.current = null
@@ -242,48 +315,120 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
       } catch {
         /* 已释放 */
       }
+      termRef.current = null
+      fitRef.current = null
     }
   }, [wsUrl])
 
-  const ui = STATUS_UI[status]
+  /* ---------------------------------------------------------------- handle */
+  useImperativeHandle(ref, () => ({
+    clear: () => {
+      const term = termRef.current
+      if (!term) return
+      term.clear()
+      term.focus()
+    },
+    copy: async () => {
+      const term = termRef.current
+      if (!term) return { ok: false, chars: 0 }
+      let text = term.getSelection()
+      if (!text) {
+        /* 没有选区时复制整个回滚缓冲：用 xterm 的 buffer API，而不是 innerText。 */
+        const buf = term.buffer.active
+        const lines: string[] = []
+        for (let i = 0; i < buf.length; i++) {
+          const line = buf.getLine(i)
+          if (line) lines.push(line.translateToString(true))
+        }
+        while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
+        text = lines.join('\n')
+      }
+      if (!text) return { ok: false, chars: 0 }
+      try {
+        await navigator.clipboard.writeText(text)
+        return { ok: true, chars: text.length }
+      } catch {
+        return { ok: false, chars: text.length }
+      }
+    },
+    focus: () => termRef.current?.focus(),
+    fit: () => fitNowRef.current(),
+    disconnect: () => {
+      manualCloseRef.current = true
+      const ws = wsRef.current
+      if (ws) {
+        try {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'close' }))
+          ws.close()
+        } catch {
+          /* 已断开 */
+        }
+      }
+      setMessage('已断开网页终端（服务端 PTY 可能仍在运行）')
+      setStatus('closed')
+    },
+    fullscreen: async () => {
+      const target = fullscreenTarget?.current ?? rootRef.current
+      if (!target) return false
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen()
+          return false
+        }
+        await target.requestFullscreen()
+        fitNowRef.current()
+        return true
+      } catch {
+        return false
+      }
+    },
+  }), [fullscreenTarget])
+
+  /* 状态变化同步给页面（顶部工具栏 / 底部状态栏）。 */
+  useEffect(() => {
+    cbRef.current.onStatusChange?.(status)
+  }, [status])
+
+  const closed = status === 'closed'
+  const connecting = status === 'connecting'
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-col bg-[#0a0c12]">
-      {/* 连接状态条 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line/60 px-3 py-1.5">
-        <span className={clsx('h-1.5 w-1.5 rounded-full', ui.dot, status === 'closed' && 'bg-red-500')} />
-        <span
-          className={clsx(
-            'text-[11px] font-medium',
-            status === 'connected' ? 'text-emerald-400' : status === 'closed' ? 'text-red-400' : 'text-amber-400',
+    <div ref={rootRef} className="flex h-full min-h-0 w-full flex-col bg-[#0a0c12]">
+      {/* 断线/连接横幅：在文档流里，不遮挡终端内容 */}
+      {connecting && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-amber-500/20 bg-amber-500/8 px-3 py-1.5 text-[11.5px] text-amber-300">
+          <span className="inline-block h-3 w-3 shrink-0 animate-spin rounded-full border border-amber-400/60 border-t-transparent" />
+          正在连接终端…
+        </div>
+      )}
+      {closed && (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-red-500/25 bg-red-500/10 px-3 py-1.5 text-[11.5px] leading-relaxed text-red-300">
+          <span className="font-medium">{exitCode === null ? '连接已断开' : '会话已结束'}</span>
+          {exitCode !== null && (
+            <span className="font-mono text-[11px]">退出码 {exitCode}{signalHint(exitCode)}</span>
           )}
-        >
-          {ui.label}
-        </span>
-        {status === 'closed' && exitCode !== null && (
-          <span className="font-mono text-[10.5px] text-muted">退出码 {exitCode}</span>
-        )}
-        <span className="ml-auto hidden text-[10px] text-muted/70 sm:inline">点击终端区域后可直接键入</span>
-      </div>
-
-      {/* 断线提示：不清屏、不遮挡输出 */}
-      {status === 'closed' && (
-        <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-red-500/25 bg-red-500/10 px-3 py-1.5 text-[11.5px] leading-relaxed text-red-300">
-          <span className="font-medium">会话已结束</span>
-          {exitCode !== null && <span>· 退出码 {exitCode}</span>}
-          {message && <span>· {message}</span>}
+          {message && <span className="min-w-0 truncate opacity-90">· {message}</span>}
+          {onReconnect && (
+            <button
+              type="button"
+              className="btn-outline btn-sm ml-auto shrink-0 border-red-500/30 text-red-200 hover:bg-red-500/15"
+              onClick={onReconnect}
+              disabled={reconnectBusy}
+              title="结束当前会话并创建一条全新的 PTY 会话"
+            >
+              {reconnectBusy ? <Spinner className="h-3 w-3" /> : <RotateCcw size={12} />}
+              重新连接
+            </button>
+          )}
         </div>
       )}
 
-      <div className="relative min-h-0 flex-1">
+      {/* 终端本体：占据剩余高度，内部不滚动（xterm 自己管理缓冲） */}
+      <div data-testid="terminal-surface" className="relative min-h-0 flex-1 overflow-hidden">
         <div ref={hostRef} className="h-full w-full overflow-hidden" />
-        {status === 'connecting' && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 bg-[#0a0c12]/80 text-[11.5px] text-slate-400">
-            <span className="inline-block h-3 w-3 animate-spin rounded-full border border-slate-500 border-t-transparent" />
-            正在连接终端…
-          </div>
-        )}
       </div>
     </div>
   )
-}
+})
+
+export default Terminal

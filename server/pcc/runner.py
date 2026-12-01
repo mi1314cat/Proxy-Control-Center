@@ -18,7 +18,7 @@ import time
 import traceback
 
 from . import builtins as _bi
-from . import remote
+from . import remote, scripts
 from . import proc as _proc
 from . import spec as _spec
 from . import transport, util
@@ -147,6 +147,14 @@ class Runner:
                 return self._fail(task_id, f"action {task['action']} not in manifest")
 
             kind = (act.exec or {}).get("kind")
+            # 双保险：交互式动作只能走网页终端（dispatch 已拦一次，这里再拦一次，
+            # 防止有人直接往 tasks 表插记录绕过 API）
+            if kind != "builtin":
+                from .pty.manager import PtyPolicyError, ensure_runner_action
+                try:
+                    ensure_runner_action(act.exec or {}, where=f"{proj.id}/{act.id}")
+                except PtyPolicyError as e:
+                    return self._fail(task_id, str(e))
             if kind == "pty":
                 return self._fail(
                     task_id, "该动作是交互式的，请在网页终端中执行"
@@ -171,11 +179,24 @@ class Runner:
             tr = (host["transport"] or "local").strip().lower()
             if tr == "ssh":
                 ex = transport.executor_for_host(dict(host))
+                if kind == "script":
+                    try:
+                        act = self._resolve_script(task_id, proj, act, clean,
+                                                   exec_desc, ex)
+                    except scripts.ScriptNotFound as e:
+                        return self._fail(task_id, str(e))
                 return self._run_remote(task_id, act, clean, exec_desc, ex)
 
             # ---------------- 本机
             if kind == "builtin":
                 return self._run_builtin_local(task_id, act, clean)
+            if kind == "script":
+                from .exec.local import LocalExecutor
+                try:
+                    act = self._resolve_script(task_id, proj, act, clean,
+                                               exec_desc, LocalExecutor())
+                except scripts.ScriptNotFound as e:
+                    return self._fail(task_id, str(e))
             argv, env, cwd = self._build_argv(act, clean, exec_desc)
             self._log(task_id, "meta", "$ " + " ".join(argv))
             res = _proc.run_stream(argv, lambda s, l: self._log(task_id, s, l),
@@ -190,6 +211,32 @@ class Runner:
         finally:
             with self._lock:
                 self._inflight.discard(task_id)
+
+    # ------------------------------------------------------------------ 脚本解析
+    def _resolve_script(self, task_id: str, proj, act, clean: dict,
+                        exec_desc: dict, executor):
+        """在**目标机**上定位脚本，并把解析结果写进动作副本。
+
+        manifest 只声明候选相对路径（path_candidates / search_globs），
+        这里负责：安装目录 → 源码缓存 → 候选 → glob → 按需同步 → 目标机校验。
+        """
+        probe = scripts.make_probe(executor)
+        resolved = scripts.resolve_script(
+            proj.id, act.exec or {}, {**clean, **exec_desc}, probe,
+            project=getattr(proj, "raw", None), action_id=act.id,
+            executor=executor, manifests_dir=self.ctx.reg.dir,
+            allow_sync=not _truthy(clean.get("no_sync")),
+            log=lambda stream, line: self._log(task_id, stream, line))
+        self._log(task_id, "meta",
+                  f"script resolved: {resolved.path} ({resolved.root_kind}, "
+                  f"target={resolved.target})" +
+                  (f" notes={'; '.join(resolved.notes)}" if resolved.notes else ""))
+        raw = dict(getattr(act, "raw", None) or {})
+        raw["exec"] = scripts.apply_resolved(act.exec or {}, resolved)
+        try:
+            return type(act)(act.project_id, raw)
+        except Exception:  # noqa: BLE001
+            return act
 
     # ------------------------------------------------------------------ 各形态
     def _run_builtin_local(self, task_id: str, act, clean: dict) -> None:

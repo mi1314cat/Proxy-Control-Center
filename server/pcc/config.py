@@ -110,7 +110,8 @@ class Config:
 
     @property
     def web_dist(self) -> str:
-        return os.path.join(self.install_root, "web", "dist")
+        # 允许覆盖：源码目录直接运行时 dist 不在 install_root 下
+        return env("PCC_WEB_DIST", os.path.join(self.install_root, "web", "dist"))
 
     @property
     def manifests_dir(self) -> str:

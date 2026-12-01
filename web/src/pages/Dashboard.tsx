@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
-import { ArrowRight, CheckCircle2, KeyRound, XCircle } from 'lucide-react'
+import { ArrowRight, CheckCircle2, ChevronDown, KeyRound, Server, Wrench, XCircle } from 'lucide-react'
 import {
   api, KERNELS, KERNEL_LABEL, timeAgo,
   type CoreState, type PullKey, type PullLogEntry, type TaskRow,
 } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Card, CardHeader, EmptyState, ProjectMark, Spinner, StatusPill } from '../components/ui'
+import { Badge, Card, CardHeader, EmptyState, KV, ProjectMark, Spinner, StatusPill } from '../components/ui'
 
 interface Dash {
   totals: { hosts: number; hosts_online: number; nodes: number; kernels: number
@@ -19,7 +19,7 @@ interface Dash {
 }
 
 export default function Dashboard() {
-  const { projects } = useStore()
+  const { projects, hosts } = useStore()
   const [d, setD] = useState<Dash | null>(null)
   const [keys, setKeys] = useState<PullKey[]>([])
   const [log, setLog] = useState<PullLogEntry[]>([])
@@ -205,6 +205,53 @@ export default function Dashboard() {
             ))}
           </div>
         )}
+      </Card>
+
+      {/* ============================================================ 高级诊断 */}
+      <Card>
+        <details className="group">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-[12.5px] font-medium [&::-webkit-details-marker]:hidden">
+            <span className="flex min-w-0 items-center gap-2">
+              <Wrench size={13} className="shrink-0 text-muted" />
+              <span className="truncate">高级诊断（执行器 / 脚本缓存路径 / 原始版本号）</span>
+            </span>
+            <ChevronDown size={14} className="shrink-0 text-muted transition-transform group-open:rotate-180" />
+          </summary>
+          <div className="divide-y divide-line/60 border-t border-line/70">
+            {hosts.length === 0 && (
+              <div className="px-4 py-3 text-[11.5px] text-muted">还没有主机。</div>
+            )}
+            {hosts.map((h) => {
+              const installed = (h.cores ?? []).filter((c) => c.installed)
+              return (
+                <div key={h.id} className="px-4 py-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Server size={13} className="text-muted" />
+                    <span className="text-[12.5px] font-medium">{h.name}</span>
+                    <Badge tone={h.online ? 'ok' : 'bad'} dot>{h.online ? '可执行' : '不可达'}</Badge>
+                    <Badge tone="neutral">{h.transport === 'ssh' ? 'SSH 执行器' : '本机执行器'}</Badge>
+                  </div>
+                  <div className="mt-1 grid gap-x-6 sm:grid-cols-2">
+                    <KV k="执行器" v={h.exec?.detail ?? '—'} mono />
+                    <KV k="脚本缓存目录" v={h.scripts_base || '（默认）'} mono />
+                    <KV k="最近采集" v={h.last_scan_at ? timeAgo(h.last_scan_at) : '尚未采集'} />
+                    <KV k="已安装内核" v={String(installed.length)} />
+                  </div>
+                  {installed.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {installed.map((c) => (
+                        <span key={`${c.project_id}/${c.role}`}
+                          className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                          {c.project_id}/{c.role} · {c.engine_version ?? '版本未知'}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </details>
       </Card>
     </div>
   )

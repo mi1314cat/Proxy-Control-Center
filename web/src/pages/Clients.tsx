@@ -12,8 +12,8 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import {
-  Activity, ChevronDown, ChevronRight, Layers, Link2, Network, RefreshCw, Server,
-  Terminal,
+  Activity, ChevronDown, ChevronRight, Layers, Link2, MonitorSmartphone, Network,
+  RefreshCw, Server, Terminal,
 } from 'lucide-react'
 import { api, fmtTime, timeAgo } from '../lib/api'
 import {
@@ -78,6 +78,8 @@ interface ClientsResponse {
 interface HostLite {
   id: string; name: string; online?: boolean
   kind?: string; ipv4?: string | null; address?: string | null
+  transport?: string
+  exec?: { transport?: string; detail?: string } | null
 }
 
 function errText(e: unknown): string {
@@ -183,7 +185,8 @@ export default function Clients() {
         if (stop) return
         const list = r.hosts ?? []
         setHosts(list)
-        setHostId((cur) => (cur && list.some((h) => h.id === cur) ? cur : list[0]?.id ?? ''))
+        /* 不默认取第一台：客户端页必须以明确选中的目标主机为准。 */
+        setHostId((cur) => (cur && list.some((h) => h.id === cur) ? cur : ''))
       } catch (e) {
         if (!stop) setErr(errText(e))
       }
@@ -201,7 +204,7 @@ export default function Clients() {
     } finally { setLoading(false) }
   }
   useEffect(() => {
-    if (!hostId) return
+    if (!hostId) { setData(null); setErr(''); return }
     void load(hostId)
   }, [hostId])
 
@@ -213,6 +216,9 @@ export default function Clients() {
   const summary = useMemo(() => summarize(clients), [clients])
   const pct = summary.total ? Math.round((summary.ok / summary.total) * 100) : 0
   const allOpen = ids.length > 0 && ids.every((id) => open[id])
+
+  const host = hosts.find((h) => h.id === hostId) ?? null
+  const transportLabel = (host?.exec?.transport ?? host?.transport) === 'ssh' ? 'SSH' : '本机'
 
   const toggle = (cid: string) => setOpen((o) => ({ ...o, [cid]: !o[cid] }))
   const setAllOpen = (v: boolean) => {
@@ -262,23 +268,41 @@ export default function Clients() {
     } finally { setAllBusy(false) }
   }
 
-  return (
-    <div className="space-y-4">
-      {/* 工具栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-[12px] leading-relaxed text-muted">
-          四个客户端的独立探测结果，一个未安装或失败不影响其余三个。
-          数据全部来自目标主机，读不到即标记为「未安装 / 失败」，不使用模拟数据。
+  /* 目标主机卡片：标题里明确写出主机名与执行方式，选择器不再默认取第一台。 */
+  const headerCard = (
+    <Card>
+      <div className="flex flex-col gap-3 p-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-elevated text-muted">
+            <MonitorSmartphone size={18} />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[15px] font-semibold leading-tight">客户端</h1>
+              <Badge tone={host ? (host.online === false ? 'warn' : 'ok') : 'neutral'} dot>
+                {host ? (host.online === false ? '主机离线' : '主机可执行') : '未选择目标'}
+              </Badge>
+            </div>
+            <div className="mt-0.5 text-[11.5px] leading-relaxed text-muted">
+              目标主机：
+              <b className="text-ink">{host ? `${host.name}（${transportLabel}）` : '未选择'}</b>
+              {host?.exec?.detail && <span> · {host.exec.detail}</span>}
+            </div>
+            <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted/85">
+              四个客户端互不影响；数据全部来自目标主机，读不到即标记为「未安装 / 失败」。
+            </div>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[11px] text-muted">展开详情</span>
           <Toggle checked={allOpen} onChange={setAllOpen} label="展开全部详情" />
           <select className="input w-auto max-w-[15rem]" value={hostId}
             onChange={(e) => setHostId(e.target.value)} disabled={hosts.length === 0}>
-            {hosts.length === 0 && <option value="">（没有主机）</option>}
+            <option value="">— 选择目标主机 —</option>
             {hosts.map((h) => (
               <option key={h.id} value={h.id}>
-                {h.name}{h.online === false ? '（离线）' : ''}
+                {h.name}（{(h.exec?.transport ?? h.transport) === 'ssh' ? 'SSH' : '本机'}
+                {h.online === false ? ' · 离线' : ''}）
               </option>
             ))}
           </select>
@@ -292,6 +316,24 @@ export default function Clients() {
           </button>
         </div>
       </div>
+    </Card>
+  )
+
+  if (!hostId) {
+    return (
+      <div className="space-y-4">
+        {headerCard}
+        <Card>
+          <EmptyState icon={<MonitorSmartphone size={18} />} title="请选择目标主机"
+            hint="客户端探测只在明确选中的主机上执行；不会默认取主机列表第一台。" />
+        </Card>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      {headerCard}
 
       {/* 汇总 */}
       <Card>
@@ -312,12 +354,10 @@ export default function Clients() {
           <Progress value={pct} tone={summary.failed > 0 ? 'bad' : (summary.ok === summary.total && summary.total > 0 ? 'ok' : 'accent')} />
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-muted">
             <span>{summary.total} 个客户端中 {summary.ok} 个正常</span>
-            {data?.host && (
-              <span className="truncate">
-                主机 {data.host.name}
-                {data.host.transport?.detail ? ` · ${data.host.transport.detail}` : ''}
-              </span>
-            )}
+            <span className="truncate">
+              目标主机：{host ? `${host.name}（${transportLabel}）` : '—'}
+              {data?.host?.transport?.detail ? ` · ${data.host.transport.detail}` : ''}
+            </span>
             <span>
               {timeAgo(Math.max(0, ...Object.values(clients).map((c) => c.checked_at ?? 0)))} 更新
             </span>

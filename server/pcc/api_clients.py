@@ -1,20 +1,32 @@
-"""四客户端统一 API（Phase 4）。
+"""四客户端统一 API（Phase 4 + Phase 5）。
 
-  GET  /api/hosts/{host_id}/clients              读取四个客户端（并发，失败隔离）
-  POST /api/hosts/{host_id}/clients/refresh      刷新（全部或指定子集），并落库
-    
+  GET  /api/hosts/{host_id}/clients                             读取四个客户端（并发，失败隔离）
+  POST /api/hosts/{host_id}/clients/refresh                     刷新（全部或指定子集），并落库
+  POST /api/hosts/{host_id}/clients/{client_id}/refresh         只刷新一个客户端
+  GET  /api/hosts/{host_id}/clients/{client_id}/config           只读配置预览/摘要（默认脱敏）
+  GET  /api/hosts/{host_id}/lan                                 局域网分发总览
+
 落库规则（架构审计 §2 的教训）：
   * 客户端数据**必须显式写 role='client'**，不能依赖默认值，
     否则会重演「把 client 状态显示成内核状态」的串角色问题。
+
+配置预览的边界：
+  * 默认脱敏（uuid / password / private key / token / auth / obfs password / PEM 私钥 …）；
+  * 只有管理员显式带 `reveal=1` 才返回原文，并写审计；
+  * 只读：不应用配置、不重启服务（那些是 action，不在这里）。
 """
 from __future__ import annotations
 
 from . import transport, util
-from .clients.base import CLIENT_IDS, ClientRegistry
+from .clients.base import CLIENT_IDS, ClientRegistry, summarize_clients
+from .clients.redact import redact_text, redaction_rules
 from .context import Ctx
 from .db import to_dict
-from .util import ApiError, bad_request
+from .util import ApiError, bad_request, not_found
 from .web import Request
+
+# 配置预览的原文上限（超过就截断，绝不整份返回）
+CONFIG_PREVIEW_BYTES = 64 * 1024
 
 
 def _host_or_404(ctx: Ctx, host_id: str) -> dict:
@@ -24,7 +36,13 @@ def _host_or_404(ctx: Ctx, host_id: str) -> dict:
     return to_dict(row)
 
 
-def _registry_for(ctx: Ctx, host: dict) -> ClientRegistry:
+def _client_or_404(client_id: str) -> str:
+    if client_id not in CLIENT_IDS:
+        raise not_found(f"unknown client {client_id!r}（可选：{', '.join(CLIENT_IDS)}）")
+    return client_id
+
+
+def _registry_for(ctx: Ctx, host: dict, only: list[str] | None = None) -> ClientRegistry:
     try:
         ex = transport.executor_for_host(host)
     except Exception as e:  # noqa: BLE001
@@ -33,9 +51,16 @@ def _registry_for(ctx: Ctx, host: dict) -> ClientRegistry:
     from .clients.others import (Hysteria2ClientAdapter, MihomoClientAdapter,
                                  SingBoxClientAdapter)
     from .clients.xray import XrayClientAdapter
-    for cls in (XrayClientAdapter, MihomoClientAdapter, SingBoxClientAdapter,
-                Hysteria2ClientAdapter):
-        reg.register(cls(ex))
+    classes = {
+        "xray": XrayClientAdapter,
+        "mihomo": MihomoClientAdapter,
+        "sing-box": SingBoxClientAdapter,
+        "hysteria2": Hysteria2ClientAdapter,
+    }
+    for cid in CLIENT_IDS:
+        if only and cid not in only:
+            continue
+        reg.register(classes[cid](ex))
     return reg
 
 
@@ -49,7 +74,8 @@ def _persist(ctx: Ctx, host: dict, clients: dict) -> None:
             row = {
                 "host_id": hid, "project_id": cid, "role": "client",
                 "installed": 0, "last_check": now,
-                "last_error": snap.get("error") or None,
+                "last_error": (snap.get("error") or snap.get("last_error")
+                               or _first_field_error(snap)) or None,
                 "service_status": snap.get("service_status") or None,
                 "service_name": snap.get("service_name") or None,
             }
@@ -77,6 +103,61 @@ def _persist(ctx: Ctx, host: dict, clients: dict) -> None:
             ctx.db.update("cores", "id", existing["id"], row)
         else:
             ctx.db.insert("cores", row)
+
+
+def _first_field_error(snap: dict) -> str:
+    errs = snap.get("field_errors") or {}
+    if not isinstance(errs, dict) or not errs:
+        return ""
+    k, v = next(iter(errs.items()))
+    return f"{k}: {v}"[:2000]
+
+
+def config_payload(bundle: dict, *, reveal: bool) -> dict:
+    """把 adapter 返回的配置包加工成可返回给前端的结构（脱敏在这里统一做）。
+
+    抽成独立函数便于单测：不碰数据库、不发 HTTP。
+    """
+    raw = bundle.get("text") or ""
+    if reveal:
+        preview, redactions, keys = raw, 0, []
+    else:
+        red = redact_text(raw)
+        preview, redactions, keys = red["text"], red["count"], red["keys"]
+    files = []
+    raw_bytes = 0
+    for f in bundle.get("files") or []:
+        size = f.get("size")
+        try:
+            raw_bytes += int(size or 0)
+        except Exception:
+            pass
+        files.append({
+            "path": f.get("path") or "",
+            "size": size,
+            "readable": bool(f.get("readable")),
+            "truncated": bool(f.get("truncated")),
+        })
+    return {
+        "client_id": bundle.get("client_id") or "",
+        "install_dir": bundle.get("install_dir") or "",
+        "config_path": bundle.get("config_path") or "",
+        "kind": bundle.get("kind") or "",
+        "read_only": True,
+        "revealed": bool(reveal),
+        "raw_bytes": raw_bytes or len(raw.encode("utf-8", "ignore")),
+        "preview_bytes": len(preview.encode("utf-8", "ignore")),
+        "preview": preview,
+        "truncated": bool(any(f["truncated"] for f in files)) or "…(截断)" in preview,
+        "files": files,
+        "summary": bundle.get("summary") or {},
+        "redacted": not reveal,
+        "redactions": redactions,
+        "redacted_keys": keys,
+        "redaction_rules": None if reveal else redaction_rules(),
+        "notes": list(bundle.get("notes") or []),
+        "checked_at": util.now(),
+    }
 
 
 def register(router, ctx: Ctx) -> None:
@@ -112,6 +193,56 @@ def register(router, ctx: Ctx) -> None:
                              "summary": out["summary"]})
         return out
 
+    @router.post("/api/hosts/{host_id}/clients/{client_id}/refresh")
+    def refresh_single_client(req: Request, host_id: str, client_id: str):
+        """单客户端刷新：只读这一个客户端，失败只影响它自己。"""
+        host = _host_or_404(ctx, host_id)
+        cid = _client_or_404(client_id)
+        reg = _registry_for(ctx, host, only=[cid])
+        snap = reg.refresh_one(cid)
+        payload = snap.to_dict()
+        _persist(ctx, host, {cid: payload})
+        ctx.db.audit(req.ctx["user"]["username"], "clients.refresh_one",
+                     target=host_id, ip=req.client_ip,
+                     detail={"client": cid, "status": payload.get("status"),
+                             "node_count": payload.get("node_count")})
+        return {
+            "host": {"id": host["id"], "name": host["name"],
+                     "transport": transport.describe(host)},
+            "clients": {cid: payload},
+            "summary": summarize_clients({cid: snap}),
+        }
+
+    @router.get("/api/hosts/{host_id}/clients/{client_id}/config")
+    def client_config(req: Request, host_id: str, client_id: str):
+        """只读配置预览/摘要；默认脱敏，管理员才可 reveal=1。
+
+        这里**只读**：不 apply 配置、不重启服务、不落库。
+        """
+        host = _host_or_404(ctx, host_id)
+        cid = _client_or_404(client_id)
+        reveal = req.q_bool("reveal")
+        if reveal:
+            ctx.auth.require_admin(req)   # 非管理员直接 403
+        reg = _registry_for(ctx, host, only=[cid])
+        adapter = reg.get(cid)
+        preview_fn = getattr(adapter, "config_preview", None)
+        if preview_fn is None:      # pragma: no cover - 四个适配器都实现了
+            raise ApiError(501, "unsupported", f"{cid} 不支持配置预览")
+        bundle = preview_fn(max_bytes=CONFIG_PREVIEW_BYTES)
+        payload = config_payload(bundle, reveal=reveal)
+        payload["host"] = {"id": host["id"], "name": host["name"],
+                           "transport": transport.describe(host)}
+        payload["evidence"] = bundle.get("evidence") or {}
+        payload["target_host"] = payload["evidence"].get("target_host") or ""
+        if reveal:
+            ctx.db.audit(req.ctx["user"]["username"], "clients.config.reveal",
+                         target=host_id, ip=req.client_ip,
+                         detail={"client": cid,
+                                 "config_path": payload["config_path"],
+                                 "raw_bytes": payload["raw_bytes"]})
+        return payload
+
     @router.get("/api/hosts/{host_id}/lan")
     def lan_distribution(req: Request, host_id: str):
         """局域网分发总览（与公共分享服务完全分离的独立视图）。"""
@@ -124,11 +255,13 @@ def register(router, ctx: Ctx) -> None:
             rows.append({
                 "client_id": cid,
                 "client_status": snap.get("status"),
+                "installed": bool(snap.get("installed")),
                 "supported": bool(lan.get("supported")),
                 "service": lan.get("service") or "",
                 "status": lan.get("status") or "",
                 "bind": lan.get("bind") or "",
                 "port": lan.get("port"),
+                "pid": lan.get("pid"),
                 "url": lan.get("url") or "",
                 "token_masked": lan.get("token_masked") or "",
                 "token_path": lan.get("token_path") or "",
@@ -144,4 +277,9 @@ def register(router, ctx: Ctx) -> None:
                     "supported": sum(1 for r in rows if r["supported"]),
                     "active": sum(1 for r in rows if r["status"] == "active"),
                     "total": len(rows),
-                }}
+                    "not_installed": sum(1 for r in rows if not r["installed"]),
+                },
+                "note": "created_at/refreshed_at 均来自目标机文件的 mtime，不是 PCC 的估算值"}
+
+
+__all__ = ["register", "config_payload", "CONFIG_PREVIEW_BYTES"]

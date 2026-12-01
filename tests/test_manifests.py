@@ -140,27 +140,27 @@ class ManifestContractTests(unittest.TestCase):
 
     def test_param_validation_rejects_unknown(self):
         m = ex.Manifests(MANIFEST_DIR)
-        spec = m.get("sing-box", "node.create")
+        spec = m.get("sing-box", "node.create.batch")
         with self.assertRaises(ex.ExecError):
             ex.validate_params(spec, {"not_a_param": "x"})
 
     def test_param_validation_enforces_enum(self):
         m = ex.Manifests(MANIFEST_DIR)
-        spec = m.get("sing-box", "node.create")
+        spec = m.get("sing-box", "node.create.batch")
         with self.assertRaises(ex.ExecError):
             ex.validate_params(spec, {"protocol": "../../evil", "port": 1,
                                       "server_addr": "1.2.3.4"})
 
     def test_param_validation_enforces_port_range(self):
         m = ex.Manifests(MANIFEST_DIR)
-        spec = m.get("sing-box", "node.create")
+        spec = m.get("sing-box", "node.create.batch")
         with self.assertRaises(ex.ExecError):
             ex.validate_params(spec, {"protocol": "anytls", "port": 99999,
                                       "server_addr": "1.2.3.4"})
 
     def test_unknown_param_rejected(self):
         m = ex.Manifests(MANIFEST_DIR)
-        spec = m.get("xray", "node.create")
+        spec = m.get("xray", "node.create.batch")
         with self.assertRaises(ex.ExecError):
             ex.validate_params(spec, {"protocol": "Reality", "name": "x; rm -rf /"})
 
@@ -168,7 +168,7 @@ class ManifestContractTests(unittest.TestCase):
         """dry_run 只列出将要执行的命令，绝不真的执行。"""
         from pcc import runner as rn
         m = ex.Manifests(MANIFEST_DIR)
-        act = m.get("sing-box", "node.create")
+        act = m.get("sing-box", "node.create.batch")
         clean = ex.validate_params(act, {"protocol": "anytls", "port": 39091,
                                          "server_addr": "203.0.113.9",
                                          "dry_run": True})
@@ -199,7 +199,7 @@ class ExecutorTemplateTests(unittest.TestCase):
 
     def test_build_argv_is_a_list(self):
         m = ex.Manifests(MANIFEST_DIR)
-        spec = m.get("xray", "node.create")
+        spec = m.get("xray", "node.create.batch")
         argv, env, cwd = ex.build_argv(spec, {
             "protocol": "Reality", "port": "30123", "domain": "",
             "_scripts": "/srv/xray", "_install_dir": "/root/catmi/xray"})
@@ -210,7 +210,7 @@ class ExecutorTemplateTests(unittest.TestCase):
 
     def test_no_shell_metacharacters_survive_validation(self):
         m = ex.Manifests(MANIFEST_DIR)
-        spec = m.get("xray", "node.create")
+        spec = m.get("xray", "node.create.batch")
         clean = ex.validate_params(spec, {"protocol": "Reality", "port": 30123})
         self.assertEqual(clean["protocol"], "Reality")
         self.assertEqual(clean["port"], "30123")
@@ -239,6 +239,6 @@ class DuplicateActionTests(unittest.TestCase):
 
     def test_xray_batch_uses_preset_batch(self):
         reg = actions.Registry(MANIFEST_DIR)
-        act = reg.project("xray").action("node.batch_create")
+        act = reg.project("xray").action("node.batch_create.batch")
         self.assertEqual(act.exec.get("name"), "xray.preset_batch")
         self.assertIn("tier", act.params)

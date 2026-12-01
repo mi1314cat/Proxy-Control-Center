@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  AlertTriangle, ChevronDown, ExternalLink, FileText, Layers, Network, Play,
-  Plus, RefreshCw, ShieldCheck, Square, Wrench,
+  AlertTriangle, ArrowRight, ChevronDown, ExternalLink, FileText, Network, Play,
+  RefreshCw, Share2, ShieldCheck, Square, SquareTerminal, Wrench,
 } from 'lucide-react'
 import {
   api, fmtTime, timeAgo, type ActionDef, type CoreState, type NodeRow, type TaskRow,
@@ -15,18 +15,12 @@ import {
 import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
 
 /* ------------------------------------------------------------------ 常量 */
-// 已经提到第一层做成大按钮的操作，不再重复出现在「其他操作」里
-const PROMOTED = new Set([
-  'node.create', 'node.batch_create', 'config.validate',
-  'service.start', 'service.stop', 'service.restart',
-])
-
 const GROUPS: { key: string; label: string; icon: React.ReactNode }[] = [
   { key: 'lifecycle', label: '安装与生命周期', icon: <Wrench size={12} /> },
   { key: 'service', label: '服务管理', icon: <Play size={12} /> },
   { key: 'config', label: '配置与备份', icon: <FileText size={12} /> },
   { key: 'nodes', label: '节点', icon: <Network size={12} /> },
-  { key: 'sharing', label: '分享', icon: <Layers size={12} /> },
+  { key: 'sharing', label: '分享', icon: <Share2 size={12} /> },
 ]
 
 type Tone = 'neutral' | 'ok' | 'warn' | 'bad' | 'info'
@@ -69,22 +63,18 @@ function StatusWord({ installed, state }: {
   )
 }
 
-/** 第一层的大按钮：无边框、可点面积大。 */
-function MainBtn({ icon, label, onClick, to, tone = 'default', disabled, hint }: {
+/** 第一层的小按钮：无边框、可点面积大。 */
+function MainBtn({ icon, label, onClick, to, disabled, hint }: {
   icon: React.ReactNode
   label: string
   onClick?: () => void
   to?: string
-  tone?: 'primary' | 'default'
   disabled?: boolean
   hint?: string
 }) {
   const cls = clsx(
-    'flex items-center justify-center gap-2 rounded-lg px-3 py-3 text-[13px] font-medium',
-    'transition-colors focus-ring',
-    tone === 'primary'
-      ? 'bg-accent/15 text-accent hover:bg-accent/25'
-      : 'bg-elevated text-ink hover:bg-elevated/70',
+    'flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-[12.5px] font-medium',
+    'bg-elevated text-ink transition-colors hover:bg-elevated/70 focus-ring',
     disabled && 'pointer-events-none opacity-45',
   )
   if (to && !disabled) {
@@ -97,9 +87,11 @@ function MainBtn({ icon, label, onClick, to, tone = 'default', disabled, hint }:
   )
 }
 
-function Metric({ label, value, mono }: { label: string; value: React.ReactNode; mono?: boolean }) {
+function Metric({ label, value, mono, title }: {
+  label: string; value: React.ReactNode; mono?: boolean; title?: string
+}) {
   return (
-    <div className="px-4 py-2.5">
+    <div className="min-w-0 bg-surface px-4 py-2.5" title={title}>
       <div className="text-[10.5px] uppercase tracking-wider text-muted">{label}</div>
       <div className={clsx('mt-0.5 truncate font-semibold tabular-nums',
         mono ? 'font-mono text-[13px]' : 'text-[15px]')}>{value}</div>
@@ -125,6 +117,7 @@ function DetailSection({ title, hint, children }: {
 export default function CoreDetail() {
   const { projectId = '' } = useParams()
   const [sp, setSp] = useSearchParams()
+  const navigate = useNavigate()
   const { projects, hosts, refreshHosts } = useStore()
   const { push } = useToast()
 
@@ -138,6 +131,9 @@ export default function CoreDetail() {
   const [runner, setRunner] = useState<ActionDef | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
   const [errOpen, setErrOpen] = useState(false)
+  /** 哪些动作是交互式（pty）——来自 /api/pty/actions，不能从公开 ActionDef 推断。 */
+  const [ptyKeys, setPtyKeys] = useState<Set<string>>(new Set())
+  const [ptyLoaded, setPtyLoaded] = useState(false)
 
   const host = hosts.find((h) => h.id === hostId)
   const core = cores.find((c) => c.project_id === projectId && c.role === role)
@@ -154,6 +150,18 @@ export default function CoreDetail() {
   }
   useEffect(() => { if (hostId) void load() }, [hostId, projectId, role])
 
+  useEffect(() => {
+    let alive = true
+    api.get<{ actions: { project_id: string; action_id: string }[] }>('/api/pty/actions')
+      .then((r) => {
+        if (!alive) return
+        setPtyKeys(new Set((r.actions ?? []).map((a) => `${a.project_id}/${a.action_id}`)))
+      })
+      .catch(() => { /* 降级：全部按非交互动作展示，服务端仍会拒绝 pty 动作 */ })
+      .finally(() => { if (alive) setPtyLoaded(true) })
+    return () => { alive = false }
+  }, [])
+
   const setParam = (k: string, v: string) => {
     const next = new URLSearchParams(sp)
     next.set(k, v)
@@ -164,8 +172,14 @@ export default function CoreDetail() {
 
   const actions = project.actions.filter((a) => a.role === role || a.role === 'any')
   const findAction = (id: string) => actions.find((a) => a.id === id) ?? null
+  const isPty = (a: ActionDef) => ptyKeys.has(`${project.id}/${a.id}`)
+  const interactive = actions.filter(isPty)
+  const nonInteractive = actions.filter((a) => !isPty(a))
+  /* 新规范：*.batch 是非交互批量变体，和交互式菜单分开呈现。 */
+  const batchActions = nonInteractive.filter((a) => a.id.endsWith('.batch'))
+  const otherActions = nonInteractive.filter((a) => !a.id.endsWith('.batch'))
   const others = GROUPS.map((g) => ({
-    ...g, items: actions.filter((a) => a.group === g.key && !PROMOTED.has(a.id)),
+    ...g, items: otherActions.filter((a) => a.group === g.key),
   })).filter((g) => g.items.length)
 
   const protocols = project.roles[role]?.protocols ?? []
@@ -176,16 +190,24 @@ export default function CoreDetail() {
   const startAction = findAction('service.start')
   const stopAction = findAction('service.stop')
   const restartAction = findAction('service.restart')
+  const versionFull = core?.engine_version ?? core?.project_version ?? null
 
-  const goConsole = () => {
+  /** 唯一的「创建 / 批量 / 删除」入口：去独立终端工作区跑原项目菜单。 */
+  const openMenu = () => {
     if (!hostId) { push('err', '请先选择主机'); return }
-    window.location.assign(
-      `/console?project=${encodeURIComponent(project.id)}&host=${encodeURIComponent(hostId)}`)
+    const q = new URLSearchParams({ host: hostId, project: project.id, role })
+    navigate(`/console?${q.toString()}`)
+  }
+
+  const openAction = (a: ActionDef) => {
+    if (!hostId) { push('err', '请先选择主机'); return }
+    const q = new URLSearchParams({ host: hostId, project: project.id, role, action: a.id })
+    navigate(`/console?${q.toString()}`)
   }
 
   return (
     <div className="space-y-4">
-      {/* ============================================================ 第一层 */}
+      {/* ============================================================ 日常视图 */}
       <Card>
         {/* 内核名 + 状态词 + 主机选择 */}
         <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -194,7 +216,6 @@ export default function CoreDetail() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2.5">
                 <h1 className="text-[15px] font-semibold leading-tight">{project.name}</h1>
-                <StatusWord installed={!!core?.installed} state={core?.service_status} />
               </div>
               <div className="mt-0.5 line-clamp-1 text-[11.5px] leading-relaxed text-muted">
                 {project.summary}
@@ -211,31 +232,47 @@ export default function CoreDetail() {
           </select>
         </div>
 
-        {/* 关键数字 */}
-        <div className="grid grid-cols-3 divide-x divide-line/60 border-t border-line/70">
-          <Metric label="节点数" value={nodeCount || nodes.length} />
-          <Metric label="协议数" value={protocolCount} />
-          <Metric label="引擎版本" value={shortVersion(core?.engine_version)} mono />
+        {/* 日常四件事：运行状态 / 版本 / 节点数量 / 协议数量 */}
+        <div className="grid grid-cols-2 gap-px border-t border-line/70 bg-line/60 sm:grid-cols-4">
+          <Metric label="运行状态" value={<StatusWord installed={!!core?.installed} state={core?.service_status} />} />
+          <Metric label="版本" value={shortVersion(versionFull)} mono title={versionFull ?? '—'} />
+          <Metric label="节点数量" value={nodeCount || nodes.length} />
+          <Metric label="协议数量" value={protocolCount} />
         </div>
 
-        {/* 主操作 */}
+        {/* 主操作：一个菜单入口 + 日常动作 */}
         <div className="space-y-2 border-t border-line/70 p-4">
-          <div className="grid grid-cols-2 gap-2">
-            <MainBtn tone="primary" label="创建节点" icon={<Plus size={14} />}
-              onClick={goConsole} hint="在交互终端里创建节点"
-              disabled={!hostId} />
-            <MainBtn tone="primary" label="一键全协议" icon={<Layers size={14} />}
-              onClick={goConsole} hint="在交互终端里批量生成全部协议节点"
-              disabled={!hostId} />
-          </div>
-          <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={openMenu}
+            disabled={!hostId}
+            className={clsx(
+              'group flex w-full items-center gap-3 rounded-lg border border-accent/30 bg-accent/10 px-3 py-3 text-left',
+              'transition-colors hover:bg-accent/15 focus-ring disabled:pointer-events-none disabled:opacity-45',
+            )}
+            title="在独立终端工作区里运行原项目脚本"
+          >
+            <SquareTerminal size={18} className="shrink-0 text-accent" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] font-semibold text-accent">打开原项目操作菜单</span>
+              <span className="mt-0.5 block text-[10.5px] leading-relaxed text-muted">
+                在独立终端工作区运行 {project.name} 的原项目脚本：创建节点、全协议生成、删除节点、安装/卸载
+              </span>
+            </span>
+            <ArrowRight size={14} className="shrink-0 text-accent" />
+          </button>
+
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             <MainBtn label="节点管理" icon={<Network size={14} />}
               to={`/nodes?project=${encodeURIComponent(project.id)}&host=${encodeURIComponent(hostId)}`}
               disabled={!hostId} />
-            <MainBtn label="配置检测" icon={<ShieldCheck size={14} />}
+            <MainBtn label="配置检查" icon={<ShieldCheck size={14} />}
               onClick={() => configAction && setRunner(configAction)}
-              disabled={!configAction} hint={configAction ? undefined : '原项目未提供配置校验'} />
+              disabled={!configAction} hint={configAction ? '非交互动作：直接执行原项目校验' : '原项目未提供配置校验'} />
+            <MainBtn label="分享入口" icon={<Share2 size={14} />} to="/sharing"
+              hint="分享服务是独立服务，按要求在分享页管理" />
           </div>
+
           <div className="grid grid-cols-3 gap-2">
             <MainBtn label="启动" icon={<Play size={14} />}
               onClick={() => startAction && setRunner(startAction)}
@@ -276,84 +313,23 @@ export default function CoreDetail() {
         )}
       </Card>
 
-      {/* 节点列表（精简表格） */}
-      <Card>
-        <CardHeader title="节点"
-          subtitle={`${nodes.length} 个（索引数据，真实配置由 ${project.name} 持有）`}
-          right={<Link className="btn-ghost btn-sm" to={`/nodes?project=${encodeURIComponent(project.id)}&host=${encodeURIComponent(hostId)}`}>
-            在节点页打开
-          </Link>} />
-        {!host ? (
-          <EmptyState title="请先选择主机" />
-        ) : nodes.length === 0 ? (
-          <EmptyState title="没有节点" hint="Agent 上报后会出现，或使用「创建节点」。" />
-        ) : (
-          <div className="table-wrap">
-            <table className="w-full min-w-[560px]">
-              <thead className="bg-elevated/40">
-                <tr>
-                  <th className="th">名称</th>
-                  <th className="th">协议</th>
-                  <th className="th">传输 / 安全</th>
-                  <th className="th">端口</th>
-                  <th className="th">状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {nodes.map((n) => (
-                  <tr key={n.id} className="row">
-                    <td className="td">
-                      <div className="truncate text-[12.5px]">{n.name}</div>
-                      <div className="truncate font-mono text-[10px] text-muted">{n.node_key}</div>
-                    </td>
-                    <td className="td"><Badge tone="info">{n.protocol ?? '—'}</Badge></td>
-                    <td className="td text-[11px] text-muted">
-                      {n.transport ?? '—'} / {n.security ?? '—'}
-                    </td>
-                    <td className="td font-mono text-[11.5px]">{n.port ?? '—'}</td>
-                    <td className="td"><StatusPill state={n.status ?? null} /></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
-
-      {/* 最近任务 */}
-      <Card>
-        <CardHeader title="最近任务" />
-        {tasks.length === 0 ? <EmptyState title="没有任务" /> : (
-          <div className="divide-y divide-line/60">
-            {tasks.map((t) => (
-              <button key={t.id} onClick={() => setTaskId(t.id)}
-                className="flex w-full items-center justify-between gap-3 px-4 py-2 text-left hover:bg-elevated/50">
-                <div className="min-w-0">
-                  <div className="truncate text-[12px]">{t.title}</div>
-                  <div className="font-mono text-[10px] text-muted">{t.action} · {fmtTime(t.created_at)}</div>
-                </div>
-                <StatusPill state={t.state} />
-              </button>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* ============================================================ 第二层：高级诊断 */}
+      {/* ============================================================ 高级诊断 */}
       <Card>
         <details className="group">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-[12.5px] font-medium [&::-webkit-details-marker]:hidden">
             <span className="flex min-w-0 items-center gap-2">
               <Wrench size={13} className="shrink-0 text-muted" />
-              <span className="truncate">高级诊断（路径 / 单元 / 能力矩阵 / 审计备注）</span>
+              <span className="truncate">高级诊断（路径 / 单元 / 节点索引 / 原始任务 / 能力矩阵）</span>
             </span>
-            <ChevronDown size={14}
-              className="shrink-0 text-muted transition-transform group-open:rotate-180" />
+            <span className="flex shrink-0 items-center gap-2 text-[10.5px] text-muted">
+              {ptyLoaded ? `${interactive.length} 个交互动作` : '读取动作清单…'}
+              <ChevronDown size={14} className="transition-transform group-open:rotate-180" />
+            </span>
           </summary>
 
           <div className="border-t border-line/70 pb-1">
             {/* 路径与单元 */}
-            <DetailSection title="路径与单元">
+            <DetailSection title="路径与单元" hint="原项目持有配置；这里只是索引">
               <div className="space-y-0.5 px-4 py-2">
                 <KV k="安装目录" v={core?.install_dir ?? '—'} mono />
                 <KV k="配置位置" v={core?.config_path ?? '—'} mono />
@@ -364,6 +340,89 @@ export default function CoreDetail() {
                   : core.config_valid ? <Badge tone="ok">通过</Badge> : <Badge tone="bad">失败</Badge>} />
                 <KV k="最后检查" v={core?.last_check ? timeAgo(core.last_check) : '—'} />
               </div>
+            </DetailSection>
+
+            {/* 节点索引（技术字段在主视图里隐藏） */}
+            <DetailSection title="节点索引"
+              hint={`${nodes.length} 个（索引数据，真实配置由 ${project.name} 持有）`}>
+              {!host ? (
+                <div className="px-4 py-2 text-[11px] text-muted">请先选择主机</div>
+              ) : nodes.length === 0 ? (
+                <div className="px-4 py-2 text-[11px] text-muted">没有节点索引；在终端里创建后刷新。</div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="w-full min-w-[560px]">
+                    <thead className="bg-elevated/40">
+                      <tr>
+                        <th className="th">名称</th>
+                        <th className="th">协议</th>
+                        <th className="th">传输 / 安全</th>
+                        <th className="th">端口</th>
+                        <th className="th">状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {nodes.map((n) => (
+                        <tr key={n.id} className="row">
+                          <td className="td">
+                            <div className="truncate text-[12.5px]">{n.name}</div>
+                            <div className="truncate font-mono text-[10px] text-muted">{n.node_key}</div>
+                          </td>
+                          <td className="td"><Badge tone="info">{n.protocol ?? '—'}</Badge></td>
+                          <td className="td text-[11px] text-muted">
+                            {n.transport ?? '—'} / {n.security ?? '—'}
+                          </td>
+                          <td className="td font-mono text-[11.5px]">{n.port ?? '—'}</td>
+                          <td className="td"><StatusPill state={n.status ?? null} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </DetailSection>
+
+            {/* 最近任务（原始动作 ID） */}
+            <DetailSection title="最近任务" hint="含原始 action id，排障用">
+              {tasks.length === 0 ? (
+                <div className="px-4 py-2 text-[11px] text-muted">没有任务</div>
+              ) : (
+                <div className="divide-y divide-line/60">
+                  {tasks.map((t) => (
+                    <button key={t.id} onClick={() => setTaskId(t.id)}
+                      className="flex w-full items-center justify-between gap-3 px-4 py-2 text-left hover:bg-elevated/50">
+                      <div className="min-w-0">
+                        <div className="truncate text-[12px]">{t.title}</div>
+                        <div className="font-mono text-[10px] text-muted">{t.action} · {fmtTime(t.created_at)}</div>
+                      </div>
+                      <StatusPill state={t.state} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </DetailSection>
+
+            {/* 交互动作：只能去终端 */}
+            <DetailSection title="交互式菜单（终端）"
+              hint={`只打开网页终端运行原项目菜单，不渲染参数表单（${interactive.length} 个）`}>
+              {interactive.length === 0 ? (
+                <div className="px-4 py-2 text-[11px] text-muted">
+                  没有登记 pty 动作{ptyLoaded ? '' : '（或动作清单不可用）'}。
+                </div>
+              ) : (
+                <div className="grid gap-1.5 px-4 py-2.5 sm:grid-cols-2">
+                  {interactive.map((a) => (
+                    <button key={a.id} onClick={() => openAction(a)}
+                      className="flex items-center justify-between gap-2 rounded-md bg-bg/60 px-2.5 py-1.5 text-left transition-colors hover:bg-elevated/70">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <SquareTerminal size={12} className="shrink-0 text-muted" />
+                        <span className="truncate text-[11.5px]">{a.title}</span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-muted">{a.risk}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </DetailSection>
 
             {/* 能力矩阵 */}
@@ -406,9 +465,32 @@ export default function CoreDetail() {
               </div>
             </DetailSection>
 
-            {/* 其他操作 */}
+            {/* 批量（非交互）：参数表单直接下发任务 */}
+            {batchActions.length > 0 && (
+              <DetailSection title="批量（非交互）"
+                hint="不需要终端：填参数后由任务执行器运行">
+                <div className="grid gap-1.5 px-4 py-2.5 sm:grid-cols-2">
+                  {batchActions.map((a) => (
+                    <button key={a.id} onClick={() => setRunner(a)}
+                      className="flex items-center justify-between gap-2 rounded-md bg-bg/60 px-2.5 py-1.5 text-left transition-colors hover:bg-elevated/70">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <FileText size={12} className="shrink-0 text-muted" />
+                        <span className="truncate text-[11.5px]">{a.title}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        <Badge tone="info">批量</Badge>
+                        <span className="font-mono text-[10px] text-muted">{a.risk}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </DetailSection>
+            )}
+
+            {/* 其他非交互动作 */}
             {others.length > 0 && (
-              <DetailSection title="其他操作" hint={`所有操作都调用 ${project.name} 原项目入口`}>
+              <DetailSection title="其它非交互动作"
+                hint={`都调用 ${project.name} 原项目入口；需要交互的动作只在上面的终端里运行`}>
                 <div className="mt-1 divide-y divide-line/60">
                   {others.map((g) => (
                     <div key={g.key} className="px-4 py-2.5">
@@ -450,7 +532,7 @@ export default function CoreDetail() {
               </div>
             </DetailSection>
 
-            {/* 角色说明（原本在顶部，属于审计信息） */}
+            {/* 角色说明 */}
             {project.roles[role]?.notes && (
               <DetailSection title="角色说明">
                 <div className="whitespace-pre-wrap px-4 py-2.5 text-[11.5px] leading-relaxed text-muted">
