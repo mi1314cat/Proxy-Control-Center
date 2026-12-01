@@ -24,7 +24,9 @@ def register(router, ctx: Ctx) -> None:
         cores = ctx.db.q("SELECT project_id, role, installed, service_status, engine_version, "
                          "project_version, node_count FROM cores WHERE host_id=?", (hid,))
         m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))
+        from .. import transport as _tr
         h.update({
+            "exec": _tr.describe(h),
             "online": online,
             "agent": to_dict(agent) if agent else None,
             "cores": [dict(c) for c in cores],
@@ -94,6 +96,27 @@ def register(router, ctx: Ctx) -> None:
         for field in ("address", "notes"):
             if field in body:
                 upd[field] = str(body[field] or "")[:2000]
+        # 执行方式：local（PCC 本机）或 ssh（远端零安装）
+        if "transport" in body:
+            tr = str(body["transport"] or "local").strip().lower()
+            if tr not in ("local", "ssh"):
+                raise bad_request("transport must be local or ssh")
+            upd["transport"] = tr
+        if "ssh_user" in body:
+            upd["ssh_user"] = str(body["ssh_user"] or "root")[:64]
+        if "ssh_port" in body:
+            try:
+                port = int(body["ssh_port"] or 22)
+            except Exception:
+                raise bad_request("ssh_port must be an integer")
+            if not (1 <= port <= 65535):
+                raise bad_request("ssh_port out of range")
+            upd["ssh_port"] = port
+        if "ssh_key" in body:
+            key = str(body["ssh_key"] or "")
+            if key and not key.startswith("/"):
+                raise bad_request("ssh_key must be an absolute path")
+            upd["ssh_key"] = key[:500]
         if "enabled" in body:
             upd["enabled"] = 1 if body["enabled"] else 0
         upd["updated_at"] = util.now()

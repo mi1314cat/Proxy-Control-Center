@@ -212,12 +212,18 @@ class DuplicateActionTests(unittest.TestCase):
     """审计发现：同一 manifest 内重复 action id 会让后者覆盖前者（推荐档被静默覆盖）。"""
 
     def test_no_duplicate_action_ids_in_any_manifest(self):
+        """必须检查**原始 JSON**：Registry 内部用 dict 存 action，
+        重复 id 会在加载时被静默折叠，遍历 p.actions() 永远发现不了。
+        （架构审计 §7 指出原断言恒真，已改为直接读文件。）"""
+        import json as _json
         from collections import Counter
-        reg = actions.Registry(MANIFEST_DIR)
-        for p in reg.projects():
-            counts = Counter(a.id for a in p.actions())
-            dups = {k: v for k, v in counts.items() if v > 1}
-            self.assertEqual(dups, {}, f"{p.id} has duplicate action ids: {dups}")
+        for path in manifest_paths():
+            raw = _json.load(open(path, encoding="utf-8"))
+            ids = [a.get("id") for a in (raw.get("actions") or [])]
+            counts = Counter(ids)
+            dups = {k: v for k, v in counts.items() if v > 1 and k}
+            self.assertEqual(dups, {},
+                             f"{os.path.basename(path)} raw JSON 有重复 action: {dups}")
 
     def test_xray_batch_uses_preset_batch(self):
         reg = actions.Registry(MANIFEST_DIR)

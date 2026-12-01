@@ -271,3 +271,62 @@ class OtherClientAdaptersTests(unittest.TestCase):
         }
         snap = MihomoClientAdapter(self._fake(table)).probe()
         self.assertFalse(snap.lan.supported)   # 9293/8095 不属于 mihomo
+
+
+class TransportTests(unittest.TestCase):
+    def test_local_when_transport_missing(self):
+        from pcc import transport
+        ex = transport.executor_for_host({"id": "h", "name": "n", "address": "127.0.0.1"})
+        self.assertEqual(ex.name, "local")
+
+    def test_ssh_target_from_row(self):
+        from pcc import transport
+        host = {"id": "h", "name": "cc", "address": "192.0.2.10",
+                "transport": "ssh", "ssh_user": "root", "ssh_port": 2222,
+                "ssh_key": "/root/.ssh/id_ed25519"}
+        ex = transport.executor_for_host(host)
+        self.assertEqual(ex.name, "ssh")
+        self.assertEqual(ex.target.port, 2222)
+        self.assertEqual(ex.target.destination(), "root@192.0.2.10")
+
+    def test_ssh_without_address_raises(self):
+        from pcc import transport
+        from pcc.exec.base import ExecError
+        with self.assertRaises(ExecError):
+            transport.executor_for_host({"id": "h", "name": "x", "transport": "ssh"})
+
+    def test_describe_masks_key(self):
+        from pcc import transport
+        d = transport.describe({"transport": "ssh", "address": "1.2.3.4",
+                                "ssh_key": "/root/.ssh/id_ed25519"})
+        self.assertEqual(d["transport"], "ssh")
+        self.assertNotIn("id_ed25519", d["key"])
+        self.assertIn("*", d["key"])
+
+
+class PersistRoleTests(unittest.TestCase):
+    """架构审计 §2：客户端数据必须显式写 role='client'，否则会串角色。"""
+
+    def test_persist_writes_client_role(self):
+        import tempfile
+        from pcc.db import Database
+        from pcc.api_clients import _persist
+        import pcc.api_clients as ac
+        db = Database(os.path.join(tempfile.mkdtemp(), "t.db")); db.init()
+
+        class Ctx:
+            pass
+        ctx = Ctx(); ctx.db = db
+        # cores.host_id 有外键，必须先有 hosts 行（FK 生效是好事）
+        db.insert("hosts", {"id": "h1", "name": "cc", "kind": "remote",
+                            "enabled": 1, "created_at": 1.0, "updated_at": 1.0})
+        host = {"id": "h1", "name": "cc"}
+        clients = {"xray": {"installed": True, "engine_version": "26.3.27",
+                            "service_name": "xray-client.service",
+                            "service_status": "active", "node_count": 3,
+                            "inbounds": [{"proto": "tcp"}]}}
+        _persist(ctx, host, clients)
+        row = db.q1("SELECT role, project_id, installed FROM cores WHERE host_id='h1'")
+        self.assertEqual(row["role"], "client")
+        self.assertEqual(row["project_id"], "xray")
+        self.assertEqual(row["installed"], 1)

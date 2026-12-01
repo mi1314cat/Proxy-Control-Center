@@ -291,10 +291,9 @@ class Database:
             c = sqlite3.connect(self.path, timeout=30, isolation_level=None,
                                 check_same_thread=False)
             c.row_factory = sqlite3.Row
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("PRAGMA synchronous=NORMAL")
-            c.execute("PRAGMA foreign_keys=ON")
-            c.execute("PRAGMA busy_timeout=30000")
+            # 只有在还不是 WAL 时才切换：服务端常驻时第二个进程（proxyctl / init）
+            # 再执行 journal_mode=WAL 会直接报 "locking protocol"。
+            _apply_pragmas(c)
             self._local.conn = c
         return c
 
@@ -302,6 +301,16 @@ class Database:
         with self._write_lock:
             c = self.conn()
             c.executescript(SCHEMA)
+            # 幂等增列：执行方式（local | ssh），以及 SSH 连接参数
+            cols = {r[1] for r in c.execute("PRAGMA table_info(hosts)").fetchall()}
+            for name, ddl in (
+                ("transport", "ALTER TABLE hosts ADD COLUMN transport TEXT DEFAULT 'local'"),
+                ("ssh_user", "ALTER TABLE hosts ADD COLUMN ssh_user TEXT"),
+                ("ssh_port", "ALTER TABLE hosts ADD COLUMN ssh_port INTEGER"),
+                ("ssh_key", "ALTER TABLE hosts ADD COLUMN ssh_key TEXT"),
+            ):
+                if name not in cols:
+                    c.execute(ddl)
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             if row is None:
                 c.execute("INSERT INTO meta(key,value) VALUES('schema_version',?)",
@@ -400,3 +409,35 @@ def to_dict(row: sqlite3.Row | None) -> dict:
             except Exception:
                 pass
     return d
+
+
+def _apply_pragmas(c: sqlite3.Connection) -> None:
+    """设置 PRAGMA，并对「locking protocol」做一次退避重试。
+
+    场景：上一个进程被 SIGKILL，留下了孤儿 -wal/-shm；新连接在
+    journal_mode/synchronous 上可能拿到 SQLITE_PROTOCOL。这里重试两次，
+    仍失败则抛出带操作指引的明确错误（绝不自动删除用户数据库文件）。
+    """
+    import time as _t
+    last = None
+    for attempt in range(3):
+        try:
+            mode = (c.execute("PRAGMA journal_mode").fetchone() or [""])[0]
+            if str(mode).lower() != "wal":
+                try:
+                    c.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    pass
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA busy_timeout=30000")
+            return
+        except sqlite3.OperationalError as e:
+            last = e
+            if "locking protocol" not in str(e).lower():
+                raise
+            _t.sleep(0.2 * (attempt + 1))
+    raise RuntimeError(
+        "database is in a bad lock state (stale -wal/-shm). "
+        f"原错误: {last}. 请确认没有其它 PCC 进程在跑，然后停服后删除 "
+        "pcc.db-shm / pcc.db-wal 再启动。")

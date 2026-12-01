@@ -16,7 +16,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from pcc import actions, api_agent, api_auth, api_hosts, api_pull, api_system, api_tasks, auth, hub, util, version  # noqa: E402
+from pcc import (actions, api_agent, api_auth, api_clients, api_hosts, api_pull,
+                 api_system, api_tasks, auth, hub, util, version)  # noqa: E402
 from pcc.config import CONFIG  # noqa: E402
 from pcc.context import Ctx  # noqa: E402
 from pcc.db import Database  # noqa: E402
@@ -35,7 +36,8 @@ def build() -> Ctx:
 
 def build_app(ctx: Ctx) -> App:
     router = Router()
-    for mod in (api_auth, api_hosts, api_agent, api_tasks, api_system, api_pull):
+    for mod in (api_auth, api_hosts, api_agent, api_tasks, api_system, api_pull,
+                api_clients):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")
