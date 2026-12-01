@@ -7,6 +7,7 @@
  *   * 只展示真实探测结果：未检测到 / 原项目不提供时给出明确文案，不补占位数据。
  */
 import React, { useEffect, useState } from 'react'
+import { copyHint, copyText } from '../lib/clipboard'
 import clsx from 'clsx'
 import { Copy, Globe2, RefreshCw, Server, Share2, ShieldCheck } from 'lucide-react'
 import { api, fmtTime, timeAgo } from '../lib/api'
@@ -117,12 +118,8 @@ export function LanCard({ clientId, lan, busy, onRefresh, title = '局域网分�
   const notProvided = lanNotProvided(lan)
 
   const copyUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(lan.url ?? '')
-      push('ok', '已复制局域网地址')
-    } catch {
-      push('err', '浏览器拒绝了剪贴板访问')
-    }
+    const ok = await copyText(lan.url ?? '')
+    push(ok ? 'ok' : 'info', copyHint(ok))
   }
 
   return (
@@ -295,8 +292,8 @@ export default function LanDistribution() {
   /* 复制局域网地址（navigator.clipboard + toast 反馈） */
   const copyAddress = async (url: string) => {
     try {
-      await navigator.clipboard.writeText(url)
-      push('ok', '已复制局域网地址')
+      const ok = await copyText(url)
+      push(ok ? 'ok' : 'info', copyHint(ok))
     } catch {
       push('err', '浏览器拒绝了剪贴板访问')
     }

@@ -87,6 +87,11 @@ class Config:
     task_max_runtime: int = env_int("PCC_TASK_MAX_RUNTIME", 3600)
     task_log_max_lines: int = env_int("PCC_TASK_LOG_MAX_LINES", 20000)
 
+    # 交互终端：空闲/最长存活。原项目菜单常需要人慢慢看，10 分钟回收会让用户
+    # 感觉"用到一半突然中断"，这里默认放宽到 1 小时空闲 / 8 小时上限。
+    pty_idle_seconds: int = env_int("PCC_PTY_IDLE", 3600)
+    pty_max_seconds: int = env_int("PCC_PTY_MAX", 8 * 3600)
+
     # metrics retention (days)
     metrics_retention_days: int = env_int("PCC_METRICS_RETENTION_DAYS", 30)
 

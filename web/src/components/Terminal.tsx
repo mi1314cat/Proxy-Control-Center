@@ -2,6 +2,7 @@ import React, {
   forwardRef, useEffect, useImperativeHandle, useRef, useState,
 } from 'react'
 import clsx from 'clsx'
+import { copyHint, copyText } from '../lib/clipboard'
 import { RotateCcw } from 'lucide-react'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -345,7 +346,8 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
       }
       if (!text) return { ok: false, chars: 0 }
       try {
-        await navigator.clipboard.writeText(text)
+        const ok = await copyText(text)
+        if (!ok) throw new Error(copyHint(false))
         return { ok: true, chars: text.length }
       } catch {
         return { ok: false, chars: text.length }

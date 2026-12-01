@@ -35,7 +35,10 @@ def build() -> Ctx:
     reg = actions.init_registry()
     probes = _load_probes()
     return Ctx(db=db, auth=am, hub=hb, reg=reg, cfg=CONFIG,
-               pty=PtyManager(db=db), ws_routes=[], probes=probes)
+               pty=PtyManager(db=db,
+                              idle_seconds=CONFIG.pty_idle_seconds,
+                              max_seconds=CONFIG.pty_max_seconds),
+               ws_routes=[], probes=probes)
 
 
 def _load_probes() -> dict:
