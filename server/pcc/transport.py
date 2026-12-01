@@ -16,9 +16,35 @@ from .exec.local import LocalExecutor
 from .exec.ssh import HostRegistry, SSHTarget, SSHExecutor
 
 
+LOOPBACK = {"127.0.0.1", "::1", "localhost", "localhost.localdomain", "0.0.0.0", "::"}
+
+
+def effective_transport(host: dict) -> str:
+    """决定这台主机到底用哪个执行器。
+
+    未显式配置 transport 时**按地址推断**：回环/空地址 → local，其它 → ssh。
+    绝不允许「地址是个远程机、transport 却是空的」就落到本机执行器 ——
+    那会把动作静默跑在 PCC 自己身上（QA 复核发现的高危问题）。
+    """
+    tr = (host.get("transport") or "").strip().lower()
+    if tr in ("local", "ssh"):
+        return tr
+    addr = (host.get("address") or host.get("ipv4") or "").strip()
+    if not addr:
+        # 既没 transport 也没地址 = PCC 自己那一行（历史数据），按本机处理
+        return "local"
+    if addr.lower() in LOOPBACK:
+        return "local"
+    # 有远程地址却没写 transport：按 SSH 处理并在错误里提示去显式确认，
+    # 绝不静默落到本机。
+    raise ExecError(
+        f"host {host.get('name')!r} 地址是远程地址 ({addr}) 但未配置 transport；"
+        "请在主机详情里把执行方式设为 ssh（并填 SSH 用户/端口/密钥）后再操作")
+
+
 def host_to_target(host: dict) -> SSHTarget | None:
-    """hosts 行 → SSHTarget；transport 不是 ssh 时返回 None（表示本机）。"""
-    transport = (host.get("transport") or "local").strip().lower()
+    """hosts 行 → SSHTarget；本机执行器返回 None。"""
+    transport = effective_transport(host)
     if transport != "ssh":
         return None
     addr = (host.get("address") or host.get("ipv4") or "").strip()
@@ -34,7 +60,7 @@ def host_to_target(host: dict) -> SSHTarget | None:
 
 
 def executor_for_host(host: dict):
-    """返回该主机的 Executor。未配置 transport 时按地址推断（本机回环→local）。"""
+    """返回该主机的 Executor（本地/SSH 由 effective_transport 决定，不允许静默回退）。"""
     target = host_to_target(host)
     if target is None:
         return LocalExecutor("localhost")
@@ -43,7 +69,11 @@ def executor_for_host(host: dict):
 
 def describe(host: dict) -> dict:
     """给 UI 用的执行方式说明（不含任何密钥内容）。"""
-    transport = (host.get("transport") or "local").strip().lower()
+    try:
+        transport = effective_transport(host)
+    except ExecError as e:
+        return {"transport": "unconfigured", "reachable_via": "",
+                "detail": str(e), "key": ""}
     if transport != "ssh":
         return {"transport": "local", "reachable_via": "local executor",
                 "detail": "PCC 本机直接执行"}

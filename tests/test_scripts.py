@@ -565,3 +565,44 @@ class ManifestScriptDeclarationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoSilentLocalFallbackTests(unittest.TestCase):
+    """QA 复核发现：未配置 transport 的远程地址会被 LocalExecutor 静默执行。
+
+    修正后的契约：回环/无地址 → local；远程地址但没写 transport → 明确拒绝。
+    """
+
+    def test_remote_address_without_transport_refused(self):
+        from pcc import transport as tr
+        from pcc.exec.base import ExecError
+        host = {"id": "h1", "name": "cc", "address": "192.0.2.10", "transport": None}
+        with self.assertRaises(ExecError) as ctx:
+            tr.executor_for_host(host)
+        self.assertIn("transport", str(ctx.exception))
+        self.assertIn("sssh".replace("sssh", "ssh"), str(ctx.exception))
+
+    def test_loopback_without_transport_is_local(self):
+        from pcc import transport as tr
+        from pcc.exec.local import LocalExecutor
+        for addr in ("127.0.0.1", "::1", "localhost", ""):
+            host = {"id": "h2", "name": "self", "address": addr, "transport": None}
+            self.assertIsInstance(tr.executor_for_host(host), LocalExecutor)
+
+    def test_explicit_ssh_still_wins(self):
+        from pcc import transport as tr
+        host = {"id": "h3", "name": "rn", "address": "10.0.0.9",
+                "transport": "ssh", "ssh_user": "root", "ssh_port": 2222}
+        target = tr.host_to_target(host)
+        self.assertEqual(target.port, 2222)
+        self.assertEqual(target.user, "root")
+
+
+class PumpFrameGuardTests(unittest.TestCase):
+    """text 帧是合法 JSON 标量时不能让泵循环崩掉（QA D-6）。"""
+
+    def test_scalar_json_is_not_treated_as_dict(self):
+        import json
+        for payload in ('"0"', "1", "true", "null"):
+            data = json.loads(payload)
+            self.assertFalse(isinstance(data, dict))

@@ -201,7 +201,14 @@ def host_reachable(host, now: float | None = None) -> tuple[bool, str]:
     ssh   → 最近一次成功扫描在 5 分钟内算可达（否则提示先扫描一次）
     """
     ts = time.time() if now is None else float(now)
-    tr = str(_hget(host, "transport", "local") or "local").strip().lower()
+    tr = str(_hget(host, "transport", "") or "").strip().lower()
+    addr = str(_hget(host, "address", "") or "").strip().lower()
+    if tr not in ("local", "ssh"):
+        # 没写 transport：只有本机地址才算可达，远程地址必须显式配置
+        if addr and addr not in ("127.0.0.1", "::1", "localhost"):
+            return False, ("该主机地址是远程地址但未配置执行方式(transport)；"
+                           "请在主机详情里设为 ssh")
+        return True, "本机执行器"
     if tr != "ssh":
         return True, "本机执行器"
     last = float(_hget(host, "last_scan_at", 0) or 0)

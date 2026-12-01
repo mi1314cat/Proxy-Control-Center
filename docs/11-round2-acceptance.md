@@ -25,13 +25,13 @@
 | Mihomo 创建（原菜单） | **PARTIAL** | 菜单打开并进入 `新增 Trojan 配置`，提示 `请输入监听端口 (默认: 29357)`；未继续走完（避免在服务端内核机上再建一个生产节点） |
 | Sing-box 创建（原菜单） | **PARTIAL** | 菜单 `Hysteria2 节点管理`（添加/列出/删除/返回）正常；未继续走完 |
 | CC 连接（命令确实在 CC 执行） | **PASS** | 客户端 evidence：`target_host=client-host`（在目标机执行 `hostname`）、`transport=ssh`、`transport_target=root@192.0.2.10:22`；PCC 主机是 pcc-host/x86_64 |
-| 四客户端读取 | **PASS** | xray 2.8.17/Xray 26.3.27/10 节点/active；mihomo v1.19.32/14 节点/active；sing-box 1.14.2/48 节点/active；hysteria2 v2.12.3/1 节点/inactive |
+| 四客户端读取 | **PASS**（QA 交叉核对：xray 10==`nodes/*.json` 10、sing-box 48==48） | xray 2.8.17/Xray 26.3.27/10 节点/active；mihomo v1.19.32/14 节点/active；sing-box 1.14.2/48 节点/active；hysteria2 v2.12.3/1 节点/inactive |
 | 同时刷新（并发 + 失败隔离） | **PASS** | 一次刷新 4 个客户端全部 ok，总耗时 ~8–9s（单客户端 6–8s）；单客户端失败不影响其他（单测覆盖） |
 | PTY（真实菜单输入输出） | **PASS** | 见上：xray 建/删全流程；WS 二进制输入、ANSI、窗口 137×32 生效、退出码回传 |
 | 远程 TTY（SSH 交互） | **PASS** | rn/cc 上 `stty size` 从 30×100 变为 43×132（resize 到达远端）；`^C` 在有 trap 时 exit 9/130，无 trap 时 ssh 255（已如实记录语义） |
 | 终端 UI 无遮挡 | **PASS** | 三区域布局（topbar/terminal/bottombar），四档分辨率 `document.scrollHeight == clientHeight`、底栏底边 = 视口底边；`layout-proof.txt` 全 PASS；截图为真实浏览器渲染 |
 | 服务端页面不再暴露底层参数 | **PASS** | 主视图只留状态/版本/节点数/菜单入口/检查/服务操作/分享/最近错误；路径、单元、原始任务、能力矩阵全部收进「高级诊断」 |
-| 安全：远程失败不回退本机 | **PASS** | 伪地址主机 `192.0.2.77`：扫描 `scan_failed`（真实 ssh 错误），派发 `host_unreachable`；绝不静默改跑本机 |
+| 安全：远程失败不回退本机 | **PASS（已修正高危机理）** | 伪地址主机 `192.0.2.77`：扫描 `scan_failed`（真实 ssh 错误），派发 `host_unreachable`。**QA 复核发现**：`transport` 为空 + 远程地址会落到 LocalExecutor（静默跑本机）——已修：`transport.effective_transport()` 对「远程地址但未配置 transport」直接拒绝，回环/无地址才按本机；`util.host_reachable` 同步改。回归测试 `NoSilentLocalFallbackTests` |
 | 交互动作不会再被排队执行 | **PASS** | `POST /api/actions` 对 `hysteria2/node.create` 返回 `409 interactive_action_requires_pty`（runner 侧再拦一次） |
 
 **未通过/未验证**：Mihomo、Sing-box 的"完整建节点"只到菜单层（PARTIAL）；HY2 全协议批量未执行
@@ -93,7 +93,7 @@
   `tried_paths`；读不到就是空 + `field_errors`，不补默认值。
 - 新增接口：`POST …/clients/{id}/refresh`（单客户端）、`GET …/clients/{id}/config`
   （只读预览，默认脱敏；`reveal=1` 仅管理员且审计）。
-- 脱敏实测：4 份真实配置里 63 个敏感值 → 0 泄漏；列表接口无 uuid/token 明文。
+- 脱敏实测（QA 复核数字）：4 份真实配置里 **83** 个敏感值（xray 4 / mihomo 16 / sing-box 61 / hysteria2 2）→ 0 泄漏；列表接口无 uuid/token 明文。
 - 局域网分发：cc 识别到 3 个真实分发面 `xray:18190`（注意不是面板常说的 18090）、
   `mihomo:19100`（裸进程）、`sing-box:9293`；HY2 如实 `supported=false`。
 
@@ -132,15 +132,33 @@
   （94×32 → 137×32 已实测），断线横幅 + 重新连接，无 absolute/fixed 浮层。
 - 创建流：`Create` 只做 主机 → 项目 → 角色 → 进终端；参数表单只出现在 `.batch`/非交互动作。
 - 服务端页：主视图只留日常项，技术细节收进「高级诊断」。
-- 证据：`/root/deepseek/pcc/shots/` 下 before/after 各四档分辨率 + `layout-proof.txt`（全 PASS）。
+- 证据：`/root/deepseek/pcc/shots/` 下 before/after 各四档分辨率 + `layout-proof.txt`。
+  **注意证据链边界（QA 复核指出）**：`layout-proof.txt` 第 1、2 节是真跑（ResizeObserver/fit、
+  testid/min-h-0/无浮层断言），**第 3 节的"56+topbar+terminal+47=视口"是脚本常量相加、不是实测**；
+  实测依据是截图渲染出的 `document.scrollHeight == clientHeight` 与 `barBottom == 视口高`。
   终端会话截图里跑的是本地测试菜单脚本，仅用于验证**布局**；真实菜单证据见第一节。
 
 ---
 
 ## 七、P5 回归
 
-- 单测：`python3 -m unittest discover -s tests` → **286 OK**（本轮新增 `test_scripts.py` 28、
-  `test_pty_arch.py` 55、`test_clients_cc.py` 71）。
+- 单测：`python3 -m unittest discover -s tests` → **292 OK**（本轮新增 `test_scripts.py` 32、
+  `test_pty_arch.py` 55、`test_clients_cc.py` 71；QA 后补 3 个回归测试）。
 - 验收脚本：`scripts/acceptance_round2.py --pty` → 除 rn 客户端（本就未安装，PARTIAL）外全 PASS；
   结果落盘 `/root/deepseek/pcc/shots/acceptance.json`。
 - 可复现的 PTY 驱动：`scripts/pty_drive.py`（登录 → 建会话 → WS → 按序发键 → 打印原始输出）。
+
+---
+
+## 八、独立 QA（Agent E）复核与整改
+
+QA 报告：`/root/deepseek/pcc/qa-report.md`（只读复核，未改仓库）。结论：10 项里 8 PASS / 2 PARTIAL，
+裁决「`acceptance.json` 13 行基本如实，但 `docs/11` 总表不能原样对外」。已整改：
+
+| QA 发现 | 处理 |
+|---|---|
+| **D-1 PTY 泄漏（高）**：会话建了但 WS 从未连上不会被回收，真机上 hy2 面板锁被占 9 分钟 | 已修：`consume_ticket` 记录 `ticket_consumed`；`sweep()` 对「票据过期且从未连过 WS」的会话直接判 `abandoned` 回收 |
+| **D-2 静默跑本机（高）**：`transport` 默认 `'local'`，远程地址的主机会用 LocalExecutor | 已修：`effective_transport()`（远程地址 + 未配置 transport → 拒绝执行并提示配置 ssh；回环/无地址才 local）+ `host_reachable` 同步 + 3 个回归测试 |
+| **D-6 泵崩溃**：TEXT 帧是合法 JSON 标量（`"0"`）时 `data.get` 抛 AttributeError，客户端收不到 exit 帧 | 已修：`if not isinstance(data, dict): continue` + 回归测试 |
+| 文档数字：脱敏 63→**83**；`layout-proof` 第 3 节是常量自加；docs/10 与 docs/11 的 11→10/10→11 顺序矛盾；docs/04 过期 | 已改 docs/11（数字、证据链边界）；docs/04 标注为历史记录、以 docs/11 为准；节点变化统一表述为「创建 10→11，删除 11→10」 |
+| 会话创建注入耗时 12–16s（文档未提） | 已记录：SSH 目标上脚本解析 + 菜单启动合计 12–16s，属正常（一次 ssh 往返 + 原脚本自检） |

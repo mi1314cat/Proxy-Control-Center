@@ -414,6 +414,9 @@ class PtyManager:
             raise PtyTicketError("invalid or already used session ticket")
         if time.time() > expires_at:
             raise PtyTicketError("session ticket expired")
+        with self._lock:
+            entry["ticket_consumed"] = True
+            entry["ticket_consumed_at"] = time.time()
         self._audit(entry["actor"], sid, "ticket.consume")
         return entry
 
@@ -496,13 +499,17 @@ class PtyManager:
                 if limit:
                     reason = f"limit:{limit}"
             if reason is None:
-                # 只清理由本管理器签发过 TTL 的票据；旧调用方自己塞 ticket
-                # 但没设过期时间时不要误清（兼容 api_pty 的旧写法）。
+                # 票据过期但 WS 从未连上：会话是"开了没人用"的孤儿。
+                # 必须回收 —— 否则远端脚本（如 hy2 面板）会一直持有自己的锁，
+                # 后续所有会话都撞「另一个面板正在运行」。
                 if entry.get("ticket") and entry.get("ticket_expires_at") \
                         and now > float(entry["ticket_expires_at"]):
                     entry["ticket"] = ""
                     entry["ticket_expires_at"] = 0.0
-                continue
+                    if not entry.get("ticket_consumed"):
+                        reason = "abandoned"     # 从未连过 WS
+                if reason is None:
+                    continue
             try:
                 self._shutdown(entry, reason=reason)
             except Exception:
