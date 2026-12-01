@@ -107,6 +107,7 @@ export default function NodeConsole() {
   const [exitCode, setExitCode] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [openErr, setOpenErr] = useState('')
+  const [confirmed, setConfirmed] = useState(false)
 
   /* ---------------------------------------------------------------- data */
   const loadSessions = useCallback(async () => {
@@ -165,12 +166,17 @@ export default function NodeConsole() {
   const pickAction = (a: PtyAction) => {
     setPicked({ projectId: a.project_id, actionId: a.action_id })
     setValues(defaultValues(a))
+    setConfirmed(false)
     setOpenErr('')
   }
+
+  /** 高风险动作必须显式确认：后端要求带 confirm=action_id，否则 428。 */
+  const needsConfirm = !!action && (action.risk === 'high' || action.risk === 'critical')
 
   /* ---------------------------------------------------------------- 打开终端 */
   const openTerminal = async () => {
     if (!host || !action) return
+    if (needsConfirm && !confirmed) return
     setBusy(true)
     setOpenErr('')
     try {
@@ -189,9 +195,11 @@ export default function NodeConsole() {
         params: payloadOf(values),
         cols: 100,
         rows: 30,
+        confirm: needsConfirm ? action.action_id : undefined,
       })
       setPid(null)
       setExitCode(null)
+      setConfirmed(false)
       setSession(created)
       push('ok', '终端已启动')
       void loadSessions()
@@ -378,6 +386,21 @@ export default function NodeConsole() {
                     </div>
                   )}
 
+                  {needsConfirm && (
+                    <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/8 px-2.5 py-2">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 h-3.5 w-3.5 accent-red-500"
+                        checked={confirmed}
+                        onChange={(e) => setConfirmed(e.target.checked)}
+                      />
+                      <span className="text-[11.5px] leading-relaxed">
+                        我确认这是 <b>{action.risk === 'critical' ? '极高风险' : '高风险'}</b> 操作，
+                        且已核对目标主机与项目。
+                      </span>
+                    </label>
+                  )}
+
                   {openErr && (
                     <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11.5px] leading-relaxed text-red-300">
                       {openErr}
@@ -387,7 +410,7 @@ export default function NodeConsole() {
                   <button
                     className="btn-primary w-full"
                     onClick={() => void openTerminal()}
-                    disabled={busy || !hostId}
+                    disabled={busy || !hostId || (needsConfirm && !confirmed)}
                   >
                     {busy ? <Spinner /> : <Play size={13} />} 打开终端
                   </button>
