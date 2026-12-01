@@ -442,6 +442,45 @@ PY
   install_agent
 }
 
+# ---------------------------------------------------------------- pull-only client
+install_pull_client() {
+  need_root; check_python
+  step "安装拉取客户端（仅 CLI，不装守护进程）"
+
+  mkdir -p "$AGT_ROOT" "$AGT_ETC" "$AGT_STATE"/{projects,backups}
+  cp -a "$SRC_DIR/agent/pcc_agent" "$AGT_ROOT/pcc_agent"
+  cp -a "$SRC_DIR/agent/main.py" "$AGT_ROOT/main.py"
+  cp -a "$SRC_DIR/manifests" "$AGT_ROOT/manifests"
+  find "$AGT_ROOT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+
+  [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
+
+  if [[ -n "${SERVER_URL:-}" ]]; then
+    cat > "$AGT_ETC/agent.env" <<ENVEOF
+# Pull-only client (no daemon). Managed by install.sh
+PCC_SERVER_URL=$SERVER_URL
+PCC_MANIFESTS=$AGT_ROOT/manifests
+ENVEOF
+    chmod 600 "$AGT_ETC/agent.env"
+  fi
+  [[ -n "${TLS_PIN:-}" ]] && python3 -c "
+import sys; sys.path.insert(0, '$AGT_ROOT')
+from pcc_agent.config import AgentConfig
+c = AgentConfig(); c.save_pin('$TLS_PIN')
+print('pinned server certificate')
+"
+  write_tag "pull-client"
+  printf '\n'
+  say "──────────────────────────────────────────────"
+  say "${C_BOLD}拉取客户端已就绪${C_RESET}"
+  say "  在控制中心生成一条密钥，然后执行："
+  say "    ${C_ACC}proxyctl pull <密钥>${C_RESET}"
+  say "  只拉某个内核：${C_DIM}proxyctl pull <密钥> --kernels xray${C_RESET}"
+  say "  使用说明：    ${C_DIM}proxyctl pull --help${C_RESET}"
+  say "  ${C_DIM}本机不安装守护进程、不注册 Agent；局域网分发仍由原项目自己负责。${C_RESET}"
+  say "──────────────────────────────────────────────"
+}
+
 # ---------------------------------------------------------------- update / uninstall
 update_server() {
   need_root
@@ -614,6 +653,10 @@ menu() {
     say "  7. 卸载管理中心客户端"
     say "  8. 查看管理中心状态"
     say "  9. 系统诊断"
+    say ""
+    say "  ${C_BOLD}客户端（内网拉取）${C_RESET}"
+    say "  p. 安装拉取客户端（仅 CLI，不装守护进程）"
+    say ""
     say "  0. 退出"
     say ""
     local choice
@@ -637,6 +680,7 @@ menu() {
       7) uninstall_agent ;;
       8) status_all ;;
       9) diag_all ;;
+      p|P) resolve_src; install_pull_client ;;
       0|q|Q) exit 0 ;;
       *) warn "无效选项"; sleep 0.6 ;;
     esac
@@ -654,6 +698,7 @@ Proxy Control Center 安装管理器 v$PCC_VERSION
   bash install.sh --mode server         只安装服务端
   bash install.sh --mode agent --server URL --token TOKEN
   bash install.sh --mode both           同机安装服务端 + Agent
+  bash install.sh --mode pull-client    只装拉取客户端（内网客户端机，无守护进程）
   bash install.sh --mode update-server | update-agent
   bash install.sh --mode uninstall-server [--purge]
   bash install.sh --mode uninstall-agent  [--purge]
@@ -711,6 +756,7 @@ case "$MODE" in
   "") menu ;;
   server) resolve_src; install_server ;;
   agent) resolve_src; install_agent ;;
+  pull-client|pull) resolve_src; install_pull_client ;;
   both)
     resolve_src; install_server
     install_local_agent
