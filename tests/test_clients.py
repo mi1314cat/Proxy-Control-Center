@@ -115,162 +115,84 @@ class SnapshotShapeTests(unittest.TestCase):
         d = ClientSnapshot("xray").to_dict()
         for key in ("installed", "project_version", "engine_version", "service_status",
                     "node_count", "subscription_count", "config_path", "inbounds",
-                    "lan", "log_hint", "status"):
+                    "lan", "log_hint", "status",
+                    # Phase 5：证据块 / 字段级错误 / 提示
+                    "evidence", "field_errors", "notes", "node_source",
+                    "config_mtime", "service_pid", "log_lines"):
             self.assertIn(key, d, key)
+
+    def test_field_errors_are_reported_per_field(self):
+        snap = ClientSnapshot("mihomo", status="ok", installed=True)
+        snap.fail_field("project_version", "VERSION 文件不存在")
+        snap.fail_field("engine_version", "二进制不可执行")
+        d = snap.to_dict()
+        self.assertEqual(set(d["field_errors"]),
+                         {"project_version", "engine_version"})
+        self.assertIn("project_version", d["last_error"])
+
+    def test_summary_counts_unverified(self):
+        from pcc.clients.base import summarize_clients
+        a = ClientSnapshot("xray", status="ok")
+        b = ClientSnapshot("mihomo", status="unverified")
+        out = summarize_clients({"xray": a, "mihomo": b})
+        self.assertEqual(out["unverified"], 1)
+        self.assertEqual(out["ok"], 1)
+        self.assertEqual(out["total"], 2)
 
 
 if __name__ == "__main__":
     unittest.main()
 
 
-class FakeExecutor:
-    """按命令模式返回预设输出，用于测 Adapter 而不连真实主机。"""
+class AdapterContractTests(unittest.TestCase):
+    """四个 Adapter 对同一个坏执行器的契约：各自 failed，互不影响，且都留证据。
 
-    def __init__(self, table, default=("", 0, "")):
-        self.table = table
-        self.default = default
-        self.calls = []
+    更细的真实布局/脱敏/端口归属断言在 tests/test_clients_cc.py。
+    """
 
-    def run(self, argv, **kw):
-        from pcc.exec.base import ExecResult
-        cmd = " ".join(argv)
-        self.calls.append(cmd)
-        for pat, val in self.table.items():
-            if pat in cmd:
-                out, code = val if isinstance(val, tuple) else (val, 0)
-                return ExecResult(exit_code=code, stdout=out, stderr="", backend="fake")
-        out, code, err = (self.default + ("",))[:3] if len(self.default) < 3 else self.default
-        return ExecResult(exit_code=code, stdout=out, stderr=err or "", backend="fake")
+    class Boom:
+        name = "ssh"
 
+        def run(self, argv, **kw):
+            from pcc.exec.base import ExecError
+            raise ExecError("ssh to root@192.0.2.10:22 failed (exit 255): "
+                            "Connection refused")
 
-class XrayClientAdapterTests(unittest.TestCase):
-    def _adapter(self, table, default=("", 0)):
+    def _registry(self):
+        from pcc.clients.others import (Hysteria2ClientAdapter, MihomoClientAdapter,
+                                        SingBoxClientAdapter)
         from pcc.clients.xray import XrayClientAdapter
-        return XrayClientAdapter(FakeExecutor(table, default))
-
-    def test_not_installed_when_no_dir(self):
-        a = self._adapter({}, ("", 0))
-        snap = a.probe()
-        self.assertEqual(snap.status, "not_installed")
-        self.assertFalse(snap.installed)
-
-    def test_full_snapshot(self):
-        table = {
-            'if [ -d "/opt/xray-browser-dialer" ]': "/opt/xray-browser-dialer\n",
-            "cat /opt/xray-browser-dialer/VERSION": "2.8.17\n",
-            "version | head -1": "Xray 26.3.27 (Xray, Penetrates Everything.)\n",
-            "systemctl is-active xray-client.service": "active\n",
-            'ls -1 "/opt/xray-browser-dialer/nodes"': (
-                "/opt/xray-browser-dialer/nodes/a.json\n"
-                "/opt/xray-browser-dialer/nodes/b.json\n"),
-            "ss -lntp": ("State Recv-Q Send-Q Local Address:Port Peer\n"
-                         "LISTEN 0 4096 127.0.0.1:10808 0.0.0.0:* users:((\"xray\",pid=1))\n"),
-            "xbd-share.service && echo yes": "yes\n",
-            "systemctl is-active xbd-share.service": "active\n",
-        }
-        snap = self._adapter(table).probe()
-        d = snap.to_dict()
-        self.assertEqual(d["status"], "ok")
-        self.assertTrue(d["installed"])
-        self.assertEqual(d["project_version"], "2.8.17")
-        self.assertIn("26.3.27", d["engine_version"])
-        self.assertEqual(d["service_status"], "active")
-        self.assertEqual(d["node_count"], 2)
-        self.assertEqual([n["name"] for n in d["nodes"]], ["a", "b"])
-        self.assertEqual(d["inbounds"][0]["port"], 10808)
-        self.assertTrue(d["lan"]["supported"])
-        self.assertEqual(d["lan"]["service"], "xbd-share.service")
-        self.assertEqual(d["lan"]["status"], "active")
-
-    def test_read_failure_does_not_raise(self):
-        """任何读取失败都只能降级成字段为空，不能让整个 probe 崩。"""
-        class Boom:
-            def run(self, argv, **kw):
-                raise RuntimeError("ssh died")
-        from pcc.clients.xray import XrayClientAdapter
-        with self.assertRaises(RuntimeError):
-            XrayClientAdapter(Boom()).probe()   # 由 registry 负责转成 failed
-
-    def test_registry_converts_exception_to_failed(self):
-        class Boom:
-            client_id = "xray"
-            def probe(self):
-                raise RuntimeError("ssh died")
         reg = ClientRegistry()
-        reg.register(Boom())
-        out = reg.refresh_all(["xray"])
-        self.assertEqual(out["clients"]["xray"]["status"], STATUS_FAILED)
-        self.assertIn("ssh died", out["clients"]["xray"]["error"])
+        for cls in (XrayClientAdapter, MihomoClientAdapter, SingBoxClientAdapter,
+                    Hysteria2ClientAdapter):
+            reg.register(cls(self.Boom()))
+        return reg
 
-    def test_lan_unsupported_when_unit_absent(self):
-        table = {
-            'if [ -d "/opt/xray-browser-dialer" ]': "/opt/xray-browser-dialer\n",
-            "cat /opt/xray-browser-dialer/VERSION": "2.8.17\n",
-            "xbd-share.service && echo yes": "",
-        }
-        snap = self._adapter(table).probe()
-        self.assertFalse(snap.lan.supported)
-        self.assertEqual(snap.lan.status, "")
+    def test_all_four_fail_independently_with_evidence(self):
+        out = self._registry().refresh_all()
+        self.assertEqual(out["summary"]["total"], 4)
+        self.assertEqual(out["summary"]["failed"], 4)
+        for cid, snap in out["clients"].items():
+            self.assertEqual(snap["status"], "failed", cid)
+            self.assertIn("Connection refused", snap["error"], cid)
+            ev = snap["evidence"]
+            self.assertTrue(ev.get("commands"), cid)      # 失败也有命令留痕
+            self.assertEqual(ev["commands"][0]["exit"], -1, cid)
 
+    def test_every_adapter_has_config_preview(self):
+        reg = self._registry()
+        for cid in ("xray", "mihomo", "sing-box", "hysteria2"):
+            adapter = reg.get(cid)
+            self.assertTrue(callable(getattr(adapter, "config_preview", None)), cid)
 
-class OtherClientAdaptersTests(unittest.TestCase):
-    def _fake(self, table):
-        return FakeExecutor(table, ("", 0))
+    def test_every_adapter_declares_candidate_dirs(self):
+        reg = self._registry()
+        for cid in ("xray", "mihomo", "sing-box", "hysteria2"):
+            dirs = reg.get(cid).candidate_dirs
+            self.assertGreaterEqual(len(dirs), 2, cid)
+            for d in dirs:
+                self.assertTrue(d.startswith("/"), (cid, d))
 
-    def test_mihomo_lan_is_bare_process(self):
-        from pcc.clients.others import MihomoClientAdapter
-        table = {
-            'if [ -d "/root/catmi/mihomo-client" ]': "/root/catmi/mihomo-client\n",
-            "mihomo -v | head -1": "Mihomo Meta v1.19.32 linux arm64\n",
-            "systemctl is-active mihomo-client.service": "active\n",
-            "ss -lntp": ('LISTEN 0 4096 0.0.0.0:19100 0.0.0.0:* users:(("python3",pid=42))\n'
-                         'LISTEN 0 4096 127.0.0.1:7890 0.0.0.0:* users:(("mihomo",pid=7))\n'),
-        }
-        snap = MihomoClientAdapter(self._fake(table)).probe()
-        self.assertEqual(snap.status, "ok")
-        self.assertTrue(snap.lan.supported)
-        self.assertEqual(snap.lan.port, 19100)
-        self.assertIn("无 systemd", snap.lan.service)
-
-    def test_singbox_lan_service_and_token(self):
-        from pcc.clients.others import SingBoxClientAdapter
-        table = {
-            'if [ -d "/opt/sb-client" ]': "/opt/sb-client\n",
-            "version | head -1": "sing-box version 1.14.2\n",
-            "systemctl is-active sb-client.service": "active\n",
-            "sb-client-sub.service && echo yes": "yes\n",
-            "systemctl is-active sb-client-sub.service": "active\n",
-            "ss -lntp": 'LISTEN 0 5 0.0.0.0:9293 0.0.0.0:* users:(("python3",pid=9))\n',
-            'cat "/opt/sb-client/share-state/sub-token"': "abcdef1234567890\n",
-        }
-        snap = SingBoxClientAdapter(self._fake(table)).probe()
-        self.assertTrue(snap.lan.supported)
-        self.assertEqual(snap.lan.service, "sb-client-sub.service")
-        self.assertEqual(snap.lan.port, 9293)
-        self.assertEqual(snap.lan.token_masked.count("*"), 8)
-
-    def test_hysteria2_reports_no_lan(self):
-        from pcc.clients.others import Hysteria2ClientAdapter
-        table = {
-            'if [ -d "/root/catmi/hy2_client" ]': "/root/catmi/hy2_client\n",
-            "hysteria version": "banner line\nv2.12.3\n",
-            "systemctl is-active hysteria-client.service": "inactive\n",
-        }
-        snap = Hysteria2ClientAdapter(self._fake(table)).probe()
-        self.assertFalse(snap.lan.supported)
-        self.assertIn("没有局域网分发", snap.lan.notes)
-        self.assertEqual(snap.engine_version, "v2.12.3")
-
-    def test_ports_identify_kernel_not_url_shape(self):
-        """CC 上有 4 个分发面；必须按端口+进程归属，不能按 URL 猜。"""
-        from pcc.clients.others import MihomoClientAdapter
-        table = {
-            'if [ -d "/root/catmi/mihomo-client" ]': "/root/catmi/mihomo-client\n",
-            "ss -lntp": ('LISTEN 0 5 0.0.0.0:9293 0.0.0.0:* users:(("python3",pid=1))\n'
-                         'LISTEN 0 5 0.0.0.0:8095 0.0.0.0:* users:(("python3",pid=2))\n'),
-        }
-        snap = MihomoClientAdapter(self._fake(table)).probe()
-        self.assertFalse(snap.lan.supported)   # 9293/8095 不属于 mihomo
 
 
 class TransportTests(unittest.TestCase):

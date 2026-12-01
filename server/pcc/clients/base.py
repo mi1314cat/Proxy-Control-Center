@@ -1,10 +1,13 @@
 """四内核客户端 Adapter 的统一契约。
 
-设计约束（来自 Phase 1 需求）：
+设计约束（来自 Phase 1 需求 + Phase 5 修复）：
   * 四个客户端**各自独立**读取，不合并成一份配置。
   * 一键刷新 = 并发读取，任一客户端未安装/失败不得影响其余三个。
   * 每个客户端独立返回状态：ok / not_installed / failed / unsupported / unverified。
   * 只读取真实数据；读不到就返回 not_installed 或 failed 并给出原因，不造数据。
+  * 每个快照必须带 evidence（执行目标证明：目标机 hostname、执行方式、
+    真正读过的路径、执行过的命令、时间戳、耗时），以及 field_errors
+    （哪个事实没读到、为什么），不允许用默认值悄悄兜底。
 
 实现者（xray/mihomo/singbox/hysteria2）只需实现 `probe()`：
 返回一个 ClientSnapshot。执行方式（本机 / SSH）由上层注入的 Executor 决定，
@@ -32,7 +35,7 @@ class LanDistribution:
     """局域网分发的一个实例（与服务端公共分享服务完全无关）。"""
 
     supported: bool = False
-    service: str = ""                 # systemd 单元名，例如 xbd-share.service
+    service: str = ""                 # systemd 单元名，例如 xbd-share.service / (无 systemd，裸进程)
     status: str = ""                  # active / inactive / failed / n/a
     bind: str = ""                    # 0.0.0.0 / 192.0.2.10
     port: int | None = None
@@ -44,6 +47,8 @@ class LanDistribution:
     last_request: str = ""
     log_hint: str = ""
     notes: str = ""
+    pid: int | None = None            # 分发进程（裸进程场景必须给出）
+    paths_tried: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -53,6 +58,7 @@ class LanDistribution:
             "token_path": self.token_path, "config_path": self.config_path,
             "refreshed_at": self.refreshed_at, "last_request": self.last_request,
             "log_hint": self.log_hint, "notes": self.notes,
+            "pid": self.pid, "paths_tried": list(self.paths_tried),
         }
 
 
@@ -69,9 +75,12 @@ class ClientSnapshot:
     engine_version: str = ""
     service_name: str = ""
     service_status: str = ""
+    service_sub_state: str = ""
+    service_pid: int | None = None
 
     node_count: int = 0
     nodes: list[dict] = field(default_factory=list)
+    node_source: str = ""             # 节点数是从哪个文件/目录数出来的
 
     subscription_count: int = 0
     subscription_refreshed_at: float | None = None
@@ -80,6 +89,7 @@ class ClientSnapshot:
 
     config_path: str = ""
     install_dir: str = ""
+    config_mtime: float | None = None  # 最后一次配置刷新（配置文件 mtime）
 
     # 本地入站（SOCKS/HTTP/Mixed）
     inbounds: list[dict] = field(default_factory=list)
@@ -88,30 +98,52 @@ class ClientSnapshot:
     lan: LanDistribution = field(default_factory=LanDistribution)
 
     log_hint: str = ""
+    log_lines: list[str] = field(default_factory=list)
     last_error: str = ""
+
+    # 读不到的事实：字段名 → 原因。空字典表示全部读到了。
+    field_errors: dict = field(default_factory=dict)
+    # 需要提示但不构成失败的观察（例如分发服务 cwd 已被删除）
+    notes: list[str] = field(default_factory=list)
+    # 执行目标证明
+    evidence: dict = field(default_factory=dict)
+
     checked_at: float = field(default_factory=time.time)
     duration_ms: int = 0
 
+    def fail_field(self, name: str, reason: str) -> None:
+        """记录一个没读到的事实（并同时写 last_error，便于 UI 直接显示）。"""
+        self.field_errors[name] = reason
+        if not self.last_error:
+            self.last_error = f"{name}: {reason}"
+
     def to_dict(self) -> dict:
-        d = {
+        return {
             "client_id": self.client_id, "status": self.status, "error": self.error,
             "installed": self.installed,
             "project_version": self.project_version,
             "engine_version": self.engine_version,
             "service_name": self.service_name,
             "service_status": self.service_status,
+            "service_sub_state": self.service_sub_state,
+            "service_pid": self.service_pid,
             "node_count": self.node_count, "nodes": self.nodes,
+            "node_source": self.node_source,
             "subscription_count": self.subscription_count,
             "subscription_refreshed_at": self.subscription_refreshed_at,
             "subscription_result": self.subscription_result,
             "subscriptions": self.subscriptions,
             "config_path": self.config_path, "install_dir": self.install_dir,
+            "config_mtime": self.config_mtime,
             "inbounds": self.inbounds,
             "lan": self.lan.to_dict(),
-            "log_hint": self.log_hint, "last_error": self.last_error,
+            "log_hint": self.log_hint, "log_lines": self.log_lines,
+            "last_error": self.last_error,
+            "field_errors": dict(self.field_errors),
+            "notes": list(self.notes),
+            "evidence": dict(self.evidence),
             "checked_at": self.checked_at, "duration_ms": self.duration_ms,
         }
-        return d
 
 
 class ClientAdapter(Protocol):
@@ -147,9 +179,17 @@ class ClientRegistry:
         try:
             snap = adapter.probe()
         except Exception as e:  # noqa: BLE001
-            return ClientSnapshot(client_id=client_id, status=STATUS_FAILED,
-                                  error=f"{type(e).__name__}: {e}",
-                                  duration_ms=int((time.time() - t0) * 1000))
+            failed = ClientSnapshot(client_id=client_id, status=STATUS_FAILED,
+                                    error=f"{type(e).__name__}: {e}",
+                                    duration_ms=int((time.time() - t0) * 1000))
+            # 失败也要留下「执行到哪一步、命令是什么」的证据（尽力而为，不再抛错）
+            probe = getattr(adapter, "last_probe", None)
+            if probe is not None:
+                try:
+                    failed.evidence = probe.evidence()
+                except Exception:  # noqa: BLE001
+                    pass
+            return failed
         snap.duration_ms = snap.duration_ms or int((time.time() - t0) * 1000)
         snap.checked_at = snap.checked_at or time.time()
         return snap
@@ -160,7 +200,7 @@ class ClientRegistry:
         ids = client_ids or self.ids()
         results: dict[str, ClientSnapshot] = {}
         if not ids:
-            return {"clients": {}, "summary": {"total": 0}}
+            return {"clients": {}, "summary": summarize_clients({})}
         with ThreadPoolExecutor(max_workers=min(max_workers, len(ids)),
                                 thread_name_prefix="clientprobe") as pool:
             futures = {pool.submit(self.refresh_one, cid): cid for cid in ids}
@@ -173,14 +213,20 @@ class ClientRegistry:
                                                   error=str(e))
         # 保持稳定顺序（前端展示顺序固定）
         ordered = {cid: results[cid] for cid in CLIENT_IDS if cid in results}
-        summary = {
-            "total": len(ordered),
-            "ok": sum(1 for s in ordered.values() if s.status == STATUS_OK),
-            "not_installed": sum(1 for s in ordered.values()
-                                 if s.status == STATUS_NOT_INSTALLED),
-            "failed": sum(1 for s in ordered.values() if s.status == STATUS_FAILED),
-            "unsupported": sum(1 for s in ordered.values()
-                               if s.status == STATUS_UNSUPPORTED),
-        }
         return {"clients": {k: v.to_dict() for k, v in ordered.items()},
-                "summary": summary}
+                "summary": summarize_clients(ordered)}
+
+
+def summarize_clients(clients: dict[str, ClientSnapshot]) -> dict:
+    """状态计数（未安装/失败必须分开，UI 才能区分）。"""
+    return {
+        "total": len(clients),
+        "ok": sum(1 for s in clients.values() if s.status == STATUS_OK),
+        "not_installed": sum(1 for s in clients.values()
+                             if s.status == STATUS_NOT_INSTALLED),
+        "failed": sum(1 for s in clients.values() if s.status == STATUS_FAILED),
+        "unsupported": sum(1 for s in clients.values()
+                           if s.status == STATUS_UNSUPPORTED),
+        "unverified": sum(1 for s in clients.values()
+                          if s.status == STATUS_UNVERIFIED),
+    }

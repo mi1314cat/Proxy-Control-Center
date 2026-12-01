@@ -7,6 +7,11 @@
     "accent": "#ef4444",
     "repository": "https://github.com/mi1314cat/Share-Service",
     "summary": "独立分享服务（token / TTL / max_uses，按 provider 命名空间隔离）",
+    "script_roots": [
+      "{_install_dir}",
+      "{_scripts}",
+      "{_scripts_base}"
+    ],
     "roles": {
       "server": {
         "supported": true,
@@ -313,6 +318,12 @@
         "interpreter": "bash",
         "args": [
           "upgrade"
+        ],
+        "path_candidates": [
+          "install.sh"
+        ],
+        "search_globs": [
+          "install*.sh"
         ]
       },
       "requires_confirm": false,

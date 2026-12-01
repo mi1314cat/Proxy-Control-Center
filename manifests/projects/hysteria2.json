@@ -7,6 +7,11 @@
     "accent": "#f59e0b",
     "repository": "https://github.com/mi1314cat/hysteria2-core",
     "summary": "Hysteria2 服务端/客户端（多节点 hysteria-server@<name>）",
+    "script_roots": [
+      "{_install_dir}",
+      "{_scripts}",
+      "{_scripts_base}"
+    ],
     "roles": {
       "server": {
         "supported": true,
@@ -40,7 +45,7 @@
     "capabilities": {
       "install_server": {
         "status": "experimental",
-        "note": "menu-only; hy2-panel-b.sh v2.1.6 is canonical"
+        "note": "menu-only；上游同时有 hy2-panel.sh 与 hy2-panel-b.sh（后者 v2.1.6 多节点）"
       },
       "install_client": {
         "status": "experimental",
@@ -56,11 +61,11 @@
       },
       "update_project_scripts": {
         "status": "supported",
-        "invoke": "git fetch in agent cache"
+        "invoke": "git fetch in source cache"
       },
       "update_kernel": {
         "status": "experimental",
-        "note": "menu 4->1"
+        "note": "menu 4→1"
       },
       "service_management": {
         "status": "supported",
@@ -92,11 +97,11 @@
       }
     },
     "version_detection": {
-      "project_version": "Version: banner in hy2-panel-b.sh",
+      "project_version": "Version: banner in hy2-panel*.sh",
       "engine_version": "hysteria version",
       "side_effects": "none"
     },
-    "notes": "审计发现: 发行入口 hy2-panel.sh 仍是 v1.1.0，而功能完整的是 hy2-panel-b.sh v2.1.6；catmihy2 快捷方式指向旧面板。"
+    "notes": "上游 hy2-panel.sh 是发行入口，功能完整的是 hy2-panel-b.sh v2.1.6；部分机器上安装的 hy2-panel.sh 只是 curl|bash 下载壳，解析器会把它排到最后并提示先 core.update_project。"
   },
   "actions": [
     {
@@ -451,7 +456,7 @@
       "role": "any",
       "group": "lifecycle",
       "risk": "medium",
-      "description": "git fetch of the original repository into the agent cache; the project's own scripts are never modified",
+      "description": "git fetch of the original repository into the source cache; the project's own scripts are never modified",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -470,7 +475,7 @@
       "role": "any",
       "group": "system",
       "risk": "low",
-      "description": "Agent round-trip; proves the host is reachable right now",
+      "description": "Executor round-trip; proves the host is reachable right now",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -489,7 +494,7 @@
       "role": "any",
       "group": "system",
       "risk": "low",
-      "description": "Collects system, unit and agent state from the host",
+      "description": "Collects system, unit and executor state from the host",
       "params": {},
       "exec": {
         "kind": "builtin",
@@ -528,30 +533,26 @@
     },
     {
       "id": "core.install.server",
-      "title": "安装 Hysteria2 服务端",
+      "title": "安装 Hysteria2 服务端（交互菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "The audited project has NO non-interactive surface; this drives the canonical hy2-panel-b.sh menu with a pty.",
+      "description": "原项目没有非交互入口，只能驱动面板菜单：1) 服务端 → 1) 安装。若是下载壳（curl|bash），先执行 core.update_project 固定源码。",
       "params": {},
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [
-          "4",
-          "3",
-          "1",
-          "1",
-          "1",
-          "",
-          "",
-          "",
-          "",
-          "y"
-        ],
+        "steps": [],
         "args": [],
         "env": {},
-        "initial_wait": 3.0
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
       },
       "requires_confirm": true,
       "requires_backup": false,
@@ -562,22 +563,26 @@
     },
     {
       "id": "core.update_kernel",
-      "title": "更新 Hysteria2 内核",
+      "title": "更新 Hysteria2 内核（交互菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "",
+      "description": "面板 4) 安装/更新内核 → 1. 安装/更新内核（hy2-panel-b.sh:2292）。",
       "params": {},
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [
-          "4",
-          "1"
-        ],
+        "steps": [],
         "args": [],
         "env": {},
-        "initial_wait": 3.0
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
       },
       "requires_confirm": true,
       "requires_backup": false,
@@ -588,23 +593,26 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Hysteria2 服务端",
+      "title": "卸载 Hysteria2 服务端（交互菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "Uninstall removes /etc/hysteria including copied real certificates - review the impact preview first.",
+      "description": "菜单 4 → 4 卸载；会删除 /etc/hysteria 含已复制的真实证书 —— 先看影响预览。原项目要求输入字面量 DEL/yes 二次确认。",
       "params": {},
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [
-          "4",
-          "4",
-          "y"
-        ],
+        "steps": [],
         "args": [],
         "env": {},
-        "initial_wait": 3.0
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -615,15 +623,16 @@
     },
     {
       "id": "node.create",
-      "title": "创建 Hysteria2 节点",
+      "title": "创建 Hysteria2 节点（交互菜单）",
       "role": "server",
       "group": "nodes",
       "risk": "medium",
-      "description": "按 hy2-panel-b.sh 的 node_add 提问顺序逐项喂入：伪装域名 / 端口 / 端口跳跃 / obfs 密码 / 拥塞控制，其中伪装、跳跃、混淆都是可选项（留空=不启用，脚本走默认）。",
+      "description": "面板路径 1 服务端 → 1 安装/管理 → 2 新增节点（hy2-panel-b.sh:1434 的提示文案），后续问题在终端里逐项回答；伪装域名 / 端口跳跃 / obfs 都可留空走默认。",
       "params": {
         "name": {
           "kind": "name",
-          "required": true
+          "default": "",
+          "hint": "仅作提示；实际以终端里面板的提问为准"
         },
         "masquerade": {
           "kind": "string",
@@ -653,39 +662,23 @@
             "cubic",
             "new_reno"
           ],
-          "default": "",
-          "presets": {
-            "": "脚本默认",
-            "bbr": "BBR"
-          }
-        },
-        "dry_run": {
-          "kind": "bool",
-          "default": false
+          "default": ""
         }
       },
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [
-          "1",
-          "1",
-          "2",
-          "{name}",
-          "{masquerade}",
-          "",
-          "{port}",
-          "{port_hopping}",
-          "{obfs_password}",
-          "",
-          "{congestion}",
-          "",
-          "",
-          "n"
-        ],
+        "steps": [],
         "args": [],
         "env": {},
-        "initial_wait": 3.0
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
       },
       "requires_confirm": false,
       "requires_backup": false,
@@ -700,19 +693,22 @@
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "打开 hy2-panel-b.sh 的删除节点菜单；原项目要求输入字面量 DEL 作为二次确认，终端里会原样提示。",
+      "description": "打开面板的多节点管理菜单，选删除；原项目要求输入字面量 DEL 作为二次确认，终端里会原样提示。",
       "params": {},
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [
-          "1",
-          "1",
-          "4"
-        ],
+        "steps": [],
         "args": [],
         "env": {},
-        "initial_wait": 3.0
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
       },
       "requires_confirm": true,
       "requires_backup": false,
@@ -723,11 +719,11 @@
     },
     {
       "id": "node.batch_create",
-      "title": "一键全协议生成",
+      "title": "导出全部节点（交互菜单）",
       "role": "server",
       "group": "nodes",
       "risk": "medium",
-      "description": "Hysteria2 只有一种协议；这里调用原面板的 node_export_all，导出全部节点的客户端配置与分享链接（原项目无参数字段，只能走菜单）。",
+      "description": "Hysteria2 只有一种协议；这里调用原面板的 node_export_all，导出全部节点的客户端配置与分享链接（菜单项在终端里可见）。",
       "params": {
         "dry_run": {
           "kind": "bool",
@@ -737,14 +733,17 @@
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [
-          "1",
-          "1",
-          "5"
-        ],
+        "steps": [],
         "args": [],
         "env": {},
-        "initial_wait": 3.0
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
       },
       "requires_confirm": false,
       "requires_backup": false,

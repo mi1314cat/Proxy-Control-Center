@@ -56,9 +56,11 @@ export default function Layout() {
 
   const online = hosts.filter((h) => h.online).length
   const offline = hosts.length - online
+  // 交互终端是整页工作区：主区域不滚动、不加内边距，让三块区域自己分配高度。
+  const fullBleed = loc.pathname === '/console'
 
   return (
-    <div className="flex min-h-screen bg-bg text-ink">
+    <div className="flex h-screen overflow-hidden bg-bg text-ink">
       {/* mobile backdrop */}
       {open && (
         <div className="fixed inset-0 z-30 bg-black/50 lg:hidden" onClick={() => setOpen(false)} />
@@ -156,8 +158,8 @@ export default function Layout() {
         </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-line bg-bg/85 px-4 backdrop-blur">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <header className="z-20 flex h-14 shrink-0 items-center gap-3 border-b border-line bg-bg/85 px-4 backdrop-blur">
           <button className="btn-ghost btn-sm lg:hidden" onClick={() => setOpen(true)}>
             <Menu size={18} />
           </button>
@@ -168,7 +170,13 @@ export default function Layout() {
             <span className="hidden sm:inline">{connected ? 'SSE 已连接' : 'SSE 断开'}</span>
           </div>
         </header>
-        <main className="min-w-0 flex-1 px-4 py-5 sm:px-6" key={loc.pathname}>
+        <main
+          className={clsx(
+            'min-h-0 min-w-0 flex-1',
+            fullBleed ? 'flex flex-col overflow-hidden' : 'overflow-y-auto px-4 py-5 sm:px-6',
+          )}
+          key={loc.pathname}
+        >
           <Outlet />
         </main>
       </div>

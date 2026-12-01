@@ -1,40 +1,31 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
-import { AlertTriangle, Play, RefreshCw, SquareTerminal, X } from 'lucide-react'
-import { api } from '../lib/api'
 import {
-  Badge, Card, CardHeader, EmptyState, Field, RiskBadge, Spinner, useToast,
-} from '../components/ui'
-import Terminal, { type PtyHello } from '../components/Terminal'
+  AlertTriangle, Copy, Eraser, Maximize2, Minimize2, Play, RefreshCw, RotateCcw,
+  ShieldAlert, Square, SquareTerminal, Unplug,
+} from 'lucide-react'
+import { api, type Role } from '../lib/api'
+import { useStore } from '../lib/store'
+import { Badge, Spinner } from '../components/ui'
+import Terminal, {
+  type PtyHello, type TerminalHandle, type TerminalStatus,
+} from '../components/Terminal'
 
 /* ------------------------------------------------------------------ 局部接口（不写入 api.ts） */
-interface ExecInfo {
-  transport: string
-  reachable_via?: string
-  detail?: string
-}
 interface PtyHost {
   id: string
   name: string
   kind?: string
+  enabled?: boolean
   online: boolean
   address?: string | null
   ipv4?: string | null
   os?: string | null
-  exec?: ExecInfo | null
+  exec?: { transport?: string; reachable_via?: string; detail?: string } | null
 }
-interface PtyParamDef {
-  kind: string
-  required?: boolean
-  values?: string[]
-  default?: unknown
-  min?: number
-  max?: number
-  maxlen?: number
-  multiple?: boolean
-  presets?: Record<string, string>
-  hint?: string
-}
+/** 交互动作按新规范不需要参数；这里只保留「旧清单是否还声明参数」的判断。 */
+type PtyParams = Record<string, unknown>
 interface PtyAction {
   project_id: string
   project_name: string
@@ -43,8 +34,9 @@ interface PtyAction {
   title: string
   role: string
   risk: string
+  requires_confirm?: boolean
   description: string
-  params: Record<string, PtyParamDef>
+  params: PtyParams
 }
 interface PtySessionCreated {
   session_id: string
@@ -56,553 +48,653 @@ interface PtySessionCreated {
   host: { id: string; name: string }
   where: { supported: boolean; detail: string }
 }
-interface PtySessionRow {
-  id: string
-  host: string
-  project_id: string
-  action_id: string
-  created_at: number
-  running: boolean
-  exit_code: number | null
-  pid: number | null
+
+type PageStatus = 'idle' | TerminalStatus
+
+const RISK_RANK: Record<string, number> = { low: 0, medium: 1, high: 2, critical: 3 }
+
+const STATUS_TEXT: Record<PageStatus, string> = {
+  idle: '未连接',
+  connecting: '连接中',
+  connected: '已连接',
+  closed: '已结束',
 }
 
-/* ------------------------------------------------------------------ 表单初始值 */
-function defaultValues(action: PtyAction): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const [name, def] of Object.entries(action.params ?? {})) {
-    if (def.kind === 'bool') out[name] = Boolean(def.default)
-    else if (def.default !== undefined && def.default !== null && def.default !== '') out[name] = def.default
-    else out[name] = ''
-  }
-  return out
+const STATUS_CLS: Record<PageStatus, string> = {
+  idle: 'bg-muted/40',
+  connecting: 'bg-amber-400',
+  connected: 'bg-emerald-500',
+  closed: 'bg-red-500',
 }
 
-/** 空值交给后端补默认值；bool 必须显式发送（false 有意义）。 */
-function payloadOf(values: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(values)) {
-    if (typeof v === 'boolean') out[k] = v
-    else if (v !== '' && v !== null && v !== undefined) out[k] = v
-  }
-  return out
+/* 小控件：顶部工具栏里的「标签 + 下拉」 */
+function Picker({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted">
+      <span className="shrink-0">{label}</span>
+      {children}
+    </label>
+  )
 }
+
+const SELECT_CLS =
+  'h-7 min-w-0 max-w-full rounded-md border border-line bg-bg px-1.5 text-[12px] text-ink focus-ring'
 
 /* ================================================================== page */
 export default function NodeConsole() {
-  const { push } = useToast()
+  const { hosts, projects, refreshHosts } = useStore()
 
-  const [hosts, setHosts] = useState<PtyHost[]>([])
+  /* 入口参数只读取一次：Create / CoreDetail 会带上 host+project+role(+action)。 */
+  const [sp, setSp] = useSearchParams()
+  const initial = useMemo(() => ({
+    host: sp.get('host') ?? '',
+    project: sp.get('project') ?? '',
+    role: (sp.get('role') === 'client' ? 'client' : 'server') as Role,
+    action: sp.get('action') ?? '',
+    intent: sp.get('intent') ?? '',
+  }), [])   // eslint-disable-line react-hooks/exhaustive-deps
+
   const [actions, setActions] = useState<PtyAction[]>([])
-  const [sessions, setSessions] = useState<PtySessionRow[]>([])
   const [loading, setLoading] = useState(true)
   const [loadErr, setLoadErr] = useState('')
 
   const [hostId, setHostId] = useState('')
-  const [picked, setPicked] = useState<{ projectId: string; actionId: string } | null>(null)
-  const [values, setValues] = useState<Record<string, unknown>>({})
+  const [projectId, setProjectId] = useState('')
+  const [role, setRole] = useState<Role>(initial.role)
+  const [actionId, setActionId] = useState('')
+  const [confirmed, setConfirmed] = useState(false)
 
   const [session, setSession] = useState<PtySessionCreated | null>(null)
+  const [status, setStatus] = useState<PageStatus>('idle')
   const [pid, setPid] = useState<number | null>(null)
+  const [size, setSize] = useState<{ cols: number; rows: number } | null>(null)
   const [exitCode, setExitCode] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [openErr, setOpenErr] = useState('')
-  const [confirmed, setConfirmed] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  /** 局部提示：终端页不用全局 toast，避免浮层盖住终端内容。 */
+  const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null)
+  const flashTimer = useRef<number | undefined>(undefined)
 
-  /* ---------------------------------------------------------------- data */
-  const loadSessions = useCallback(async () => {
-    try {
-      const r = await api.get<{ sessions: PtySessionRow[] }>('/api/pty/sessions')
-      setSessions((r.sessions ?? []).filter((s) => s.running))
-    } catch {
-      /* 列表只是辅助信息，失败不打扰用户 */
-    }
+  const notify = useCallback((kind: 'ok' | 'err', msg: string) => {
+    setFlash({ kind, msg })
+    if (flashTimer.current) window.clearTimeout(flashTimer.current)
+    flashTimer.current = window.setTimeout(() => setFlash(null), kind === 'err' ? 7000 : 3500)
+  }, [])
+  useEffect(() => () => {
+    if (flashTimer.current) window.clearTimeout(flashTimer.current)
   }, [])
 
-  const load = useCallback(async () => {
+  const terminalRef = useRef<TerminalHandle | null>(null)
+  const workspaceRef = useRef<HTMLDivElement | null>(null)
+
+  /* ---------------------------------------------------------------- data */
+  const loadActions = useCallback(async () => {
     setLoading(true)
     setLoadErr('')
     try {
-      const [hr, ar] = await Promise.all([
-        api.get<{ hosts: PtyHost[] }>('/api/hosts'),
-        api.get<{ actions: PtyAction[] }>('/api/pty/actions'),
-      ])
-      const usable = (hr.hosts ?? []).filter((h) => !!h.exec)
-      setHosts(usable)
-      setActions(ar.actions ?? [])
-      setHostId((cur) => (cur && usable.some((h) => h.id === cur) ? cur : usable[0]?.id ?? ''))
-      void loadSessions()
+      const r = await api.get<{ actions: PtyAction[] }>('/api/pty/actions')
+      setActions(r.actions ?? [])
     } catch (e) {
       setLoadErr(e instanceof Error ? e.message : String(e))
     } finally {
       setLoading(false)
     }
-  }, [loadSessions])
-
-  useEffect(() => {
-    void load()
-  }, [load])
-
-  /* 页面卸载时收尾：终端已经没法再交互，留着只会占服务端会话名额。 */
-  const liveSidRef = useRef<string | null>(null)
-  useEffect(() => {
-    liveSidRef.current = session?.session_id ?? null
-  }, [session])
-  useEffect(() => () => {
-    const sid = liveSidRef.current
-    if (sid) void api.del(`/api/pty/sessions/${sid}`).catch(() => {})
   }, [])
 
-  const host = hosts.find((h) => h.id === hostId) ?? null
+  useEffect(() => { void loadActions() }, [loadActions])
+  useEffect(() => { void refreshHosts() }, [refreshHosts])
 
-  const groups = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; kind: string; items: PtyAction[] }>()
-    for (const a of actions) {
-      let g = map.get(a.project_id)
-      if (!g) {
-        g = { id: a.project_id, name: a.project_name, kind: a.kind, items: [] }
-        map.set(a.project_id, g)
-      }
-      g.items.push(a)
-    }
-    return Array.from(map.values())
-  }, [actions])
-
-  const action = useMemo(
-    () => actions.find((a) => a.project_id === picked?.projectId && a.action_id === picked?.actionId) ?? null,
-    [actions, picked],
+  const usableHosts = useMemo(
+    () => (hosts as PtyHost[]).filter((h) => h.enabled !== false && !!h.exec),
+    [hosts],
+  )
+  const kernelProjects = useMemo(
+    () => projects.filter((p) => p.kind !== 'service'),
+    [projects],
   )
 
-  const pickAction = (a: PtyAction) => {
-    setPicked({ projectId: a.project_id, actionId: a.action_id })
-    setValues(defaultValues(a))
+  const host = usableHosts.find((h) => h.id === hostId) ?? null
+  const project = kernelProjects.find((p) => p.id === projectId) ?? null
+
+  /* ---------------------------------------------------------------- 选择默认值 */
+  useEffect(() => {
+    setHostId((cur) => {
+      if (cur && usableHosts.some((h) => h.id === cur)) return cur
+      if (initial.host && usableHosts.some((h) => h.id === initial.host)) return initial.host
+      /* 默认优先在线主机：SSH 主机离线时打开终端会失败。 */
+      return (usableHosts.find((h) => h.online) ?? usableHosts[0])?.id ?? ''
+    })
+  }, [usableHosts, initial.host])
+
+  useEffect(() => {
+    setProjectId((cur) => {
+      if (cur && kernelProjects.some((p) => p.id === cur)) return cur
+      if (initial.project && kernelProjects.some((p) => p.id === initial.project)) return initial.project
+      const withMenu = kernelProjects.find((p) => actions.some((a) => a.project_id === p.id))
+      return withMenu?.id ?? kernelProjects[0]?.id ?? ''
+    })
+  }, [kernelProjects, actions, initial.project])
+
+  /* 项目切了但角色不受支持时，自动落到受支持的角色。 */
+  useEffect(() => {
+    if (!project) return
+    const supported = (r: Role) => Boolean(project.roles?.[r]?.supported)
+    setRole((cur) => {
+      if (supported(cur)) return cur
+      if (supported('server')) return 'server'
+      if (supported('client')) return 'client'
+      return cur
+    })
+  }, [project])
+
+  const projectActions = useMemo(
+    () => actions.filter((a) => a.project_id === projectId && (a.role === role || a.role === 'any')),
+    [actions, projectId, role],
+  )
+
+  const createAction = useMemo(
+    () => projectActions.find((a) => a.action_id === 'node.create')
+      ?? projectActions.find((a) => a.action_id === 'node.batch_create')
+      ?? null,
+    [projectActions],
+  )
+
+  useEffect(() => {
+    setActionId((cur) => {
+      if (cur && projectActions.some((a) => a.action_id === cur)) return cur
+      if (initial.action && projectActions.some((a) => a.action_id === initial.action)) {
+        return initial.action
+      }
+      if (createAction) return createAction.action_id
+      const lowest = [...projectActions].sort(
+        (a, b) => (RISK_RANK[a.risk] ?? 9) - (RISK_RANK[b.risk] ?? 9),
+      )[0]
+      return lowest?.action_id ?? ''
+    })
+  }, [projectActions, createAction, initial.action])
+
+  const action = useMemo(
+    () => actions.find((a) => a.project_id === projectId && a.action_id === actionId) ?? null,
+    [actions, projectId, actionId],
+  )
+
+  /* 换动作时重置确认状态。交互动作不渲染参数表单：参数由终端里的原项目菜单询问。 */
+  useEffect(() => {
     setConfirmed(false)
     setOpenErr('')
-  }
+  }, [action?.project_id, action?.action_id])   // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** 高风险动作必须显式确认：后端要求带 confirm=action_id，否则 428。 */
-  const needsConfirm = !!action && (action.risk === 'high' || action.risk === 'critical')
+  const needsConfirm = !!action
+    && (action.requires_confirm ?? ['high', 'critical'].includes(action.risk))
+  const legacyParamCount = Object.keys(action?.params ?? {}).length
 
-  /* ---------------------------------------------------------------- 打开终端 */
-  const openTerminal = async () => {
-    if (!host || !action) return
-    if (needsConfirm && !confirmed) return
+  /* ---------------------------------------------------------------- URL / 会话 */
+  const writeQuery = useCallback((patch: Record<string, string | null>) => {
+    const next = new URLSearchParams(sp)
+    for (const [k, v] of Object.entries(patch)) {
+      if (v) next.set(k, v)
+      else next.delete(k)
+    }
+    setSp(next, { replace: true })
+  }, [sp, setSp])
+
+  const openTerminal = useCallback(async () => {
+    if (!host || !action || busy) return
+    if (needsConfirm && !confirmed) {
+      setOpenErr('这是高风险操作：请先勾选下方确认项。')
+      return
+    }
     setBusy(true)
     setOpenErr('')
+    const oldSid = session?.session_id ?? null
+    /* 先卸载旧终端再删会话：旧组件的 WS 回调不会污染新会话状态。 */
+    setSession(null)
+    setStatus('idle')
+    setPid(null)
+    setExitCode(null)
+    setSize(null)
     try {
-      if (session) {
-        try {
-          await api.del(`/api/pty/sessions/${session.session_id}`)
-        } catch {
-          /* 旧会话可能已自行结束 */
-        }
-        setSession(null)
+      if (oldSid) {
+        try { await api.del(`/api/pty/sessions/${oldSid}`) } catch { /* 可能已结束 */ }
       }
       const created = await api.post<PtySessionCreated>('/api/pty/sessions', {
         host_id: host.id,
         project_id: action.project_id,
         action_id: action.action_id,
-        params: payloadOf(values),
+        params: {},
         cols: 100,
         rows: 30,
         confirm: needsConfirm ? action.action_id : undefined,
       })
-      setPid(null)
-      setExitCode(null)
-      setConfirmed(false)
       setSession(created)
-      push('ok', '终端已启动')
-      void loadSessions()
+      setStatus('connecting')
+      /* 保留 confirmed：断线后「重新连接」会复用同一次确认。换动作时才重置。 */
+      writeQuery({
+        host: host.id, project: action.project_id, role, action: action.action_id,
+        intent: null,
+      })
+      notify('ok', '终端已启动')
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       setOpenErr(msg)
-      push('err', msg)
+      notify('err', msg)
     } finally {
       setBusy(false)
     }
-  }
+  }, [host, action, busy, needsConfirm, confirmed, session, role, writeQuery, notify])
 
-  const endCurrent = async () => {
+  const endCurrent = useCallback(async () => {
     if (!session) return
+    if (!window.confirm('结束服务端 PTY 会话？终端里正在运行的原项目菜单会被中断。')) return
     try {
       await api.del(`/api/pty/sessions/${session.session_id}`)
-      push('ok', '已请求结束会话')
-      void loadSessions()
+      notify('ok', '已请求结束会话')
     } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
+      notify('err', e instanceof Error ? e.message : String(e))
     }
-  }
+  }, [session, notify])
 
-  const endOther = async (sid: string) => {
-    try {
-      await api.del(`/api/pty/sessions/${sid}`)
-      push('ok', '已结束会话')
-      void loadSessions()
-    } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
+  const disconnect = useCallback(() => {
+    terminalRef.current?.disconnect()
+    notify('ok', '已断开网页终端；服务端 PTY 可能仍在运行')
+  }, [notify])
+
+  const copyTerminal = useCallback(async () => {
+    const r = await terminalRef.current?.copy()
+    if (!r || !r.ok) {
+      notify('err', r?.chars ? '浏览器拒绝了剪贴板访问' : '终端里还没有可复制的内容')
+      return
     }
-  }
+    notify('ok', `已复制 ${r.chars} 个字符`)
+  }, [notify])
+
+  const clearTerminal = useCallback(() => {
+    terminalRef.current?.clear()
+  }, [])
+
+  const toggleFullscreen = useCallback(async () => {
+    const was = !!document.fullscreenElement
+    const ok = await terminalRef.current?.fullscreen()
+    const now = !!document.fullscreenElement
+    setIsFullscreen(now)
+    if (!ok && !was && !now) notify('err', '浏览器拒绝进入全屏')
+  }, [notify])
+
+  useEffect(() => {
+    const h = () => setIsFullscreen(!!document.fullscreenElement)
+    document.addEventListener('fullscreenchange', h)
+    return () => document.removeEventListener('fullscreenchange', h)
+  }, [])
+
+  /* 页面卸载时收尾：终端已经没法再交互，留着只会占服务端会话名额。 */
+  const liveSidRef = useRef<string | null>(null)
+  useEffect(() => { liveSidRef.current = session?.session_id ?? null }, [session])
+  useEffect(() => () => {
+    const sid = liveSidRef.current
+    if (sid) void api.del(`/api/pty/sessions/${sid}`).catch(() => {})
+  }, [])
 
   const onHello = (h: PtyHello) => setPid(h.pid)
-
   const onExit = (code: number) => {
     setExitCode(code)
-    void loadSessions()
+    setStatus('closed')
   }
+
+  const createIntent = initial.intent === 'create'
+  const showCreateReady = createIntent && !!createAction && actionId === createAction.action_id
+  const statusForUi: PageStatus = session ? status : 'idle'
+  /* 本地断开时服务端 PTY 可能还在跑，不要显示「已结束」。 */
+  const statusLabel = statusForUi === 'closed'
+    ? (exitCode !== null ? '已结束' : '已断开')
+    : STATUS_TEXT[statusForUi]
 
   /* ---------------------------------------------------------------- render */
   if (loading) {
     return (
-      <div className="flex items-center justify-center gap-3 py-24 text-sm text-muted">
-        <Spinner /> 正在读取可用主机与交互动作…
+      <div className="flex h-full items-center justify-center gap-3 text-sm text-muted">
+        <Spinner /> 正在读取交互菜单…
       </div>
     )
   }
 
   if (loadErr) {
     return (
-      <Card className="mx-auto mt-10 max-w-lg">
-        <CardHeader title="无法加载交互终端" subtitle="控制中心当前没有返回可用数据" />
-        <div className="space-y-3 p-4">
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] leading-relaxed text-red-300">
+      <div className="flex h-full items-center justify-center p-4">
+        <div className="w-full max-w-lg rounded-xl border border-line bg-surface p-4">
+          <div className="mb-2 text-sm font-semibold">无法加载交互终端</div>
+          <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] leading-relaxed text-red-300">
             {loadErr}
           </div>
-          <button className="btn-outline btn-sm" onClick={() => void load()}>
+          <button className="btn-outline btn-sm" onClick={() => void loadActions()}>
             <RefreshCw size={13} /> 重试
           </button>
         </div>
-      </Card>
+      </div>
     )
   }
 
   return (
-    <div className="flex flex-col gap-4 lg:h-[calc(100vh-6.5rem)] lg:min-h-[34rem]">
-      <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(0,23rem)_minmax(0,1fr)]">
-        {/* ---------------- 左：主机 + 动作 + 参数 ---------------- */}
-        <div className="flex min-h-0 flex-col gap-3 overflow-y-auto pr-0.5 scroll-thin">
-          <Card>
-            <CardHeader
-              title="目标主机"
-              subtitle="仅显示已配置执行方式的主机"
-              right={<Badge tone="neutral">{hosts.length}</Badge>}
-            />
-            <div className="space-y-2 p-3">
-              {hosts.length === 0 ? (
-                <div className="text-[11.5px] leading-relaxed text-muted">
-                  没有可用于终端的主机。请先在「主机管理」中配置本机或 SSH 执行方式。
-                </div>
-              ) : (
-                <>
-                  <Field label="主机" required>
-                    <select className="input" value={hostId} onChange={(e) => setHostId(e.target.value)}>
-                      {hosts.map((h) => (
-                        <option key={h.id} value={h.id}>
-                          {h.name}
-                          {h.online ? '' : '（Agent 离线）'}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                  {host && (
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
-                      {host.online ? <Badge tone="ok" dot>在线</Badge> : <Badge tone="warn" dot>离线</Badge>}
-                      <span className="truncate">{host.ipv4 || host.address || host.os || '—'}</span>
-                      {host.exec?.detail && <span className="truncate">· {host.exec.detail}</span>}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </Card>
+    <div
+      ref={workspaceRef}
+      data-terminal-workspace
+      data-testid="terminal-workspace"
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-bg"
+    >
+      {/* ============================================================ 顶部工具栏 */}
+      <div data-testid="terminal-topbar" className="shrink-0 border-b border-line bg-surface">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
+          <div className="flex shrink-0 items-center gap-1.5">
+            <SquareTerminal size={14} className="text-accent" />
+            <span className="text-[12.5px] font-semibold">交互终端</span>
+            <span className="hidden text-[10.5px] text-muted/80 sm:inline">原项目菜单 · 独立工作区</span>
+          </div>
 
-          <Card className="min-h-0">
-            <CardHeader
-              title="交互动作"
-              subtitle="按项目分组，点选后可在终端里完成真实菜单"
-              right={<Badge tone="neutral">{actions.length}</Badge>}
-            />
-            <div className="space-y-3 p-3">
-              {groups.length === 0 && (
-                <EmptyState title="没有可用的交互动作" hint="后端清单里还没有登记 pty 类型的动作。" />
-              )}
-              {groups.map((g) => (
-                <div key={g.id}>
-                  <div className="mb-1.5 flex items-center gap-1.5 px-0.5">
-                    <span className="text-[11px] font-semibold text-muted">{g.name}</span>
-                    <span className="text-[10px] uppercase tracking-wider text-muted/60">{g.kind}</span>
-                  </div>
-                  <div className="space-y-1.5">
-                    {g.items.map((a) => {
-                      const active = picked?.projectId === a.project_id && picked?.actionId === a.action_id
-                      return (
-                        <button
-                          key={`${a.project_id}/${a.action_id}`}
-                          onClick={() => pickAction(a)}
-                          className={clsx(
-                            'block w-full rounded-lg border px-2.5 py-2 text-left transition-colors',
-                            active ? 'border-accent bg-accent/8' : 'border-line hover:bg-elevated/60',
-                          )}
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className={clsx('text-[12.5px] font-medium', active && 'text-accent')}>
-                              {a.title}
-                            </span>
-                            <RiskBadge risk={a.risk} />
-                          </div>
-                          {a.description && (
-                            <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-muted">
-                              {a.description}
-                            </div>
-                          )}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
+          <span className="hidden h-4 w-px shrink-0 bg-line md:block" />
+
+          <Picker label="主机">
+            <select
+              className={clsx(SELECT_CLS, 'max-w-[11rem]')}
+              value={hostId}
+              onChange={(e) => { setHostId(e.target.value); writeQuery({ host: e.target.value }) }}
+              title={host?.exec?.detail ?? '请选择执行器'}
+              disabled={usableHosts.length === 0}
+            >
+              {usableHosts.length === 0 && <option value="">没有可用主机</option>}
+              {usableHosts.map((h) => (
+                <option key={h.id} value={h.id}>
+                  {h.name}
+                  {h.exec?.transport === 'ssh' ? ' · SSH' : ' · 本机'}
+                  {h.online ? '' : '（离线）'}
+                </option>
               ))}
-            </div>
-          </Card>
+            </select>
+          </Picker>
 
-          <Card>
-            <CardHeader title="参数与启动" subtitle="打开终端前可先把菜单要问的参数填好" />
-            <div className="space-y-3 p-3">
-              {!action ? (
-                <div className="text-[11.5px] leading-relaxed text-muted">
-                  先在上方选择一台主机和一个交互动作。
-                </div>
-              ) : (
-                <>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <SquareTerminal size={13} className="text-muted" />
-                    <span className="text-[12px] font-medium">{action.title}</span>
-                    <RiskBadge risk={action.risk} />
-                  </div>
+          <Picker label="项目">
+            <select
+              className={clsx(SELECT_CLS, 'max-w-[9rem]')}
+              value={projectId}
+              onChange={(e) => {
+                setProjectId(e.target.value)
+                setRole((r) => (Boolean(projects.find((p) => p.id === e.target.value)?.roles?.[r]?.supported) ? r : 'server'))
+                writeQuery({ project: e.target.value, role: null, action: null })
+              }}
+              disabled={kernelProjects.length === 0}
+            >
+              {kernelProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </Picker>
 
-                  {Object.keys(action.params ?? {}).length === 0 ? (
-                    <div className="text-[11.5px] leading-relaxed text-muted">
-                      这个动作没有参数，打开终端后按菜单提示操作即可。
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {Object.entries(action.params).map(([name, def]) => (
-                        <ParamField
-                          key={name}
-                          name={name}
-                          def={def}
-                          value={values[name]}
-                          onChange={(v) => setValues((s) => ({ ...s, [name]: v }))}
-                        />
-                      ))}
-                    </div>
-                  )}
+          <Picker label="角色">
+            <select
+              className={clsx(SELECT_CLS, 'w-[4.8rem]')}
+              value={role}
+              onChange={(e) => {
+                setRole(e.target.value as Role)
+                writeQuery({ role: e.target.value, action: null })
+              }}
+            >
+              <option value="server" disabled={!project?.roles?.server?.supported}>服务端</option>
+              <option value="client" disabled={!project?.roles?.client?.supported}>客户端</option>
+            </select>
+          </Picker>
 
-                  {needsConfirm && (
-                    <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/8 px-2.5 py-2">
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 h-3.5 w-3.5 accent-red-500"
-                        checked={confirmed}
-                        onChange={(e) => setConfirmed(e.target.checked)}
-                      />
-                      <span className="text-[11.5px] leading-relaxed">
-                        我确认这是 <b>{action.risk === 'critical' ? '极高风险' : '高风险'}</b> 操作，
-                        且已核对目标主机与项目。
-                      </span>
-                    </label>
-                  )}
+          <Picker label="菜单">
+            <select
+              className={clsx(SELECT_CLS, 'max-w-[13rem]')}
+              value={actionId}
+              onChange={(e) => { setActionId(e.target.value); writeQuery({ action: e.target.value }) }}
+              disabled={projectActions.length === 0}
+              title={action?.description ?? ''}
+            >
+              {projectActions.length === 0 && <option value="">没有可用的交互动作</option>}
+              {projectActions.map((a) => (
+                <option key={`${a.project_id}/${a.action_id}`} value={a.action_id}>
+                  {a.title}
+                </option>
+              ))}
+            </select>
+          </Picker>
 
-                  {openErr && (
-                    <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11.5px] leading-relaxed text-red-300">
-                      {openErr}
-                    </div>
-                  )}
-
-                  <button
-                    className="btn-primary w-full"
-                    onClick={() => void openTerminal()}
-                    disabled={busy || !hostId || (needsConfirm && !confirmed)}
-                  >
-                    {busy ? <Spinner /> : <Play size={13} />} 打开终端
-                  </button>
-                  <div className="text-[10.5px] leading-relaxed text-muted/80">
-                    终端只能运行清单里登记的交互菜单，不会给你一个任意 shell。
-                  </div>
-                </>
-              )}
-            </div>
-          </Card>
-
-          {sessions.length > 0 && (
-            <Card>
-              <CardHeader
-                title="运行中的终端"
-                subtitle="其他标签页打开的终端会话可在这里结束"
-                right={<Badge tone="info">{sessions.length}</Badge>}
-              />
-              <div className="divide-y divide-line/70">
-                {sessions.map((s) => (
-                  <div key={s.id} className="flex items-center gap-2 px-3 py-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[11.5px] font-medium">
-                        {s.host} · {s.action_id}
-                      </div>
-                      <div className="truncate font-mono text-[10px] text-muted">
-                        {s.id} {s.pid != null ? `· pid ${s.pid}` : ''}
-                      </div>
-                    </div>
-                    <button className="btn-ghost btn-sm" onClick={() => void endOther(s.id)} title="结束会话">
-                      <X size={13} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </Card>
-          )}
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {host && (
+              <span
+                className="hidden max-w-[13rem] truncate text-[10.5px] text-muted xl:inline"
+                title={host.exec?.detail || (host.online ? '执行器可用' : '执行器不可达')}
+              >
+                {host.exec?.transport === 'ssh' ? 'SSH 执行器' : '本机执行器'}
+                {host.online ? '' : ' · 离线'}
+              </span>
+            )}
+            <span className={clsx('h-1.5 w-1.5 shrink-0 rounded-full', STATUS_CLS[statusForUi],
+              statusForUi === 'connecting' && 'live-dot')} />
+            <span className="text-[11px] text-muted">{statusLabel}</span>
+            {session && (
+              <button
+                type="button"
+                className="btn-outline btn-sm"
+                onClick={() => void openTerminal()}
+                disabled={busy || !action}
+                title="结束当前会话并创建一条全新的 PTY 会话"
+              >
+                {busy ? <Spinner className="h-3 w-3" /> : <RotateCcw size={12} />} 重开
+              </button>
+            )}
+            {!session && (
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => void openTerminal()}
+                disabled={busy || !host || !action || (needsConfirm && !confirmed)}
+              >
+                {busy ? <Spinner className="h-3 w-3" /> : <Play size={12} />} 打开终端
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* ---------------- 右：终端 ---------------- */}
-        <Card className="flex min-h-[60vh] flex-col overflow-hidden lg:min-h-0">
-          {session ? (
-            <>
-              <CardHeader
-                title={session.host.name}
-                subtitle={
-                  <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span>执行位置：{session.where.detail}</span>
-                    <span>· 会话 pid {pid ?? '—'}</span>
-                  </span>
-                }
-                right={
-                  <div className="flex items-center gap-1.5">
-                    {session.where.supported
-                      ? <Badge tone="ok" dot>终端就绪</Badge>
-                      : <Badge tone="warn">执行方式受限</Badge>}
-                    <button className="btn-outline btn-sm" onClick={() => void endCurrent()}>
-                      结束会话
-                    </button>
-                  </div>
-                }
-              />
-              <div className="min-h-0 flex-1">
-                <Terminal
-                  key={session.session_id}
-                  wsUrl={session.ws}
-                  onHello={onHello}
-                  onExit={onExit}
-                  onError={(msg) => push('err', msg)}
-                />
+        {flash && (
+          <div
+            aria-live="polite"
+            className={clsx(
+              'flex items-start gap-2 border-t px-3 py-1.5 text-[11.5px] leading-relaxed',
+              flash.kind === 'ok'
+                ? 'border-emerald-500/20 bg-emerald-500/8 text-emerald-300'
+                : 'border-red-500/25 bg-red-500/10 text-red-300',
+            )}
+          >
+            <span className="mt-px shrink-0">{flash.kind === 'ok' ? '✓' : '✕'}</span>
+            <span className="min-w-0 break-words">{flash.msg}</span>
+            <button
+              type="button"
+              className="ml-auto shrink-0 text-[11px] opacity-70 hover:opacity-100"
+              onClick={() => setFlash(null)}
+              aria-label="关闭提示"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {/* 交互动作不渲染参数表单：参数由终端里的原项目菜单询问。 */}
+        {!session && (needsConfirm || legacyParamCount > 0 || openErr) && (
+          <div className="border-t border-line/70 bg-bg/40 px-3 py-2">
+            {legacyParamCount > 0 && (
+              <div className="mb-2 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-300">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span className="min-w-0">
+                  该交互动作在清单里仍声明了 {legacyParamCount} 个参数。按新规范网页终端不渲染参数表单，
+                  交互问题请在终端里回答；如果服务端仍要求参数，请更新项目清单。
+                </span>
               </div>
-              {exitCode !== null && (
-                <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-line px-3 py-2 text-[11.5px] text-muted">
-                  <Badge tone={exitCode === 0 ? 'ok' : 'bad'}>退出码 {exitCode}</Badge>
-                  <span>如果刚才创建或删除了节点，请到「节点管理」点击「刷新」查看最新节点列表。</span>
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="flex h-full min-h-0 flex-col">
-              <CardHeader
-                title="网页交互终端"
-                subtitle="在真实终端里跑原项目的交互菜单"
-                right={<Badge tone="neutral">未连接</Badge>}
-              />
-              <div className="flex flex-1 items-center justify-center">
-                <EmptyState
-                  icon={<SquareTerminal size={22} />}
-                  title="还没有打开终端"
-                  hint="在左侧选择主机与交互动作，填写参数后点「打开终端」，即可在这里完成真实菜单交互。"
+            )}
+            {needsConfirm && action && (
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/8 px-2.5 py-1.5">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-3.5 w-3.5 accent-red-500"
+                  checked={confirmed}
+                  onChange={(e) => setConfirmed(e.target.checked)}
                 />
+                <span className="text-[11px] leading-relaxed">
+                  我确认这是 <b>{action.risk === 'critical' ? '极高风险' : '高风险'}</b> 操作，
+                  且已核对目标主机、项目与角色。
+                </span>
+              </label>
+            )}
+            {openErr && (
+              <div className="mt-2 flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-red-300">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">{openErr}</span>
               </div>
-              {exitCode !== null && (
-                <div className="flex shrink-0 items-center gap-2 border-t border-line px-3 py-2 text-[11.5px] text-muted">
-                  <AlertTriangle size={13} className="text-amber-400" />
-                  <span>上一次会话退出码 {exitCode}；如需查看结果，请到「节点管理」刷新节点列表。</span>
-                </div>
-              )}
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ============================================================ 终端区域 */}
+      <div data-testid="terminal-area" className="min-h-0 flex-1 overflow-hidden bg-[#0a0c12]">
+        {session ? (
+          <Terminal
+            key={session.session_id}
+            ref={terminalRef}
+            wsUrl={session.ws}
+            onHello={onHello}
+            onExit={onExit}
+            onStatusChange={setStatus}
+            onResize={(cols, rows) => setSize({ cols, rows })}
+            onError={(msg) => notify('err', msg)}
+            onReconnect={() => void openTerminal()}
+            reconnectBusy={busy}
+            fullscreenTarget={workspaceRef}
+          />
+        ) : (
+          <div className="flex h-full min-h-0 flex-col items-center justify-center gap-3 px-6 py-6 text-center">
+            <div className="rounded-full bg-elevated p-3 text-muted">
+              <SquareTerminal size={22} />
             </div>
-          )}
-        </Card>
+            <div className="text-sm font-medium">
+              {host && action ? '还没有打开终端' : '先选择主机、项目与角色'}
+            </div>
+            <p className="max-w-xl text-xs leading-relaxed text-muted">
+              {host && action
+                ? `点击「打开终端」后，会在 ${host.name} 上运行 ${project?.name ?? action.project_name} 的原项目菜单（${action.title}）。创建、填参数、确认等交互全部在终端里完成，控制中心不会代替你回答。`
+                : usableHosts.length === 0
+                  ? '没有已配置执行方式的主机。请先到「主机管理」添加本机或 SSH 执行器。'
+                  : projectActions.length === 0
+                    ? '该项目/角色在清单里还没有登记网页交互菜单。'
+                    : '在顶部选择主机、项目与角色，再选择要运行的菜单。'}
+            </p>
+
+            {host && !host.online && (
+              <div className="max-w-xl rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-left text-[11.5px] leading-relaxed text-amber-300">
+                <div className="mb-1 flex items-center gap-1.5 font-medium">
+                  <AlertTriangle size={12} /> 主机当前标记为不可达
+                </div>
+                {host.exec?.transport === 'ssh'
+                  ? 'SSH 主机需要最近一次成功扫描才算可达；请先在「主机管理」里扫描一次，或打开终端时由服务端再次校验。'
+                  : '本机执行器通常恒定可达；如果这里显示离线，请检查控制中心的服务状态。'}
+              </div>
+            )}
+
+            {usableHosts.length === 0 && (
+              <Link className="btn-outline btn-sm" to="/hosts">去配置主机</Link>
+            )}
+
+            {createIntent && project && !createAction && (
+              <div className="max-w-xl rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-left text-[11.5px] leading-relaxed text-amber-300">
+                <div className="mb-1 flex items-center gap-1.5 font-medium">
+                  <AlertTriangle size={12} /> 该项目没有登记交互式创建入口
+                </div>
+                网页终端只能运行清单里登记过的 pty 菜单。当前 {project.name} 的
+                <span className="font-mono"> node.create </span>
+                是非交互动作，因此这里只能打开其它已登记的菜单；要让「创建节点」也走终端，
+                需要在项目清单里补一条 pty 类型的 node.create。
+              </div>
+            )}
+
+            {showCreateReady && createAction && (
+              <div className="max-w-xl rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-[11.5px] leading-relaxed text-emerald-300">
+                已定位到「{createAction.title}」菜单：打开终端后会直接运行原项目脚本。
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ============================================================ 底部操作栏 */}
+      <div data-testid="terminal-bottombar" className="shrink-0 border-t border-line bg-surface">
+        <div className="flex flex-wrap items-center gap-1.5 px-3 py-2">
+          <button
+            type="button"
+            className="btn-outline btn-sm"
+            onClick={disconnect}
+            disabled={!session || statusForUi === 'closed'}
+            title="只断开网页与 PTY 的连接，服务端进程可能仍在运行"
+          >
+            <Unplug size={12} /> 断开会话
+          </button>
+          <button
+            type="button"
+            className="btn-outline btn-sm text-red-300 hover:bg-red-500/10"
+            onClick={() => void endCurrent()}
+            disabled={!session}
+            title="结束服务端 PTY 会话（中断终端里正在运行的原项目菜单）"
+          >
+            <Square size={12} /> 结束操作
+          </button>
+          <span className="mx-0.5 hidden h-4 w-px bg-line sm:block" />
+          <button
+            type="button"
+            className="btn-outline btn-sm"
+            onClick={() => void copyTerminal()}
+            disabled={!session}
+          >
+            <Copy size={12} /> 复制终端内容
+          </button>
+          <button
+            type="button"
+            className="btn-outline btn-sm"
+            onClick={clearTerminal}
+            disabled={!session}
+          >
+            <Eraser size={12} /> 清屏
+          </button>
+          <button
+            type="button"
+            className="btn-outline btn-sm"
+            onClick={() => void toggleFullscreen()}
+            disabled={!session}
+            title="全屏终端工作区（工具栏与操作栏保留）"
+          >
+            {isFullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            {isFullscreen ? '退出全屏' : '全屏'}
+          </button>
+
+          <div className="ml-auto flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted">
+            <span className="flex items-center gap-1.5">
+              <span className={clsx('h-1.5 w-1.5 rounded-full', STATUS_CLS[statusForUi])} />
+              {statusLabel}
+            </span>
+            {session && <span className="font-mono">pid {pid ?? '—'}</span>}
+            {size && <span className="font-mono">{size.cols}×{size.rows}</span>}
+            {exitCode !== null && (
+              <span className={clsx('font-mono', exitCode === 0 ? 'text-emerald-400' : 'text-red-400')}>
+                退出码 {exitCode}
+              </span>
+            )}
+            {session && (
+              <span className="hidden max-w-[16rem] truncate sm:inline" title={session.where.detail}>
+                {session.host.name} · {session.where.detail}
+              </span>
+            )}
+            {session && !session.where.supported && (
+              <Badge tone="warn"><ShieldAlert size={10} /> 执行方式受限</Badge>
+            )}
+          </div>
+        </div>
       </div>
     </div>
-  )
-}
-
-/* ------------------------------------------------------------------ 参数控件 */
-function ParamField({
-  name, def, value, onChange,
-}: {
-  name: string
-  def: PtyParamDef
-  value: unknown
-  onChange: (v: unknown) => void
-}) {
-  if (def.kind === 'enum') {
-    const values = def.values ?? []
-    return (
-      <Field label={name} required={def.required} hint={def.hint}>
-        <select className="input" value={String(value ?? '')} onChange={(e) => onChange(e.target.value)}>
-          <option value="">— 选择 —</option>
-          {values.map((v) => (
-            <option key={v || '__auto'} value={v}>
-              {def.presets?.[v] ?? (v || '脚本默认')}
-            </option>
-          ))}
-        </select>
-      </Field>
-    )
-  }
-
-  if (def.kind === 'bool') {
-    // 不要套 Field（Field 本身是 <label>，嵌套 label 会让点击被转发两次）。
-    return (
-      <div>
-        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-line px-2.5 py-2">
-          <span className="text-[12px] font-medium text-muted">{name}</span>
-          <input
-            type="checkbox"
-            className="h-3.5 w-3.5 accent-indigo-500"
-            checked={Boolean(value)}
-            onChange={(e) => onChange(e.target.checked)}
-          />
-        </label>
-        {def.hint && <div className="mt-1 text-[11px] leading-relaxed text-muted/80">{def.hint}</div>}
-      </div>
-    )
-  }
-
-  if (def.kind === 'multiline' || def.multiple) {
-    const text = Array.isArray(value) ? (value as unknown[]).join('\n') : String(value ?? '')
-    return (
-      <Field label={name} required={def.required} hint={def.hint}>
-        <textarea
-          className="input min-h-[88px] font-mono text-[12px]"
-          value={text}
-          onChange={(e) => onChange(def.multiple
-            ? e.target.value.split('\n').map((s) => s.trim()).filter(Boolean)
-            : e.target.value)}
-        />
-      </Field>
-    )
-  }
-
-  const numeric = def.kind === 'int' || def.kind === 'port'
-  return (
-    <Field
-      label={name}
-      required={def.required}
-      hint={def.hint ?? (def.kind === 'port' ? '1-65535，留空=自动' : undefined)}
-    >
-      <input
-        className="input"
-        type={numeric ? 'number' : 'text'}
-        min={numeric ? def.min ?? (def.kind === 'port' ? 1 : undefined) : undefined}
-        max={numeric ? def.max ?? (def.kind === 'port' ? 65535 : undefined) : undefined}
-        value={String(value ?? '')}
-        placeholder={def.default != null && def.default !== '' ? String(def.default) : ''}
-        onChange={(e) => onChange(numeric
-          ? (e.target.value === '' ? '' : Number(e.target.value))
-          : e.target.value)}
-      />
-    </Field>
   )
 }

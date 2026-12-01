@@ -76,3 +76,22 @@
 .animate-in { animation: pcc-fade .18s ease-out both; }
 @keyframes pcc-pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
 .live-dot { animation: pcc-pulse 1.8s ease-in-out infinite; }
+
+/* ---------------------------------------------------------------- 交互终端工作区 */
+/* 整页工作区：页面本身不滚动，只有 xterm 自己的缓冲区在滚动。 */
+[data-terminal-workspace] {
+  height: 100%;
+  min-height: 0;
+}
+[data-terminal-workspace]:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  background: rgb(var(--bg));
+}
+/* 全屏后浏览器可能保留默认边距，这里统一清掉。 */
+[data-terminal-workspace]:fullscreen > * {
+  min-height: 0;
+}
+[data-terminal-workspace] .xterm-viewport {
+  overscroll-behavior: contain;
+}

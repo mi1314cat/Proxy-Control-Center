@@ -49,6 +49,15 @@ def register(router, ctx: Ctx) -> None:
         if role and not proj.role_supported(role):
             raise bad_request(f"project '{project_id}' does not support role '{role}'")
 
+        # 交互式动作不允许走任务队列：在派发阶段就拒绝，而不是入队后执行时才失败。
+        from .pty.manager import ensure_runner_action
+        from .pty.manager import PtyPolicyError
+        try:
+            ensure_runner_action(getattr(action, "exec", {}) or {},
+                                 where=f"{project_id}/{action_id}")
+        except PtyPolicyError as e:
+            raise ApiError(409, "interactive_action_requires_pty", str(e))
+
         clean = action.validate_params(params)
         # bool 参数校验后是字符串 "0"/"1"，bool("0") 为真 —— 必须显式判断
         is_dry = str(clean.get("dry_run", "0")).strip().lower() in ("1", "true", "yes", "on")

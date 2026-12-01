@@ -216,6 +216,14 @@ export function ActionRunner({
       </>
     }>
       <div className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated/60 px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+          <Terminal size={12} className="shrink-0" />
+          <span className="min-w-0">
+            非交互动作：填写参数后由任务执行器运行，<b className="text-ink">不需要网页终端</b>。
+          </span>
+          {action.id.endsWith('.batch') && <Badge tone="info">批量</Badge>}
+        </div>
+
         {action.description && (
           <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5 text-[12px] leading-relaxed text-muted">
             {action.description}
