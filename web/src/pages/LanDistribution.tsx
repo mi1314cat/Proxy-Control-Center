@@ -25,6 +25,9 @@ export interface LanFields {
   bind?: string
   port?: number | null
   url?: string
+  url_masked?: string
+  token_ready?: boolean
+  remote?: boolean
   token_masked?: string
   token_path?: string
   config_path?: string
@@ -40,7 +43,10 @@ export interface LanRow extends LanFields {
 }
 
 interface LanSummary { supported: number; active: number; total: number }
-interface LanResponse { host: { id: string; name: string }; lan: LanRow[]; summary: LanSummary }
+interface LanResponse {
+  host: { id: string; name: string; lan_ip?: string; transport?: string; remote?: boolean }
+  lan: LanRow[]; summary: LanSummary
+}
 interface HostLite {
   id: string; name: string; online?: boolean
   kind?: string; ipv4?: string | null; address?: string | null
@@ -117,9 +123,12 @@ export function LanCard({ clientId, lan, busy, onRefresh, title = '局域网分�
   const name = CLIENT_NAME[clientId] ?? clientId
   const notProvided = lanNotProvided(lan)
 
+  const shown = lan.url_masked || lan.url || ''
   const copyUrl = async () => {
-    const ok = await copyText(lan.url ?? '')
-    push(ok ? 'ok' : 'info', copyHint(ok))
+    const ok = await copyText(lan.url || shown)
+    push(ok ? 'ok' : 'info', ok
+      ? '已复制完整地址（含访问令牌，仅在你信任的局域网内分享）'
+      : copyHint(false))
   }
 
   return (
@@ -149,8 +158,8 @@ export function LanCard({ clientId, lan, busy, onRefresh, title = '局域网分�
           <KV k="端口" v={lan.port ?? '—'} mono />
           <KV k="局域网地址" v={
             <span className="inline-flex flex-wrap items-center justify-end gap-2">
-              <span className="break-all font-mono text-[11px]">{lan.url || '—'}</span>
-              {lan.url ? <button className="btn-outline btn-sm" onClick={() => void copyUrl()}>
+              <span className="break-all font-mono text-[11px]">{shown || '—'}</span>
+              {(lan.url || shown) ? <button className="btn-outline btn-sm" onClick={() => void copyUrl()}>
                 <Copy size={10} /> 复制
               </button> : null}
             </span>
@@ -201,7 +210,9 @@ export default function LanDistribution() {
         if (stop) return
         const list = r.hosts ?? []
         setHosts(list)
-        setHostId((cur) => (cur && list.some((h) => h.id === cur) ? cur : list[0]?.id ?? ''))
+        const local = list.find((h) => h.kind === 'local')
+        setHostId((cur) => (cur && list.some((h) => h.id === cur)
+          ? cur : (local?.id ?? list[0]?.id ?? '')))
       } catch (e) {
         if (!stop) setErr(errText(e))
       }
@@ -223,6 +234,8 @@ export default function LanDistribution() {
     void load(hostId)
   }, [hostId])
 
+  const hostRemote = data?.host?.remote ?? false
+  const lanIp = data?.host?.lan_ip ?? ''
   const summary = data?.summary ?? { supported: 0, active: 0, total: 0 }
   const rows = data?.lan ?? []
   const pct = summary.total ? Math.round((summary.active / summary.total) * 100) : 0
@@ -295,7 +308,7 @@ export default function LanDistribution() {
       const ok = await copyText(url)
       push(ok ? 'ok' : 'info', copyHint(ok))
     } catch {
-      push('err', '浏览器拒绝了剪贴板访问')
+      push('err', copyHint(false))
     }
   }
 
@@ -308,6 +321,18 @@ export default function LanDistribution() {
         与独立部署的「公共分享服务」完全分离：两者互不引用、互不影响，本页不读写任何公共分享链接。
       </div>
 
+      {hostRemote && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-relaxed text-amber-300">
+          当前选的是**远程主机**（{data?.host?.name}），它不在你的局域网里：下面的地址只有该主机所在的网络能访问，
+          复制到手机/电脑上大概率打不开。局域网分发请选「（本机）」。
+        </div>
+      )}
+      {!hostRemote && lanIp && (
+        <div className="text-[11px] leading-relaxed text-muted">
+          本机局域网地址：<span className="mono text-ink">{lanIp}</span> —— 同一局域网内的手机/电脑可以直接用下面的订阅地址。
+        </div>
+      )}
+
       {/* 主机 + 操作 */}
       <Card>
         <div className="flex flex-col gap-2 p-3 lg:flex-row lg:items-center">
@@ -316,11 +341,12 @@ export default function LanDistribution() {
             <select className="input w-auto max-w-[16rem]" value={hostId}
               onChange={(e) => setHostId(e.target.value)} disabled={hosts.length === 0}>
               {hosts.length === 0 && <option value="">（没有主机）</option>}
-              {hosts.map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name}{h.online === false ? '（离线）' : ''}
-                </option>
-              ))}
+              {[...hosts].sort((a, b) => (a.kind === 'local' ? -1 : b.kind === 'local' ? 1 : 0))
+                .map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.name}{h.kind === 'local' ? '（本机）' : '（远程，不在你的局域网）'}
+                  </option>
+                ))}
             </select>
             {hosts.find((h) => h.id === hostId) && (
               <span className="hidden truncate font-mono text-[10.5px] text-muted sm:inline">

@@ -160,6 +160,13 @@ def config_payload(bundle: dict, *, reveal: bool) -> dict:
     }
 
 
+def _lan_public(lan: dict) -> dict:
+    """列表接口用的 LAN 片段：绝不含原始 token。"""
+    out = dict(lan or {})
+    out.pop("token", None)
+    return out
+
+
 def register(router, ctx: Ctx) -> None:
 
     @router.get("/api/hosts/{host_id}/clients")
@@ -249,9 +256,27 @@ def register(router, ctx: Ctx) -> None:
         host = _host_or_404(ctx, host_id)
         reg = _registry_for(ctx, host)
         out = reg.refresh_all()
+        # 拼「能直接用」的局域网地址：真实 IP + 真实 token。
+        # 只有本机（或配置了局域网地址的主机）才给可用地址；远程主机标注出来，
+        # 避免在 CC 上误把公网 VPS 的分发地址当成本地链接。
+        lan_ip = (to_dict(host).get("ipv4") or "").strip()
         rows = []
         for cid, snap in out["clients"].items():
             lan = snap.get("lan") or {}
+            path_tpl = lan.get("path") or ""
+            tok_raw = lan.get("token") or ""
+            usable_host = lan_ip or ((to_dict(host).get("address") or "").strip()
+                                     if (host["transport"] or "local") != "ssh" else "")
+            real_url = ""
+            # 只有真的读到 token 才给「可复制」的地址；读不到就留空并让 notes 说清楚，
+            # 绝不返回 `<token>` 这种复制了也用不了的占位串。
+            if lan.get("port") and path_tpl and usable_host and tok_raw:
+                real_url = f"http://{usable_host}:{lan['port']}" + \
+                    path_tpl.replace("{token}", tok_raw)
+            elif lan.get("port") and not tok_raw:
+                msg = "没有读到分发令牌（原项目的 token 文件缺失），无法生成可用链接"
+                lan["notes"] = (str(lan.get("notes") or "") + "；" + msg).strip("；")
+            masked_url = lan.get("url_masked") or ""
             rows.append({
                 "client_id": cid,
                 "client_status": snap.get("status"),
@@ -262,7 +287,10 @@ def register(router, ctx: Ctx) -> None:
                 "bind": lan.get("bind") or "",
                 "port": lan.get("port"),
                 "pid": lan.get("pid"),
-                "url": lan.get("url") or "",
+                "url": real_url,
+                "url_masked": masked_url,
+                "token_ready": bool(tok_raw),
+                "remote": (host["transport"] or "local") == "ssh",
                 "token_masked": lan.get("token_masked") or "",
                 "token_path": lan.get("token_path") or "",
                 "config_path": lan.get("config_path") or "",
@@ -271,7 +299,14 @@ def register(router, ctx: Ctx) -> None:
                 "log_hint": lan.get("log_hint") or "",
                 "notes": lan.get("notes") or "",
             })
-        return {"host": {"id": host["id"], "name": host["name"]},
+        ctx.db.audit(req.ctx["user"]["username"], "lan.list",
+                     target=host["id"], ip=req.client_ip,
+                     detail={"lan_ip": lan_ip,
+                             "surfaces": [r["client_id"] for r in rows if r["url"]]})
+        return {"host": {"id": host["id"], "name": host["name"],
+                         "lan_ip": lan_ip,
+                         "transport": host["transport"] or "local",
+                         "remote": (host["transport"] or "local") == "ssh"},
                 "lan": rows,
                 "summary": {
                     "supported": sum(1 for r in rows if r["supported"]),
