@@ -211,3 +211,63 @@ class XrayClientAdapterTests(unittest.TestCase):
         snap = self._adapter(table).probe()
         self.assertFalse(snap.lan.supported)
         self.assertEqual(snap.lan.status, "")
+
+
+class OtherClientAdaptersTests(unittest.TestCase):
+    def _fake(self, table):
+        return FakeExecutor(table, ("", 0))
+
+    def test_mihomo_lan_is_bare_process(self):
+        from pcc.clients.others import MihomoClientAdapter
+        table = {
+            'if [ -d "/root/catmi/mihomo-client" ]': "/root/catmi/mihomo-client\n",
+            "mihomo -v | head -1": "Mihomo Meta v1.19.32 linux arm64\n",
+            "systemctl is-active mihomo-client.service": "active\n",
+            "ss -lntp": ('LISTEN 0 4096 0.0.0.0:19100 0.0.0.0:* users:(("python3",pid=42))\n'
+                         'LISTEN 0 4096 127.0.0.1:7890 0.0.0.0:* users:(("mihomo",pid=7))\n'),
+        }
+        snap = MihomoClientAdapter(self._fake(table)).probe()
+        self.assertEqual(snap.status, "ok")
+        self.assertTrue(snap.lan.supported)
+        self.assertEqual(snap.lan.port, 19100)
+        self.assertIn("无 systemd", snap.lan.service)
+
+    def test_singbox_lan_service_and_token(self):
+        from pcc.clients.others import SingBoxClientAdapter
+        table = {
+            'if [ -d "/opt/sb-client" ]': "/opt/sb-client\n",
+            "version | head -1": "sing-box version 1.14.2\n",
+            "systemctl is-active sb-client.service": "active\n",
+            "sb-client-sub.service && echo yes": "yes\n",
+            "systemctl is-active sb-client-sub.service": "active\n",
+            "ss -lntp": 'LISTEN 0 5 0.0.0.0:9293 0.0.0.0:* users:(("python3",pid=9))\n',
+            'cat "/opt/sb-client/share-state/sub-token"': "abcdef1234567890\n",
+        }
+        snap = SingBoxClientAdapter(self._fake(table)).probe()
+        self.assertTrue(snap.lan.supported)
+        self.assertEqual(snap.lan.service, "sb-client-sub.service")
+        self.assertEqual(snap.lan.port, 9293)
+        self.assertEqual(snap.lan.token_masked.count("*"), 8)
+
+    def test_hysteria2_reports_no_lan(self):
+        from pcc.clients.others import Hysteria2ClientAdapter
+        table = {
+            'if [ -d "/root/catmi/hy2_client" ]': "/root/catmi/hy2_client\n",
+            "hysteria version": "banner line\nv2.12.3\n",
+            "systemctl is-active hysteria-client.service": "inactive\n",
+        }
+        snap = Hysteria2ClientAdapter(self._fake(table)).probe()
+        self.assertFalse(snap.lan.supported)
+        self.assertIn("没有局域网分发", snap.lan.notes)
+        self.assertEqual(snap.engine_version, "v2.12.3")
+
+    def test_ports_identify_kernel_not_url_shape(self):
+        """CC 上有 4 个分发面；必须按端口+进程归属，不能按 URL 猜。"""
+        from pcc.clients.others import MihomoClientAdapter
+        table = {
+            'if [ -d "/root/catmi/mihomo-client" ]': "/root/catmi/mihomo-client\n",
+            "ss -lntp": ('LISTEN 0 5 0.0.0.0:9293 0.0.0.0:* users:(("python3",pid=1))\n'
+                         'LISTEN 0 5 0.0.0.0:8095 0.0.0.0:* users:(("python3",pid=2))\n'),
+        }
+        snap = MihomoClientAdapter(self._fake(table)).probe()
+        self.assertFalse(snap.lan.supported)   # 9293/8095 不属于 mihomo
