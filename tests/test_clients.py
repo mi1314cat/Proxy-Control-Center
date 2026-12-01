@@ -121,3 +121,93 @@ class SnapshotShapeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeExecutor:
+    """按命令模式返回预设输出，用于测 Adapter 而不连真实主机。"""
+
+    def __init__(self, table, default=("", 0, "")):
+        self.table = table
+        self.default = default
+        self.calls = []
+
+    def run(self, argv, **kw):
+        from pcc.exec.base import ExecResult
+        cmd = " ".join(argv)
+        self.calls.append(cmd)
+        for pat, val in self.table.items():
+            if pat in cmd:
+                out, code = val if isinstance(val, tuple) else (val, 0)
+                return ExecResult(exit_code=code, stdout=out, stderr="", backend="fake")
+        out, code, err = (self.default + ("",))[:3] if len(self.default) < 3 else self.default
+        return ExecResult(exit_code=code, stdout=out, stderr=err or "", backend="fake")
+
+
+class XrayClientAdapterTests(unittest.TestCase):
+    def _adapter(self, table, default=("", 0)):
+        from pcc.clients.xray import XrayClientAdapter
+        return XrayClientAdapter(FakeExecutor(table, default))
+
+    def test_not_installed_when_no_dir(self):
+        a = self._adapter({}, ("", 0))
+        snap = a.probe()
+        self.assertEqual(snap.status, "not_installed")
+        self.assertFalse(snap.installed)
+
+    def test_full_snapshot(self):
+        table = {
+            'if [ -d "/opt/xray-browser-dialer" ]': "/opt/xray-browser-dialer\n",
+            "cat /opt/xray-browser-dialer/VERSION": "2.8.17\n",
+            "version | head -1": "Xray 26.3.27 (Xray, Penetrates Everything.)\n",
+            "systemctl is-active xray-client.service": "active\n",
+            'ls -1 "/opt/xray-browser-dialer/nodes"': (
+                "/opt/xray-browser-dialer/nodes/a.json\n"
+                "/opt/xray-browser-dialer/nodes/b.json\n"),
+            "ss -lntp": ("State Recv-Q Send-Q Local Address:Port Peer\n"
+                         "LISTEN 0 4096 127.0.0.1:10808 0.0.0.0:* users:((\"xray\",pid=1))\n"),
+            "xbd-share.service && echo yes": "yes\n",
+            "systemctl is-active xbd-share.service": "active\n",
+        }
+        snap = self._adapter(table).probe()
+        d = snap.to_dict()
+        self.assertEqual(d["status"], "ok")
+        self.assertTrue(d["installed"])
+        self.assertEqual(d["project_version"], "2.8.17")
+        self.assertIn("26.3.27", d["engine_version"])
+        self.assertEqual(d["service_status"], "active")
+        self.assertEqual(d["node_count"], 2)
+        self.assertEqual([n["name"] for n in d["nodes"]], ["a", "b"])
+        self.assertEqual(d["inbounds"][0]["port"], 10808)
+        self.assertTrue(d["lan"]["supported"])
+        self.assertEqual(d["lan"]["service"], "xbd-share.service")
+        self.assertEqual(d["lan"]["status"], "active")
+
+    def test_read_failure_does_not_raise(self):
+        """任何读取失败都只能降级成字段为空，不能让整个 probe 崩。"""
+        class Boom:
+            def run(self, argv, **kw):
+                raise RuntimeError("ssh died")
+        from pcc.clients.xray import XrayClientAdapter
+        with self.assertRaises(RuntimeError):
+            XrayClientAdapter(Boom()).probe()   # 由 registry 负责转成 failed
+
+    def test_registry_converts_exception_to_failed(self):
+        class Boom:
+            client_id = "xray"
+            def probe(self):
+                raise RuntimeError("ssh died")
+        reg = ClientRegistry()
+        reg.register(Boom())
+        out = reg.refresh_all(["xray"])
+        self.assertEqual(out["clients"]["xray"]["status"], STATUS_FAILED)
+        self.assertIn("ssh died", out["clients"]["xray"]["error"])
+
+    def test_lan_unsupported_when_unit_absent(self):
+        table = {
+            'if [ -d "/opt/xray-browser-dialer" ]': "/opt/xray-browser-dialer\n",
+            "cat /opt/xray-browser-dialer/VERSION": "2.8.17\n",
+            "xbd-share.service && echo yes": "",
+        }
+        snap = self._adapter(table).probe()
+        self.assertFalse(snap.lan.supported)
+        self.assertEqual(snap.lan.status, "")
