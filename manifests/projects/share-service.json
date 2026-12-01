@@ -1,0 +1,363 @@
+{
+  "manifest_version": 1,
+  "project": {
+    "id": "share-service",
+    "name": "Share Service",
+    "accent": "#ef4444",
+    "repository": "https://github.com/mi1314cat/Share-Service",
+    "summary": "独立分享服务（token / TTL / max_uses，按 provider 命名空间隔离）",
+    "roles": {
+      "server": {
+        "supported": true,
+        "install_dir": "/opt/proxy-share-service",
+        "config_path": "/etc/proxy-share-service/env",
+        "service_name": "proxy-share-service.service",
+        "protocols": [],
+        "notes": "数据在 /var/lib/proxy-share-service/shares/<provider>/*.json；管理 API 仅回环 + Bearer token"
+      },
+      "client": {
+        "supported": false,
+        "protocols": [],
+        "notes": "分享服务没有客户端角色"
+      }
+    },
+    "protocols": {
+      "server": [],
+      "client": []
+    },
+    "capabilities": {
+      "install_server": {
+        "status": "supported",
+        "invoke": "bash install.sh"
+      },
+      "install_client": {
+        "status": "absent"
+      },
+      "uninstall_server": {
+        "status": "supported",
+        "note": "refuses while records exist unless --force"
+      },
+      "update_project_scripts": {
+        "status": "supported",
+        "invoke": "install.sh upgrade"
+      },
+      "update_kernel": {
+        "status": "absent"
+      },
+      "service_management": {
+        "status": "supported",
+        "invoke": "systemctl proxy-share-service"
+      },
+      "node_create": {
+        "status": "absent"
+      },
+      "node_delete": {
+        "status": "absent"
+      },
+      "batch_generate": {
+        "status": "absent"
+      },
+      "config_validate": {
+        "status": "absent"
+      },
+      "node_list_read": {
+        "status": "supported",
+        "invoke": "GET /api/v1/shares?provider=<p>"
+      },
+      "share_generate": {
+        "status": "supported",
+        "invoke": "POST /api/v1/shares"
+      }
+    },
+    "version_detection": {
+      "project_version": "VERSION constant in share_service.py",
+      "engine_version": "n/a (Python service)",
+      "side_effects": "none"
+    },
+    "notes": "绝不能改动既有 token / 订阅地址 / 数据结构。provider 参数是强制的，这是内核之间分享隔离的基础。"
+  },
+  "actions": [
+    {
+      "id": "service.start",
+      "title": "启动分享服务",
+      "role": "server",
+      "group": "service",
+      "risk": "medium",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "start"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "service.stop",
+      "title": "停止分享服务",
+      "role": "server",
+      "group": "service",
+      "risk": "high",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "stop"
+        }
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "service.restart",
+      "title": "重启分享服务",
+      "role": "server",
+      "group": "service",
+      "risk": "medium",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "restart"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "service.status",
+      "title": "分享服务状态",
+      "role": "server",
+      "group": "service",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "share.health"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "logs.view",
+      "title": "分享服务日志",
+      "role": "server",
+      "group": "service",
+      "risk": "low",
+      "description": "",
+      "params": {
+        "lines": {
+          "kind": "int",
+          "min": 10,
+          "max": 4000,
+          "default": 200
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "logs"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "share.list",
+      "title": "读取全部分享",
+      "role": "server",
+      "group": "sharing",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "share.list"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "share.manage",
+      "title": "管理分享",
+      "role": "server",
+      "group": "sharing",
+      "risk": "medium",
+      "description": "",
+      "params": {
+        "share_id": {
+          "kind": "string",
+          "required": true
+        },
+        "provider": {
+          "kind": "string"
+        },
+        "op": {
+          "kind": "enum",
+          "required": true,
+          "values": [
+            "disable",
+            "enable",
+            "revoke",
+            "regenerate",
+            "delete"
+          ]
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "share.manage"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "share.create",
+      "title": "生成分享",
+      "role": "server",
+      "group": "sharing",
+      "risk": "medium",
+      "description": "Creates through the existing service API; provider keeps the kernel namespaces separate",
+      "params": {
+        "provider": {
+          "kind": "enum",
+          "required": true,
+          "values": [
+            "xray",
+            "mihomo",
+            "sing-box",
+            "hysteria2"
+          ]
+        },
+        "content": {
+          "kind": "multiline",
+          "required": true
+        },
+        "type": {
+          "kind": "enum",
+          "values": [
+            "node",
+            "config",
+            "file"
+          ],
+          "default": "node"
+        },
+        "ttl": {
+          "kind": "int",
+          "min": 0,
+          "default": 0
+        },
+        "max_uses": {
+          "kind": "int",
+          "min": 0,
+          "default": 0
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "share.create"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "core.update_project",
+      "title": "更新分享服务代码",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "medium",
+      "description": "install.sh upgrade replaces code only; records and tokens survive",
+      "params": {},
+      "exec": {
+        "kind": "script",
+        "path": "{_scripts}/install.sh",
+        "interpreter": "bash",
+        "args": [
+          "upgrade"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "system.ping",
+      "title": "连通性检查",
+      "role": "any",
+      "group": "system",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "system.ping"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "system",
+      "supports_progress": true
+    },
+    {
+      "id": "system.diag",
+      "title": "主机诊断",
+      "role": "any",
+      "group": "system",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "system.diag"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "system",
+      "supports_progress": true
+    }
+  ]
+}

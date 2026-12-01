@@ -1,0 +1,331 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import clsx from 'clsx'
+import { AlertTriangle, Play, Terminal, X } from 'lucide-react'
+import {
+  api, fmtTime, type ActionDef, type Host, type ParamDef, type TaskRow,
+} from '../lib/api'
+import {
+  Badge, ConfidenceBadge, Field, Modal, Progress, RiskBadge, Spinner, StatusPill,
+  Toggle, useToast,
+} from './ui'
+
+/* ================================================================ task drawer */
+export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose: () => void }) {
+  const [task, setTask] = useState<TaskRow | null>(null)
+  const [logs, setLogs] = useState<{ seq: number; stream: string; line: string }[]>([])
+  const [err, setErr] = useState('')
+  const boxRef = useRef<HTMLDivElement | null>(null)
+  const seqRef = useRef(0)
+
+  useEffect(() => {
+    if (!taskId) { setTask(null); setLogs([]); seqRef.current = 0; return }
+    let stop = false
+    let timer: number | undefined
+
+    const tick = async () => {
+      if (stop) return
+      try {
+        const t = await api.get<TaskRow>(`/api/tasks/${taskId}`)
+        setTask(t)
+        const r = await api.get<{ entries: { seq: number; stream: string; line: string }[] }>(
+          `/api/tasks/${taskId}/logs?after=${seqRef.current}&limit=1000`)
+        if (r.entries?.length) {
+          seqRef.current = r.entries[r.entries.length - 1].seq
+          setLogs((v) => [...v, ...r.entries].slice(-4000))
+        }
+        const running = ['queued', 'dispatched', 'running'].includes(t.state)
+        timer = window.setTimeout(tick, running ? 900 : 4000)
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e))
+        timer = window.setTimeout(tick, 3000)
+      }
+    }
+    void tick()
+    return () => { stop = true; if (timer) window.clearTimeout(timer) }
+  }, [taskId])
+
+  useEffect(() => {
+    if (boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight
+  }, [logs.length])
+
+  if (!taskId) return null
+  const running = task ? ['queued', 'dispatched', 'running'].includes(task.state) : true
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-sm">
+      <div className="animate-in flex h-full w-full max-w-2xl flex-col border-l border-line bg-surface shadow-2xl">
+        <div className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <Terminal size={15} className="text-muted" />
+              <div className="truncate text-sm font-semibold">{task?.title ?? '任务'}</div>
+              {task && <StatusPill state={task.state} />}
+            </div>
+            <div className="mt-1 truncate font-mono text-[11px] text-muted">
+              {task?.action} · {task?.host_name ?? task?.host_id ?? '—'}
+              {task?.project_id ? ` · ${task.project_id}` : ''}
+              {task?.role ? ` · ${task.role}` : ''} · {taskId}
+            </div>
+          </div>
+          <button className="btn-ghost btn-sm" onClick={onClose}><X size={16} /></button>
+        </div>
+
+        {task && (
+          <div className="space-y-2 border-b border-line px-4 py-3">
+            <div className="flex items-center gap-3">
+              <Progress value={task.progress ?? 0}
+                tone={task.state === 'failed' ? 'bad' : task.state === 'succeeded' ? 'ok' : 'accent'} />
+              <span className="shrink-0 font-mono text-[11px] text-muted">{task.progress ?? 0}%</span>
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted">
+              <span>创建 {fmtTime(task.created_at)}</span>
+              {task.started_at && <span>开始 {fmtTime(task.started_at)}</span>}
+              {task.ended_at && <span>结束 {fmtTime(task.ended_at)}</span>}
+              {task.exit_code != null && <span>退出码 {task.exit_code}</span>}
+            </div>
+            {task.error && (
+              <div className="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11.5px] leading-relaxed text-red-300">
+                {task.error}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div ref={boxRef}
+          className="flex-1 overflow-auto scroll-thin bg-[#08090d] px-3 py-2 font-mono text-[11.5px] leading-[1.55]">
+          {logs.length === 0 && (
+            <div className="p-3 text-muted">{running ? '等待代理输出…' : '没有日志输出'}</div>
+          )}
+          {logs.map((l) => (
+            <div key={l.seq} className={clsx(
+              'whitespace-pre-wrap break-all',
+              l.stream === 'stderr' ? 'text-red-400'
+                : l.stream === 'meta' ? 'text-sky-400'
+                  : l.stream === 'progress' ? 'text-violet-400'
+                    : 'text-slate-300')}>
+              <span className="mr-2 select-none text-slate-600">{String(l.seq).padStart(4, '0')}</span>
+              {l.line}
+            </div>
+          ))}
+          {running && <div className="mt-1 text-emerald-400">▌</div>}
+        </div>
+
+        {err && <div className="border-t border-line px-4 py-2 text-[11px] text-red-400">{err}</div>}
+
+        <div className="flex items-center justify-between border-t border-line px-4 py-2.5">
+          <div className="text-[11px] text-muted">
+            {running ? '实时输出中 — 关闭窗口不会中断任务' : '任务已结束'}
+          </div>
+          <div className="flex gap-2">
+            {running && (
+              <button className="btn-outline btn-sm" onClick={async () => {
+                try { await api.post(`/api/tasks/${taskId}/cancel`); } catch { /* ignore */ }
+              }}>取消任务</button>
+            )}
+            <button className="btn-primary btn-sm" onClick={onClose}>关闭</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/* ================================================================ action runner */
+export function ActionRunner({
+  open, onClose, action, projectId, role, hosts, defaultHostId, onDispatched,
+}: {
+  open: boolean
+  onClose: () => void
+  action: ActionDef | null
+  projectId: string
+  role?: string
+  hosts: Host[]
+  defaultHostId?: string
+  onDispatched?: (taskId: string) => void
+}) {
+  const { push } = useToast()
+  const [hostId, setHostId] = useState(defaultHostId ?? '')
+  const [values, setValues] = useState<Record<string, unknown>>({})
+  const [confirmed, setConfirmed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    if (!open) return
+    setValues({})
+    setConfirmed(false)
+    setErr('')
+    setBusy(false)
+    setHostId(defaultHostId ?? hosts.find((h) => h.online)?.id ?? hosts[0]?.id ?? '')
+  }, [open, action?.id, defaultHostId, hosts])
+
+  const targetHosts = useMemo(() => {
+    if (!action) return hosts
+    return hosts.filter((h) => {
+      if (action.role === 'any') return true
+      return h.cores?.some((c) => c.project_id === projectId && c.role === action.role)
+        || true
+    })
+  }, [hosts, action, projectId])
+
+  if (!open || !action) return null
+
+  const params = Object.entries(action.params ?? {})
+  const needsConfirm = action.requires_confirm
+  const canRun = hostId && (!needsConfirm || confirmed) && !busy
+
+  const run = async () => {
+    setBusy(true)
+    setErr('')
+    try {
+      const payload: Record<string, unknown> = { ...values }
+      const res = await api.post<{ task_id: string }>('/api/actions', {
+        host_id: hostId,
+        project_id: projectId,
+        action_id: action.id,
+        role: action.role === 'any' ? (role ?? values.role ?? null) : action.role,
+        params: payload,
+        confirm: needsConfirm ? action.id : undefined,
+        title: action.title,
+      })
+      push('ok', `任务已创建：${res.task_id}`)
+      onDispatched?.(res.task_id)
+      onClose()
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setErr(msg)
+      push('err', msg)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} title={
+      <div className="flex flex-wrap items-center gap-2">
+        <span>{action.title}</span>
+        <RiskBadge risk={action.risk} />
+        <ConfidenceBadge confidence={action.confidence} />
+      </div>
+    } footer={
+      <>
+        <button className="btn-outline" onClick={onClose} disabled={busy}>取消</button>
+        <button className="btn-primary" onClick={() => void run()} disabled={!canRun}>
+          {busy ? <Spinner /> : <Play size={14} />} 执行
+        </button>
+      </>
+    }>
+      <div className="space-y-4">
+        {action.description && (
+          <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5 text-[12px] leading-relaxed text-muted">
+            {action.description}
+          </div>
+        )}
+
+        {action.requires_backup && (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[12px] leading-relaxed text-amber-300">
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+            <div>此操作会先创建配置快照；恢复入口在「内核 → 配置」中。建议先手动执行一次备份。</div>
+          </div>
+        )}
+
+        <Field label="目标主机" required>
+          <select className="input" value={hostId} onChange={(e) => setHostId(e.target.value)}>
+            <option value="">— 选择主机 —</option>
+            {targetHosts.map((h) => (
+              <option key={h.id} value={h.id} disabled={!h.online}>
+                {h.name} {h.online ? '' : '(离线)'} · {h.address || h.ipv4 || ''}
+              </option>
+            ))}
+          </select>
+        </Field>
+
+        {params.length > 0 && (
+          <div className="space-y-3 rounded-lg border border-line p-3">
+            <div className="label">参数</div>
+            {params.map(([name, def]) => (
+              <ParamInput key={name} name={name} def={def}
+                value={values[name]} onChange={(v) => setValues((s) => ({ ...s, [name]: v }))} />
+            ))}
+          </div>
+        )}
+
+        {needsConfirm && (
+          <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/8 px-3 py-2.5">
+            <input type="checkbox" className="mt-0.5" checked={confirmed}
+              onChange={(e) => setConfirmed(e.target.checked)} />
+            <span className="text-[12px] leading-relaxed">
+              我确认这是 <b>{action.risk === 'critical' ? '极高风险' : '高风险'}</b> 操作，
+              且已核对目标主机、项目与角色。
+            </span>
+          </label>
+        )}
+
+        {err && (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">
+            {err}
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+/* ------------------------------------------------------------------ param widgets */
+function ParamInput({ name, def, value, onChange }:
+  { name: string; def: ParamDef; value: unknown; onChange: (v: unknown) => void }) {
+  const label = name
+  if (def.kind === 'enum') {
+    return (
+      <Field label={label} required={def.required}>
+        <select className="input" value={String(value ?? def.default ?? '')}
+          onChange={(e) => onChange(e.target.value)}>
+          <option value="">— 选择 —</option>
+          {(def.values ?? []).map((v) => <option key={v} value={v}>{v}</option>)}
+        </select>
+      </Field>
+    )
+  }
+  if (def.kind === 'bool') {
+    return (
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-xs font-medium text-muted">{label}</div>
+        <Toggle checked={Boolean(value ?? def.default)} onChange={onChange} />
+      </div>
+    )
+  }
+  if (def.kind === 'multiline') {
+    return (
+      <Field label={label} required={def.required}>
+        <textarea className="input min-h-[120px] font-mono text-[12px]" value={String(value ?? '')}
+          onChange={(e) => onChange(e.target.value)} />
+      </Field>
+    )
+  }
+  if (def.multiple) {
+    const text = Array.isArray(value) ? (value as string[]).join('\n') : String(value ?? '')
+    return (
+      <Field label={`${label}（每行一个）`} required={def.required}>
+        <textarea className="input min-h-[72px] font-mono text-[12px]" value={text}
+          onChange={(e) => onChange(e.target.value.split('\n').map((s) => s.trim()).filter(Boolean))} />
+      </Field>
+    )
+  }
+  const type = def.kind === 'int' || def.kind === 'port' ? 'number' : 'text'
+  return (
+    <Field label={label} required={def.required}
+      hint={def.kind === 'port' ? '1-65535' : def.kind === 'path' ? '必须是绝对路径' : undefined}>
+      <input className="input" type={type} value={String(value ?? def.default ?? '')}
+        placeholder={def.default != null ? String(def.default) : ''}
+        onChange={(e) => onChange(def.kind === 'int' || def.kind === 'port'
+          ? (e.target.value === '' ? '' : Number(e.target.value))
+          : e.target.value)} />
+    </Field>
+  )
+}
+
+/* ================================================================ quick task badge */
+export function TaskBadge({ taskId }: { taskId: string | null }) {
+  if (!taskId) return null
+  return <Badge tone="info">任务 {taskId.slice(-6)}</Badge>
+}

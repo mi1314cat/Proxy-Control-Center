@@ -1,0 +1,292 @@
+"""Manifest loading and the action catalogue.
+
+Manifests are the single place that describes *how* the original projects are
+invoked. The server uses them to validate and authorise a request; the agent
+re-validates against its own copy before executing anything. Nothing outside a
+manifest can be dispatched, which is what makes the command surface finite.
+
+Manifest format: JSON (deliberate deviation from the suggested YAML - see
+docs/02-architecture.md, "Why JSON manifests"). Field names mirror the
+suggested YAML schema 1:1.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from typing import Any
+
+from . import util
+from .config import CONFIG
+
+RISK_LEVELS = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+ROLES = ("server", "client")
+
+# Parameter kinds accepted inside an action's params schema.
+PARAM_KINDS = {"string", "int", "bool", "enum", "port", "path", "name", "multiline"}
+
+
+class ManifestError(Exception):
+    pass
+
+
+class Action:
+    __slots__ = ("id", "project_id", "role", "title", "description", "risk", "params",
+                 "exec", "requires_backup", "requires_confirm", "supports_progress",
+                 "scope", "group", "raw", "confidence", "timeout", "group_order")
+
+    def __init__(self, project_id: str, raw: dict):
+        self.raw = raw
+        self.project_id = project_id
+        self.id = raw.get("id") or ""
+        self.role = raw.get("role", "any")
+        self.title = raw.get("title") or self.id
+        self.description = raw.get("description", "")
+        self.risk = raw.get("risk", "medium")
+        self.params = raw.get("params") or {}
+        self.exec = raw.get("exec") or {}
+        self.requires_backup = bool(raw.get("requires_backup", False))
+        self.requires_confirm = bool(raw.get("requires_confirm",
+                                            RISK_LEVELS.get(self.risk, 1) >= 2))
+        self.supports_progress = bool(raw.get("supports_progress", True))
+        self.scope = raw.get("scope", "core")   # core | share | system
+        self.group = raw.get("group", "general")
+        self.confidence = raw.get("confidence", "verified")  # verified|experimental|unverified
+        self.timeout = int(raw.get("timeout") or 900)
+
+    def to_public(self) -> dict:
+        """What the web UI is allowed to see (exec details stripped)."""
+        return {
+            "id": self.id, "project_id": self.project_id, "role": self.role,
+            "title": self.title, "description": self.description, "risk": self.risk,
+            "group": self.group, "scope": self.scope,
+            "params": {k: {kk: vv for kk, vv in v.items()} for k, v in self.params.items()},
+            "requires_backup": self.requires_backup,
+            "requires_confirm": self.requires_confirm,
+            "supports_progress": self.supports_progress,
+            "confidence": self.confidence,
+            "timeout": self.timeout,
+            "supported": True,
+        }
+
+    def validate_params(self, params: dict) -> dict:
+        clean: dict[str, Any] = {}
+        if not isinstance(params, dict):
+            raise util.bad_request("params must be an object")
+        unknown = set(params) - set(self.params)
+        if unknown:
+            raise util.bad_request(f"unknown parameters: {', '.join(sorted(unknown))}")
+        for name, spec in self.params.items():
+            kind = spec.get("kind", "string")
+            required = bool(spec.get("required", False))
+            if name not in params or params[name] in (None, ""):
+                if required:
+                    raise util.bad_request(f"parameter '{name}' is required")
+                if "default" in spec:
+                    clean[name] = spec["default"]
+                continue
+            val = params[name]
+            if kind == "int":
+                try:
+                    val = int(val)
+                except Exception:
+                    raise util.bad_request(f"parameter '{name}' must be an integer")
+                if "min" in spec and val < spec["min"]:
+                    raise util.bad_request(f"parameter '{name}' must be >= {spec['min']}")
+                if "max" in spec and val > spec["max"]:
+                    raise util.bad_request(f"parameter '{name}' must be <= {spec['max']}")
+            elif kind == "port":
+                try:
+                    val = int(val)
+                except Exception:
+                    raise util.bad_request(f"parameter '{name}' must be a port number")
+                if not (1 <= val <= 65535):
+                    raise util.bad_request(f"parameter '{name}' must be within 1-65535")
+            elif kind == "bool":
+                if isinstance(val, str):
+                    val = val.strip().lower() in ("1", "true", "yes", "on")
+                val = bool(val)
+            elif kind == "enum":
+                allowed = spec.get("values") or []
+                if val not in allowed:
+                    raise util.bad_request(
+                        f"parameter '{name}' must be one of: {', '.join(map(str, allowed))}")
+            elif kind == "name":
+                if not util.is_safe_name(str(val)):
+                    raise util.bad_request(
+                        f"parameter '{name}' must match [A-Za-z0-9._@-], max 63 chars")
+                val = str(val)
+            elif kind == "path":
+                sval = str(val)
+                if not sval.startswith("/") or ".." in sval.split("/"):
+                    raise util.bad_request(f"parameter '{name}' must be an absolute safe path")
+                val = sval
+            elif kind == "multiline":
+                val = str(val)[:65536]
+            else:
+                val = str(val)
+                maxlen = spec.get("maxlen", 512)
+                if len(val) > maxlen:
+                    raise util.bad_request(f"parameter '{name}' too long")
+                if spec.get("pattern"):
+                    import re
+                    if not re.match(spec["pattern"], val):
+                        raise util.bad_request(f"parameter '{name}' has an invalid format")
+            clean[name] = val
+        return clean
+
+
+class Project:
+    def __init__(self, raw: dict, path: str):
+        self.raw = raw
+        self.path = path
+        p = raw.get("project", raw)
+        self.id = p.get("id") or ""
+        self.name = p.get("name") or self.id
+        self.repository = p.get("repository", "")
+        self.accent = p.get("accent", "#64748b")
+        self.summary = p.get("summary", "")
+        self.roles = p.get("roles", {}) or {}
+        self.capabilities = p.get("capabilities", {}) or {}
+        self.version_detection = p.get("version_detection", {}) or {}
+        self.protocols = p.get("protocols", {}) or {}
+        self.notes = p.get("notes", "")
+        self._actions: dict[str, Action] = {}
+        for a in (raw.get("actions") or []):
+            act = Action(self.id, a)
+            if not act.id:
+                raise ManifestError(f"action without id in {path}")
+            self._actions[act.id] = act
+
+    # ------------------------------------------------------------------ roles
+    def role_supported(self, role: str) -> bool:
+        r = self.roles.get(role) or {}
+        return bool(r.get("supported"))
+
+    def role_info(self, role: str) -> dict:
+        return self.roles.get(role) or {}
+
+    def protocols_for(self, role: str) -> list[str]:
+        r = self.roles.get(role) or {}
+        protos = r.get("protocols")
+        if protos is None:
+            protos = (self.protocols.get(role) or [])
+        return list(protos)
+
+    def actions(self, role: str | None = None) -> list[Action]:
+        acts = list(self._actions.values())
+        if role:
+            acts = [a for a in acts if a.role in (role, "any")]
+        return acts
+
+    def action(self, action_id: str) -> Action | None:
+        return self._actions.get(action_id)
+
+    # ------------------------------------------------------------------ public
+    def to_public(self) -> dict:
+        return {
+            "id": self.id, "name": self.name, "repository": self.repository,
+            "accent": self.accent, "summary": self.summary, "notes": self.notes,
+            "roles": {
+                role: {
+                    "supported": self.role_supported(role),
+                    "service_name": (self.roles.get(role) or {}).get("service_name"),
+                    "config_path": (self.roles.get(role) or {}).get("config_path"),
+                    "install_dir": (self.roles.get(role) or {}).get("install_dir"),
+                    "protocols": self.protocols_for(role),
+                    "notes": (self.roles.get(role) or {}).get("notes", ""),
+                } for role in ROLES
+            },
+            "capabilities": self.capabilities,
+            "version_detection": self.version_detection,
+            "protocols": self.protocols,
+            "actions": [a.to_public() for a in self._actions.values()],
+        }
+
+
+class Registry:
+    def __init__(self, manifests_dir: str):
+        self.dir = manifests_dir
+        self._lock = threading.RLock()
+        self._projects: dict[str, Project] = {}
+        self._loaded_at = 0.0
+        self._errors: list[str] = []
+        self.reload()
+
+    # ------------------------------------------------------------------ loading
+    def _paths(self) -> list[str]:
+        base = os.path.join(self.dir, "projects")
+        if not os.path.isdir(base):
+            return []
+        return sorted(os.path.join(base, f) for f in os.listdir(base)
+                      if f.endswith(".json"))
+
+    def reload(self) -> None:
+        projects: dict[str, Project] = {}
+        errors: list[str] = []
+        for path in self._paths():
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                proj = Project(raw, path)
+                if not proj.id:
+                    raise ManifestError("missing project.id")
+                if proj.id in projects:
+                    raise ManifestError(f"duplicate project id {proj.id}")
+                projects[proj.id] = proj
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{os.path.basename(path)}: {e}")
+        with self._lock:
+            self._projects = projects
+            self._errors = errors
+            self._loaded_at = util.now()
+        if errors:
+            for e in errors:
+                print(f"[pcc] manifest error: {e}", flush=True)
+
+    def ensure_fresh(self, max_age: float = 5.0) -> None:
+        if util.now() - self._loaded_at > max_age:
+            try:
+                self.reload()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ access
+    @property
+    def errors(self) -> list[str]:
+        return list(self._errors)
+
+    def projects(self) -> list[Project]:
+        self.ensure_fresh()
+        with self._lock:
+            return [self._projects[k] for k in sorted(self._projects)]
+
+    def project(self, pid: str) -> Project | None:
+        self.ensure_fresh()
+        with self._lock:
+            return self._projects.get(pid)
+
+    def action(self, project_id: str, action_id: str) -> Action | None:
+        proj = self.project(project_id)
+        return proj.action(action_id) if proj else None
+
+    def all_actions(self) -> list[Action]:
+        out = []
+        for p in self.projects():
+            out.extend(p.actions())
+        return out
+
+
+REGISTRY: Registry | None = None
+
+
+def init_registry() -> Registry:
+    global REGISTRY
+    REGISTRY = Registry(CONFIG.manifests_dir)
+    return REGISTRY
+
+
+def registry() -> Registry:
+    if REGISTRY is None:
+        return init_registry()
+    return REGISTRY

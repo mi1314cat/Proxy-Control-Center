@@ -1,0 +1,753 @@
+{
+  "manifest_version": 1,
+  "project": {
+    "id": "hysteria2",
+    "name": "Hysteria2",
+    "accent": "#f59e0b",
+    "repository": "https://github.com/mi1314cat/hysteria2-core",
+    "summary": "Hysteria2 服务端/客户端（多节点 hysteria-server@<name>）",
+    "roles": {
+      "server": {
+        "supported": true,
+        "install_dir": "/root/catmi/hy2",
+        "config_path": "/etc/hysteria",
+        "service_name": "hysteria-server.service",
+        "protocols": [
+          "hysteria2"
+        ],
+        "notes": "每个节点一个 <name>.yaml 与一个 hysteria-server@<name> 单元"
+      },
+      "client": {
+        "supported": true,
+        "install_dir": "/root/catmi/hy2_client",
+        "config_path": "/root/catmi/hy2_client/current.yaml",
+        "service_name": "hysteria-client.service",
+        "protocols": [
+          "hysteria2"
+        ],
+        "notes": "由 hy2-panel 的客户端面板管理"
+      }
+    },
+    "protocols": {
+      "server": [
+        "hysteria2"
+      ],
+      "client": [
+        "hysteria2"
+      ]
+    },
+    "capabilities": {
+      "install_server": {
+        "status": "experimental",
+        "note": "menu-only; hy2-panel-b.sh v2.1.6 is canonical"
+      },
+      "install_client": {
+        "status": "experimental",
+        "note": "kernel install + URI import"
+      },
+      "uninstall_server": {
+        "status": "experimental",
+        "note": "rm -rf /etc/hysteria including copied certs"
+      },
+      "uninstall_client": {
+        "status": "absent",
+        "note": "no client-only teardown in the project"
+      },
+      "update_project_scripts": {
+        "status": "supported",
+        "invoke": "git fetch in agent cache"
+      },
+      "update_kernel": {
+        "status": "experimental",
+        "note": "menu 4->1"
+      },
+      "service_management": {
+        "status": "supported",
+        "invoke": "systemctl hysteria-server@<name>"
+      },
+      "node_create": {
+        "status": "experimental",
+        "note": "pty prompt chain"
+      },
+      "node_delete": {
+        "status": "experimental",
+        "note": "literal DEL required"
+      },
+      "batch_generate": {
+        "status": "experimental",
+        "note": "node_export_all"
+      },
+      "config_validate": {
+        "status": "partial",
+        "note": "project has a homegrown validator; the kernel has no check verb - control center does a structural pass and says so"
+      },
+      "node_list_read": {
+        "status": "supported",
+        "invoke": "enumerate /etc/hysteria/*.yaml + unit state"
+      },
+      "share_generate": {
+        "status": "partial",
+        "note": "links are side effects of export; read from nodes/<n>/share.txt"
+      }
+    },
+    "version_detection": {
+      "project_version": "Version: banner in hy2-panel-b.sh",
+      "engine_version": "hysteria version",
+      "side_effects": "none"
+    },
+    "notes": "审计发现: 发行入口 hy2-panel.sh 仍是 v1.1.0，而功能完整的是 hy2-panel-b.sh v2.1.6；catmihy2 快捷方式指向旧面板。"
+  },
+  "actions": [
+    {
+      "id": "service.start",
+      "title": "启动服务",
+      "role": "server",
+      "group": "service",
+      "risk": "medium",
+      "description": "systemctl start on the project's own unit",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "start"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "service.start.client",
+      "title": "启动客户端服务",
+      "role": "client",
+      "group": "service",
+      "risk": "medium",
+      "description": "systemctl start on the client unit",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "start"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "service.stop",
+      "title": "停止服务",
+      "role": "server",
+      "group": "service",
+      "risk": "medium",
+      "description": "systemctl stop on the project's own unit",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "stop"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "service.stop.client",
+      "title": "停止客户端服务",
+      "role": "client",
+      "group": "service",
+      "risk": "medium",
+      "description": "systemctl stop on the client unit",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "stop"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "service.restart",
+      "title": "重启服务",
+      "role": "server",
+      "group": "service",
+      "risk": "medium",
+      "description": "systemctl restart on the project's own unit",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "restart"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "service.restart.client",
+      "title": "重启客户端服务",
+      "role": "client",
+      "group": "service",
+      "risk": "medium",
+      "description": "systemctl restart on the client unit",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.control",
+        "args": {
+          "op": "restart"
+        }
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "service.status",
+      "title": "查看服务状态",
+      "role": "server",
+      "group": "service",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.status"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "service.status.client",
+      "title": "查看客户端状态",
+      "role": "client",
+      "group": "service",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "service.status"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "logs.view",
+      "title": "查看日志",
+      "role": "server",
+      "group": "service",
+      "risk": "low",
+      "description": "",
+      "params": {
+        "lines": {
+          "kind": "int",
+          "min": 10,
+          "max": 4000,
+          "default": 200
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "logs"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "logs.view.client",
+      "title": "查看客户端日志",
+      "role": "client",
+      "group": "service",
+      "risk": "low",
+      "description": "",
+      "params": {
+        "lines": {
+          "kind": "int",
+          "min": 10,
+          "max": 4000,
+          "default": 200
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "logs"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "config.validate",
+      "title": "校验服务端配置",
+      "role": "server",
+      "group": "config",
+      "risk": "low",
+      "description": "Runs the project's own validator, not a reimplementation",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "config.validate"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "config.backup",
+      "title": "备份服务端配置",
+      "role": "server",
+      "group": "config",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "config.backup"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "config.restore",
+      "title": "恢复服务端配置",
+      "role": "server",
+      "group": "config",
+      "risk": "critical",
+      "description": "Snapshots the current state first, then extracts the archive over the recorded paths",
+      "params": {
+        "path": {
+          "kind": "path",
+          "required": true
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "config.restore"
+      },
+      "requires_confirm": true,
+      "requires_backup": true,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "config.validate.client",
+      "title": "校验客户端配置",
+      "role": "client",
+      "group": "config",
+      "risk": "low",
+      "description": "Runs the project's own validator, not a reimplementation",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "config.validate"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "config.backup.client",
+      "title": "备份客户端配置",
+      "role": "client",
+      "group": "config",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "config.backup"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "config.restore.client",
+      "title": "恢复客户端配置",
+      "role": "client",
+      "group": "config",
+      "risk": "critical",
+      "description": "Snapshots the current state first, then extracts the archive over the recorded paths",
+      "params": {
+        "path": {
+          "kind": "path",
+          "required": true
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "config.restore"
+      },
+      "requires_confirm": true,
+      "requires_backup": true,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.update_project",
+      "title": "更新项目脚本",
+      "role": "any",
+      "group": "lifecycle",
+      "risk": "medium",
+      "description": "git fetch of the original repository into the agent cache; the project's own scripts are never modified",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "project.sync"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "system.ping",
+      "title": "连通性检查",
+      "role": "any",
+      "group": "system",
+      "risk": "low",
+      "description": "Agent round-trip; proves the host is reachable right now",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "system.ping"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "system",
+      "supports_progress": true
+    },
+    {
+      "id": "system.diag",
+      "title": "主机诊断",
+      "role": "any",
+      "group": "system",
+      "risk": "low",
+      "description": "Collects system, unit and agent state from the host",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "system.diag"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "system",
+      "supports_progress": true
+    },
+    {
+      "id": "core.install.server",
+      "title": "安装 Hysteria2 服务端",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "high",
+      "description": "The audited project has NO non-interactive surface; this drives the canonical hy2-panel-b.sh menu with a pty.",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [
+          "4",
+          "3",
+          "1",
+          "1",
+          "1",
+          "",
+          "",
+          "",
+          "",
+          "y"
+        ],
+        "args": [],
+        "env": {},
+        "initial_wait": 3.0
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 1800,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.update_kernel",
+      "title": "更新 Hysteria2 内核",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "high",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [
+          "4",
+          "1"
+        ],
+        "args": [],
+        "env": {},
+        "initial_wait": 3.0
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.uninstall.server",
+      "title": "卸载 Hysteria2 服务端",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "critical",
+      "description": "Uninstall removes /etc/hysteria including copied real certificates - review the impact preview first.",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [
+          "4",
+          "4",
+          "y"
+        ],
+        "args": [],
+        "env": {},
+        "initial_wait": 3.0
+      },
+      "requires_confirm": true,
+      "requires_backup": true,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.create",
+      "title": "创建 Hysteria2 节点",
+      "role": "server",
+      "group": "nodes",
+      "risk": "medium",
+      "description": "node_add prompt chain from the audit (name, masquerade, cert, port, hopping, obfs, ech, congestion, start)",
+      "params": {
+        "name": {
+          "kind": "name",
+          "required": true
+        },
+        "port": {
+          "kind": "port"
+        },
+        "dry_run": {
+          "kind": "bool",
+          "default": false
+        }
+      },
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [
+          "1",
+          "1",
+          "2"
+        ],
+        "args": [],
+        "env": {},
+        "initial_wait": 3.0
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.delete",
+      "title": "删除节点",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
+      "description": "Node delete requires the literal token DEL; the transcript is recorded so the operator can verify it",
+      "params": {
+        "node_keys": {
+          "kind": "string",
+          "multiple": true,
+          "required": true
+        },
+        "dry_run": {
+          "kind": "bool",
+          "default": false
+        }
+      },
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [
+          "1",
+          "1",
+          "4"
+        ],
+        "args": [],
+        "env": {},
+        "initial_wait": 3.0
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.batch_create",
+      "title": "导出全部客户端配置",
+      "role": "server",
+      "group": "nodes",
+      "risk": "medium",
+      "description": "node_export_all writes nodes/<n>/{client.yaml,share.txt}",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [
+          "1",
+          "1",
+          "5"
+        ],
+        "args": [],
+        "env": {},
+        "initial_wait": 3.0
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "share.manage",
+      "title": "管理分享",
+      "role": "any",
+      "group": "sharing",
+      "risk": "medium",
+      "description": "",
+      "params": {
+        "share_id": {
+          "kind": "string",
+          "required": true
+        },
+        "provider": {
+          "kind": "string",
+          "default": "hysteria2"
+        },
+        "op": {
+          "kind": "enum",
+          "required": true,
+          "values": [
+            "disable",
+            "enable",
+            "revoke",
+            "regenerate",
+            "delete"
+          ]
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "share.manage"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    },
+    {
+      "id": "share.list",
+      "title": "读取分享",
+      "role": "any",
+      "group": "sharing",
+      "risk": "low",
+      "description": "",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "share.list"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "share",
+      "supports_progress": true
+    }
+  ]
+}

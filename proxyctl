@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# proxyctl - Proxy Control Center 命令行管理入口
+#
+# 这是 install.sh 的常驻入口，安装后可直接运行 `proxyctl`。
+set -uo pipefail
+
+SRV_ROOT="${PCC_ROOT:-/opt/proxy-control-center}"
+AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"
+ETC_DIR="${PCC_ETC_DIR:-/etc/proxy-control-center}"
+SRV_UNIT="pcc-server.service"
+AGT_UNIT="pcc-agent.service"
+REPO_SLUG="mi1314cat/Proxy-Control-Center"
+INSTALLER_URL="https://raw.githubusercontent.com/${REPO_SLUG}/main/install.sh"
+
+if [[ -t 1 ]]; then
+  R=$'\033[0m'; B=$'\033[1m'; D=$'\033[2m'; A=$'\033[38;5;111m'
+  G=$'\033[38;5;78m'; W=$'\033[38;5;214m'; E=$'\033[38;5;203m'; H=$'\033[38;5;177m'
+else
+  R=""; B=""; D=""; A=""; G=""; W=""; E=""; H=""
+fi
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '%s[完成]%s %s\n' "$G" "$R" "$*"; }
+warn() { printf '%s[注意]%s %s\n' "$W" "$R" "$*"; }
+err()  { printf '%s[错误]%s %s\n' "$E" "$R" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+need_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "需要 root 权限"; }
+
+server_installed() { [[ -f "/etc/systemd/system/$SRV_UNIT" ]]; }
+agent_installed()  { [[ -f "/etc/systemd/system/$AGT_UNIT" ]]; }
+server_active()    { systemctl is-active --quiet "$SRV_UNIT" 2>/dev/null; }
+agent_active()     { systemctl is-active --quiet "$AGT_UNIT" 2>/dev/null; }
+
+srv_bind() { sed -n 's/^PCC_BIND=//p' "$ETC_DIR/server.env" 2>/dev/null; }
+srv_port() { sed -n 's/^PCC_PORT=//p' "$ETC_DIR/server.env" 2>/dev/null; }
+
+# ---------------------------------------------------------------- actions
+open_web() {
+  local bind port scheme
+  bind="$(srv_bind)"; port="$(srv_port)"; scheme="http"
+  grep -q '^PCC_TLS_CERT=.\+' "$ETC_DIR/server.env" 2>/dev/null && scheme="https"
+  [[ -z "$port" ]] && die "未找到服务端配置，请先安装"
+  local host="$bind"
+  [[ "$bind" == "0.0.0.0" || "$bind" == "::" ]] && host="$(hostname -f 2>/dev/null || hostname)"
+  [[ "$host" == "127.0.0.1" ]] && host="127.0.0.1"
+  say "  Web 入口: ${A}$scheme://$host:$port${R}"
+  if [[ "$bind" == "127.0.0.1" ]]; then
+    say "  ${D}只监听回环地址。远程访问示例：${R}"
+    say "    ssh -N -L ${port}:127.0.0.1:${port} <user>@<server>"
+    say "    然后浏览器打开 ${A}$scheme://127.0.0.1:$port${R}"
+  fi
+}
+
+reset_password() {
+  need_root
+  server_installed || die "服务端未安装"
+  local user pass
+  read -r -p "  管理员用户名 [admin]: " user; user="${user:-admin}"
+  read -r -s -p "  新密码: " pass; say ""
+  [[ -n "$pass" ]] || die "密码不能为空"
+  ( cd "$SRV_ROOT" && python3 server/main.py init --admin-user "$user" --admin-pass "$pass" ) \
+    && ok "密码已更新，旧会话全部失效"
+}
+
+issue_token() {
+  need_root
+  server_installed || die "服务端未安装"
+  local hid
+  read -r -p "  主机 ID（留空列出全部）: " hid
+  ( cd "$SRV_ROOT" && python3 - <<PY
+import sys, time
+sys.path.insert(0, "server")
+from pcc.config import CONFIG
+CONFIG.ensure_dirs()
+from pcc.db import Database
+from pcc import auth, util
+db = Database(CONFIG.db_path); db.init()
+am = auth.AuthManager(db)
+hid = "$hid".strip()
+if not hid:
+    rows = db.q("SELECT id, name, kind FROM hosts ORDER BY name")
+    if not rows:
+        print("还没有主机记录，请先在 Web UI 添加主机")
+        raise SystemExit(1)
+    for r in rows:
+        print(f"  {r['id']}  {r['name']:<20} {r['kind']}")
+    raise SystemExit(0)
+row = db.q1("SELECT * FROM hosts WHERE id=? OR name=?", (hid, hid))
+if not row:
+    print(f"找不到主机: {hid}"); raise SystemExit(1)
+tok = am.issue_enroll_token(row["id"], ttl=3600, label="proxyctl")
+print()
+print(f"主机: {row['name']} ({row['id']})")
+print(f"令牌: {tok}")
+print(f"有效期: 1 小时（只显示这一次）")
+print()
+print("在该主机上执行:")
+print(f"  bash install.sh --mode agent --server <控制中心地址> --token {tok} --host-id {row['id']}")
+PY
+  )
+}
+
+show_logs() {
+  local unit="$1" lines="${2:-120}"
+  journalctl -u "$unit" -n "$lines" --no-pager 2>/dev/null || warn "无法读取 $unit 日志"
+}
+
+backup_data() {
+  need_root
+  local stamp out
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  out="/var/backups/pcc-${stamp}.tar.gz"
+  mkdir -p /var/backups
+  tar czf "$out" -C / \
+    "$(echo "${PCC_DATA_DIR:-/var/lib/proxy-control-center}" | sed 's#^/##')" \
+    "$(echo "$ETC_DIR" | sed 's#^/##')" 2>/dev/null || die "备份失败"
+  ok "已备份到 $out ($(du -h "$out" | cut -f1))"
+  say "  ${D}恢复: tar xzf $out -C / && systemctl restart $SRV_UNIT${R}"
+}
+
+run_installer() {
+  local args=("$@")
+  if [[ -f "$SRV_ROOT/install.sh" ]]; then
+    bash "$SRV_ROOT/install.sh" "${args[@]}"
+  else
+    bash <(curl -fsSL "$INSTALLER_URL") "${args[@]}"
+  fi
+}
+
+# ---------------------------------------------------------------- menu
+status_line() {
+  local label="$1" unit="$2" root="$3"
+  if [[ -f "/etc/systemd/system/$unit" ]]; then
+    local st en
+    st="$(systemctl is-active "$unit" 2>/dev/null || true)"
+    en="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+    if [[ "$st" == "active" ]]; then
+      printf '  %-14s %s%s%s  %s(%s)%s\n' "$label" "$G" "运行中" "$R" "$D" "$en" "$R"
+    else
+      printf '  %-14s %s%s%s  %s(%s)%s\n' "$label" "$E" "${st:-unknown}" "$R" "$D" "$en" "$R"
+    fi
+  else
+    printf '  %-14s %s未安装%s\n' "$label" "$D" "$R"
+  fi
+}
+
+menu() {
+  while true; do
+    printf '%s' "$H"
+    cat <<'EOF'
+╔══════════════════════════════════════════╗
+║          Proxy Control Center            ║
+║       Unified Proxy Management           ║
+╚══════════════════════════════════════════╝
+EOF
+    printf '%s' "$R"
+    say ""
+    status_line "服务端" "$SRV_UNIT" "$SRV_ROOT"
+    status_line "客户端 Agent" "$AGT_UNIT" "$AGT_ROOT"
+    if server_installed; then
+      say "  ${D}监听 $(srv_bind):$(srv_port)${R}"
+    fi
+    say ""
+    say "  ${B}管理中心安装与管理${R}"
+    say ""
+    say "  1. 安装管理中心服务端（Web UI + API）"
+    say "  2. 安装管理中心客户端（Agent）"
+    say "  3. 同时安装服务端 + 客户端"
+    say "  4. 更新管理中心服务端"
+    say "  5. 更新管理中心客户端"
+    say "  6. 卸载管理中心服务端"
+    say "  7. 卸载管理中心客户端"
+    say "  8. 查看管理中心状态"
+    say "  9. 系统诊断"
+    say ""
+    say "  ${D}── 日常操作 ──${R}"
+    say "  w. 显示 Web 入口 / SSH 隧道命令"
+    say "  p. 重置管理员密码"
+    say "  t. 生成 Agent 注册令牌"
+    say "  b. 备份数据库与配置"
+    say "  l. 查看日志"
+    say ""
+    say "  0. 退出"
+    say ""
+    local c
+    read -r -p "  请选择: " c || exit 0
+    case "$c" in
+      1) run_installer --mode server ;;
+      2) run_installer --mode agent ;;
+      3) run_installer --mode both ;;
+      4) run_installer --mode update-server ;;
+      5) run_installer --mode update-agent ;;
+      6) run_installer --mode uninstall-server ;;
+      7) run_installer --mode uninstall-agent ;;
+      8) run_installer --mode status ;;
+      9) run_installer --mode diag ;;
+      w|W) open_web ;;
+      p|P) reset_password ;;
+      t|T) issue_token ;;
+      b|B) backup_data ;;
+      l|L)
+        say "  1) 服务端  2) Agent"
+        local w; read -r -p "  选择: " w
+        [[ "$w" == "2" ]] && show_logs "$AGT_UNIT" 100 || show_logs "$SRV_UNIT" 120
+        ;;
+      0|q|Q) exit 0 ;;
+      *) warn "无效选项" ;;
+    esac
+    say ""
+    read -r -p "  按回车返回菜单…" _ || true
+    clear 2>/dev/null || true
+  done
+}
+
+usage() {
+  cat <<EOF
+proxyctl - Proxy Control Center 命令行管理
+
+  proxyctl                 交互式管理菜单
+  proxyctl status          查看状态
+  proxyctl web             显示 Web 入口与隧道命令
+  proxyctl token           生成 Agent 注册令牌
+  proxyctl passwd          重置管理员密码
+  proxyctl backup          备份数据库与配置
+  proxyctl logs [server|agent]
+  proxyctl diag            系统诊断
+  proxyctl update [server|agent]
+  proxyctl version
+EOF
+}
+
+case "${1:-}" in
+  "") menu ;;
+  status) run_installer --mode status ;;
+  web) open_web ;;
+  token|enroll) issue_token ;;
+  passwd|password) reset_password ;;
+  backup) backup_data ;;
+  logs) show_logs "$([[ "${2:-server}" == agent ]] && echo "$AGT_UNIT" || echo "$SRV_UNIT")" 150 ;;
+  diag) run_installer --mode diag ;;
+  update) run_installer --mode "update-${2:-server}" ;;
+  start) need_root; systemctl start "$SRV_UNIT"; ok "服务端已启动" ;;
+  stop)  need_root; systemctl stop "$SRV_UNIT"; ok "服务端已停止" ;;
+  restart) need_root; systemctl restart "$SRV_UNIT"; ok "服务端已重启" ;;
+  version|-V) echo "proxyctl 0.1.0 (atlas)" ;;
+  -h|--help|help) usage ;;
+  *) die "未知命令: $1（proxyctl --help）" ;;
+esac

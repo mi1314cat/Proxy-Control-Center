@@ -1,0 +1,360 @@
+"""SQLite persistence layer.
+
+The control center deliberately stores only *index* data about nodes: the
+authoritative configuration always lives in the original projects on each
+managed host. Nothing here may be treated as a second source of truth for
+proxy configuration.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Iterable
+
+from . import util
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  username    TEXT NOT NULL UNIQUE,
+  password    TEXT NOT NULL,
+  role        TEXT NOT NULL DEFAULT 'admin',
+  disabled    INTEGER NOT NULL DEFAULT 0,
+  created_at  REAL NOT NULL,
+  last_login  REAL,
+  fail_count  INTEGER NOT NULL DEFAULT 0,
+  locked_until REAL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id          TEXT PRIMARY KEY,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  csrf        TEXT NOT NULL,
+  created_at  REAL NOT NULL,
+  last_seen   REAL NOT NULL,
+  expires_at  REAL NOT NULL,
+  ip          TEXT,
+  ua          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS hosts (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  address       TEXT,
+  ipv4          TEXT,
+  ipv6          TEXT,
+  os            TEXT,
+  arch          TEXT,
+  kind          TEXT NOT NULL DEFAULT 'remote',   -- local | remote
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  notes         TEXT,
+  created_at    REAL NOT NULL,
+  updated_at    REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hosts_name ON hosts(name);
+
+CREATE TABLE IF NOT EXISTS enroll_tokens (
+  id          TEXT PRIMARY KEY,
+  host_id     TEXT REFERENCES hosts(id) ON DELETE CASCADE,
+  token_hash  TEXT NOT NULL,
+  label       TEXT,
+  created_at  REAL NOT NULL,
+  expires_at  REAL,
+  used_at     REAL,
+  revoked_at  REAL
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  id             TEXT PRIMARY KEY,
+  host_id        TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+  secret_wrapped TEXT NOT NULL,
+  version        TEXT,
+  platform       TEXT,
+  capabilities   TEXT,
+  created_at     REAL NOT NULL,
+  last_seen      REAL,
+  last_ip        TEXT,
+  revoked_at     REAL,
+  rotated_at     REAL
+);
+CREATE INDEX IF NOT EXISTS idx_agents_host ON agents(host_id);
+
+CREATE TABLE IF NOT EXISTS cores (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  host_id          TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+  project_id       TEXT NOT NULL,
+  role             TEXT NOT NULL,          -- server | client
+  installed        INTEGER NOT NULL DEFAULT 0,
+  project_version  TEXT,
+  engine_version   TEXT,
+  service_name     TEXT,
+  service_status   TEXT,
+  install_dir      TEXT,
+  config_path      TEXT,
+  node_count       INTEGER NOT NULL DEFAULT 0,
+  config_valid     INTEGER,
+  protocols        TEXT,
+  last_check       REAL,
+  last_error       TEXT,
+  UNIQUE(host_id, project_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_cores_host ON cores(host_id);
+
+CREATE TABLE IF NOT EXISTS nodes (
+  id                    TEXT PRIMARY KEY,
+  host_id               TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+  project_id            TEXT NOT NULL,
+  role                  TEXT NOT NULL,
+  node_key              TEXT NOT NULL,
+  name                  TEXT,
+  protocol              TEXT,
+  transport             TEXT,
+  security              TEXT,
+  address               TEXT,
+  port                  INTEGER,
+  status                TEXT,
+  config_state          TEXT,
+  share_state           TEXT,
+  source_config_ref     TEXT,
+  extra                 TEXT,
+  created_at            REAL NOT NULL,
+  updated_at            REAL NOT NULL,
+  UNIQUE(host_id, project_id, role, node_key)
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_host ON nodes(host_id);
+CREATE INDEX IF NOT EXISTS idx_nodes_proj ON nodes(project_id);
+
+CREATE TABLE IF NOT EXISTS shares (
+  id            TEXT PRIMARY KEY,
+  share_id      TEXT,
+  host_id       TEXT,
+  project_id    TEXT,
+  role          TEXT,
+  node_id       TEXT,
+  protocol      TEXT,
+  token_id      TEXT,
+  url           TEXT,
+  sub_url       TEXT,
+  state         TEXT NOT NULL DEFAULT 'active',
+  max_uses      INTEGER,
+  used_count    INTEGER,
+  expires_at    REAL,
+  created_at    REAL NOT NULL,
+  updated_at    REAL NOT NULL,
+  raw           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_shares_host ON shares(host_id);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id            TEXT PRIMARY KEY,
+  host_id       TEXT,
+  project_id    TEXT,
+  role          TEXT,
+  action        TEXT NOT NULL,
+  title         TEXT,
+  params        TEXT,
+  state         TEXT NOT NULL,     -- queued|dispatched|running|succeeded|failed|cancelled|timeout
+  progress      INTEGER NOT NULL DEFAULT 0,
+  exit_code     INTEGER,
+  error         TEXT,
+  result        TEXT,
+  created_by    TEXT,
+  created_at    REAL NOT NULL,
+  dispatched_at REAL,
+  started_at    REAL,
+  ended_at      REAL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_host ON tasks(host_id);
+
+CREATE TABLE IF NOT EXISTS task_logs (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id  TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  seq      INTEGER NOT NULL,
+  ts       REAL NOT NULL,
+  stream   TEXT NOT NULL DEFAULT 'stdout',
+  line     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS audit (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts        REAL NOT NULL,
+  actor     TEXT,
+  action    TEXT NOT NULL,
+  target    TEXT,
+  ip        TEXT,
+  result    TEXT,
+  detail    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts DESC);
+
+CREATE TABLE IF NOT EXISTS metrics (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  host_id  TEXT NOT NULL,
+  ts       REAL NOT NULL,
+  cpu      REAL,
+  mem      REAL,
+  disk     REAL,
+  net_rx   REAL,
+  net_tx   REAL,
+  load1    REAL,
+  uptime   REAL
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_host_ts ON metrics(host_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS backups (
+  id          TEXT PRIMARY KEY,
+  host_id     TEXT,
+  project_id  TEXT,
+  role        TEXT,
+  path        TEXT,
+  size        INTEGER,
+  note        TEXT,
+  created_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+"""
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+        self._local = threading.local()
+        self._write_lock = threading.RLock()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    # ------------------------------------------------------------------ conn
+    def conn(self) -> sqlite3.Connection:
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = sqlite3.connect(self.path, timeout=30, isolation_level=None,
+                                check_same_thread=False)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA busy_timeout=30000")
+            self._local.conn = c
+        return c
+
+    def init(self) -> None:
+        with self._write_lock:
+            c = self.conn()
+            c.executescript(SCHEMA)
+            row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            if row is None:
+                c.execute("INSERT INTO meta(key,value) VALUES('schema_version',?)",
+                          (str(SCHEMA_VERSION),))
+            # heal any task that was running when the process died
+            c.execute(
+                "UPDATE tasks SET state='failed', error=COALESCE(error,'server restarted while task was in flight'),"
+                " ended_at=? WHERE state IN ('dispatched','running')", (time.time(),))
+
+    # ------------------------------------------------------------------ query
+    def q(self, sql: str, args: Iterable = ()) -> list[sqlite3.Row]:
+        return self.conn().execute(sql, tuple(args)).fetchall()
+
+    def q1(self, sql: str, args: Iterable = ()) -> sqlite3.Row | None:
+        return self.conn().execute(sql, tuple(args)).fetchone()
+
+    def scalar(self, sql: str, args: Iterable = (), default=None):
+        row = self.q1(sql, args)
+        if row is None:
+            return default
+        return row[0]
+
+    def execute(self, sql: str, args: Iterable = ()) -> int:
+        with self._write_lock:
+            cur = self.conn().execute(sql, tuple(args))
+            return cur.rowcount
+
+    def insert(self, table: str, row: dict) -> None:
+        cols = ", ".join(row.keys())
+        ph = ", ".join("?" for _ in row)
+        self.execute(f"INSERT INTO {table} ({cols}) VALUES ({ph})", list(row.values()))
+
+    def update(self, table: str, key_col: str, key_val: Any, row: dict) -> int:
+        if not row:
+            return 0
+        sets = ", ".join(f"{k}=?" for k in row)
+        return self.execute(f"UPDATE {table} SET {sets} WHERE {key_col}=?",
+                            list(row.values()) + [key_val])
+
+    def tx(self):
+        return _Tx(self)
+
+    # ------------------------------------------------------------------ misc
+    def get_setting(self, key: str, default=None):
+        row = self.q1("SELECT value FROM settings WHERE key=?", (key,))
+        return util.loads(row["value"], default) if row else default
+
+    def set_setting(self, key: str, value) -> None:
+        self.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (key, util.dumps(value)))
+
+    def audit(self, actor: str, action: str, target: str = "", result: str = "ok",
+              ip: str = "", detail: Any = None) -> None:
+        try:
+            self.insert("audit", {
+                "ts": util.now(), "actor": actor, "action": action, "target": target,
+                "ip": ip, "result": result, "detail": util.dumps(util.redact(detail or {})),
+            })
+        except Exception:
+            pass
+
+    def prune(self, metrics_days: int = 30, task_days: int = 90) -> None:
+        cutoff = util.now() - metrics_days * 86400
+        self.execute("DELETE FROM metrics WHERE ts < ?", (cutoff,))
+        tcut = util.now() - task_days * 86400
+        self.execute("DELETE FROM tasks WHERE ended_at IS NOT NULL AND ended_at < ?", (tcut,))
+        self.execute("DELETE FROM sessions WHERE expires_at < ?", (util.now(),))
+
+
+class _Tx:
+    def __init__(self, db: Database):
+        self.db = db
+
+    def __enter__(self):
+        self.db.conn().execute("BEGIN IMMEDIATE")
+        return self.db
+
+    def __exit__(self, exc_type, exc, tb):
+        c = self.db.conn()
+        if exc_type is None:
+            c.execute("COMMIT")
+        else:
+            c.execute("ROLLBACK")
+        return False
+
+
+def to_dict(row: sqlite3.Row | None) -> dict:
+    if row is None:
+        return {}
+    d = dict(row)
+    for k, v in list(d.items()):
+        if isinstance(v, str) and v[:1] in "[{" and v[-1:] in "]}":
+            try:
+                d[k] = json.loads(v)
+            except Exception:
+                pass
+    return d

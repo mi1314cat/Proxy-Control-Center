@@ -1,0 +1,479 @@
+"""Minimal, dependency-free HTTP framework: routing, JSON, SSE, static files.
+
+Design goals: predictable behaviour, no third-party packages, safe defaults
+(body size caps, path traversal refusal, per-request context for auth).
+"""
+from __future__ import annotations
+
+import email.utils
+import mimetypes
+import os
+import posixpath
+import re
+import socket
+import socketserver
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Iterable
+
+from . import util
+from .util import ApiError
+
+MAX_BODY = 8 * 1024 * 1024
+MAX_AGENT_BODY = 4 * 1024 * 1024
+
+_PARAM_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
+class Request:
+    __slots__ = ("method", "path", "raw_path", "query", "headers", "body", "client_ip",
+                 "params", "ctx", "cookies", "handler", "route")
+
+    def __init__(self):
+        self.method = "GET"
+        self.path = "/"
+        self.raw_path = "/"
+        self.query: dict[str, list[str]] = {}
+        self.headers: dict[str, str] = {}
+        self.body = b""
+        self.client_ip = ""
+        self.params: dict[str, str] = {}
+        self.ctx: dict[str, Any] = {}
+        self.cookies: dict[str, str] = {}
+        self.route = None
+        self.handler = None
+
+    # ------------------------------------------------------------------ helpers
+    def header(self, name: str, default: str = "") -> str:
+        return self.headers.get(name.lower(), default)
+
+    def q(self, name: str, default: str | None = None) -> str | None:
+        vals = self.query.get(name)
+        return vals[0] if vals else default
+
+    def q_int(self, name: str, default: int) -> int:
+        try:
+            return int(self.q(name, str(default)) or default)
+        except Exception:
+            return default
+
+    def q_bool(self, name: str, default: bool = False) -> bool:
+        v = (self.q(name) or "").lower()
+        if not v:
+            return default
+        return v in ("1", "true", "yes", "on")
+
+    def json(self, default=None):
+        if not self.body:
+            return default if default is not None else {}
+        try:
+            return util.loads(self.body)
+        except Exception:
+            raise util.bad_request("invalid JSON body")
+
+    def form(self) -> dict[str, str]:
+        try:
+            text = self.body.decode("utf-8", "replace")
+        except Exception:
+            return {}
+        out = {}
+        for part in text.split("&"):
+            if not part:
+                continue
+            k, _, v = part.partition("=")
+            out[urllib.parse.unquote_plus(k)] = urllib.parse.unquote_plus(v)
+        return out
+
+
+@dataclass
+class Response:
+    status: int = 200
+    body: Any = b""
+    content_type: str = "application/json; charset=utf-8"
+    headers: list[tuple[str, str]] = field(default_factory=list)
+    stream: Iterable[bytes] | None = None
+    _is_json: bool = False
+
+    def send(self, handler: BaseHTTPRequestHandler) -> None:
+        payload = self.body
+        # only serialise real objects; a pre-encoded string must pass through
+        if isinstance(payload, (dict, list)):
+            payload = util.dumps(payload)
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        handler.send_response(self.status)
+        ctype = self.content_type
+        if isinstance(self.body, (dict, list)):
+            ctype = "application/json; charset=utf-8"
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Referrer-Policy", "same-origin")
+        handler.send_header("X-Frame-Options", "SAMEORIGIN")
+        for k, v in self.headers:
+            handler.send_header(k, v)
+        if self.stream is None:
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            if handler.command != "HEAD":
+                handler.wfile.write(payload)
+        else:
+            handler.send_header("Cache-Control", "no-cache, no-transform")
+            handler.send_header("Connection", "keep-alive")
+            handler.end_headers()
+            try:
+                for chunk in self.stream:
+                    if not chunk:
+                        continue
+                    handler.wfile.write(chunk)
+                    handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+
+def json_response(data, status: int = 200, headers=None) -> Response:
+    return Response(status=status, body=data, _is_json=True, headers=headers or [])
+
+
+def error_response(status: int, code: str, message: str, detail=None) -> Response:
+    return json_response({"error": {"code": code, "message": message,
+                                    "detail": util.redact(detail) if detail else None}}, status)
+
+
+class Route:
+    __slots__ = ("method", "pattern", "regex", "handler", "auth", "name")
+
+    def __init__(self, method: str, pattern: str, handler: Callable, auth: str, name: str):
+        self.method = method
+        self.pattern = pattern
+        self.handler = handler
+        self.auth = auth
+        self.name = name
+        parts = []
+        for seg in pattern.strip("/").split("/"):
+            m = _PARAM_RE.fullmatch(seg)
+            if m:
+                parts.append(f"(?P<{m.group(1)}>[^/]+)")
+            else:
+                parts.append(re.escape(seg))
+        self.regex = re.compile("^/" + "/".join(parts) + "$")
+
+
+class Router:
+    def __init__(self):
+        self.routes: list[Route] = []
+        self.static_dir: str | None = None
+        self.before: list[Callable[[Request], Any]] = []
+        self.on_error: Callable | None = None
+        self._lock = threading.Lock()
+
+    def route(self, method: str, pattern: str, auth: str = "user"):
+        def deco(fn: Callable):
+            self.add(method, pattern, fn, auth)
+            return fn
+        return deco
+
+    def add(self, method: str, pattern: str, handler: Callable, auth: str = "user") -> None:
+        with self._lock:
+            self.routes.append(Route(method.upper(), pattern, handler, auth,
+                                     f"{method.upper()} {pattern}"))
+
+    def get(self, pattern: str, auth: str = "user"):
+        return self.route("GET", pattern, auth)
+
+    def post(self, pattern: str, auth: str = "user"):
+        return self.route("POST", pattern, auth)
+
+    def put(self, pattern: str, auth: str = "user"):
+        return self.route("PUT", pattern, auth)
+
+    def patch(self, pattern: str, auth: str = "user"):
+        return self.route("PATCH", pattern, auth)
+
+    def delete(self, pattern: str, auth: str = "user"):
+        return self.route("DELETE", pattern, auth)
+
+    def match(self, method: str, path: str):
+        allowed_other = None
+        for r in self.routes:
+            m = r.regex.match(path)
+            if m:
+                if r.method == method:
+                    return r, m.groupdict()
+                allowed_other = allowed_other or r.method
+        if allowed_other:
+            raise ApiError(405, "method_not_allowed", f"{method} not allowed on {path}")
+        return None, None
+
+
+# --------------------------------------------------------------------------- static
+_MIME = {
+    ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".webp": "image/webp", ".ico": "image/x-icon", ".woff": "font/woff",
+    ".woff2": "font/woff2", ".ttf": "font/ttf", ".map": "application/json",
+    ".txt": "text/plain; charset=utf-8", ".webmanifest": "application/manifest+json",
+}
+
+
+def serve_static(root: str, path: str, method: str) -> Response:
+    rel = urllib.parse.unquote(path).lstrip("/")
+    if not rel:
+        rel = "index.html"
+    try:
+        full = util.safe_join(root, rel)
+    except ValueError:
+        raise ApiError(404, "not_found", "not found")
+    if os.path.isdir(full):
+        full = util.safe_join(root, rel, "index.html")
+    if not os.path.isfile(full):
+        # SPA fallback: unknown non-asset path renders the app shell
+        if "." not in posixpath.basename(rel):
+            idx = os.path.join(root, "index.html")
+            if os.path.isfile(idx):
+                return _file_response(idx, "index.html", method, cache=False)
+        raise ApiError(404, "not_found", f"not found: {path}")
+    cache = bool(re.search(r"/assets/[^/]+-[A-Za-z0-9_-]{8}\.", rel))
+    return _file_response(full, rel, method, cache=cache)
+
+
+def _file_response(full: str, rel: str, method: str, cache: bool) -> Response:
+    ext = os.path.splitext(full)[1].lower()
+    ctype = _MIME.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
+    st = os.stat(full)
+    with open(full, "rb") as fh:
+        data = fh.read()
+    headers = [
+        ("Cache-Control", "public, max-age=31536000, immutable" if cache else "no-cache"),
+        ("Last-Modified", email.utils.formatdate(st.st_mtime, usegmt=True)),
+        ("ETag", f'"{int(st.st_mtime)}-{st.st_size}"'),
+    ]
+    if rel.endswith((".html", ".webmanifest")):
+        headers.append(("Content-Security-Policy",
+                        "default-src 'self'; img-src 'self' data: blob:; "
+                        "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+                        "connect-src 'self'"))
+    return Response(status=200, body=data if method != "HEAD" else b"",
+                    content_type=ctype, headers=headers)
+
+
+# --------------------------------------------------------------------------- SSE
+def sse_event(data: Any, event: str | None = None, id: str | None = None) -> bytes:
+    out = ""
+    if id:
+        out += f"id: {id}\n"
+    if event:
+        out += f"event: {event}\n"
+    text = data if isinstance(data, str) else util.dumps(data)
+    for line in text.split("\n"):
+        out += f"data: {line}\n"
+    return (out + "\n").encode("utf-8")
+
+
+# --------------------------------------------------------------------------- server
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "PCC/1.0"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    # silence default logging; we do our own
+    def log_message(self, fmt, *args):
+        pass
+
+    def log_error(self, fmt, *args):
+        pass
+
+    # ---------------------------------------------------------------- dispatch
+    def _client_ip(self) -> str:
+        for h in ("x-real-ip", "x-forwarded-for"):
+            v = self.headers.get(h)
+            if v:
+                return v.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else ""
+
+    def _read_body(self) -> bytes:
+        te = (self.headers.get("transfer-encoding") or "").lower()
+        if "chunked" in te:
+            chunks = []
+            total = 0
+            while True:
+                line = self.rfile.readline(65536).strip()
+                if not line:
+                    break
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    self.rfile.readline(65536)
+                    break
+                total += size
+                if total > MAX_AGENT_BODY:
+                    raise ApiError(413, "payload_too_large", "request body too large")
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline(65536)
+            return b"".join(chunks)
+        try:
+            length = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            length = 0
+        if length > MAX_AGENT_BODY:
+            raise ApiError(413, "payload_too_large", "request body too large")
+        if length <= 0:
+            return b""
+        return self.rfile.read(length)
+
+    def _build_request(self) -> Request:
+        req = Request()
+        parsed = urllib.parse.urlsplit(self.path)
+        req.raw_path = self.path
+        req.path = urllib.parse.unquote(parsed.path) or "/"
+        req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        req.method = self.command.upper()
+        req.headers = {k.lower(): v for k, v in self.headers.items()}
+        req.client_ip = self._client_ip()
+        req.body = self._read_body()
+        cookie_hdr = self.headers.get("cookie") or ""
+        for part in cookie_hdr.split(";"):
+            if "=" in part:
+                k, _, v = part.partition("=")
+                req.cookies[k.strip()] = v.strip()
+        return req
+
+    def _run(self, method: str):
+        app: "App" = self.server.app  # type: ignore[attr-defined]
+        t0 = time.time()
+        try:
+            req = self._build_request()
+        except ApiError as e:
+            error_response(e.status, e.code, e.message).send(self)
+            return
+        except Exception as e:  # noqa: BLE001
+            error_response(400, "bad_request", str(e)).send(self)
+            return
+
+        try:
+            resp = app.handle(req)
+        except ApiError as e:
+            resp = error_response(e.status, e.code, e.message, e.detail)
+        except BrokenPipeError:
+            return
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            resp = error_response(500, "internal_error", "internal server error",
+                                  {"exception": type(e).__name__})
+        resp.send(self)
+        dur = (time.time() - t0) * 1000
+        if dur > 1500 or resp.status >= 500:
+            sys.stderr.write(f"[pcc] {method} {req.path} -> {resp.status} {dur:.0f}ms\n")
+
+    def do_GET(self):  # noqa: N802
+        self._run("GET")
+
+    def do_HEAD(self):  # noqa: N802
+        self._run("HEAD")
+
+    def do_POST(self):  # noqa: N802
+        self._run("POST")
+
+    def do_PUT(self):  # noqa: N802
+        self._run("PUT")
+
+    def do_PATCH(self):  # noqa: N802
+        self._run("PATCH")
+
+    def do_DELETE(self):  # noqa: N802
+        self._run("DELETE")
+
+    def do_OPTIONS(self):  # noqa: N802
+        self.send_response(204)
+        self.send_header("Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, addr, app: "App", tls: tuple[str, str] | None = None):
+        super().__init__(addr, _Handler)
+        self.app = app
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(tls[0], tls[1])
+            self.socket = ctx.wrap_socket(self.socket, server_side=True)
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        except OSError:
+            pass
+        super().server_bind()
+
+
+class App:
+    """Owns the router plus the auth/CSRF hooks and error mapping."""
+
+    def __init__(self, router: Router, auth):
+        self.router = router
+        self.auth = auth  # AuthManager
+
+    def handle(self, req: Request) -> Response:
+        method = "GET" if req.method == "HEAD" else req.method
+        route, params = self.router.match(method, req.path)
+        if route is None:
+            if self.router.static_dir and not req.path.startswith("/api/"):
+                return serve_static(self.router.static_dir, req.path, req.method)
+            raise ApiError(404, "not_found", f"no route for {req.path}")
+        req.params = params or {}
+        req.route = route
+        req.handler = route.handler
+
+        # ---- authentication / CSRF
+        if route.auth == "user":
+            self.auth.authenticate_user(req)
+            self.auth.check_csrf(req)
+        elif route.auth == "admin":
+            self.auth.authenticate_user(req)
+            self.auth.check_csrf(req)
+            self.auth.require_admin(req)
+        elif route.auth == "agent":
+            self.auth.authenticate_agent(req)
+        elif route.auth == "public":
+            pass
+        elif route.auth == "optional":
+            self.auth.try_authenticate_user(req)
+
+        result = route.handler(req, **(params or {}))
+        if isinstance(result, Response):
+            return result
+        if result is None:
+            return Response(status=204, body=b"")
+        return json_response(result)
+
+
+def serve(app: App, host: str, port: int, tls: tuple[str, str] | None = None,
+          ready_cb=None) -> _Server:
+    srv = _Server((host, port), app, tls)
+    scheme = "https" if tls else "http"
+    shown = "::" if host in ("0.0.0.0", "::", "") else host
+    print(f"[pcc] listening on {scheme}://{shown}:{port}", flush=True)
+    if ready_cb:
+        ready_cb(srv)
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("[pcc] shutting down", flush=True)
+    finally:
+        srv.server_close()
+    return srv

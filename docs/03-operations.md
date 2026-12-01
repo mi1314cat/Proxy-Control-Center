@@ -1,0 +1,212 @@
+# 运维手册
+
+## 1. 安装
+
+### 1.1 交互式（推荐）
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)
+```
+
+```
+╔══════════════════════════════════════════╗
+║          Proxy Control Center            ║
+║       Unified Proxy Management           ║
+╚══════════════════════════════════════════╝
+
+管理中心安装与管理
+
+1. 安装管理中心服务端（Web UI + API）
+2. 安装管理中心客户端（Agent）
+3. 同时安装服务端 + 客户端
+4. 更新管理中心服务端
+5. 更新管理中心客户端
+6. 卸载管理中心服务端
+7. 卸载管理中心客户端
+8. 查看管理中心状态
+9. 系统诊断
+0. 退出
+```
+
+这个菜单**只管管理中心自己**。四个代理内核的安装/卸载在 Web UI 的「内核管理」里，
+两者互不隐含。
+
+### 1.2 模式
+
+| 模式 | 命令 | 结果 |
+|---|---|---|
+| A 仅服务端 | `--mode server` | `pcc-server.service` + 数据库 + Web |
+| B 仅 Agent | `--mode agent --server URL --token T` | `pcc-agent.service`，无 Web |
+| C 同机 | `--mode both` | 服务端 + 本机 Agent（仍走正常注册流程） |
+
+模式 C 的本机 Agent 与远程 Agent 完全同构，所以以后拆分不需要改架构。
+
+### 1.3 服务端参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--bind` | `127.0.0.1` | 监听地址 |
+| `--port` | `8788` | 监听端口 |
+| `--public-url` | 自动 | 写进 Agent 注册命令的对外地址 |
+| `--admin-user` | `admin` | 管理员 |
+| `--admin-pass` | 随机生成并显示一次 | 建议显式设置 |
+| `--no-tls` | — | 不生成自签证书（配合反向代理） |
+| `--tag NAME` | — | 部署标记，写入 `/etc/proxy-control-center/DEPLOY-TAGS` |
+| `--src DIR` | 自动 | 使用本地源码离线安装 |
+
+### 1.4 访问控制
+
+默认只监听回环，这是刻意的：
+
+```bash
+# 方式一：SSH 隧道（最简单）
+ssh -N -L 8788:127.0.0.1:8788 root@<server>
+# 然后浏览器打开 https://127.0.0.1:8788
+
+# 方式二：反向代理（长期方案）
+#   nginx/caddy 终止 TLS → proxy_pass 到 127.0.0.1:8788
+#   并在 server.env 中把 PCC_PUBLIC_BASE_URL 设为对外地址
+```
+
+`proxyctl w` 会打印当前入口与隧道命令。
+
+---
+
+## 2. 纳管新主机
+
+1. Web UI →「主机管理」→ 添加主机（名称、备注地址）
+2. 自动弹出注册令牌（只显示一次，含 `manual_command`）
+3. 在目标机器执行：
+
+```bash
+bash install.sh --mode agent \
+  --server https://<控制中心地址> \
+  --token <TOKEN> \
+  --host-id <HOST_ID> \
+  --pin <服务端证书 SHA256>
+```
+
+令牌可由 `proxyctl t` 或 Web UI 重新生成。`--pin` 可在服务端安装输出里看到。
+
+Agent 上线后会自动上报：系统信息、四个内核的服务端/客户端安装状态、版本、
+systemd 状态、节点列表、分享索引、资源指标。
+
+---
+
+## 3. 日常操作
+
+### 3.1 内核生命周期（Web UI → 内核管理 → 选择项目）
+
+区分两类更新，UI 上是两个独立按钮：
+
+- **更新项目脚本**（`core.update_project`）：`git fetch` 原仓库到 Agent 缓存
+- **更新内核二进制**（`core.update_kernel`）：调用原项目的内核更新入口
+
+也区分四类「安装」：
+
+- 安装项目 / 安装内核 / 安装服务端 / 安装客户端
+
+以及两种卸载：
+
+- 卸载服务端 / 卸载客户端 / 完整卸载
+
+### 3.2 配置安全
+
+变更类动作执行前建议：
+
+1. `config.validate`（调用原项目自己的校验器）
+2. `config.backup`（在主机上打 tar.gz 快照到
+   `/var/lib/proxy-control-center-agent/backups/`）
+3. 再执行变更
+4. 变更后再 `config.validate`
+
+`config.restore` 会**先**给当前状态做一次安全快照，再解包覆盖，并在结果里返回
+安全快照路径。归档里的路径会做 `..` / 绝对路径检查。
+
+### 3.3 节点
+
+- 列表是**索引**，可搜索、按主机/内核/角色/协议筛选、批量选择
+- 删除节点 → 调用该项目自己的删除入口；不支持就明确报错
+- 编辑只允许改显示名与备注
+- 真实配置文件路径在节点详情里以 `source_config_ref` 展示
+
+### 3.4 分享
+
+分享页按 `provider`（内核命名空间）分组，互相隔离。支持复制链接、二维码、停用/启用、
+撤销、重新生成、删除。所有写操作都通过 Share-Service 自己的 API 完成。
+
+「重新生成」没有原子原语，实现为：读旧内容 → 建新 token → 删旧 token，
+UI 明确提示旧链接会失效。
+
+---
+
+## 4. 更新与卸载
+
+```bash
+proxyctl update server     # 只换代码，数据库与配置不动
+proxyctl update agent      # 保留注册凭据
+
+# 卸载（保留数据）
+bash install.sh --mode uninstall-server
+bash install.sh --mode uninstall-agent
+
+# 卸载（连数据一起）
+bash install.sh --mode uninstall-server --purge
+```
+
+卸载服务端**不会**触碰：Agent、四个代理内核、分享服务、证书。
+卸载 Agent **不会**触碰该机器上的任何代理内核。
+
+## 5. 备份与恢复
+
+```bash
+proxyctl backup      # → /var/backups/pcc-<时间戳>.tar.gz（数据目录 + 配置）
+```
+
+恢复：
+
+```bash
+tar xzf /var/backups/pcc-<时间戳>.tar.gz -C /
+systemctl restart pcc-server
+```
+
+代理内核的配置备份走各自的 `config.backup`（存在被管理主机上），
+它们与原项目的目录结构一一对应。
+
+---
+
+## 6. 故障排查
+
+| 现象 | 检查 |
+|---|---|
+| Web 打不开 | `systemctl status pcc-server`；`proxyctl w` 看监听地址 |
+| 主机显示离线 | `systemctl status pcc-agent`；Agent 侧 `pcc-agent diag`；网络是否可达 |
+| 任务立刻失败 | 任务抽屉里的日志；`confidence` 是否 `experimental`；原项目路径是否变了 |
+| 401 凭据不可用 | 主密钥被重建过 → 重新注册该 Agent（`proxyctl t` 取新令牌） |
+| 清单加载错误 | `python3 server/main.py diag`；`manifests/projects/*.json` 是否合法 JSON |
+| 分享读取为空 | 主机上 `systemctl status proxy-share-service`；`/etc/proxy-share-service/admin.token` 是否存在 |
+
+诊断命令：
+
+```bash
+bash install.sh --mode diag      # 系统 + 服务端自检 + Agent 自检
+python3 /opt/proxy-control-center/server/main.py diag
+python3 /opt/proxy-control-center-agent/main.py diag
+```
+
+---
+
+## 7. 测试环境清理
+
+安装时若带 `--tag`，标记会写入 `/etc/proxy-control-center/DEPLOY-TAGS`，
+`install.sh --mode status` 会把它显示出来。
+
+一键清理测试部署：
+
+```bash
+bash scripts/teardown-test.sh            # 停服、删单元、删程序，保留数据库
+bash scripts/teardown-test.sh --purge    # 连数据库与配置一起删
+```
+
+该脚本还会提示你人工确认：防火墙里为测试临时放行的端口、
+测试用的 SSH 隧道单元、以及 `/root/pcc-test` 之类的临时目录。

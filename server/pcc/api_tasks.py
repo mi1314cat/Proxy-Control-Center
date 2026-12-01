@@ -1,0 +1,200 @@
+"""Task dispatch, task inspection, live event stream."""
+from __future__ import annotations
+
+import time
+
+from . import util
+from .config import CONFIG
+from .context import Ctx
+from .db import to_dict
+from .util import ApiError, bad_request, conflict, forbidden, not_found
+from .web import Response, Request, json_response, sse_event
+
+
+def register(router, ctx: Ctx) -> None:
+
+    # ------------------------------------------------------------------ dispatch
+    @router.post("/api/actions")
+    def dispatch(req: Request):
+        """The only way a new task is created from the UI/API."""
+        body = req.json()
+        host_id = (body.get("host_id") or "").strip()
+        project_id = (body.get("project_id") or "").strip()
+        action_id = (body.get("action_id") or "").strip()
+        role = (body.get("role") or "").strip() or None
+        if role in ("any", "-"):
+            role = None
+        params = body.get("params") or {}
+        confirm = body.get("confirm")
+        title = body.get("title") or ""
+
+        if not host_id or not action_id:
+            raise bad_request("host_id and action_id are required")
+        host = ctx.host_or_404(host_id)
+        if not host["enabled"]:
+            raise forbidden("host is disabled")
+        if not ctx.hub.agent_online(host_id):
+            raise ApiError(409, "agent_offline",
+                           "Agent is offline. The task was not queued because it could not "
+                           "be executed; bring the agent back first.")
+
+        proj = ctx.project_or_404(project_id)
+        action = proj.action(action_id)
+        if action is None:
+            raise not_found(f"action '{action_id}' is not defined for project '{project_id}'")
+        if action.role != "any":
+            if role and role != action.role:
+                raise bad_request(f"action '{action_id}' only applies to role '{action.role}'")
+            role = action.role
+        if role and not proj.role_supported(role):
+            raise bad_request(f"project '{project_id}' does not support role '{role}'")
+
+        clean = action.validate_params(params)
+        is_dry = bool(clean.get("dry_run"))
+
+        # high-risk operations need an explicit, action-specific confirmation token
+        if action.requires_confirm and not is_dry and confirm != action.id:
+            raise ApiError(428, "confirmation_required",
+                           f"'{action.title}' is a {action.risk}-risk operation. "
+                           f"Re-send with confirm='{action.id}'.",
+                           {"action_id": action.id, "risk": action.risk})
+
+        # one destructive action at a time per host
+        if action.risk in ("high", "critical") and not is_dry:
+            active = ctx.db.q(
+                "SELECT id FROM tasks WHERE host_id=? AND state IN "
+                "('queued','dispatched','running')", (host_id,))
+            if active:
+                raise conflict("another task is already running on this host",
+                               {"active": [r["id"] for r in active]})
+
+        tid = ctx.hub.create_task(action.id, host_id, project_id, role, clean,
+                                  title=title or action.title,
+                                  created_by=req.ctx["user"]["username"])
+        ctx.db.audit(req.ctx["user"]["username"], f"action.dispatch:{action.id}",
+                     target=f"{host['name']}/{project_id}/{role or '-'}",
+                     ip=req.client_ip,
+                     detail={"task_id": tid, "params": util.redact(clean)})
+        return {"ok": True, "task_id": tid}
+
+    # ------------------------------------------------------------------ list
+    @router.get("/api/tasks")
+    def list_tasks(req: Request):
+        where, args = [], []
+        for field in ("host_id", "project_id", "role", "action", "state"):
+            v = req.q(field)
+            if v:
+                where.append(f"{field}=?")
+                args.append(v)
+        if req.q("states"):
+            states = [s for s in (req.q("states") or "").split(",") if s]
+            where.append("state IN (" + ",".join("?" for _ in states) + ")")
+            args.extend(states)
+        if req.q("q"):
+            where.append("(title LIKE ? OR action LIKE ? OR id LIKE ?)")
+            like = f"%{req.q('q')}%"
+            args.extend([like, like, like])
+        sql = "SELECT * FROM tasks"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        args.append(min(req.q_int("limit", 100), 500))
+        rows = ctx.db.q(sql, args)
+        return {"tasks": [to_dict(r) for r in rows],
+                "counts": {r["state"]: r["n"] for r in ctx.db.q(
+                    "SELECT state, COUNT(*) AS n FROM tasks GROUP BY state")}}
+
+    @router.get("/api/tasks/{task_id}")
+    def get_task(req: Request, task_id: str):
+        row = ctx.db.q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+        if row is None:
+            raise not_found("unknown task")
+        task = to_dict(row)
+        if task.get("host_id"):
+            host = ctx.db.q1("SELECT name FROM hosts WHERE id=?", (task["host_id"],))
+            task["host_name"] = host["name"] if host else None
+        task["log_count"] = int(ctx.db.scalar(
+            "SELECT COUNT(*) FROM task_logs WHERE task_id=?", (task_id,), 0) or 0)
+        return task
+
+    @router.get("/api/tasks/{task_id}/logs")
+    def task_logs(req: Request, task_id: str):
+        after = req.q_int("after", 0)
+        limit = min(req.q_int("limit", 500), 2000)
+        return {"task_id": task_id,
+                "entries": ctx.hub.logs_since(task_id, after, limit)}
+
+    @router.post("/api/tasks/{task_id}/cancel")
+    def cancel_task(req: Request, task_id: str):
+        out = ctx.hub.cancel_task(task_id, req.ctx["user"]["username"])
+        return {"ok": True, "task": out}
+
+    # ------------------------------------------------------------------ SSE
+    @router.get("/api/events")
+    def events(req: Request):
+        q = ctx.hub.bus.subscribe()
+        last_task_poll = 0.0
+        task_snapshot: dict[str, str] = {}
+
+        def gen():
+            nonlocal last_task_poll
+            try:
+                yield sse_event({"type": "hello", "server_time": util.now(),
+                                 "version": CONFIG.public_base_url or "local"},
+                                event="hello")
+                while True:
+                    try:
+                        item = q.get(timeout=15)
+                    except Exception:
+                        # heartbeat keeps proxies and browsers from dropping us
+                        now = util.now()
+                        if now - last_task_poll > 5:
+                            last_task_poll = now
+                            changed = _poll_task_states(ctx, task_snapshot)
+                            for t in changed:
+                                yield sse_event(t, event="task")
+                        yield sse_event({"t": util.now()}, event="ping")
+                        continue
+                    yield sse_event(item["data"], event=item["event"], id=str(item["seq"]))
+            finally:
+                ctx.hub.bus.unsubscribe(q)
+
+        resp = Response(status=200, stream=gen(), content_type="text/event-stream")
+        resp.headers.append(("X-Accel-Buffering", "no"))
+        return resp
+
+    # ------------------------------------------------------------------ audit
+    @router.get("/api/audit")
+    def audit(req: Request):
+        limit = min(req.q_int("limit", 200), 1000)
+        where, args = [], []
+        if req.q("action"):
+            where.append("action LIKE ?")
+            args.append(f"%{req.q('action')}%")
+        if req.q("actor"):
+            where.append("actor LIKE ?")
+            args.append(f"%{req.q('actor')}%")
+        sql = "SELECT * FROM audit"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY ts DESC LIMIT ?"
+        args.append(limit)
+        return {"entries": [to_dict(r) for r in ctx.db.q(sql, args)]}
+
+
+def _poll_task_states(ctx: Ctx, snapshot: dict) -> list[dict]:
+    rows = ctx.db.q("SELECT * FROM tasks WHERE state IN ('queued','dispatched','running') "
+                    "ORDER BY created_at DESC LIMIT 100")
+    out = []
+    for r in rows:
+        prev = snapshot.get(r["id"])
+        cur = f"{r['state']}:{r['progress']}"
+        if prev != cur:
+            snapshot[r["id"]] = cur
+            out.append(to_dict(r))
+    # drop finished tasks from the snapshot
+    live = {r["id"] for r in rows}
+    for k in list(snapshot):
+        if k not in live:
+            del snapshot[k]
+    return out

@@ -1,0 +1,160 @@
+/** Typed API client. Every request carries the session cookie + CSRF token. */
+
+export class ApiError extends Error {
+  status: number
+  code: string
+  detail: unknown
+  constructor(status: number, code: string, message: string, detail?: unknown) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.detail = detail
+  }
+}
+
+let csrfToken = ''
+export function setCsrf(t: string) { csrfToken = t }
+export function getCsrf() { return csrfToken }
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (csrfToken) headers['X-CSRF-Token'] = csrfToken
+  const res = await fetch(path, {
+    method,
+    headers,
+    credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (res.status === 204) return {} as T
+  const text = await res.text()
+  let payload: any = null
+  try { payload = text ? JSON.parse(text) : null } catch { payload = { raw: text } }
+  if (!res.ok) {
+    const err = payload?.error ?? {}
+    if (res.status === 401 && !path.startsWith('/api/auth')) {
+      window.dispatchEvent(new CustomEvent('pcc:unauthorized'))
+    }
+    throw new ApiError(res.status, err.code ?? 'error', err.message ?? `HTTP ${res.status}`, err.detail)
+  }
+  return payload as T
+}
+
+export const api = {
+  get: <T>(p: string) => request<T>('GET', p),
+  post: <T>(p: string, b?: unknown) => request<T>('POST', p, b ?? {}),
+  patch: <T>(p: string, b?: unknown) => request<T>('PATCH', p, b ?? {}),
+  del: <T>(p: string) => request<T>('DELETE', p),
+}
+
+/* ------------------------------------------------------------------ types */
+export type Role = 'server' | 'client'
+
+export interface Metrics {
+  cpu: number | null; mem: number | null; disk: number | null
+  net_rx: number | null; net_tx: number | null; load1: number | null
+  uptime: number | null; ts: number
+}
+export interface AgentInfo {
+  id: string; version: string | null; platform: string | null
+  last_seen: number | null; last_ip?: string | null; revoked_at?: number | null
+}
+export interface CoreState {
+  id?: number; host_id: string; project_id: string; role: Role; installed: boolean
+  project_version: string | null; engine_version: string | null
+  service_name: string | null; service_status: string | null
+  install_dir: string | null; config_path: string | null
+  node_count: number; config_valid: boolean | null
+  protocols: string[] | string | null; last_check: number | null
+  last_error: string | null
+}
+export interface Host {
+  id: string; name: string; kind: 'local' | 'remote'; enabled: boolean
+  online: boolean; os: string | null; arch: string | null; address: string | null
+  ipv4: string | null; ipv6: string | null
+  agent: AgentInfo | null; cores: CoreState[]
+  metrics: Metrics | null; node_total?: number
+  notes?: string | null; created_at?: number; updated_at?: number
+  pending_tasks?: number
+}
+export interface NodeRow {
+  id: string; host_id: string; host_name?: string; project_id: string
+  role: Role; node_key: string; name: string; protocol: string | null
+  transport: string | null; security: string | null; address: string | null
+  port: number | null; status: string | null; config_state: string | null
+  share_state: string | null; source_config_ref: string | null
+  extra?: Record<string, unknown> | string | null; created_at: number; updated_at: number
+}
+export interface ShareRow {
+  id: string; share_id: string; host_id: string; host_name?: string
+  project_id: string; role: string | null; node_id: string | null
+  protocol: string | null; token_id: string | null; url: string | null
+  sub_url: string | null; state: string; max_uses: number | null
+  used_count: number | null; expires_at: number | null; created_at: number
+}
+export interface TaskRow {
+  id: string; host_id: string | null; host_name?: string | null
+  project_id: string | null; role: string | null; action: string
+  title: string; state: string; progress: number; exit_code: number | null
+  error: string | null; result?: unknown; params?: unknown
+  created_by?: string | null; created_at: number
+  started_at: number | null; ended_at: number | null
+}
+export interface ActionDef {
+  id: string; project_id: string; role: Role | 'any'; title: string
+  description: string; risk: 'low' | 'medium' | 'high' | 'critical'
+  group: string; scope: string; requires_backup: boolean
+  requires_confirm: boolean; confidence: string; timeout: number
+  params: Record<string, ParamDef>
+}
+export interface ParamDef {
+  kind: string; required?: boolean; values?: string[]
+  default?: unknown; min?: number; max?: number; maxlen?: number
+  multiple?: boolean
+}
+export interface ProjectDef {
+  id: string; name: string; repository: string; accent: string
+  summary: string; notes: string
+  roles: Record<Role, {
+    supported: boolean; service_name: string | null; config_path: string | null
+    install_dir: string | null; protocols: string[]; notes: string
+  }>
+  capabilities: Record<string, { status?: string; invoke?: string; note?: string; defect?: string }>
+  version_detection: Record<string, string>
+  protocols: Record<string, string[]>
+  actions: ActionDef[]
+}
+
+/* ------------------------------------------------------------------ helpers */
+export function timeAgo(ts: number | null | undefined): string {
+  if (!ts) return '—'
+  const d = Math.floor(Date.now() / 1000 - ts)
+  if (d < 0) return '刚刚'
+  if (d < 60) return `${d} 秒前`
+  if (d < 3600) return `${Math.floor(d / 60)} 分钟前`
+  if (d < 86400) return `${Math.floor(d / 3600)} 小时前`
+  return `${Math.floor(d / 86400)} 天前`
+}
+export function fmtTime(ts: number | null | undefined): string {
+  if (!ts) return '—'
+  return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+export function fmtBytes(n: number | null | undefined): string {
+  if (n == null) return '—'
+  const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  let v = n, i = 0
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++ }
+  return `${v.toFixed(i ? 1 : 0)} ${u[i]}`
+}
+export function fmtDuration(s: number | null | undefined): string {
+  if (s == null) return '—'
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  if (d) return `${d}天 ${h}小时`
+  if (h) return `${h}小时 ${m}分`
+  return `${m}分`
+}
+export const STATE_LABEL: Record<string, string> = {
+  active: '运行中', inactive: '已停止', failed: '失败', 'n/a': '—',
+  enabled: '已启用', dead: '已停止', activating: '启动中',
+}

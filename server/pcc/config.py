@@ -1,0 +1,118 @@
+"""Static configuration for the Proxy Control Center server.
+
+Everything is overridable through /etc/proxy-control-center/server.env (KEY=VALUE)
+or through real environment variables (env wins over the file).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+ENV_FILE = os.environ.get("PCC_ENV_FILE", "/etc/proxy-control-center/server.env")
+
+
+def _read_env_file(path: str) -> dict:
+    out = {}
+    if not os.path.isfile(path):
+        return out
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                out[k.strip()] = v
+    except OSError:
+        pass
+    return out
+
+
+_FILE_ENV = _read_env_file(ENV_FILE)
+
+
+def env(key: str, default: str = "") -> str:
+    return os.environ.get(key, _FILE_ENV.get(key, default))
+
+
+def env_int(key: str, default: int) -> int:
+    try:
+        return int(env(key, str(default)))
+    except Exception:
+        return default
+
+
+def env_bool(key: str, default: bool = False) -> bool:
+    v = env(key, "").strip().lower()
+    if not v:
+        return default
+    return v in ("1", "true", "yes", "on")
+
+
+@dataclass
+class Config:
+    # layout
+    install_root: str = env("PCC_ROOT", "/opt/proxy-control-center")
+    data_dir: str = env("PCC_DATA_DIR", "/var/lib/proxy-control-center")
+    etc_dir: str = env("PCC_ETC_DIR", "/etc/proxy-control-center")
+    state_dir: str = env("PCC_STATE_DIR", "/var/lib/proxy-control-center/state")
+
+    # network
+    bind: str = env("PCC_BIND", "127.0.0.1")
+    port: int = env_int("PCC_PORT", 8788)
+    public_base_url: str = env("PCC_PUBLIC_BASE_URL", "")
+    behind_proxy: bool = env_bool("PCC_BEHIND_PROXY", True)
+    trust_proxy_header: bool = env_bool("PCC_TRUST_PROXY_HEADER", False)
+
+    # tls (used when PCC_BIND is not loopback and no reverse proxy)
+    tls_cert: str = env("PCC_TLS_CERT", "")
+    tls_key: str = env("PCC_TLS_KEY", "")
+
+    # auth
+    session_ttl: int = env_int("PCC_SESSION_TTL", 12 * 3600)
+    session_idle_ttl: int = env_int("PCC_SESSION_IDLE_TTL", 2 * 3600)
+    login_max_failures: int = env_int("PCC_LOGIN_MAX_FAILURES", 8)
+    login_lockout_secs: int = env_int("PCC_LOGIN_LOCKOUT", 900)
+    cookie_secure: bool = env_bool("PCC_COOKIE_SECURE", False)
+    cookie_name: str = env("PCC_COOKIE_NAME", "pcc_session")
+    allow_public_api: bool = env_bool("PCC_ALLOW_PUBLIC_API", False)
+
+    # agent protocol
+    agent_poll_timeout: int = env_int("PCC_AGENT_POLL_TIMEOUT", 25)
+    agent_offline_after: int = env_int("PCC_AGENT_OFFLINE_AFTER", 90)
+    agent_secret_ttl_days: int = env_int("PCC_AGENT_SECRET_TTL_DAYS", 0)  # 0 = no expiry
+    task_max_runtime: int = env_int("PCC_TASK_MAX_RUNTIME", 3600)
+    task_log_max_lines: int = env_int("PCC_TASK_LOG_MAX_LINES", 20000)
+
+    # metrics retention (days)
+    metrics_retention_days: int = env_int("PCC_METRICS_RETENTION_DAYS", 30)
+
+    # behavior
+    demo_mode: bool = env_bool("PCC_DEMO_MODE", False)
+    dev_reload: bool = env_bool("PCC_DEV_RELOAD", False)
+
+    @property
+    def db_path(self) -> str:
+        return os.path.join(self.data_dir, "pcc.db")
+
+    @property
+    def secret_path(self) -> str:
+        return os.path.join(self.etc_dir, "server.secret")
+
+    @property
+    def web_dist(self) -> str:
+        return os.path.join(self.install_root, "web", "dist")
+
+    @property
+    def manifests_dir(self) -> str:
+        return os.path.join(self.install_root, "manifests")
+
+    def ensure_dirs(self) -> None:
+        for d in (self.data_dir, self.etc_dir, self.state_dir):
+            os.makedirs(d, exist_ok=True)
+
+
+CONFIG = Config()

@@ -1,0 +1,33 @@
+# --- python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# --- node ---
+node_modules/
+.vite/
+*.tsbuildinfo
+web/dist/*.map
+
+# --- runtime data (never commit) ---
+*.db
+*.db-wal
+*.db-shm
+server.secret
+agent.secret
+*.pin
+*.token
+/tmp/
+/var/
+*.tar.gz
+*.log
+
+# --- editors / os ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# note: web/dist IS committed on purpose so `install.sh` works without node.
