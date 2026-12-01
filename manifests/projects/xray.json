@@ -778,6 +778,97 @@
       "role": "server",
       "group": "nodes",
       "risk": "high",
+      "description": "完整复刻面板「添加节点 → 预置批量生成 → 推荐全协议」：调用 tools/preset_batch.sh --recommended 展开 core+cdn 档位，域名与 REALITY 密钥按面板做法复用。",
+      "params": {
+        "tier": {
+          "kind": "enum",
+          "values": [
+            "recommended",
+            "base",
+            "custom"
+          ],
+          "default": "recommended",
+          "presets": {
+            "recommended": "推荐全协议（core+cdn 自动展开，含 VMess/CDN/XHTTP）",
+            "base": "基础档（batch.sh 的 4 个最高配置协议）",
+            "custom": "自定义预置 spec"
+          }
+        },
+        "specs": {
+          "kind": "string",
+          "default": "",
+          "hint": "仅自定义档需要，例如 vless:1 trojan:2:nginx"
+        },
+        "domain": {
+          "kind": "string",
+          "default": ""
+        },
+        "port_start": {
+          "kind": "port",
+          "default": 30000
+        },
+        "port_end": {
+          "kind": "port",
+          "default": 30100
+        },
+        "dry_run": {
+          "kind": "bool",
+          "default": false
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "xray.preset_batch"
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 3600,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.delete",
+      "title": "删除节点",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
+      "description": "conf/node.sh delete (needs one piped confirmation).",
+      "params": {
+        "node_keys": {
+          "kind": "string",
+          "multiple": true,
+          "required": true
+        },
+        "dry_run": {
+          "kind": "bool",
+          "default": false
+        }
+      },
+      "exec": {
+        "kind": "script",
+        "path": "{_scripts}/conf/node.sh",
+        "interpreter": "bash",
+        "args": [
+          "delete"
+        ],
+        "env": {
+          "XRAY_BASE": "{_install_dir}"
+        }
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "node.batch_create",
+      "title": "一键全协议生成",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
       "description": "调用 xray 原项目的 conf/batch.sh --auto（X_BATCH_* 环境变量族，协议：Reality/Trojan/SS2022/Hysteria2）。端口区间与域名在这里填好即可。",
       "params": {
         "port_start": {

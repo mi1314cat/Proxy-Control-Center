@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import tarfile
@@ -904,3 +905,82 @@ def _bundle_build(params, log_cb, progress_cb):
     progress_cb(100, "done")
     return {"ok": True, "bundle": bundle, "kernels": sorted(out.keys()),
             "skipped": skipped}
+
+
+# --------------------------------------------------------------------------- Xray 预置档位（面板菜单 14）
+@builtin("xray.preset_batch")
+def _xray_preset_batch(params, log_cb, progress_cb):
+    """完整复刻面板「服务端 → 添加节点 → 预置批量生成」的调用链：
+
+    ① 推荐全协议：specs = tools/preset_batch.sh --recommended（core+cdn，自动展开）
+    ② 手动 spec：直接传
+    ③ 基础档：conf/batch.sh --auto（4 个最高配置协议）
+    域名与 REALITY 密钥按面板的做法从 install_info.env 复用。
+    """
+    p = _paths("xray", "server")
+    install_dir = p.get("install_dir") or ""
+    if not install_dir:
+        raise RuntimeError("xray 服务端未安装")
+    _ensure_scripts("xray", log_cb)
+    cache = project_cache_dir("xray")
+    tools = os.path.join(cache, "tools", "preset_batch.sh")
+    if not os.path.isfile(tools):
+        raise RuntimeError(f"找不到 {tools}（原项目的预置脚本）")
+
+    env = {
+        "X_BATCH": "1",
+        "X_BATCH_NO_RELOAD": "1",
+        "XRAY_BASE": install_dir,
+    }
+    # 域名（面板就是 export X_BATCH_DOMAIN）
+    if params.get("domain"):
+        env["X_BATCH_DOMAIN"] = str(params["domain"])
+    if params.get("port_start"):
+        env["X_BATCH_PORT_START"] = str(params["port_start"])
+    if params.get("port_end"):
+        env["X_BATCH_PORT_END"] = str(params["port_end"])
+    # REALITY 密钥复用（面板同样从 install_info.env 读）
+    info = os.path.join(install_dir, "install_info.env")
+    if os.path.isfile(info):
+        txt = readers._read(info)
+        for key, name in (("PRIVATE_KEY", "X_BATCH_REALITY_PRIVATE_KEY"),
+                          ("PUBLIC_KEY", "X_BATCH_REALITY_PUBLIC_KEY"),
+                          ("short_id", "X_BATCH_REALITY_SHORT_ID")):
+            m = re.search(rf'^{key}=["\']?([^"\'\n]+)', txt, re.M)
+            if m:
+                env[name] = m.group(1)
+        log_cb("meta", "已复用 install_info.env 里的 REALITY 密钥/短 ID")
+
+    tier = params.get("tier") or "recommended"
+
+    # ---- ③ 基础档 = batch.sh
+    if tier == "base":
+        script = os.path.join(cache, "conf", "batch.sh")
+        if not os.path.isfile(script):
+            raise RuntimeError("找不到 conf/batch.sh")
+        log_cb("meta", "基础档：conf/batch.sh --auto（4 个最高配置协议）")
+        res = proc.run_stream(["bash", script, "--auto"], log_cb, timeout=3600,
+                              env_extra=env, cwd=os.path.dirname(script))
+        return {"ok": res["exit_code"] == 0, "tier": "base",
+                "generator_exit": res["exit_code"]}
+
+    # ---- ①② 预置档位
+    if tier == "custom":
+        specs = str(params.get("specs") or "").strip()
+        if not specs:
+            raise RuntimeError("自定义档位需要填写 spec，例如 vless:1 trojan:2:nginx")
+    else:
+        progress_cb(15, "展开推荐档位")
+        code, out = proc.capture(["bash", tools, "--recommended"], timeout=60)
+        if code != 0 or not out.strip():
+            raise RuntimeError(f"推荐档展开失败（exit={code}）")
+        specs = out.strip().splitlines()[-1].strip()
+        log_cb("meta", f"推荐档展开: {specs}")
+
+    argv = ["bash", tools] + [s for s in specs.split() if s]
+    log_cb("meta", f"调用 tools/preset_batch.sh {specs}")
+    progress_cb(40, "生成中")
+    res = proc.run_stream(argv, log_cb, timeout=3600, env_extra=env)
+    progress_cb(100, "done")
+    return {"ok": res["exit_code"] == 0, "tier": tier, "specs": specs,
+            "generator_exit": res["exit_code"]}
