@@ -160,12 +160,11 @@ class AgentManifestTests(unittest.TestCase):
             ex.validate_params(spec, {"protocol": "anytls", "port": 99999,
                                       "server_addr": "1.2.3.4"})
 
-    def test_name_param_rejects_injection(self):
+    def test_unknown_param_rejected(self):
         m = ex.Manifests(MANIFEST_DIR)
         spec = m.get("xray", "node.create")
         with self.assertRaises(ex.ExecError):
-            ex.validate_params(spec, {"protocol": "reality",
-                                      "name": "x; rm -rf /"})
+            ex.validate_params(spec, {"protocol": "reality", "name": "x; rm -rf /"})
 
     def test_dry_run_never_executes(self):
         m = ex.Manifests(MANIFEST_DIR)
@@ -200,8 +199,9 @@ class ExecutorTemplateTests(unittest.TestCase):
     def test_no_shell_metacharacters_survive_validation(self):
         m = ex.Manifests(MANIFEST_DIR)
         spec = m.get("xray", "node.create")
-        clean = ex.validate_params(spec, {"protocol": "reality", "name": "ok-name"})
-        self.assertEqual(clean["name"], "ok-name")
+        clean = ex.validate_params(spec, {"protocol": "reality", "port": 30123})
+        self.assertEqual(clean["protocol"], "reality")
+        self.assertEqual(clean["port"], "30123")
 
 
 if __name__ == "__main__":
