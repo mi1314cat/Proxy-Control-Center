@@ -175,6 +175,7 @@ proxy-control-center/
 | [docs/03-operations.md](docs/03-operations.md) | 安装 / 更新 / 卸载 / 备份 / 恢复 / 生命周期 |
 | [docs/04-testing.md](docs/04-testing.md) | 实际执行的验收测试与结果 |
 | [docs/05-known-issues.md](docs/05-known-issues.md) | 上游缺陷与兼容策略（不修改原仓库） |
+| [docs/06-test-deployment.md](docs/06-test-deployment.md) | 当前测试部署清单与一键清理 |
 
 ## 开发
 
