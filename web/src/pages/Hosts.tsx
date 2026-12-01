@@ -5,8 +5,8 @@ import { Plus, RefreshCw, Server, Terminal, Trash2, Wifi, WifiOff } from 'lucide
 import { api, fmtBytes, fmtDuration, timeAgo, type Host } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, CopyButton, EmptyState, Field, Modal, ProjectMark,
-  Spinner, StatusPill, useToast,
+  Badge, Card, CardHeader, CopyButton, EmptyState, Field, HostLinkBadge, Modal,
+  ProjectMark, Spinner, StatusPill, useToast,
 } from '../components/ui'
 
 export default function Hosts() {
@@ -103,8 +103,8 @@ export default function Hosts() {
                       </div>
                     </td>
                     <td className="td">
-                      {h.online ? <Badge tone="ok" dot>在线</Badge>
-                        : <Badge tone="bad" dot>离线</Badge>}
+                      <HostLinkBadge online={h.online} lastScanAt={h.last_scan_at}
+                        transport={h.transport} reason={h.online_reason} />
                       {h.pending_tasks ? <Badge tone="info" className="ml-1">{h.pending_tasks} 任务</Badge> : null}
                     </td>
                     <td className="td">

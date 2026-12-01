@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { timeAgo } from '../lib/api'
 import { copyHint, copyText } from '../lib/clipboard'
 import clsx from 'clsx'
 
@@ -211,6 +212,18 @@ export function KV({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boole
       <div className={clsx('min-w-0 break-all text-right text-xs', mono && 'font-mono text-[11.5px]')}>{v}</div>
     </div>
   )
+}
+
+
+/** 主机可达性的三态展示：只有"从未连通"才用红色，避免把"5 分钟没扫描"
+ *  这种正常状态显示成离线，让客户端机器看起来到处是红的。 */
+export function HostLinkBadge({ online, lastScanAt, transport, reason }:
+  { online: boolean; lastScanAt?: number | null; transport?: string | null; reason?: string | null }) {
+  if (online) return <Badge tone="ok" dot>{transport === 'ssh' ? '可执行' : '本机'}</Badge>
+  if (lastScanAt) {
+    return <Badge tone="info" dot>待刷新（{timeAgo(lastScanAt)}）</Badge>
+  }
+  return <Badge tone="bad" dot>未连接</Badge>
 }
 
 export function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {

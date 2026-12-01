@@ -77,7 +77,7 @@ export interface Host {
   ipv4: string | null; ipv6: string | null
   transport?: 'local' | 'ssh'; ssh_user?: string | null; ssh_port?: number | null
   ssh_key?: string | null; scripts_base?: string | null; last_scan_at?: number | null
-  exec?: ExecInfo | null; cores: CoreState[]
+  exec?: ExecInfo | null; cores: CoreState[]; online_reason?: string | null
   metrics: Metrics | null; node_total?: number
   notes?: string | null; created_at?: number; updated_at?: number
   pending_tasks?: number

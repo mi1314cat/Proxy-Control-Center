@@ -62,12 +62,20 @@ class SSHExecutor(Executor):
         self.connect_timeout = connect_timeout
 
     # ------------------------------------------------------------------ 参数拼装
-    def _ssh_base(self) -> list[str]:
+    # 某些链路（家宽/NAT/中间设备）上默认的 DSCP/IPQoS 会让 ssh 在 banner 阶段
+    # 卡死（实测 CC→rn）。失败后自动用这组保守参数重试一次。
+    _FALLBACK_OPTS = ["-o", "IPQoS=0", "-c", "aes128-gcm@openssh.com"]
+
+    def _ssh_base(self, relaxed: bool = False) -> list[str]:
         argv = [
             "ssh", "-T", "-o", "BatchMode=yes",
             "-o", f"ConnectTimeout={self.connect_timeout}",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
+        ]
+        if relaxed:
+            argv += self._FALLBACK_OPTS
+        argv += [
             "-p", str(self.target.port),
         ]
         if self.target.key:
@@ -109,6 +117,17 @@ class SSHExecutor(Executor):
         from .local import LocalExecutor
         res = LocalExecutor(target=self.target.name).run(
             full, env=None, timeout=timeout, stdin_data=stdin_data)
+        if res.exit_code == 255 and _looks_like_link_trouble(res.stderr or ""):
+            # 链路级失败（banner/kex/超时）重试一次：IPQoS=0 + 固定 cipher
+            from .local import LocalExecutor as _LE
+            retry = _LE(target=self.target.name).run(
+                self._ssh_base(relaxed=True) + [shlex.join(remote)],
+                env=None, timeout=timeout, stdin_data=stdin_data)
+            retry.argv = argv
+            retry.backend = self.name
+            retry.target = self.target.label()
+            retry.duration = time.time() - t0
+            res = retry
         res.backend = self.name
         res.target = self.target.label()
         res.duration = time.time() - t0
@@ -129,6 +148,14 @@ class SSHExecutor(Executor):
         except ExecError as e:
             return {"backend": "ssh", "target": self.target.label(),
                     "available": False, "error": str(e)}
+
+
+def _looks_like_link_trouble(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(k in low for k in ("banner exchange", "kex_exchange_identification",
+                                  "connection timed out", "connection reset",
+                                  "operation timed out", "no route to host",
+                                  "connection closed by remote host"))
 
 
 class HostRegistry:
