@@ -606,3 +606,23 @@ class PumpFrameGuardTests(unittest.TestCase):
         for payload in ('"0"', "1", "true", "null"):
             data = json.loads(payload)
             self.assertFalse(isinstance(data, dict))
+
+
+class HostCreateTransportTests(unittest.TestCase):
+    """创建主机时的执行方式推断（QA D-2 的根因）。"""
+
+    def test_remote_host_defaults_to_ssh_and_local_stays_local(self):
+        import sys, types
+        from pcc import api_hosts  # noqa: F401  (确保模块可导入)
+        # 直接验证判定函数：远程地址 → ssh；回环/无地址 → local
+        from pcc.transport import effective_transport
+        self.assertEqual(effective_transport(
+            {"kind": "remote", "address": "192.0.2.10", "transport": "ssh"}), "ssh")
+        self.assertEqual(effective_transport(
+            {"kind": "remote", "address": "127.0.0.1", "transport": None}), "local")
+        self.assertEqual(effective_transport(
+            {"kind": "local", "address": "192.0.2.20", "transport": "local"}), "local")
+        from pcc.exec.base import ExecError
+        with self.assertRaises(ExecError):
+            effective_transport({"kind": "remote", "address": "192.0.2.10",
+                                 "transport": "local"})

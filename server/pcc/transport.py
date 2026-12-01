@@ -27,6 +27,15 @@ def effective_transport(host: dict) -> str:
     那会把动作静默跑在 PCC 自己身上（QA 复核发现的高危问题）。
     """
     tr = (host.get("transport") or "").strip().lower()
+    kind = (host.get("kind") or "").strip().lower()
+    if tr == "local" and kind == "remote":
+        # 远程机器不可能用 PCC 本机执行器执行；这是历史数据/误配置，必须报错，
+        # 否则动作会静默跑在控制中心自己身上（QA 复核 D-2）。
+        addr = (host.get("address") or host.get("ipv4") or "").strip()
+        if addr.lower() not in LOOPBACK:
+            raise ExecError(
+                f"host {host.get('name')!r} 被标记为远程主机（kind=remote），"
+                f"执行方式却是 local；请把执行方式改为 ssh 后再操作")
     if tr in ("local", "ssh"):
         return tr
     addr = (host.get("address") or host.get("ipv4") or "").strip()
