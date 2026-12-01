@@ -201,7 +201,7 @@ def _reconcile(ctx: Ctx) -> None:
             bundle = res.get("bundle")
             if not bundle:
                 ctx.db.update("pull_keys", "id", r["id"],
-                              {"state": "failed", "error": "agent returned no bundle"})
+                              {"state": "failed", "error": "构建任务没有返回 bundle"})
                 continue
             ctx.db.update("pull_keys", "id", r["id"], {
                 "state": "ready", "payload": util.dumps(bundle),
