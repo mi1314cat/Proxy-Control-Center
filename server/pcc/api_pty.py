@@ -126,6 +126,9 @@ def register(router, ctx: Ctx) -> None:
                 raise ApiError(409, "script_not_found", str(e))
 
                 # 解析成功后用真实路径重建 act.exec，argv 仍走原来的插值实现
+        # 终端类型：前端是 xterm.js；不设 TERM 时很多原项目脚本会打印
+        # "TERM environment variable not set." 并退化掉颜色/清屏
+        exec_desc = {**exec_desc, "TERM": exec_desc.get("TERM") or "xterm-256color"}
         try:
             argv, env = mgr.build_argv(_with_exec(act, exec_spec), clean, ctx=exec_desc)
         except PtyDenied as e:
@@ -133,6 +136,7 @@ def register(router, ctx: Ctx) -> None:
         except ExecError as e:
             raise ApiError(400, "argv_invalid", str(e))
 
+        env.setdefault("TERM", "xterm-256color")
         try:
             sid = mgr.create(actor=req.ctx["user"]["username"], host=host["name"],
                              exec_desc=exec_spec,
