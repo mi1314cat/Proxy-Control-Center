@@ -56,7 +56,7 @@ export default function Dashboard() {
         <Stat label="代理内核" value={String(d.totals.kernels)}
           hint="Xray / Mihomo / Sing-box / Hysteria2" to="/cores" />
         <Stat label="已安装内核实例" value={String(d.totals.cores_installed)}
-          hint={`${d.totals.nodes} 个服务端节点`} to="/nodes" />
+          hint={`${d.totals.nodes} 个节点`} to="/nodes" />
         <Stat label="可用拉取密钥" value={String(readyKeys)}
           hint={`已用 ${usedKeys} · 成功拉取 ${okPulls}`}
           to="/pull" tone={readyKeys ? 'ok' : undefined} />
@@ -66,8 +66,8 @@ export default function Dashboard() {
       </div>
 
       <Card>
-        <CardHeader title="内核状态（服务端）"
-          subtitle="只有这四个是代理内核；分享服务是独立服务"
+        <CardHeader title="内核状态"
+          subtitle="四个代理内核；分享服务是独立服务，单独在右侧"
           right={<Link className="btn-ghost btn-sm" to="/cores">管理 <ArrowRight size={13} /></Link>} />
         <div className="overflow-x-auto scroll-thin">
           <table className="w-full min-w-[640px]">
@@ -90,7 +90,7 @@ export default function Dashboard() {
                       </div>
                     </td>
                     {d.hosts.map((h) => {
-                      const c = h.cores.find((x) => x.project_id === kid && x.role === 'server')
+                      const c = h.cores.find((x) => x.project_id === kid && x.installed)
                       if (!c || !c.installed) {
                         return <td key={h.id} className="td text-center">
                           <span className="text-[11px] text-muted">未安装</span>

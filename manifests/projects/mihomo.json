@@ -693,13 +693,23 @@
             "hysteria2",
             "tuic",
             "anytls"
-          ]
-        },
-        "name": {
-          "kind": "name"
+          ],
+          "presets": {
+            "vless": "VLESS+Reality（xtls-rprx-vision）",
+            "vmess": "VMess+WS+TLS",
+            "trojan": "Trojan+TLS",
+            "shadowsocks": "SS2022",
+            "hysteria2": "Hysteria2（QUIC+TLS）",
+            "tuic": "TUIC v5（QUIC）",
+            "anytls": "AnyTLS+TLS"
+          }
         },
         "port": {
           "kind": "port"
+        },
+        "dry_run": {
+          "kind": "bool",
+          "default": false
         }
       },
       "exec": {

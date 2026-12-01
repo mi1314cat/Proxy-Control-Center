@@ -110,7 +110,6 @@ export default function CoreDetail() {
                 <option key={h.id} value={h.id}>{h.name}{h.online ? '' : ' (离线)'}</option>
               ))}
             </select>
-            <Badge tone="accent">服务端</Badge>
           </div>
         </div>
         {!project.roles[role]?.supported && (
@@ -125,7 +124,7 @@ export default function CoreDetail() {
         {/* state */}
         <div className="space-y-4">
           <Card>
-            <CardHeader title="实例状态" subtitle={`${host?.name ?? '—'} · ${role === 'server' ? '服务端' : '客户端'}`} />
+            <CardHeader title="实例状态" subtitle={host?.name ?? "-"} />
             <div className="space-y-0.5 px-4 py-3">
               <KV k="是否安装" v={core?.installed ? <Badge tone="ok">已安装</Badge> : <Badge tone="neutral">未安装</Badge>} />
               <KV k="项目版本" v={core?.project_version ?? '—'} mono />

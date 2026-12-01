@@ -111,6 +111,8 @@ export interface ParamDef {
   kind: string; required?: boolean; values?: string[]
   default?: unknown; min?: number; max?: number; maxlen?: number
   multiple?: boolean
+  presets?: Record<string, string>
+  hint?: string
 }
 export interface ProjectDef {
   id: string; name: string; kind: 'kernel' | 'service'; repository: string; accent: string

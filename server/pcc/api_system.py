@@ -173,8 +173,8 @@ def register(router, ctx: Ctx) -> None:
         where, args = [], []
         where.append("n.project_id IN (" + ",".join("?" for _ in kernels) + ")")
         args.extend(kernels)
-        if not req.q("role"):
-            where.append("n.role='server'")
+        if req.q("role"):
+            where.append("n.role=?")
         for field in ("host_id", "project_id", "role", "protocol"):
             v = req.q(field)
             if v:

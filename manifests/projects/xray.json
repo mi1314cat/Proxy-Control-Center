@@ -684,11 +684,13 @@
             "trojan",
             "shadowsocks",
             "hysteria2"
-          ]
-        },
-        "name": {
-          "kind": "name",
-          "required": true
+          ],
+          "presets": {
+            "reality": "VLESS+Reality（xtls-rprx-vision，最高配置）",
+            "trojan": "Trojan+TLS（自签/证书，最高配置）",
+            "shadowsocks": "SS2022（AES-128-GCM，最高配置）",
+            "hysteria2": "Hysteria2（QUIC+TLS，最高配置）"
+          }
         },
         "port": {
           "kind": "port"

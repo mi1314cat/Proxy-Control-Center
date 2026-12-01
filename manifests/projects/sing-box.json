@@ -687,7 +687,18 @@
             "anytls",
             "shadowtls",
             "naive"
-          ]
+          ],
+          "presets": {
+            "vless": "VLESS+Reality",
+            "vmess": "VMess+WS",
+            "trojan": "Trojan+TLS",
+            "shadowsocks": "SS2022",
+            "hysteria2": "Hysteria2（QUIC）",
+            "tuic": "TUIC v5",
+            "anytls": "AnyTLS",
+            "shadowtls": "ShadowTLS",
+            "naive": "NaiveProxy"
+          }
         },
         "port": {
           "kind": "port",
@@ -695,31 +706,8 @@
         },
         "server_addr": {
           "kind": "string",
-          "required": true
-        },
-        "transport": {
-          "kind": "enum",
-          "values": [
-            "tcp",
-            "ws",
-            "grpc",
-            "xhttp",
-            "quic"
-          ],
-          "default": "ws"
-        },
-        "cert": {
-          "kind": "enum",
-          "values": [
-            "self",
-            "le",
-            "none"
-          ],
-          "default": "self"
-        },
-        "listen_addr": {
-          "kind": "string",
-          "default": "::"
+          "required": true,
+          "hint": "默认填本机公网 IP，可改"
         },
         "dry_run": {
           "kind": "bool",
@@ -737,11 +725,8 @@
           "SB_BATCH": "1",
           "SB_NO_RELOAD": "1",
           "SB_SERVER_ADDR": "{server_addr}",
-          "SB_LISTEN_ADDR": "{listen_addr}",
           "SB_BATCH_PORT_START": "{port}",
           "SB_BATCH_PORT_END": "{port}",
-          "SB_BATCH_TRANSPORT": "{transport}",
-          "SB_BATCH_CERT": "{cert}",
           "SB_ROOT": "{_install_dir}"
         }
       },

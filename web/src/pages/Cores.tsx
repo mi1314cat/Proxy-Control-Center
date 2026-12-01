@@ -54,8 +54,12 @@ export default function Cores() {
                   </div>
                   <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-muted">{p.summary}</div>
                   <div className="mt-2 flex flex-wrap gap-1">
-                    <Badge tone="info">服务端</Badge>
                     <Badge tone="neutral">{p.roles.server?.protocols?.length ?? 0} 种协议</Badge>
+                    {installed.length > 0 && (
+                      <Badge tone={anyFailed ? 'bad' : 'ok'}>
+                        {anyFailed ? '有服务异常' : '运行正常'}
+                      </Badge>
+                    )}
                   </div>
                 </div>
               </div>
@@ -73,7 +77,6 @@ export default function Cores() {
                           : r.service_status === 'active' ? 'bg-emerald-500'
                             : r.service_status === 'failed' ? 'bg-red-500' : 'bg-amber-500')} />
                       <span className="truncate text-[12px]">{r.host_name ?? r.host_id}</span>
-                      <span className="text-[10.5px] text-muted">{r.role === 'server' ? '服务端' : '客户端'}</span>
                       {r.installed && <span className="text-[10.5px] text-muted">{r.node_count} 节点</span>}
                       {!r.online && <Badge tone="bad">离线</Badge>}
                       <ChevronRight size={12} className="ml-auto text-muted" />

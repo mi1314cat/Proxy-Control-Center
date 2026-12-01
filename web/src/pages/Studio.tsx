@@ -19,6 +19,9 @@ export default function Studio() {
   const [taskId, setTaskId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [values, setValues] = useState<Record<string, unknown>>({})
+  const [pick, setPick] = useState<string | null>(null)   // 正在创建哪个协议
+  const [port, setPort] = useState('')
+  const [addr, setAddr] = useState('')
 
   const project = projects.find((p) => p.id === kernel)
   const batch = useMemo(
@@ -131,7 +134,7 @@ export default function Studio() {
         ) : (
           <div className="space-y-3 p-4">
             <div className="grid gap-3 sm:grid-cols-2">
-              {Object.entries(batch.params ?? {}).map(([name, def]) => (
+              {Object.entries(batch.params ?? {}).filter(([n]) => n !== 'dry_run').map(([name, def]) => (
                 <Param key={name} name={name} def={def} value={values[name]}
                   onChange={(v) => setValues((s) => ({ ...s, [name]: v }))} />
               ))}
@@ -154,28 +157,94 @@ export default function Studio() {
       {/* 单协议 */}
       <Card>
         <CardHeader icon={<Sparkles size={14} />} title="单个协议建节点"
-          subtitle="只生成一个协议的节点；参数表单由该内核的实际脚本决定" />
+          subtitle="每个协议对应它自己的一套推荐配置；你只需要填端口" />
         <div className="p-4">
           {(project?.roles?.server?.protocols ?? []).length === 0 ? (
             <EmptyState title="该项目没有可创建节点的协议" />
           ) : (
-            <div className="flex flex-wrap gap-2">
-              {(project?.roles?.server?.protocols ?? []).map((p) => (
-                <span key={p}
-                  className={clsx('cursor-pointer rounded-lg border px-3 py-1.5 text-[12px] transition-colors',
-                    'border-line hover:border-accent/50 hover:bg-elevated',
-                    p === 'hysteria2' && kernel !== 'hysteria2' && 'opacity-60')}>
-                  {p}
-                </span>
-              ))}
+            <div className="grid gap-2 sm:grid-cols-2">
+              {(project?.roles?.server?.protocols ?? []).map((proto) => {
+                const preset = single?.params?.protocol?.presets?.[proto]
+                return (
+                  <button key={proto} onClick={() => {
+                    setPick(proto)
+                    setPort('')
+                    setAddr(candidateHosts.find((h) => h.id === activeHost)?.ipv4 ?? '')
+                  }}
+                    className="flex items-start justify-between gap-2 rounded-lg border border-line px-3 py-2.5 text-left transition-colors hover:border-accent/50 hover:bg-elevated/50">
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-medium">{proto}</div>
+                      {preset && (
+                        <div className="mt-0.5 line-clamp-2 text-[10.5px] leading-relaxed text-muted">
+                          {preset}
+                        </div>
+                      )}
+                    </div>
+                    <ArrowRight size={13} className="mt-1 shrink-0 text-muted" />
+                  </button>
+                )
+              })}
             </div>
           )}
-          <div className="mt-3 rounded-lg border border-line bg-elevated/40 px-3 py-2 text-[11px] leading-relaxed text-muted">
-            单协议建节点请用「创建节点」向导：它会按你选的协议动态生成参数表单，并在执行前做检查。
-            <a className="ml-1 text-accent hover:underline" href="/create">打开创建向导 →</a>
-          </div>
         </div>
       </Card>
+
+      {/* 单协议参数弹窗 */}
+      {pick && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/55 p-4 backdrop-blur-sm sm:p-10">
+          <div className="w-full max-w-md rounded-xl border border-line bg-surface shadow-2xl">
+            <div className="flex items-center justify-between border-b border-line px-4 py-3">
+              <div className="flex items-center gap-2">
+                <ProjectMark projectId={kernel} name={project?.name} size="sm" />
+                <span className="text-[13px] font-semibold">{project?.name} · {pick}</span>
+              </div>
+              <button className="btn-ghost btn-sm" onClick={() => setPick(null)}>✕</button>
+            </div>
+            <div className="space-y-3 px-4 py-4">
+              <div className="rounded-lg border border-line bg-elevated/50 px-3 py-2 text-[11px] leading-relaxed text-muted">
+                {single?.params?.protocol?.presets?.[pick] ?? '使用该协议脚本的默认配置'}
+                <div className="mt-1 text-[10.5px] text-muted/80">
+                  其余参数（证书、域名、传输方式）由 {project?.name} 的脚本按推荐配置自动决定，
+                  这里不重复问。
+                </div>
+              </div>
+              <Field label="端口" hint="留空则由脚本自动分配">
+                <input className="input" type="number" value={port}
+                  placeholder="例如 30123" onChange={(e) => setPort(e.target.value)} />
+              </Field>
+              {kernel === 'sing-box' && (
+                <Field label="服务器地址" hint="写进客户端产物的地址，默认本机 IPv4">
+                  <input className="input font-mono text-[12px]" value={addr}
+                    onChange={(e) => setAddr(e.target.value)} />
+                </Field>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 border-t border-line px-4 py-3">
+              <button className="btn-outline btn-sm" onClick={() => setPick(null)}>取消</button>
+              <button className="btn-primary btn-sm" disabled={busy || !activeHost}
+                onClick={async () => {
+                  if (!single || !activeHost) return
+                  setBusy(true)
+                  try {
+                    const params: Record<string, unknown> = { protocol: pick }
+                    if (port) params.port = Number(port)
+                    if (kernel === 'sing-box') params.server_addr = addr
+                    const r = await api.post<{ task_id: string }>('/api/actions', {
+                      host_id: activeHost, project_id: kernel, action_id: single.id,
+                      role: 'server', params, title: `${project?.name} 创建 ${pick}`,
+                    })
+                    setPick(null); setTaskId(r.task_id)
+                    push('ok', '已下发创建任务')
+                  } catch (e) {
+                    push('err', e instanceof Error ? e.message : String(e))
+                  } finally { setBusy(false) }
+                }}>
+                {busy ? <Spinner /> : <Play size={13} />} 创建
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 原项目入口 */}
       {batch && (

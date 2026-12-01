@@ -621,10 +621,6 @@
       "risk": "medium",
       "description": "node_add prompt chain from the audit (name, masquerade, cert, port, hopping, obfs, ech, congestion, start)",
       "params": {
-        "name": {
-          "kind": "name",
-          "required": true
-        },
         "port": {
           "kind": "port"
         },
