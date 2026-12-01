@@ -349,6 +349,10 @@ class _Handler(BaseHTTPRequestHandler):
     def _run(self, method: str):
         app: "App" = self.server.app  # type: ignore[attr-defined]
         t0 = time.time()
+        # WebSocket 升级：必须在普通路由之前处理（普通路由只能返回字节流）
+        if (self.headers.get("Upgrade") or "").lower() == "websocket":
+            if self._try_ws(app):
+                return
         try:
             req = self._build_request()
         except ApiError as e:
@@ -373,6 +377,48 @@ class _Handler(BaseHTTPRequestHandler):
         dur = (time.time() - t0) * 1000
         if dur > 1500 or resp.status >= 500:
             sys.stderr.write(f"[pcc] {method} {req.path} -> {resp.status} {dur:.0f}ms\n")
+
+    def _try_ws(self, app: "App") -> bool:
+        """匹配 ws 路由 → 认证 → 交给 handler 接管 socket。返回是否已接管。"""
+        parsed = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(parsed.path) or "/"
+        routes = getattr(app, "ws_routes", None) or []
+        for rx, fn in routes:
+            m = rx.match(path)
+            if not m:
+                continue
+            req = Request()
+            req.method = "GET"
+            req.path = path
+            req.raw_path = self.path
+            req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            req.headers = {k.lower(): v for k, v in self.headers.items()}
+            req.client_ip = self._client_ip()
+            req.body = b""
+            req.params = m.groupdict()
+            cookie_hdr = self.headers.get("cookie") or ""
+            for part in cookie_hdr.split(";"):
+                if "=" in part:
+                    k, _, v = part.partition("=")
+                    req.cookies[k.strip()] = v.strip()
+            try:
+                app.auth.authenticate_user(req)
+            except ApiError as e:
+                error_response(e.status, e.code, e.message).send(self)
+                return True
+            try:
+                fn(self, req, **(m.groupdict() or {}))
+            except Exception:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                try:
+                    self.send_response(500)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except Exception:
+                    pass
+            return True
+        return False
 
     def do_GET(self):  # noqa: N802
         self._run("GET")
@@ -424,9 +470,10 @@ class _Server(ThreadingHTTPServer):
 class App:
     """Owns the router plus the auth/CSRF hooks and error mapping."""
 
-    def __init__(self, router: Router, auth):
+    def __init__(self, router: Router, auth, ws_routes=None):
         self.router = router
         self.auth = auth  # AuthManager
+        self.ws_routes = ws_routes or []
 
     def handle(self, req: Request) -> Response:
         method = "GET" if req.method == "HEAD" else req.method

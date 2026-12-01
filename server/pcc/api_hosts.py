@@ -24,7 +24,7 @@ def register(router, ctx: Ctx) -> None:
         cores = ctx.db.q("SELECT project_id, role, installed, service_status, engine_version, "
                          "project_version, node_count FROM cores WHERE host_id=?", (hid,))
         m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))
-        from .. import transport as _tr
+        from . import transport as _tr
         h.update({
             "exec": _tr.describe(h),
             "online": online,

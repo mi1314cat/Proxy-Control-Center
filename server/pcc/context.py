@@ -15,6 +15,15 @@ class Ctx:
     hub: hub.Hub
     reg: actions.Registry
     cfg: Config
+    pty: object = None                 # PtyManager
+    ws_routes: list = None             # [(regex, handler(ws_handler, req, **params))]
+    probes: dict = None                # (project_id, role) -> probe fn
+
+    def __post_init__(self):
+        if self.ws_routes is None:
+            self.ws_routes = []
+        if self.probes is None:
+            self.probes = {}
 
     def project_or_404(self, project_id: str):
         proj = self.reg.project(project_id)

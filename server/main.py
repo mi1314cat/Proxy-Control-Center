@@ -16,8 +16,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from pcc import (actions, api_agent, api_auth, api_clients, api_hosts, api_pull,
-                 api_system, api_tasks, auth, hub, util, version)  # noqa: E402
+from pcc import (actions, api_agent, api_auth, api_clients, api_hosts, api_pty,
+                 api_pull, api_system, api_tasks, auth, hub, util, version)
+from pcc.pty.manager import PtyManager  # noqa: E402
 from pcc.config import CONFIG  # noqa: E402
 from pcc.context import Ctx  # noqa: E402
 from pcc.db import Database  # noqa: E402
@@ -31,13 +32,31 @@ def build() -> Ctx:
     am = auth.AuthManager(db)
     hb = hub.Hub(db)
     reg = actions.init_registry()
-    return Ctx(db=db, auth=am, hub=hb, reg=reg, cfg=CONFIG)
+    probes = _load_probes()
+    return Ctx(db=db, auth=am, hub=hb, reg=reg, cfg=CONFIG,
+               pty=PtyManager(db=db), ws_routes=[], probes=probes)
+
+
+def _load_probes() -> dict:
+    """服务端本机探测函数表（原 agent/readers.py 的能力，Phase 2 搬到服务端）。"""
+    try:
+        import os as _os
+        import sys as _sys
+        root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+        agent_dir = _os.path.join(root, "agent")
+        if _os.path.isdir(agent_dir) and agent_dir not in _sys.path:
+            _sys.path.insert(0, agent_dir)
+        from pcc_agent import readers          # 纯读取模块，无 Agent 运行时依赖
+        return dict(readers.PROBES)
+    except Exception as e:  # noqa: BLE001
+        print(f"[pcc] probes unavailable: {e}", flush=True)
+        return {}
 
 
 def build_app(ctx: Ctx) -> App:
     router = Router()
     for mod in (api_auth, api_hosts, api_agent, api_tasks, api_system, api_pull,
-                api_clients):
+                api_clients, api_pty):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")
@@ -45,7 +64,7 @@ def build_app(ctx: Ctx) -> App:
         return {"pong": True, "ts": util.now()}
 
     router.static_dir = CONFIG.web_dist if os.path.isdir(CONFIG.web_dist) else None
-    return App(router, ctx.auth)
+    return App(router, ctx.auth, ws_routes=ctx.ws_routes)
 
 
 # --------------------------------------------------------------------------- reaper

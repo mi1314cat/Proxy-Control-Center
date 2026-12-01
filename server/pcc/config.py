@@ -108,7 +108,8 @@ class Config:
 
     @property
     def manifests_dir(self) -> str:
-        return os.path.join(self.install_root, "manifests")
+        # 允许显式覆盖（测试 / 自定义目录布局）；默认在安装根目录下
+        return env("PCC_MANIFESTS", os.path.join(self.install_root, "manifests"))
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.etc_dir, self.state_dir):
