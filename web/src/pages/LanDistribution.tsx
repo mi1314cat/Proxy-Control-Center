@@ -55,6 +55,26 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
+// 把刷新响应里的 lan 片段补成完整的 LanFields（缺失字段保持空值，不伪造内容）
+function lanFromSnap(snap: SnapLite): LanFields {
+  const l = snap.lan ?? { supported: false }
+  return {
+    supported: !!l.supported,
+    service: l.service ?? '',
+    status: l.status ?? '',
+    bind: l.bind ?? '',
+    port: l.port ?? null,
+    url: l.url ?? '',
+    token_masked: l.token_masked ?? '',
+    token_path: l.token_path ?? '',
+    config_path: l.config_path ?? '',
+    refreshed_at: l.refreshed_at ?? null,
+    last_request: l.last_request ?? '',
+    log_hint: l.log_hint ?? '',
+    notes: l.notes ?? '',
+  }
+}
+
 /* ------------------------------------------------------------------ 状态映射 */
 // 支持 = 有真实实例；否则区分「原项目不提供」与「未检测到/未启用」
 export function lanNotProvided(row: LanFields): boolean {
@@ -221,9 +241,10 @@ export default function LanDistribution() {
       const snap = r.clients?.[cid]
       if (!snap) throw new Error(`刷新 ${CLIENT_NAME[cid] ?? cid} 未返回数据`)
       setData((prev) => {
-        const next = (prev?.lan ?? []).map((row) => row.client_id === cid
-          ? { client_id: cid, client_status: snap.status, ...(snap.lan ?? {}) }
-          : row)
+        const next: LanRow[] = (prev?.lan ?? []).map((row): LanRow =>
+          row.client_id === cid
+            ? { client_id: cid, client_status: snap.status, ...lanFromSnap(snap) }
+            : row)
         return {
           host: prev?.host ?? { id: hostId, name: hosts.find((h) => h.id === hostId)?.name ?? hostId },
           lan: next,
@@ -251,9 +272,10 @@ export default function LanDistribution() {
       const r = await api.post<{ clients: Record<string, SnapLite> }>(
         `/api/hosts/${hostId}/clients/refresh`, {})
       const map = r.clients ?? {}
-      const next: LanRow[] = CLIENT_ORDER.filter((c) => map[c]).map((c) => ({
-        client_id: c, client_status: map[c].status, ...(map[c].lan ?? {}),
-      }))
+      const next: LanRow[] = CLIENT_ORDER.filter((c) => map[c]).map(
+        (c): LanRow => ({
+          client_id: c, client_status: map[c].status, ...lanFromSnap(map[c]),
+        }))
       setData((prev) => ({
         host: prev?.host ?? { id: hostId, name: hosts.find((h) => h.id === hostId)?.name ?? hostId },
         lan: next,

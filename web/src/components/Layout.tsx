@@ -5,7 +5,7 @@ import {
   LayoutDashboard, Server, Boxes, Network, FlaskConical, Share2, ListChecks,
   Cpu, Settings, Moon, Sun, LogOut, Menu, X, Activity, ShieldCheck,
 } from 'lucide-react'
-import { KeyRound } from 'lucide-react'
+import { KeyRound, MonitorSmartphone, Router, Terminal as TerminalIcon } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
 import { Badge, ProjectMark } from './ui'
 
@@ -20,11 +20,14 @@ const NAV = [
     label: '代理资源', items: [
       { to: '/cores', icon: Boxes, text: '内核管理' },
       { to: '/nodes', icon: Network, text: '节点管理' },
+      { to: '/clients', icon: MonitorSmartphone, text: '客户端' },
+      { to: '/lan', icon: Router, text: '局域网分发' },
       { to: '/pull', icon: KeyRound, text: '拉取配置' },
     ],
   },
   {
     label: '操作', items: [
+      { to: '/console', icon: TerminalIcon, text: '交互终端' },
       { to: '/studio', icon: FlaskConical, text: '协议工作台' },
       { to: '/create', icon: Cpu, text: '创建节点' },
       { to: '/operations', icon: ListChecks, text: '任务与日志' },
@@ -185,6 +188,9 @@ function pageTitle(path: string): string {
   if (path === '/create') return '创建节点'
   if (path === '/operations') return '任务与日志'
   if (path === '/pull') return '拉取配置'
+  if (path === '/clients') return '客户端'
+  if (path === '/lan') return '局域网分发'
+  if (path === '/console') return '交互终端'
   if (path === '/security') return '安全与审计'
   if (path === '/settings') return '设置'
   return 'Proxy Control Center'

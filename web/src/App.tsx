@@ -17,6 +17,9 @@ import Operations from './pages/Operations'
 import Security from './pages/Security'
 import Settings from './pages/Settings'
 import Pull from './pages/Pull'
+import Clients from './pages/Clients'
+import LanDistribution from './pages/LanDistribution'
+import NodeConsole from './pages/NodeConsole'
 
 export default function App() {
   const { me, loading } = useStore()
@@ -41,6 +44,9 @@ export default function App() {
         <Route path="/nodes" element={<Nodes />} />
         <Route path="/sharing" element={<Sharing />} />
         <Route path="/pull" element={<Pull />} />
+        <Route path="/clients" element={<Clients />} />
+        <Route path="/lan" element={<LanDistribution />} />
+        <Route path="/console" element={<NodeConsole />} />
         <Route path="/studio" element={<Studio />} />
         <Route path="/create" element={<Create />} />
         <Route path="/operations" element={<Operations />} />
