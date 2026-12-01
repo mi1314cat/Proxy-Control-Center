@@ -8,7 +8,10 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+
+PARAM_NAME_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
 class ExecError(RuntimeError):
@@ -80,3 +83,17 @@ def check_argv(argv: list[str]) -> list[str]:
     if not out[0]:
         raise ExecError("empty program name")
     return out
+
+
+def interpolate(template: str, params: dict) -> str:
+    """替换 {name} 占位符；未知占位符必须报错，不能静默留下字面量。
+
+    这是执行层的唯一插值实现（非交互执行与 PTY 执行共用），
+    避免"两套语义"导致 pty 把字面量 `{_scripts}` 当路径去 exec。
+    """
+    def sub(m):
+        name = m.group(1)
+        if name not in params:
+            raise ExecError(f"exec template refers to unknown parameter '{name}'")
+        return str(params[name])
+    return PARAM_NAME_RE.sub(sub, template)
