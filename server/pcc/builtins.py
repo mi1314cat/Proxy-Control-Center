@@ -628,16 +628,23 @@ def _ensure_scripts(project_id: str, log_cb) -> None:
     _project_sync({"project_id": project_id}, log_cb, lambda *a: None)
 
 
-PROJECTS_DIR = os.environ.get("PCC_AGENT_PROJECTS",
-                              "/var/lib/proxy-control-center-agent/projects")
+def projects_dir() -> str:
+    """原项目源码缓存的**根目录**（下面按 project_id 分子目录）。
+
+    本机执行时是控制中心的缓存目录；SSH / 远端 payload 执行时由环境变量指定。
+    每次调用都重新读环境变量，避免模块导入后改 env 不生效。
+    """
+    return (os.environ.get("PCC_PROJECTS_DIR")
+            or os.environ.get("PCC_LOCAL_SCRIPTS_BASE")
+            or "/var/lib/proxy-control-center/projects")
 
 
 def project_cache_dir(project_id: str) -> str:
-    return os.path.join(PROJECTS_DIR, project_id)
+    return os.path.join(projects_dir(), project_id)
 
 
 def _manifest_for(project_id: str) -> dict:
-    base = os.environ.get("PCC_MANIFESTS", "/opt/proxy-control-center-agent/manifests")
+    base = os.environ.get("PCC_MANIFESTS", "/opt/proxy-control-center/manifests")
     path = os.path.join(base, "projects", f"{project_id}.json")
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -648,7 +655,7 @@ def _manifest_for(project_id: str) -> dict:
 
 @builtin("project.sync")
 def _project_sync(params, log_cb, progress_cb):
-    """把原项目源码取到 Agent 缓存（原项目自己的分发方式，不复制进本项目）。"""
+    """把原项目源码取到本机/远端的源码缓存（原项目自己的 git 分发，不复制进本项目）。"""
     pid = _project(params)
     if not pid:
         raise RuntimeError("project_id is required")
@@ -658,7 +665,7 @@ def _project_sync(params, log_cb, progress_cb):
     if not repo:
         raise RuntimeError(f"no repository recorded for {pid}")
     dest = project_cache_dir(pid)
-    os.makedirs(PROJECTS_DIR, exist_ok=True)
+    os.makedirs(projects_dir(), exist_ok=True)
     env = {"GIT_TERMINAL_PROMPT": "0"}
     if os.path.isdir(os.path.join(dest, ".git")):
         progress_cb(20, "fetching")
