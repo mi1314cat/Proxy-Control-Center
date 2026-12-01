@@ -1,0 +1,123 @@
+"""客户端 Adapter 契约测试：并发刷新、失败隔离、状态区分。"""
+import os
+import sys
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+
+from pcc.clients.base import (CLIENT_IDS, STATUS_FAILED, STATUS_NOT_INSTALLED,  # noqa: E402
+                              STATUS_OK, ClientRegistry, ClientSnapshot,
+                              LanDistribution)
+
+
+class FakeAdapter:
+    def __init__(self, cid, snap=None, boom=None, sleep=0.0):
+        self.client_id = cid
+        self._snap = snap
+        self._boom = boom
+        self._sleep = sleep
+
+    def probe(self):
+        if self._sleep:
+            time.sleep(self._sleep)
+        if self._boom:
+            raise self._boom
+        if self._snap is not None:
+            return self._snap
+        return ClientSnapshot(client_id=self.client_id, status=STATUS_NOT_INSTALLED)
+
+
+class RefreshTests(unittest.TestCase):
+    def test_refresh_one_ok(self):
+        reg = ClientRegistry()
+        reg.register(FakeAdapter("xray", ClientSnapshot(
+            client_id="xray", status=STATUS_OK, installed=True, node_count=10)))
+        snap = reg.refresh_one("xray")
+        self.assertEqual(snap.status, STATUS_OK)
+        self.assertEqual(snap.node_count, 10)
+        self.assertGreaterEqual(snap.duration_ms, 0)
+
+    def test_unknown_adapter_reports_unsupported(self):
+        reg = ClientRegistry()
+        snap = reg.refresh_one("mihomo")
+        self.assertEqual(snap.status, "unsupported")
+        self.assertIn("not registered", snap.error)
+
+    def test_one_failure_does_not_block_others(self):
+        """核心要求：一个客户端炸了，其他三个照常返回。"""
+        reg = ClientRegistry()
+        reg.register(FakeAdapter("xray", ClientSnapshot("xray", STATUS_OK, node_count=3)))
+        reg.register(FakeAdapter("mihomo", boom=RuntimeError("boom")))
+        reg.register(FakeAdapter("sing-box", ClientSnapshot("sing-box", STATUS_OK,
+                                                            node_count=5)))
+        reg.register(FakeAdapter("hysteria2", ClientSnapshot("hysteria2",
+                                                             STATUS_NOT_INSTALLED)))
+        out = reg.refresh_all()
+        c = out["clients"]
+        self.assertEqual(c["xray"]["status"], STATUS_OK)
+        self.assertEqual(c["mihomo"]["status"], STATUS_FAILED)
+        self.assertIn("boom", c["mihomo"]["error"])
+        self.assertEqual(c["sing-box"]["status"], STATUS_OK)
+        self.assertEqual(c["hysteria2"]["status"], STATUS_NOT_INSTALLED)
+        self.assertEqual(out["summary"]["ok"], 2)
+        self.assertEqual(out["summary"]["failed"], 1)
+
+    def test_refresh_all_is_concurrent(self):
+        """四个各 sleep 0.4s，并发应显著快于串行 1.6s。"""
+        reg = ClientRegistry()
+        for cid in CLIENT_IDS:
+            reg.register(FakeAdapter(cid, ClientSnapshot(cid, STATUS_OK), sleep=0.4))
+        t0 = time.time()
+        out = reg.refresh_all()
+        dur = time.time() - t0
+        self.assertEqual(out["summary"]["total"], 4)
+        self.assertLess(dur, 1.2, f"concurrent refresh too slow: {dur:.2f}s")
+
+    def test_ordering_is_stable(self):
+        reg = ClientRegistry()
+        for cid in reversed(CLIENT_IDS):
+            reg.register(FakeAdapter(cid, ClientSnapshot(cid, STATUS_OK)))
+        out = reg.refresh_all()
+        self.assertEqual(list(out["clients"].keys()), list(CLIENT_IDS))
+
+    def test_subset_refresh(self):
+        reg = ClientRegistry()
+        for cid in CLIENT_IDS:
+            reg.register(FakeAdapter(cid, ClientSnapshot(cid, STATUS_OK)))
+        out = reg.refresh_all(["xray", "sing-box"])
+        self.assertEqual(sorted(out["clients"]), ["sing-box", "xray"])
+
+    def test_empty_registry(self):
+        out = ClientRegistry().refresh_all()
+        self.assertEqual(out["summary"]["total"], 0)
+
+
+class SnapshotShapeTests(unittest.TestCase):
+    def test_lan_distribution_defaults_unsupported(self):
+        snap = ClientSnapshot("hysteria2")
+        d = snap.to_dict()
+        self.assertFalse(d["lan"]["supported"])
+        self.assertEqual(d["lan"]["service"], "")
+
+    def test_lan_distribution_fields(self):
+        lan = LanDistribution(supported=True, service="sb-client-sub.service",
+                              status="active", bind="0.0.0.0", port=9293,
+                              url="http://192.0.2.10:9293/sub/abc",
+                              token_masked="abcd****wxyz")
+        d = lan.to_dict()
+        self.assertTrue(d["supported"])
+        self.assertEqual(d["port"], 9293)
+        self.assertIn("****", d["token_masked"])
+
+    def test_snapshot_has_all_required_fields(self):
+        d = ClientSnapshot("xray").to_dict()
+        for key in ("installed", "project_version", "engine_version", "service_status",
+                    "node_count", "subscription_count", "config_path", "inbounds",
+                    "lan", "log_hint", "status"):
+            self.assertIn(key, d, key)
+
+
+if __name__ == "__main__":
+    unittest.main()
