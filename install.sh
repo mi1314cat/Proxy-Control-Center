@@ -481,6 +481,45 @@ print('pinned server certificate')
   say "──────────────────────────────────────────────"
 }
 
+# ---------------------------------------------------------------- remote host (SSH)
+ssh_host_hint() {
+  cat <<'HINT'
+
+远程主机通过 SSH 纳管，**不需要在目标机安装任何东西**。
+
+  1) 在控制中心这台机器上，确保能免密登录目标机：
+       ssh-copy-id -i ~/.ssh/id_ed25519.pub root@<目标IP>
+       ssh -o BatchMode=yes root@<目标IP> true   # 能返回 0 才算通
+
+  2) 打开 Web UI → 主机管理 → 添加主机，填名称与地址；
+     然后在主机详情里设置执行方式：
+       传输方式: ssh
+       SSH 用户: root
+       SSH 端口: 22
+       SSH 密钥: /root/.ssh/id_ed25519
+
+  3) 点「扫描」即可读取该机的四个内核状态、节点与证书。
+
+  安全：只允许 manifest 登记的动作；SSH 使用 BatchMode（绝不交互要密码）；
+        程序有白名单；每次执行都写审计。
+
+HINT
+}
+
+update_pull_client() {
+  need_root
+  step "更新拉取客户端"
+  [[ -d "$AGT_ROOT" ]] || die "未检测到拉取客户端（$AGT_ROOT）"
+  rm -rf "$AGT_ROOT/pcc_agent.new"
+  cp -a "$SRC_DIR/agent/pcc_agent" "$AGT_ROOT/pcc_agent.new"
+  rm -rf "$AGT_ROOT/pcc_agent" && mv "$AGT_ROOT/pcc_agent.new" "$AGT_ROOT/pcc_agent"
+  cp -a "$SRC_DIR/agent/main.py" "$AGT_ROOT/main.py"
+  rm -rf "$AGT_ROOT/manifests" && cp -a "$SRC_DIR/manifests" "$AGT_ROOT/manifests"
+  [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
+  find "$AGT_ROOT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  ok "拉取客户端已更新（无常驻服务）"
+}
+
 # ---------------------------------------------------------------- update / uninstall
 update_server() {
   need_root
@@ -587,7 +626,7 @@ status_all() {
   say ""
   say "${C_BOLD}Proxy Control Center 状态${C_RESET}"
   say "  系统      : $OS_NAME ($ARCH)"
-  for pair in "$SRV_UNIT:服务端:$SRV_ROOT" "$AGT_UNIT:Agent:$AGT_ROOT"; do
+  for pair in "$SRV_UNIT:服务端:$SRV_ROOT" "$AGT_UNIT:遗留Agent:$AGT_ROOT"; do
     local unit="${pair%%:*}" rest="${pair#*:}" label="${rest%%:*}" root="${rest#*:}"
     if [[ -f "/etc/systemd/system/$unit" ]]; then
       local st; st="$(systemctl is-active "$unit" 2>/dev/null || true)"
@@ -645,17 +684,14 @@ menu() {
     say "  ${C_BOLD}管理中心安装与管理${C_RESET}"
     say ""
     say "  1. 安装管理中心服务端（Web UI + API）"
-    say "  2. 安装管理中心客户端（Agent）"
-    say "  3. 同时安装服务端 + 客户端"
+    say "  2. 安装拉取客户端（内网客户端机，仅 CLI，无常驻）"
+    say "  3. 添加远程主机（SSH 纳管说明）"
     say "  4. 更新管理中心服务端"
-    say "  5. 更新管理中心客户端"
+    say "  5. 更新拉取客户端"
     say "  6. 卸载管理中心服务端"
-    say "  7. 卸载管理中心客户端"
+    say "  7. 清理遗留 Agent（旧架构残留）"
     say "  8. 查看管理中心状态"
     say "  9. 系统诊断"
-    say ""
-    say "  ${C_BOLD}客户端（内网拉取）${C_RESET}"
-    say "  p. 安装拉取客户端（仅 CLI，不装守护进程）"
     say ""
     say "  0. 退出"
     say ""
@@ -663,21 +699,12 @@ menu() {
     read -r -p "  请选择 [0-9]: " choice || exit 0
     case "$choice" in
       1) resolve_src; install_server ;;
-      2)
-        if [[ -z "$SERVER_URL" ]]; then read -r -p "  控制中心地址 (例如 https://cc.example:8788): " SERVER_URL; fi
-        if [[ -z "$ENROLL_TOKEN" ]]; then read -r -p "  注册令牌: " ENROLL_TOKEN; fi
-        if [[ -z "$HOST_ID" ]]; then read -r -p "  主机 ID（留空则自动创建）: " HOST_ID; fi
-        read -r -p "  自签证书环境？跳过校验输入 1（建议改用 --pin）: " ins || true
-        [[ "$ins" == "1" ]] && INSECURE=1
-        resolve_src; install_agent ;;
-      3)
-        read -r -p "  监听地址 [127.0.0.1]: " b; BIND="${b:-127.0.0.1}"
-        read -r -p "  监听端口 [8788]: " p; PORT="${p:-8788}"
-        resolve_src; install_server; install_local_agent ;;
+      2) resolve_src; install_pull_client ;;
+      3) ssh_host_hint ;;
       4) resolve_src; update_server ;;
-      5) resolve_src; update_agent ;;
+      5) resolve_src; update_pull_client ;;
       6) uninstall_server ;;
-      7) uninstall_agent ;;
+      7) uninstall_agent ;;   # 仅用于清理旧架构留下的常驻 Agent
       8) status_all ;;
       9) diag_all ;;
       p|P) resolve_src; install_pull_client ;;
@@ -696,13 +723,14 @@ Proxy Control Center 安装管理器 v$PCC_VERSION
 用法:
   bash install.sh                       交互式菜单
   bash install.sh --mode server         只安装服务端
-  bash install.sh --mode agent --server URL --token TOKEN
-  bash install.sh --mode both           同机安装服务端 + Agent
-  bash install.sh --mode pull-client    只装拉取客户端（内网客户端机，无守护进程）
-  bash install.sh --mode update-server | update-agent
+  bash install.sh --mode pull-client    内网客户端机（仅 CLI，无常驻服务）
+  bash install.sh --mode update-server
+  bash install.sh --mode update-client  更新拉取客户端
   bash install.sh --mode uninstall-server [--purge]
-  bash install.sh --mode uninstall-agent  [--purge]
   bash install.sh --mode status | diag
+
+远程主机（四个代理内核所在的机器）通过 SSH 纳管，目标机不需要安装任何东西：
+  bash install.sh --mode ssh-host       打印 SSH 纳管步骤
 
 服务端选项:
   --bind ADDR        监听地址（默认 127.0.0.1；远程访问请用反向代理）
@@ -755,14 +783,20 @@ done
 case "$MODE" in
   "") menu ;;
   server) resolve_src; install_server ;;
-  agent) resolve_src; install_agent ;;
+  agent)
+    die "独立常驻 Agent 架构已取消（见 docs/08-execution-architecture.md）。
+  请改用：
+    · 内网客户端机：bash install.sh --mode pull-client（仅 CLI，无常驻）
+    · 被管服务器：  在控制中心里添加 SSH 主机（需要该机的 ssh key 已配置）"
+    ;;
   pull-client|pull) resolve_src; install_pull_client ;;
   both)
+    # 同机部署：服务端自己就能在本机执行，不再需要额外的本地 Agent
     resolve_src; install_server
-    install_local_agent
     ;;
+  ssh-host) ssh_host_hint ;;
   update-server) resolve_src; update_server ;;
-  update-agent) resolve_src; update_agent ;;
+  update-client|update-agent) resolve_src; update_pull_client ;;
   uninstall-server) uninstall_server $([[ "${PURGE:-0}" == 1 ]] && echo --purge) ;;
   uninstall-agent) uninstall_agent $([[ "${PURGE:-0}" == 1 ]] && echo --purge) ;;
   status) status_all ;;
