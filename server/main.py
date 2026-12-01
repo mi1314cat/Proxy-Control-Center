@@ -38,15 +38,9 @@ def build() -> Ctx:
 
 
 def _load_probes() -> dict:
-    """服务端本机探测函数表（原 agent/readers.py 的能力，Phase 2 搬到服务端）。"""
+    """服务端本机探测函数表（只读模块已归属服务端）。"""
     try:
-        import os as _os
-        import sys as _sys
-        root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-        agent_dir = _os.path.join(root, "agent")
-        if _os.path.isdir(agent_dir) and agent_dir not in _sys.path:
-            _sys.path.insert(0, agent_dir)
-        from pcc_agent import readers          # 纯读取模块，无 Agent 运行时依赖
+        from pcc import readers
         return dict(readers.PROBES)
     except Exception as e:  # noqa: BLE001
         print(f"[pcc] probes unavailable: {e}", flush=True)

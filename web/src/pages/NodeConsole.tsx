@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { AlertTriangle, Play, RefreshCw, SquareTerminal, X } from 'lucide-react'
 import { api } from '../lib/api'
@@ -142,6 +142,16 @@ export default function NodeConsole() {
   useEffect(() => {
     void load()
   }, [load])
+
+  /* 页面卸载时收尾：终端已经没法再交互，留着只会占服务端会话名额。 */
+  const liveSidRef = useRef<string | null>(null)
+  useEffect(() => {
+    liveSidRef.current = session?.session_id ?? null
+  }, [session])
+  useEffect(() => () => {
+    const sid = liveSidRef.current
+    if (sid) void api.del(`/api/pty/sessions/${sid}`).catch(() => {})
+  }, [])
 
   const host = hosts.find((h) => h.id === hostId) ?? null
 
@@ -426,7 +436,7 @@ export default function NodeConsole() {
             <Card>
               <CardHeader
                 title="运行中的终端"
-                subtitle="关闭页面不会结束会话，可在这里收尾"
+                subtitle="其他标签页打开的终端会话可在这里结束"
                 right={<Badge tone="info">{sessions.length}</Badge>}
               />
               <div className="divide-y divide-line/70">
@@ -460,7 +470,6 @@ export default function NodeConsole() {
                   <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span>执行位置：{session.where.detail}</span>
                     <span>· 会话 pid {pid ?? '—'}</span>
-                    <span>· {session.cols}×{session.rows}</span>
                   </span>
                 }
                 right={
@@ -544,18 +553,20 @@ function ParamField({
   }
 
   if (def.kind === 'bool') {
+    // 不要套 Field（Field 本身是 <label>，嵌套 label 会让点击被转发两次）。
     return (
-      <Field label={name} hint={def.hint}>
-        <label className="flex cursor-pointer items-center gap-2 text-[12px] text-muted">
+      <div>
+        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-line px-2.5 py-2">
+          <span className="text-[12px] font-medium text-muted">{name}</span>
           <input
             type="checkbox"
             className="h-3.5 w-3.5 accent-indigo-500"
             checked={Boolean(value)}
             onChange={(e) => onChange(e.target.checked)}
           />
-          启用
         </label>
-      </Field>
+        {def.hint && <div className="mt-1 text-[11px] leading-relaxed text-muted/80">{def.hint}</div>}
+      </div>
     )
   }
 

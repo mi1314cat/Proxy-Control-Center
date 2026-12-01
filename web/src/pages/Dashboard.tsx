@@ -74,7 +74,15 @@ export default function Dashboard() {
             <thead className="bg-elevated/40">
               <tr>
                 <th className="th">内核</th>
-                {d.hosts.map((h) => <th key={h.id} className="th text-center">{h.name}</th>)}
+                {d.hosts.map((h) => (
+                  <th key={h.id} className="th text-center" title={`${h.name}${h.online ? ' · 在线' : ' · 离线'}`}>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={clsx('h-1.5 w-1.5 rounded-full',
+                        h.online ? 'bg-emerald-500' : 'bg-red-500')} />
+                      {h.name}
+                    </span>
+                  </th>
+                ))}
                 <th className="th text-right">协议</th>
               </tr>
             </thead>
@@ -92,8 +100,9 @@ export default function Dashboard() {
                     {d.hosts.map((h) => {
                       const c = h.cores.find((x) => x.project_id === kid && x.installed)
                       if (!c || !c.installed) {
+                        // 未安装保持安静：只一个灰色占位，细节放到 title
                         return <td key={h.id} className="td text-center">
-                          <span className="text-[11px] text-muted">未安装</span>
+                          <span className="text-[11px] text-muted/45" title="未安装">—</span>
                         </td>
                       }
                       return (

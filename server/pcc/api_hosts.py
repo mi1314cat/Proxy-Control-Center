@@ -20,7 +20,14 @@ def register(router, ctx: Ctx) -> None:
         agent = ctx.db.q1(
             "SELECT id, version, platform, last_seen, last_ip, revoked_at, created_at, rotated_at "
             "FROM agents WHERE host_id=? ORDER BY created_at DESC LIMIT 1", (hid,))
-        online = ctx.hub.agent_online(hid)
+        # online 现在表示「执行器可达」，不再依赖 Agent 心跳：
+        #   local 主机恒为在线；ssh 主机看最近一次成功扫描（5 分钟内算在线）
+        tr = (h.get("transport") or "local").strip().lower()
+        if tr == "local":
+            online = True
+        else:
+            last = h.get("last_scan_at") or 0
+            online = bool(last) and (util.now() - float(last) < 300)
         cores = ctx.db.q("SELECT project_id, role, installed, service_status, engine_version, "
                          "project_version, node_count FROM cores WHERE host_id=?", (hid,))
         m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))

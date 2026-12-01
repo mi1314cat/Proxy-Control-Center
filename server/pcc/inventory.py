@@ -19,14 +19,13 @@ from .db import to_dict
 from .util import ApiError
 from .web import Request
 
+# 只读探测模块已归服务端（Phase 2）：不再从 agent/ 目录借
 _READERS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "agent")
 
 
 def _load_readers():
-    if _READERS_DIR not in sys.path:
-        sys.path.insert(0, _READERS_DIR)
-    from pcc_agent import readers  # noqa: PLC0415
+    from . import readers  # noqa: PLC0415
     return readers
 
 
@@ -52,7 +51,8 @@ _sys.stdout.write("<<<PCC_JSON>>>" + _json.dumps(_out, default=str) + "<<<END>>>
 
 def _probe_remote(ex, timeout: int = 180) -> dict:
     """通过 SSH 把只读探测模块喂给远端 python3 一次性执行。"""
-    readers_path = os.path.join(_READERS_DIR, "pcc_agent", "readers.py")
+    readers_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "readers.py")
     with open(readers_path, "r", encoding="utf-8") as fh:
         src = fh.read()
     payload = src + _DRIVER
@@ -166,7 +166,13 @@ def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
                 "source_dir": str(c.get("dir") or "")[:300] or None,
                 "seen_at": now,
             })
-    return {"cores": len(cores), "nodes": written, "certs": len(certs)}
+    # 返回**落库后的真实数量**，不要返回循环计数器（会因重叠 scope 重复计数）
+    final_nodes = int(ctx.db.scalar(
+        "SELECT COUNT(*) FROM nodes WHERE host_id=?", (hid,), 0) or 0)
+    final_cores = int(ctx.db.scalar(
+        "SELECT COUNT(*) FROM cores WHERE host_id=? AND installed=1", (hid,), 0) or 0)
+    return {"cores": len(cores), "nodes": final_nodes, "written": written,
+            "installed_cores": final_cores, "certs": len(certs)}
 
 
 def _upsert_node(ctx: Ctx, host_id: str, project_id: str, role: str, key: str,
@@ -206,6 +212,8 @@ def scan_host(ctx: Ctx, host: dict, timeout: int = 180) -> dict:
     else:
         snap = _probe_local()
     counts = persist_snapshot(ctx, host, snap)
+    ctx.db.execute("UPDATE hosts SET last_scan_at=?, updated_at=? WHERE id=?",
+                   (util.now(), util.now(), host["id"]))
     counts["transport"] = tr
     counts["enumerated"] = len(snap.get("enumerated") or [])
     return counts

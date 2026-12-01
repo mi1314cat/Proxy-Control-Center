@@ -260,7 +260,6 @@ export default function Terminal({ wsUrl, onExit, onError, onHello }: TerminalPr
         >
           {ui.label}
         </span>
-        {status === 'connected' && <span className="font-mono text-[10px] text-muted/70">{wsUrl.split('?')[0]}</span>}
         {status === 'closed' && exitCode !== null && (
           <span className="font-mono text-[10.5px] text-muted">退出码 {exitCode}</span>
         )}
