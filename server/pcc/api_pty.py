@@ -303,7 +303,15 @@ def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:
     except Exception:  # noqa: BLE001
         pass
     finally:
-        done.wait(3)
+        # 浏览器离开时，原项目菜单可能正停在 ui_pause / read -r 上。
+        # 先补一个回车让它正常收尾（否则脚本以 255 退出，界面会显示「假失败」），
+        # 给一点时间，再兜底关闭会话。
+        try:
+            sess.write(b"\n")
+        except Exception:
+            pass
+        if not done.wait(1.5):
+            done.wait(1.5)
         try:
             mgr.close(sid)
         except Exception:

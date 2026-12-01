@@ -98,13 +98,16 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 无 Agent 的任务队列执行 | 🟡 **进行中** | `POST /api/actions` 仍只入队、无人执行 → `server/pcc/runner.py` 由子代理实现中（这是当前唯一功能缺口） |
-| Agent 专有代码删除 | ⬜ 未做 | `api_agent.py`（enroll/poll/签名）、`agent/pcc_agent/signing.py` 仍在；`install.sh` 已不再提供入口 |
-| `cc` 上的 `pcc-agent` | ⬜ 未停 | 本机仍在跑（指向自身服务端）；应改为 SSH 纳管 |
-| Hysteria2 全协议 | ⚠ 未验证 | 只有 pty 菜单路径，未实机跑过 |
+| 无 Agent 的任务队列执行 | ✅ 已验证 | `server/pcc/runner.py` 后台线程消费队列：rn 上 `config.validate` → `Configuration OK.`，`exit=0`；pty 动作被明确拒绝并提示用网页终端 |
+| 远端 builtin（SSH 主机） | ✅ 已验证 | 把 readers/proc/spec/builtins 打成自解压 payload 经 ssh stdin 投递到目标机 `python3 -`：`cc` 上 `service.status` / `config.validate` 均真实执行；`rn` 上 `core.update_project` 克隆原仓库到目标机缓存 |
+| dry-run 只预览不执行 | ✅ 已验证 | rn 上 `node.create` + `dry_run` → 日志打印 argv/env，`exit=0`，节点数不变 |
+| Agent 专有代码删除 | ✅ 已完成 | 删 `agent/` 整包、`api_agent.py`、签名接口、enroll/rotate 接口、`agents`/`enroll_tokens` 表（升级自动 DROP）；见 `git log 1c45eee` |
+| 本机 `pcc-agent` 停用 | ✅ 已验证 | rn 上 `pcc-agent` 已 stop+disable 并删除单元与目录；全部功能不依赖它 |
+| `cc` 的纳管方式 | ✅ 已验证 | `cc` 上零安装；在控制中心以 `transport=ssh` 纳管，扫描/客户端刷新/真实动作全部通过 |
+| 删除节点端到端 | ✅ 已验证 | 网页终端 → SSH PTY 驱动 xray 原面板 `conf/node.sh`：原始节点列表渲染 → 选 «3) 删除节点» → 选编号 → 确认；删除后重新扫描，节点数 **11 → 10**，被删节点 `vless-xhttp-tls-31148-cdn-reality` 从列表消失（原脚本负责吊销分享、清 nginx 片段、失败回滚） |
+| Hysteria2 全协议 | ⚠ 未验证 | 只有 pty 菜单路径；测试机上 HY2 服务端未安装，未实机跑过 |
 | 浏览器像素级验收 | ⚠ 未验证 | 本机浏览器被策略拦截（`ERR_BLOCKED_BY_ADMINISTRATOR`），只验证了 WS 原始字节与 SSR 渲染 |
 | TLS `wss` / Nginx Upgrade | ⚠ 未验证 | 生产若走反代 443 需确认 Upgrade 透传 |
-| 删除节点的端到端 | ⚠ 未验证 | 已改为交互终端动作，但未实机删过真实节点 |
 
 ---
 
@@ -112,4 +115,6 @@
 
 需求的核心架构目标（**不装常驻 Agent、复用原项目脚本、客户端独立管理、局域网分发分离、PTY 网页终端**）已达成并在两台真机上验证。
 
-剩余工作的性质是**收尾**而非返工：任务队列执行器（1 项功能缺口）、旧代码清理、CC 的 Agent 切换、HY2 全协议验证。
+常驻 Agent 已从代码、数据库、接口与界面上整体移除；被管机器的执行途径只剩三条：
+本机 argv 执行器、SSH 执行器（含远端 builtin 投递）、网页终端 PTY。
+剩余只有 HY2 全协议与浏览器像素级/TLS 反代这两类**环境受限**的验证项。

@@ -18,6 +18,7 @@ import time
 import traceback
 
 from . import builtins as _bi
+from . import remote
 from . import proc as _proc
 from . import spec as _spec
 from . import transport, util
@@ -221,11 +222,32 @@ class Runner:
     def _run_remote(self, task_id: str, act, clean: dict, exec_desc: dict, ex) -> None:
         kind = (act.exec or {}).get("kind")
         if kind == "builtin":
-            # 远程 builtin 需要把实现送过去执行；当前如实拒绝而不是在控制中心跑错机器
-            return self._fail(
-                task_id,
-                "远程主机上的 builtin 动作暂未支持（需把实现投递到目标机执行）；"
-                "请在本机执行，或改用 ssh-host 手动操作")
+            name = (act.exec or {}).get("name", "")
+            call = dict(clean)
+            call.update((act.exec or {}).get("args") or {})
+            call.setdefault("_project", act.project_id)
+            call.setdefault("_role", act.role if act.role != "any" else "server")
+            env = {"PCC_PROJECTS_DIR": exec_desc["_scripts_base"]}
+            self._log(task_id, "meta",
+                      f"builtin {name} 在远端执行（python3 -，文件临时落地）")
+            try:
+                result = remote.run_builtin(
+                    ex, name, call, timeout=act.timeout,
+                    log_cb=lambda st, line: self._log(task_id, st, line),
+                    progress_cb=lambda pct, note="": self._progress(task_id, pct, note),
+                    env=env, manifests_dir=self.ctx.reg.dir)
+            except Exception as e:  # noqa: BLE001
+                self._log(task_id, "stderr", str(e)[:4000])
+                return self._fail(task_id, f"builtin {name} 远端失败")
+            code = (result or {}).get("exit_code", 0)
+            ok = (result or {}).get("ok", True) if code is None else (code == 0)
+            self.ctx.hub.finish_task(
+                task_id, "succeeded" if ok else "failed",
+                exit_code=code if code is not None else (0 if ok else 1),
+                error="" if ok else str(result.get("error") or f"builtin {name} 未成功"),
+                result=result)
+            self._log(task_id, "meta", f"builtin {name} 远端完成, ok={ok}")
+            return None
         argv, env, cwd = self._build_argv(act, clean, exec_desc)
         self._log(task_id, "meta", "$ " + " ".join(argv) + "   (via ssh)")
         res = ex.run(argv, env=env, cwd=cwd, timeout=act.timeout)
@@ -263,6 +285,7 @@ class Runner:
         except Exception:
             pass
         return {"_scripts": f"{base.rstrip('/')}/{project_id}",
+                "_scripts_base": base.rstrip("/"),
                 "_install_dir": install_dir,
                 "_config_path": "", "_service": ""}
 
