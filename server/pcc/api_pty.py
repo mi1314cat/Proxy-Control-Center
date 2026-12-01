@@ -356,6 +356,10 @@ def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:
                     data = json.loads(payload.decode("utf-8", "replace"))
                 except Exception:
                     continue
+                if not isinstance(data, dict):
+                    # TEXT 帧是合法 JSON 标量（"0" / 1 / true）时不能崩：
+                    # 之前这里 AttributeError 会撕裂泵循环，客户端拿不到 exit 帧
+                    continue
                 t = data.get("t")
                 if t == "input":
                     sess.write(str(data.get("data", "")).encode())
