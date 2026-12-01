@@ -531,7 +531,7 @@ def singbox():
                 "domain": {"kind": "string", "default": ""},
                 **P_DRY,
             },
-            exec_=script("{_scripts}/src/conf/{protocol}.sh", args=["add"],
+            exec_=script("{_install_dir}/conf/{protocol}.sh", args=["add"],
                          env={"SB_BATCH": "1", "SB_NO_RELOAD": "1",
                               "SB_SERVER_ADDR": "{server_addr}",
                               "SB_BATCH_PORT_START": "{port}",
@@ -541,11 +541,23 @@ def singbox():
             description="The audited SB_BATCH environment contract is the only way to "
                         "create a node with a real server address (lib.sh:426)."),
         act("node.delete", "删除节点", role="server", group="nodes", risk="high",
-            params={"node_keys": {"kind": "string", "multiple": True, "required": True},
-                    **P_DRY},
-            exec_=pty("{_scripts}/src/conf/node_menu.sh", ["del"], initial_wait=2.0),
+            params={
+                "protocol": {"kind": "enum", "required": True, "values": protos,
+                             "presets": {
+                                 "vless": "VLESS 节点", "vmess": "VMess 节点",
+                                 "trojan": "Trojan 节点", "shadowsocks": "SS 节点",
+                                 "hysteria2": "Hysteria2 节点", "tuic": "TUIC 节点",
+                                 "anytls": "AnyTLS 节点", "shadowtls": "ShadowTLS 节点",
+                                 "naive": "NaiveProxy 节点",
+                             }},
+                "node_keys": {"kind": "string", "multiple": True},
+                **P_DRY,
+            },
+            exec_=script("{_install_dir}/conf/{protocol}.sh", args=["del"],
+                         env={"SB_ROOT": "{_install_dir}"}),
             confidence=CONF_EXPERIMENTAL,
-            description="Protocol module del verb; prompt order varies per protocol."),
+            description="调用协议模块自己的 del → delete_config：删除配置片段、"
+                        "吊销该 tag 的分享令牌、移除对应 nginx CDN 站点，均为原项目内部逻辑。"),
         act("node.batch_create", "一键全协议生成", role="server", group="nodes",
             risk="high", timeout=3600,
             params={
@@ -655,11 +667,38 @@ def hysteria2():
                         "certificates - review the impact preview first."),
         act("node.create", "创建 Hysteria2 节点", role="server", group="nodes",
             risk="medium", timeout=900,
-            params={"port": {"kind": "port"}, **P_DRY},
-            exec_=pty("{_scripts}/hy2-panel-b.sh", ["1", "1", "2"], initial_wait=3.0),
+            params={
+                "name": {"kind": "name", "required": True},
+                "masquerade": {"kind": "string", "default": "",
+                               "hint": "伪装域名，留空=脚本默认"},
+                "port": {"kind": "port", "default": "",
+                         "hint": "留空=随机端口"},
+                "port_hopping": {"kind": "string", "default": "",
+                                 "hint": "端口跳跃，如 20000-30000；留空=不启用"},
+                "obfs_password": {"kind": "string", "default": "",
+                                  "hint": "salamander 混淆密码；留空=不启用混淆"},
+                "congestion": {"kind": "enum", "values": ["", "bbr", "cubic", "new_reno"],
+                               "default": "", "presets": {"": "脚本默认", "bbr": "BBR"}},
+                **P_DRY,
+            },
+            exec_=pty("{_scripts}/hy2-panel-b.sh", [
+                "1", "1", "2",
+                "{name}",          # 节点名
+                "{masquerade}",    # 伪装域名（空=默认）
+                "",                # 证书方案（默认）
+                "{port}",          # 端口（空=随机）
+                "{port_hopping}",  # 端口跳跃（空=不启用）
+                "{obfs_password}", # 混淆密码（空=不启用）
+                "",                # ECH（默认关）
+                "{congestion}",    # 拥塞控制（空=默认）
+                "",                # 带宽上行（默认）
+                "",                # 带宽下行（默认）
+                "n",               # 先不启动，由面板决定
+            ], initial_wait=3.0),
             confidence=CONF_EXPERIMENTAL,
-            description="node_add prompt chain from the audit (name, masquerade, cert, "
-                        "port, hopping, obfs, ech, congestion, start)"),
+            description="按 hy2-panel-b.sh 的 node_add 提问顺序逐项喂入："
+                        "伪装域名 / 端口 / 端口跳跃 / obfs 密码 / 拥塞控制，"
+                        "其中伪装、跳跃、混淆都是可选项（留空=不启用，脚本走默认）。"),
         act("node.delete", "删除节点", role="server", group="nodes", risk="high",
             params={"node_keys": {"kind": "string", "multiple": True, "required": True},
                     **P_DRY},

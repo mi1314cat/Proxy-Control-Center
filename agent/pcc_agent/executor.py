@@ -289,7 +289,15 @@ class Executor:
                 log_cb("meta", f"  script={spec.exec.get('path')} "
                                f"args={spec.exec.get('args')}")
                 for i, st in enumerate((spec.exec or {}).get("steps") or []):
-                    log_cb("meta", f"  step {i + 1}: {st}")
+                    shown = st
+                    try:
+                        if isinstance(st, str):
+                            shown = interpolate(st, ctx)
+                        elif isinstance(st, dict) and isinstance(st.get("send"), str):
+                            shown = interpolate(st["send"], ctx)
+                    except Exception:
+                        shown = st
+                    log_cb("meta", f"  step {i + 1}: {shown!r}")
                 return {"dry_run": True, "action": spec.id, "kind": "pty",
                         "params": clean, "ok": True}
             return self._run_pty(spec, ctx, log_cb, progress_cb)

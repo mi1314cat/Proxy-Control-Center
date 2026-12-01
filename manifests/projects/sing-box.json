@@ -720,7 +720,7 @@
       },
       "exec": {
         "kind": "script",
-        "path": "{_scripts}/src/conf/{protocol}.sh",
+        "path": "{_install_dir}/conf/{protocol}.sh",
         "interpreter": "bash",
         "args": [
           "add"
@@ -748,12 +748,37 @@
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "Protocol module del verb; prompt order varies per protocol.",
+      "description": "调用协议模块自己的 del → delete_config：删除配置片段、吊销该 tag 的分享令牌、移除对应 nginx CDN 站点，均为原项目内部逻辑。",
       "params": {
+        "protocol": {
+          "kind": "enum",
+          "required": true,
+          "values": [
+            "vless",
+            "vmess",
+            "trojan",
+            "shadowsocks",
+            "hysteria2",
+            "tuic",
+            "anytls",
+            "shadowtls",
+            "naive"
+          ],
+          "presets": {
+            "vless": "VLESS 节点",
+            "vmess": "VMess 节点",
+            "trojan": "Trojan 节点",
+            "shadowsocks": "SS 节点",
+            "hysteria2": "Hysteria2 节点",
+            "tuic": "TUIC 节点",
+            "anytls": "AnyTLS 节点",
+            "shadowtls": "ShadowTLS 节点",
+            "naive": "NaiveProxy 节点"
+          }
+        },
         "node_keys": {
           "kind": "string",
-          "multiple": true,
-          "required": true
+          "multiple": true
         },
         "dry_run": {
           "kind": "bool",
@@ -761,14 +786,15 @@
         }
       },
       "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/src/conf/node_menu.sh",
-        "steps": [
+        "kind": "script",
+        "path": "{_install_dir}/conf/{protocol}.sh",
+        "interpreter": "bash",
+        "args": [
           "del"
         ],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0
+        "env": {
+          "SB_ROOT": "{_install_dir}"
+        }
       },
       "requires_confirm": true,
       "requires_backup": false,
