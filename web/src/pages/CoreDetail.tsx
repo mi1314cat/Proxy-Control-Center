@@ -192,6 +192,23 @@ export default function CoreDetail() {
   const restartAction = findAction('service.restart')
   const versionFull = core?.engine_version ?? core?.project_version ?? null
 
+  /** 生命周期入口：安装/卸载/更新内核都是原项目的交互菜单，统一进终端工作区。 */
+  const lifecycle = ([
+    ['core.install.server', '安装服务端', 'server'],
+    ['core.install.client', '安装客户端', 'client'],
+    ['core.uninstall.server', '卸载服务端', 'server'],
+    ['core.uninstall.client', '卸载客户端', 'client'],
+    ['core.update_kernel', '更新内核', role],
+  ] as const).map(([id, label, r]) => {
+    const act = actions.find((a) => a.id === id && (a.role === r || a.role === 'any'))
+    return { id, label, role: r, available: !!act, risk: act?.risk ?? 'low' }
+  })
+  const openLifecycle = (id: string, r: string) => {
+    if (!hostId) { push('err', '请先选择主机'); return }
+    const q = new URLSearchParams({ host: hostId, project: project.id, role: r, action: id })
+    navigate(`/console?${q.toString()}`)
+  }
+
   /** 唯一的「创建 / 批量 / 删除」入口：去独立终端工作区跑原项目菜单。 */
   const openMenu = () => {
     if (!hostId) { push('err', '请先选择主机'); return }
@@ -261,6 +278,33 @@ export default function CoreDetail() {
             </span>
             <ArrowRight size={14} className="shrink-0 text-accent" />
           </button>
+
+          <div className="rounded-xl border border-line/70 bg-elevated/30 p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[11.5px] font-medium">安装与卸载（按角色区分，走原项目菜单）</span>
+              <span className="text-[10px] text-muted">当前角色：{role === 'server' ? '服务端' : '客户端'}</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+              {lifecycle.map((it) => (
+                <button key={it.id} disabled={!it.available}
+                  onClick={() => openLifecycle(it.id, it.role)}
+                  title={it.available
+                    ? `${it.label}：在终端工作区打开原项目菜单`
+                    : `${it.label}：原项目没有独立入口，进入「原项目操作菜单」里选择`}
+                  className={clsx('rounded-lg border px-2 py-1.5 text-[11px] transition-colors',
+                    it.available
+                      ? 'border-line bg-surface hover:border-accent/40 hover:text-accent'
+                      : 'cursor-not-allowed border-line/50 text-muted/60')}>
+                  {it.label}
+                  {!it.available && <span className="ml-1 text-[9.5px]">(菜单内)</span>}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-[10.5px] leading-relaxed text-muted">
+              内核的服务端与客户端是两份独立安装：上表按当前角色（{role === 'server' ? '服务端' : '客户端'}）展示。
+              卸载同样调用原项目自己的卸载脚本，PCC 不会直接删文件。
+            </p>
+          </div>
 
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             <MainBtn label="节点管理" icon={<Network size={14} />}

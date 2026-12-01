@@ -10,11 +10,11 @@
  * 只展示真实数据，未安装与失败必须区分（未安装=中性，失败=红色 + 真实 error）。
  */
 import React, { useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   Activity, ChevronDown, ChevronRight, Layers, Link2, MonitorSmartphone, Network,
-  RefreshCw, Server, Terminal,
-} from 'lucide-react'
+  RefreshCw, Server, Terminal, ArrowRight, Download } from 'lucide-react'
 import { api, fmtTime, timeAgo } from '../lib/api'
 import {
   Badge, Card, CardHeader, CopyButton, EmptyState, KV, Progress, ProjectMark,
@@ -333,6 +333,19 @@ export default function Clients() {
 
   return (
     <div className="space-y-4">
+      {/* 客户端真正要做的事：从服务端拉取已授权的客户端配置（一次性密钥） */}
+      <Link to="/pull"
+        className="flex items-center gap-3 rounded-xl border border-accent/30 bg-accent/10 px-4 py-3 transition-colors hover:bg-accent/15">
+        <Download size={18} className="shrink-0 text-accent" />
+        <span className="min-w-0 flex-1">
+          <span className="block text-[13px] font-semibold text-accent">拉取已授权的客户端配置</span>
+          <span className="mt-0.5 block text-[10.5px] leading-relaxed text-muted">
+            用服务端生成的一次性密钥，一次拉走四个内核的客户端配置（拉一次即作废）。
+            这里只做读取与展示，不代替原项目的导入流程。
+          </span>
+        </span>
+        <ArrowRight size={14} className="shrink-0 text-accent" />
+      </Link>
       {headerCard}
 
       {/* 汇总 */}

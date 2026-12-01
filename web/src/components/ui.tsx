@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { copyHint, copyText } from '../lib/clipboard'
 import clsx from 'clsx'
 
 /* ------------------------------------------------------------------ primitives */
@@ -217,8 +218,8 @@ export function CopyButton({ text, label = '复制' }: { text: string; label?: s
   return (
     <button className="btn-outline btn-sm" onClick={async () => {
       try {
-        await navigator.clipboard.writeText(text)
-        push('ok', '已复制到剪贴板')
+        const ok = await copyText(text)
+        push(ok ? 'ok' : 'info', copyHint(ok))
       } catch {
         push('err', '浏览器拒绝了剪贴板访问')
       }
