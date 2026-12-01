@@ -263,6 +263,7 @@ class XrayClientAdapter:
         if tok_json:
             token = tok_json[0].rsplit(".", 1)[0]
             lan.token_masked = mask_token(token)
+            lan.token = token
             lan.token_path = f"{d}/runtime/share/{tok_json[0]}"
             meta_item = by_path.get(lan.token_path) or {}
             try:
@@ -299,10 +300,10 @@ class XrayClientAdapter:
                          f"`/share/<token>` 会 404。重启该单元才会恢复（本工具不替你重启）")
                 lan.notes = f"{lan.notes}；{extra}" if lan.notes else extra
 
-        if lan.bind and lan.port:
-            host = lan.bind if lan.bind not in ("0.0.0.0", "*", "::") else "<LAN-IP>"
-            lan.url = (f"http://{host}:{lan.port}/share/{lan.token_masked}"
-                       if lan.token_masked else f"http://{host}:{lan.port}/share/<token>")
+        if lan.port:
+            lan.path = "/share/{token}"
+            lan.url_masked = (f"http://<LAN-IP>:{lan.port}/share/{lan.token_masked}"
+                              if lan.token_masked else f"http://<LAN-IP>:{lan.port}/share/<token>")
         if not lan.notes:
             lan.notes = "由原项目 lib/share_server.py 提供；令牌只发给局域网设备导入"
         return lan

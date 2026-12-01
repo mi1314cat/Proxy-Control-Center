@@ -103,6 +103,14 @@ try:
 except Exception:
     _emit("E", traceback.format_exc())
     sys.exit(1)
+finally:
+    # 目标机零残留：payload 解包出来的临时目录用完即删（否则每跑一次留一个
+    # /tmp/pcc-builtin-XXXX 目录，长期会把 /tmp 撑满）
+    try:
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+    except Exception:
+        pass
 '''
 
 

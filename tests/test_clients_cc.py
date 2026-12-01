@@ -779,7 +779,9 @@ class SingBoxRealLayoutTests(unittest.TestCase):
         self.assertEqual(self.snap.lan.service, "sb-client-sub.service")
         self.assertEqual(self.snap.lan.port, 9293)
         self.assertEqual(self.snap.lan.pid, 676646)
-        self.assertIn("/sub/", self.snap.lan.url)
+        # 适配器只给 path 模板与脱敏地址；可用地址由 API 层用 host.ipv4 拼
+        self.assertEqual(self.snap.lan.path, "/sub/{token}")
+        self.assertIn("/sub/", self.snap.lan.url_masked)
         self.assertTrue(self.snap.lan.token_masked.startswith("d1e2"))
         self.assertEqual(self.snap.lan.refreshed_at, 1795791790.0)
 

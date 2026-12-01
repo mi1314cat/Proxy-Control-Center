@@ -268,9 +268,10 @@ class MihomoClientAdapter(_Base):
             if facts.get("SHARE_MODE"):
                 lan.notes = ((lan.notes + "；") if lan.notes else "") + \
                     f"分发模式 {facts['SHARE_MODE']}"
-        if lan.bind and lan.port:
-            host = lan.bind if lan.bind not in ("0.0.0.0", "*", "::") else "<LAN-IP>"
-            lan.url = f"http://{host}:{lan.port}/sub/{lan.token_masked or '<token>'}"
+        if lan.port:
+            lan.path = "/sub/{token}"
+            lan.token = token            # 原始 token：仅 LAN 接口按需返回
+            lan.url_masked = f"http://<LAN-IP>:{lan.port}/sub/{lan.token_masked or '<token>'}"
         if not lan.notes:
             lan.notes = ("由原项目 src/share/lan_server.py 提供，无 systemd 托管；"
                          "主机重启后需要重新拉起")
@@ -490,13 +491,16 @@ class SingBoxClientAdapter(_Base):
         token = (facts.get("SHARE_TOKEN") or "").strip()
         if token:
             lan.token_masked = mask_token(token)
+            lan.token = token
             lan.token_path = token_file
         else:
             lan.notes = f"{token_file} 不存在或为空，无法给出局域网订阅链接"
-        if lan.bind and lan.port:
-            host = lan.bind if lan.bind not in ("0.0.0.0", "*", "::") else "<LAN-IP>"
+        if lan.port:
             tok = lan.token_masked or "<token>"
-            lan.url = f"http://{host}:{lan.port}/sub/{tok}（手机/Windows 用 /sub/{tok}/tun）"
+            lan.path = "/sub/{token}"
+            lan.url_masked = f"http://<LAN-IP>:{lan.port}/sub/{tok}"
+            lan.notes = ((lan.notes + "；") if lan.notes else "") + \
+                f"手机/Windows 的 TUN 订阅用 /sub/<token>/tun"
         if not lan.notes:
             lan.notes = "由原项目 share-state/sub_server.py 提供；响应按请求实时合并 conf/，无需手动刷新"
         return lan

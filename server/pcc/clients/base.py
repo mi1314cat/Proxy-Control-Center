@@ -39,7 +39,10 @@ class LanDistribution:
     status: str = ""                  # active / inactive / failed / n/a
     bind: str = ""                    # 0.0.0.0 / 192.0.2.10
     port: int | None = None
-    url: str = ""                     # 局域网实际访问地址
+    url: str = ""                     # 局域网实际访问地址（含真实 token，仅管理员可见）
+    url_masked: str = ""              # 用于展示的脱敏地址
+    path: str = ""                    # 分发路径模板，如 /sub/{token}
+    token: str = ""                   # 原始 token（只在 LAN 接口返回，列表接口不返回）
     token_masked: str = ""            # 脱敏后的 token
     token_path: str = ""              # token 文件位置（不返回内容）
     config_path: str = ""
@@ -54,11 +57,14 @@ class LanDistribution:
         return {
             "supported": self.supported, "service": self.service,
             "status": self.status, "bind": self.bind, "port": self.port,
-            "url": self.url, "token_masked": self.token_masked,
+            "url": self.url, "url_masked": self.url_masked, "path": self.path,
+            "token": self.token,            # 仅 LAN 接口使用；列表接口会剔除
+            "token_masked": self.token_masked,
             "token_path": self.token_path, "config_path": self.config_path,
             "refreshed_at": self.refreshed_at, "last_request": self.last_request,
             "log_hint": self.log_hint, "notes": self.notes,
             "pid": self.pid, "paths_tried": list(self.paths_tried),
+
         }
 
 
