@@ -228,6 +228,37 @@ CREATE TABLE IF NOT EXISTS backups (
   created_at  REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pull_keys (
+  id          TEXT PRIMARY KEY,
+  key_hash    TEXT NOT NULL UNIQUE,
+  label       TEXT,
+  state       TEXT NOT NULL DEFAULT 'building',  -- building|ready|used|revoked|failed
+  host_id     TEXT,
+  kernels     TEXT,          -- JSON: which kernels this key carries
+  payload     TEXT,          -- JSON bundle snapshot (null while building)
+  error       TEXT,
+  created_by  TEXT,
+  created_at  REAL NOT NULL,
+  ready_at    REAL,
+  used_at     REAL,
+  used_ip     TEXT,
+  used_by     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pull_log (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts        REAL NOT NULL,
+  key_id    TEXT,
+  label     TEXT,
+  ip        TEXT,
+  ua        TEXT,
+  kernels   TEXT,
+  bytes     INTEGER,
+  result    TEXT,
+  detail    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pull_log_ts ON pull_log(ts DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT

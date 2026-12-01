@@ -1,126 +1,148 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
+import { ArrowRight, CheckCircle2, KeyRound, XCircle } from 'lucide-react'
 import {
-  AlertTriangle, ArrowRight, CheckCircle2, Cpu, HardDrive, Server, Share2,
-  Network, Activity, Wifi,
-} from 'lucide-react'
-import { api, fmtBytes, fmtDuration, timeAgo, type CoreState } from '../lib/api'
+  api, KERNELS, KERNEL_LABEL, timeAgo,
+  type CoreState, type PullKey, type PullLogEntry, type TaskRow,
+} from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, EmptyState, Progress, ProjectMark, Spinner, StatusPill } from '../components/ui'
+import { Card, CardHeader, EmptyState, ProjectMark, Spinner, StatusPill } from '../components/ui'
 
-interface DashboardData {
-  totals: {
-    hosts: number; hosts_online: number; nodes: number; cores_installed: number
-    cores_failed: number; tasks_running: number; projects: number
-  }
-  hosts: {
-    id: string; name: string; kind: string; online: boolean; os: string | null
-    arch: string | null; address: string | null; ipv4: string | null; ipv6: string | null
-    metrics: { cpu: number | null; mem: number | null; disk: number | null; uptime: number | null } | null
-    cores: CoreState[]; node_total: number
-  }[]
-  alerts: { level: string; kind: string; host: string; host_id: string; message: string; project_id?: string }[]
-  shares: { total: number; active: number; disabled: number; hosts: number }
-  running_tasks: { id: string; title: string; host_name?: string; state: string; progress: number; action: string }[]
-  recent_tasks: { id: string; title: string; state: string; ended_at: number; project_id: string | null }[]
-  server_time: number
+interface Dash {
+  totals: { hosts: number; hosts_online: number; nodes: number; kernels: number
+    services: number; cores_installed: number; cores_failed: number; tasks_running: number }
+  hosts: { id: string; name: string; online: boolean; cores: CoreState[] }[]
+  shares: { total: number; active: number; disabled: number }
+  running_tasks: TaskRow[]
+  recent_tasks: TaskRow[]
 }
 
 export default function Dashboard() {
   const { projects } = useStore()
-  const [data, setData] = useState<DashboardData | null>(null)
+  const [d, setD] = useState<Dash | null>(null)
+  const [keys, setKeys] = useState<PullKey[]>([])
+  const [log, setLog] = useState<PullLogEntry[]>([])
   const [err, setErr] = useState('')
 
-  const load = async () => {
-    try {
-      setData(await api.get<DashboardData>('/api/dashboard'))
-      setErr('')
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-    }
-  }
   useEffect(() => {
+    const load = async () => {
+      try {
+        const [dash, k, l] = await Promise.all([
+          api.get<Dash>('/api/dashboard'),
+          api.get<{ keys: PullKey[] }>('/api/pull-keys'),
+          api.get<{ entries: PullLogEntry[] }>('/api/pull-log?limit=8'),
+        ])
+        setD(dash); setKeys(k.keys ?? []); setLog(l.entries ?? []); setErr('')
+      } catch (e) { setErr(e instanceof Error ? e.message : String(e)) }
+    }
     void load()
-    const t = setInterval(() => void load(), 10000)
+    const t = setInterval(load, 8000)
     return () => clearInterval(t)
   }, [])
 
-  if (err && !data) return <div className="text-sm text-red-400">{err}</div>
-  if (!data) return <div className="flex items-center gap-2 text-sm text-muted"><Spinner /> 加载中…</div>
+  if (err && !d) return <div className="text-sm text-red-400">{err}</div>
+  if (!d) return <div className="flex items-center gap-2 text-sm text-muted"><Spinner /> 加载中…</div>
 
-  const critical = data.alerts.filter((a) => a.level === 'critical')
-  const warnings = data.alerts.filter((a) => a.level !== 'critical')
+  const shareHosts = d.hosts.filter((h) =>
+    h.cores.some((c) => c.project_id === 'share-service' && c.installed))
+  const readyKeys = keys.filter((k) => k.state === 'ready').length
+  const usedKeys = keys.filter((k) => k.state === 'used').length
+  const okPulls = log.filter((e) => e.result === 'ok').length
 
   return (
     <div className="space-y-5">
-      {/* stat cards */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:grid-cols-6">
-        <Stat icon={<Server size={14} />} label="主机" value={`${data.totals.hosts_online}/${data.totals.hosts}`}
-          hint={data.totals.hosts_online === data.totals.hosts ? '全部在线' : '存在离线'}
-          tone={data.totals.hosts_online === data.totals.hosts ? 'ok' : 'warn'} to="/hosts" />
-        <Stat icon={<Cpu size={14} />} label="已安装内核" value={String(data.totals.cores_installed)}
-          hint={`${data.totals.projects} 个项目清单`} to="/cores" />
-        <Stat icon={<Network size={14} />} label="节点" value={String(data.totals.nodes)}
-          hint="统一索引，配置归原项目" to="/nodes" />
-        <Stat icon={<Share2 size={14} />} label="分享" value={String(data.shares.active)}
-          hint={`${data.shares.total} 条记录 / ${data.shares.disabled} 已停用`} to="/sharing" />
-        <Stat icon={<Activity size={14} />} label="运行中任务" value={String(data.totals.tasks_running)}
-          hint={data.totals.tasks_running ? '实时日志可用' : '空闲'} to="/operations" />
-        <Stat icon={<AlertTriangle size={14} />} label="异常" value={String(data.alerts.length)}
-          hint={critical.length ? `${critical.length} 项严重` : '无严重项'}
-          tone={critical.length ? 'bad' : warnings.length ? 'warn' : 'ok'} />
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label="代理内核" value={String(d.totals.kernels)}
+          hint="Xray / Mihomo / Sing-box / Hysteria2" to="/cores" />
+        <Stat label="已安装内核实例" value={String(d.totals.cores_installed)}
+          hint={`${d.totals.nodes} 个服务端节点`} to="/nodes" />
+        <Stat label="可用拉取密钥" value={String(readyKeys)}
+          hint={`已用 ${usedKeys} · 成功拉取 ${okPulls}`}
+          to="/pull" tone={readyKeys ? 'ok' : undefined} />
+        <Stat label="分享服务" value={shareHosts.length ? '运行中' : '未部署'}
+          hint={`${d.shares.active} 条有效分享`} to="/sharing"
+          tone={shareHosts.length ? 'ok' : 'warn'} />
       </div>
 
+      <Card>
+        <CardHeader title="内核状态（服务端）"
+          subtitle="只有这四个是代理内核；分享服务是独立服务"
+          right={<Link className="btn-ghost btn-sm" to="/cores">管理 <ArrowRight size={13} /></Link>} />
+        <div className="overflow-x-auto scroll-thin">
+          <table className="w-full min-w-[640px]">
+            <thead className="bg-elevated/40">
+              <tr>
+                <th className="th">内核</th>
+                {d.hosts.map((h) => <th key={h.id} className="th text-center">{h.name}</th>)}
+                <th className="th text-right">协议</th>
+              </tr>
+            </thead>
+            <tbody>
+              {KERNELS.map((kid) => {
+                const p = projects.find((x) => x.id === kid)
+                return (
+                  <tr key={kid} className="row">
+                    <td className="td">
+                      <div className="flex items-center gap-2">
+                        <ProjectMark projectId={kid} name={KERNEL_LABEL[kid]} size="sm" />
+                        <span className="text-[12.5px] font-medium">{KERNEL_LABEL[kid]}</span>
+                      </div>
+                    </td>
+                    {d.hosts.map((h) => {
+                      const c = h.cores.find((x) => x.project_id === kid && x.role === 'server')
+                      if (!c || !c.installed) {
+                        return <td key={h.id} className="td text-center">
+                          <span className="text-[11px] text-muted">未安装</span>
+                        </td>
+                      }
+                      return (
+                        <td key={h.id} className="td text-center">
+                          <div className="flex flex-col items-center gap-1">
+                            <StatusPill state={c.service_status} />
+                            <Link to={`/cores/${kid}?host=${h.id}`}
+                              className="font-mono text-[10px] text-muted hover:text-accent">
+                              {c.node_count} 节点
+                            </Link>
+                          </div>
+                        </td>
+                      )
+                    })}
+                    <td className="td text-right">
+                      <span className="text-[10.5px] text-muted">
+                        {p?.roles?.server?.protocols?.length ?? 0} 种
+                      </span>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
       <div className="grid gap-4 xl:grid-cols-3">
-        {/* hosts */}
         <div className="xl:col-span-2">
           <Card>
-            <CardHeader title="服务器状态" subtitle="数据来自各主机 Agent 的最近一次上报"
-              right={<Link className="btn-ghost btn-sm" to="/hosts">全部 <ArrowRight size={13} /></Link>} />
-            {data.hosts.length === 0 ? (
-              <EmptyState icon={<Server size={18} />} title="还没有主机"
-                hint="在「主机管理」中添加主机并生成注册令牌，然后在目标机器上安装 Agent。"
-                action={<Link className="btn-primary btn-sm" to="/hosts">添加主机</Link>} />
+            <CardHeader title="客户端拉取" subtitle="一个链接拉走四个内核的客户端配置，密钥一次性"
+              right={<Link className="btn-ghost btn-sm" to="/pull">生成 / 日志 <ArrowRight size={13} /></Link>} />
+            {log.length === 0 ? (
+              <EmptyState icon={<KeyRound size={18} />} title="还没有拉取记录"
+                hint="生成一条密钥，在客户端执行 proxyctl pull <key> 即可拉取。" />
             ) : (
-              <div className="divide-y divide-line/70">
-                {data.hosts.map((h) => (
-                  <div key={h.id} className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center">
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <span className={clsx('h-2 w-2 shrink-0 rounded-full',
-                        h.online ? 'bg-emerald-500' : 'bg-red-500')} />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <Link to={`/hosts/${h.id}`} className="truncate text-sm font-medium hover:text-accent">
-                            {h.name}
-                          </Link>
-                          {h.kind === 'local' && <Badge tone="accent">本机</Badge>}
-                          {!h.online && <Badge tone="bad">离线</Badge>}
-                        </div>
-                        <div className="truncate text-[11px] text-muted">
-                          {h.os ?? '未知系统'} · {h.arch ?? '?'} · {h.ipv4 ?? h.address ?? '—'}
-                        </div>
-                      </div>
+              <div className="divide-y divide-line/60">
+                {log.slice(0, 6).map((e) => (
+                  <div key={e.id} className="flex items-center justify-between gap-3 px-4 py-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      {e.result === 'ok'
+                        ? <CheckCircle2 size={13} className="shrink-0 text-emerald-500" />
+                        : <XCircle size={13} className="shrink-0 text-amber-500" />}
+                      <span className="truncate text-[12px]">
+                        {e.result === 'ok' ? '拉取成功' : '拉取被拒'}
+                        {e.kernels ? ` · ${e.kernels}` : ''}
+                      </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {h.cores.filter((c) => c.installed).map((c) => (
-                        <span key={c.project_id + c.role} className="flex items-center gap-1"
-                          title={`${c.project_id} ${c.role} · ${c.service_status ?? '?'}`}>
-                          <ProjectMark projectId={c.project_id} size="sm" />
-                          <span className={clsx('h-1.5 w-1.5 rounded-full',
-                            c.service_status === 'active' ? 'bg-emerald-500'
-                              : c.service_status === 'failed' ? 'bg-red-500' : 'bg-amber-500')} />
-                        </span>
-                      ))}
-                      {h.cores.filter((c) => c.installed).length === 0 && (
-                        <span className="text-[11px] text-muted">未安装内核</span>
-                      )}
-                    </div>
-                    <div className="grid w-full shrink-0 grid-cols-3 gap-2 sm:w-64">
-                      <MiniBar label="CPU" value={h.metrics?.cpu ?? null} icon={<Cpu size={10} />} />
-                      <MiniBar label="内存" value={h.metrics?.mem ?? null} />
-                      <MiniBar label="磁盘" value={h.metrics?.disk ?? null} icon={<HardDrive size={10} />} />
-                    </div>
+                    <span className="shrink-0 text-[10.5px] text-muted">{timeAgo(e.ts)}</span>
                   </div>
                 ))}
               </div>
@@ -128,145 +150,75 @@ export default function Dashboard() {
           </Card>
         </div>
 
-        {/* alerts + tasks */}
-        <div className="space-y-4">
-          <Card>
-            <CardHeader title="系统异常" subtitle={`${data.alerts.length} 条`} />
-            <div className="max-h-72 overflow-y-auto scroll-thin">
-              {data.alerts.length === 0 ? (
-                <div className="flex items-center gap-2 px-4 py-6 text-xs text-muted">
-                  <CheckCircle2 size={14} className="text-emerald-500" /> 未发现异常
-                </div>
-              ) : (
-                <div className="divide-y divide-line/60">
-                  {data.alerts.slice(0, 24).map((a, i) => (
-                    <div key={i} className="flex items-start gap-2 px-4 py-2.5">
-                      <AlertTriangle size={13}
-                        className={clsx('mt-0.5 shrink-0',
-                          a.level === 'critical' ? 'text-red-500' : 'text-amber-500')} />
-                      <div className="min-w-0">
-                        <div className="text-[12px] leading-snug">{a.message}</div>
-                        <Link to={`/hosts/${a.host_id}`} className="text-[10.5px] text-muted hover:text-accent">
-                          {a.host} →
-                        </Link>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </Card>
-
-          <Card>
-            <CardHeader title="任务" right={
-              <Link className="btn-ghost btn-sm" to="/operations">历史 <ArrowRight size={13} /></Link>} />
-            <div className="divide-y divide-line/60">
-              {data.running_tasks.map((t) => (
-                <div key={t.id} className="px-4 py-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[12px] font-medium">{t.title}</span>
-                    <StatusPill state={t.state} />
+        <Card>
+          <CardHeader title="分享服务" subtitle="独立服务，不是代理内核"
+            right={<Link className="btn-ghost btn-sm" to="/sharing">打开 <ArrowRight size={13} /></Link>} />
+          <div className="space-y-2 p-4">
+            {shareHosts.length === 0 ? (
+              <div className="text-[11.5px] text-muted">未检测到分享服务。</div>
+            ) : shareHosts.map((h) => {
+              const c = h.cores.find((x) => x.project_id === 'share-service')
+              return (
+                <div key={h.id} className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ProjectMark projectId="share-service" size="sm" />
+                    <span className="text-[12px]">{h.name}</span>
                   </div>
-                  <div className="mt-1.5"><Progress value={t.progress} /></div>
-                  <div className="mt-1 text-[10.5px] text-muted">{t.host_name ?? '—'} · {t.action}</div>
+                  <StatusPill state={c?.service_status} />
                 </div>
-              ))}
-              {data.running_tasks.length === 0 && data.recent_tasks.length === 0 && (
-                <div className="px-4 py-6 text-xs text-muted">还没有任务</div>
-              )}
-              {data.running_tasks.length === 0 && data.recent_tasks.slice(0, 5).map((t) => (
-                <div key={t.id} className="flex items-center justify-between gap-2 px-4 py-2">
-                  <span className="truncate text-[12px] text-muted">{t.title}</span>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="text-[10.5px] text-muted">{timeAgo(t.ended_at)}</span>
-                    <StatusPill state={t.state} />
-                  </div>
-                </div>
-              ))}
+              )
+            })}
+            <div className="grid grid-cols-3 gap-2 pt-2">
+              <MiniKV k="总数" v={String(d.shares.total)} />
+              <MiniKV k="有效" v={String(d.shares.active)} />
+              <MiniKV k="停用" v={String(d.shares.disabled)} />
             </div>
-          </Card>
-        </div>
+          </div>
+        </Card>
       </div>
 
-      {/* project matrix */}
       <Card>
-        <CardHeader title="内核状态矩阵" subtitle="一个内核在一个主机上可能有服务端与客户端两个角色"
-          right={<Link className="btn-ghost btn-sm" to="/cores">管理 <ArrowRight size={13} /></Link>} />
-        <div className="overflow-x-auto scroll-thin">
-          <table className="w-full min-w-[720px]">
-            <thead className="bg-elevated/40">
-              <tr>
-                <th className="th">项目</th>
-                {data.hosts.map((h) => <th key={h.id} className="th text-center">{h.name}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {projects.map((p) => (
-                <tr key={p.id} className="row">
-                  <td className="td">
-                    <div className="flex items-center gap-2">
-                      <ProjectMark projectId={p.id} name={p.name} size="sm" />
-                      <span className="text-[12.5px] font-medium">{p.name}</span>
-                    </div>
-                  </td>
-                  {data.hosts.map((h) => {
-                    const cs = h.cores.filter((c) => c.project_id === p.id)
-                    return (
-                      <td key={h.id} className="td text-center">
-                        <div className="flex flex-col items-center gap-1">
-                          {cs.length === 0 && <span className="text-[11px] text-muted">—</span>}
-                          {cs.map((c) => (
-                            <Link key={c.role} to={`/cores/${p.id}?host=${h.id}&role=${c.role}`}
-                              className={clsx('flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px]',
-                                c.installed ? 'hover:bg-elevated' : 'opacity-40')}>
-                              <span className={clsx('h-1.5 w-1.5 rounded-full',
-                                !c.installed ? 'bg-slate-500'
-                                  : c.service_status === 'active' ? 'bg-emerald-500'
-                                    : c.service_status === 'failed' ? 'bg-red-500' : 'bg-amber-500')} />
-                              {c.role === 'server' ? '服务端' : '客户端'}
-                              {c.installed && <span className="text-muted">{c.node_count}</span>}
-                            </Link>
-                          ))}
-                        </div>
-                      </td>
-                    )
-                  })}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <CardHeader title="最近任务"
+          right={<Link className="btn-ghost btn-sm" to="/operations">全部 <ArrowRight size={13} /></Link>} />
+        {(d.running_tasks.length + d.recent_tasks.length) === 0 ? (
+          <EmptyState title="还没有任务" />
+        ) : (
+          <div className="divide-y divide-line/60">
+            {[...d.running_tasks, ...d.recent_tasks].slice(0, 6).map((t) => (
+              <Link key={t.id} to="/operations"
+                className="flex items-center justify-between gap-3 px-4 py-2 hover:bg-elevated/50">
+                <div className="flex min-w-0 items-center gap-2">
+                  {t.project_id && <ProjectMark projectId={t.project_id} size="sm" />}
+                  <span className="truncate text-[12px]">{t.title}</span>
+                </div>
+                <StatusPill state={t.state} />
+              </Link>
+            ))}
+          </div>
+        )}
       </Card>
     </div>
   )
 }
 
-function Stat({ icon, label, value, hint, tone, to }:
-  { icon: React.ReactNode; label: string; value: string; hint?: string
-    tone?: 'ok' | 'warn' | 'bad'; to?: string }) {
+function Stat({ label, value, hint, to, tone }:
+  { label: string; value: string; hint?: string; to?: string; tone?: 'ok' | 'warn' }) {
   const inner = (
     <div className="card card-hover px-3.5 py-3">
-      <div className="flex items-center gap-1.5 text-[11px] text-muted">{icon}{label}</div>
+      <div className="text-[11px] text-muted">{label}</div>
       <div className={clsx('mt-1 text-xl font-semibold tabular-nums',
-        tone === 'bad' ? 'text-red-400' : tone === 'warn' ? 'text-amber-400' : '')}>{value}</div>
+        tone === 'ok' ? 'text-emerald-400' : tone === 'warn' ? 'text-amber-400' : '')}>{value}</div>
       {hint && <div className="mt-0.5 truncate text-[10.5px] text-muted">{hint}</div>}
     </div>
   )
   return to ? <Link to={to}>{inner}</Link> : inner
 }
 
-function MiniBar({ label, value, icon }: { label: string; value: number | null; icon?: React.ReactNode }) {
-  const v = value ?? 0
-  const tone = v >= 90 ? 'bg-red-500' : v >= 75 ? 'bg-amber-500' : 'bg-emerald-500'
+function MiniKV({ k, v }: { k: string; v: string }) {
   return (
-    <div>
-      <div className="mb-1 flex items-center justify-between text-[10px] text-muted">
-        <span className="flex items-center gap-1">{icon}{label}</span>
-        <span className="tabular-nums">{value == null ? '—' : `${v.toFixed(0)}%`}</span>
-      </div>
-      <div className="h-1 overflow-hidden rounded-full bg-line">
-        <div className={clsx('h-full rounded-full', tone)} style={{ width: `${Math.min(100, v)}%` }} />
-      </div>
+    <div className="rounded-lg border border-line px-2 py-1.5 text-center">
+      <div className="text-[10px] text-muted">{k}</div>
+      <div className="font-mono text-[13px]">{v}</div>
     </div>
   )
 }

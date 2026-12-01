@@ -113,7 +113,7 @@ export interface ParamDef {
   multiple?: boolean
 }
 export interface ProjectDef {
-  id: string; name: string; repository: string; accent: string
+  id: string; name: string; kind: 'kernel' | 'service'; repository: string; accent: string
   summary: string; notes: string
   roles: Record<Role, {
     supported: boolean; service_name: string | null; config_path: string | null
@@ -157,4 +157,21 @@ export function fmtDuration(s: number | null | undefined): string {
 export const STATE_LABEL: Record<string, string> = {
   active: '运行中', inactive: '已停止', failed: '失败', 'n/a': '—',
   enabled: '已启用', dead: '已停止', activating: '启动中',
+}
+
+/* ------------------------------------------------------------------ pull */
+export interface PullKey {
+  id: string; label: string; state: 'building' | 'ready' | 'used' | 'revoked' | 'failed'
+  host_id: string | null; kernels: string[]; error: string | null
+  created_by: string | null; created_at: number; ready_at: number | null
+  used_at: number | null; used_ip: string | null; used_by: string | null
+}
+export interface PullLogEntry {
+  id: number; ts: number; key_id: string | null; label: string | null
+  ip: string | null; ua: string | null; kernels: string | null
+  bytes: number | null; result: string; detail: string | null
+}
+export const KERNELS = ['xray', 'mihomo', 'sing-box', 'hysteria2'] as const
+export const KERNEL_LABEL: Record<string, string> = {
+  xray: 'Xray', mihomo: 'Mihomo', 'sing-box': 'Sing-box', hysteria2: 'Hysteria2',
 }

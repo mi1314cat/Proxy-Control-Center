@@ -14,16 +14,23 @@ Web UI  →  Adapter  →  原项目脚本 / 原项目服务  →  结果回传
 
 ## 它管理什么
 
-| 目标 | 仓库 | 角色 |
-|---|---|---|
-| Xray | `mi1314cat/xray--core` | 服务端 / 客户端 |
-| Mihomo | `mi1314cat/mihomo--core` | 服务端 / 客户端 |
-| Sing-box | `mi1314cat/sing-box-core` | 服务端 / 客户端 |
-| Hysteria2 | `mi1314cat/hysteria2-core` | 服务端 / 客户端 |
-| 分享服务 | `mi1314cat/Share-Service` | 独立服务（按 provider 命名空间隔离） |
+**四个代理内核**：
 
-四个内核可以装在同一台机器，也可以分散在多台机器；每台机器上都可以同时存在
-服务端与客户端，两者是**独立的管理对象**。
+| 内核 | 仓库 | 服务端管理 |
+|---|---|---|
+| Xray | `mi1314cat/xray--core` | ✅ |
+| Mihomo | `mi1314cat/mihomo--core` | ✅ |
+| Sing-box | `mi1314cat/sing-box-core` | ✅ |
+| Hysteria2 | `mi1314cat/hysteria2-core` | ✅ |
+
+**一个独立服务**（不是内核）：
+
+| 服务 | 仓库 |
+|---|---|
+| 分享服务 | `mi1314cat/Share-Service` |
+
+服务端面板只管这四个内核的服务端 + 分享服务；**客户端不进面板**，
+客户端通过一次性密钥把配置拉走（见下文「配置拉取」）。
 
 ---
 
@@ -114,13 +121,28 @@ Agent 只执行清单里登记的动作，参数按清单 schema 校验，命令
 原项目只能靠交互式菜单完成的操作会被标成 `experimental`，UI 上同样标出，
 并且永远需要人工确认。
 
-### 3. 管理中心不持有第二份真实配置
+### 3. 客户端用一次性密钥主动拉取
+
+面板上生成一条密钥 → 客户端执行 `proxyctl pull <key>` → 一次拉走四个内核的客户端配置。
+密钥严格一次性，用完即作废；服务端只留一条拉取日志。详见
+[docs/07-config-pull.md](docs/07-config-pull.md)。
+
+```bash
+proxyctl pull <key>                    # 四个内核一起拉
+proxyctl pull <key> --kernels xray     # 只拉 Xray
+proxyctl pull <key> --apply            # 顺带调用原项目导入命令（Xray 已支持）
+```
+
+客户端机上的局域网分发（`xbd-share` / `sb-client-sub` / `config-share`）
+保持原样，由原项目在应用配置后自行刷新，本工具不接管。
+
+### 4. 管理中心不持有第二份真实配置
 
 节点在管理中心只是**索引**（host / project / role / protocol / 端口 / 源配置引用）。
 真实配置永远在原项目手里。删除节点必须调用原项目的删除入口；调用不了就明确报错，
 不会去改配置文件假装删除成功。
 
-### 4. 分享服务保持独立、向后兼容
+### 5. 分享服务保持独立、向后兼容
 
 Share-Service 原样运行（`proxy-share-service.service`，数据仍在
 `/var/lib/proxy-share-service/shares/<provider>/`）。管理中心只读索引 + 通过它自己的
@@ -151,7 +173,7 @@ proxy-control-center/
 │   ├── main.py
 │   └── pcc/
 │       ├── config.py web.py security.py db.py auth.py hub.py actions.py
-│       └── api_auth.py api_hosts.py api_agent.py api_tasks.py api_system.py
+│       └── api_auth.py api_hosts.py api_agent.py api_tasks.py api_system.py api_pull.py
 ├── agent/                  # 被管理主机上的 Agent（纯标准库 Python）
 │   ├── main.py
 │   └── pcc_agent/
@@ -176,6 +198,7 @@ proxy-control-center/
 | [docs/04-testing.md](docs/04-testing.md) | 实际执行的验收测试与结果 |
 | [docs/05-known-issues.md](docs/05-known-issues.md) | 上游缺陷与兼容策略（不修改原仓库） |
 | [docs/06-test-deployment.md](docs/06-test-deployment.md) | 当前测试部署清单与一键清理 |
+| [docs/07-config-pull.md](docs/07-config-pull.md) | 一次性密钥拉取模型（一个链接四个内核） |
 
 ## 开发
 

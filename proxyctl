@@ -224,6 +224,7 @@ proxyctl - Proxy Control Center 命令行管理
   proxyctl passwd          重置管理员密码
   proxyctl backup          备份数据库与配置
   proxyctl logs [server|agent]
+  proxyctl pull <密钥> [--kernels xray] [--apply]   一次性拉取四个内核的客户端配置
   proxyctl diag            系统诊断
   proxyctl update [server|agent]
   proxyctl version
@@ -238,6 +239,13 @@ case "${1:-}" in
   passwd|password) reset_password ;;
   backup) backup_data ;;
   logs) show_logs "$([[ "${2:-server}" == agent ]] && echo "$AGT_UNIT" || echo "$SRV_UNIT")" 150 ;;
+  pull)
+    need_root
+    shift
+    [[ $# -ge 1 ]] || die "用法: proxyctl pull <一次性密钥> [--kernels xray] [--apply]"
+    python3 "$AGT_ROOT/main.py" pull "$@" ;;
+  pull-status)
+    python3 "$AGT_ROOT/main.py" diag | sed -n '1,12p' ;;
   diag) run_installer --mode diag ;;
   update) run_installer --mode "update-${2:-server}" ;;
   start) need_root; systemctl start "$SRV_UNIT"; ok "服务端已启动" ;;

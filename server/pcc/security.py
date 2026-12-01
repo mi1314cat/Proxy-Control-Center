@@ -92,6 +92,28 @@ def password_strength_ok(pw: str) -> tuple[bool, str]:
 
 
 # --------------------------------------------------------------------------- master key
+def _read_raw_key(path: str) -> bytes | None:
+    """Read exactly 32 key bytes.
+
+    Deliberately NO .strip(): a random key can legitimately begin or end with a
+    whitespace byte (0x0a/0x0d/0x20/0x09). Stripping would silently truncate it
+    to 31 bytes (and a file that had a trailing newline would yield a *wrong*
+    32-byte key, breaking every wrapped agent secret).
+    """
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return None
+    if len(raw) == 32:
+        return raw
+    if len(raw) > 32 and raw[32:].strip() == b"":
+        return raw[:32]        # tolerate a trailing newline added by an editor
+    if len(raw) > 32:
+        return raw[:32]
+    return None
+
+
 def load_or_create_master_key(path: str) -> bytes:
     """256-bit per-install key, created exactly once with 0600 perms.
 
@@ -100,26 +122,18 @@ def load_or_create_master_key(path: str) -> bytes:
     the service would keep one in memory while the file held another - every
     previously enrolled agent would then fail to unwrap its secret.
     """
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read().strip()
-        if len(raw) >= 32:
-            return raw[:32]
-    except FileNotFoundError:
-        pass
+    raw = _read_raw_key(path)
+    if raw is not None:
+        return raw
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         # lost the race: whoever won already wrote the key
         for _ in range(20):
-            try:
-                with open(path, "rb") as fh:
-                    raw = fh.read().strip()
-                if len(raw) >= 32:
-                    return raw[:32]
-            except FileNotFoundError:
-                pass
+            raw = _read_raw_key(path)
+            if raw is not None:
+                return raw
             time.sleep(0.05)
         raise RuntimeError(f"master key file exists but is unreadable: {path}")
     except PermissionError:

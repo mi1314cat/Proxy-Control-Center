@@ -2,6 +2,7 @@
   "manifest_version": 1,
   "project": {
     "id": "hysteria2",
+    "kind": "kernel",
     "name": "Hysteria2",
     "accent": "#f59e0b",
     "repository": "https://github.com/mi1314cat/hysteria2-core",
@@ -499,6 +500,30 @@
       "confidence": "verified",
       "timeout": 900,
       "scope": "system",
+      "supports_progress": true
+    },
+    {
+      "id": "bundle.build",
+      "title": "生成客户端配置包",
+      "role": "any",
+      "group": "pull",
+      "risk": "low",
+      "description": "Packages the client artifacts the four projects already generated into one one-shot bundle",
+      "params": {
+        "kernels": {
+          "kind": "string",
+          "default": ""
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "bundle.build"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "pull",
       "supports_progress": true
     },
     {

@@ -36,7 +36,7 @@ export default function Cores() {
       </div>
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {projects.map((p) => {
+        {projects.filter((p) => p.kind !== 'service').map((p) => {
           const mine = rows.filter((r) => r.project_id === p.id)
           const installed = mine.filter((r) => r.installed)
           const anyFailed = installed.some((r) => ['failed', 'inactive', 'dead'].includes(r.service_status ?? ''))
@@ -54,11 +54,8 @@ export default function Cores() {
                   </div>
                   <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-muted">{p.summary}</div>
                   <div className="mt-2 flex flex-wrap gap-1">
-                    {(['server', 'client'] as const).map((r) => (
-                      <Badge key={r} tone={p.roles[r]?.supported ? 'info' : 'neutral'}>
-                        {r === 'server' ? '服务端' : '客户端'}{p.roles[r]?.supported ? '' : ' · 不可用'}
-                      </Badge>
-                    ))}
+                    <Badge tone="info">服务端</Badge>
+                    <Badge tone="neutral">{p.roles.server?.protocols?.length ?? 0} 种协议</Badge>
                   </div>
                 </div>
               </div>

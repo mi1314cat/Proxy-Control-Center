@@ -5,6 +5,7 @@ import {
   LayoutDashboard, Server, Boxes, Network, FlaskConical, Share2, ListChecks,
   Cpu, Settings, Moon, Sun, LogOut, Menu, X, Activity, ShieldCheck,
 } from 'lucide-react'
+import { KeyRound } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
 import { Badge, ProjectMark } from './ui'
 
@@ -13,14 +14,13 @@ const NAV = [
     label: '总览', items: [
       { to: '/', icon: LayoutDashboard, text: '仪表盘', end: true },
       { to: '/hosts', icon: Server, text: '主机管理' },
-      { to: '/server', icon: Activity, text: '服务器信息' },
     ],
   },
   {
     label: '代理资源', items: [
       { to: '/cores', icon: Boxes, text: '内核管理' },
       { to: '/nodes', icon: Network, text: '节点管理' },
-      { to: '/sharing', icon: Share2, text: '分享管理' },
+      { to: '/pull', icon: KeyRound, text: '拉取配置' },
     ],
   },
   {
@@ -28,6 +28,11 @@ const NAV = [
       { to: '/studio', icon: FlaskConical, text: '协议工作台' },
       { to: '/create', icon: Cpu, text: '创建节点' },
       { to: '/operations', icon: ListChecks, text: '任务与日志' },
+    ],
+  },
+  {
+    label: '服务', items: [
+      { to: '/sharing', icon: Share2, text: '分享服务' },
     ],
   },
   {
@@ -98,7 +103,7 @@ export default function Layout() {
               内核
             </div>
             <div className="space-y-0.5">
-              {projects.map((p) => (
+              {projects.filter((p) => p.kind !== 'service').map((p) => (
                 <NavLink key={p.id} to={`/cores/${p.id}`}
                   className={({ isActive }) => clsx(
                     'flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors',
@@ -125,7 +130,7 @@ export default function Layout() {
           </div>
           {offline > 0 && (
             <div className="mb-2">
-              <Badge tone="bad">{offline} 台 Agent 离线</Badge>
+              <Badge tone="bad">{offline} 台客户端离线</Badge>
             </div>
           )}
           <div className="flex items-center gap-2">
@@ -175,11 +180,11 @@ function pageTitle(path: string): string {
   if (path.startsWith('/cores/')) return '内核详情'
   if (path === '/cores') return '内核管理'
   if (path === '/nodes') return '节点管理'
-  if (path === '/sharing') return '分享管理'
+  if (path === '/sharing') return '分享服务'
   if (path === '/studio') return '协议工作台'
   if (path === '/create') return '创建节点'
   if (path === '/operations') return '任务与日志'
-  if (path === '/server') return '服务器信息'
+  if (path === '/pull') return '拉取配置'
   if (path === '/security') return '安全与审计'
   if (path === '/settings') return '设置'
   return 'Proxy Control Center'

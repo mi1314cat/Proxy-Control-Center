@@ -131,3 +131,24 @@ class UtilTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MasterKeyWhitespaceTests(unittest.TestCase):
+    """Regression: a random key may start/end with a whitespace byte."""
+
+    def test_keys_with_whitespace_bytes_are_preserved(self):
+        for prefix in (b"\n", b"\r", b"\t", b" ", b"\x0b", b"A"):
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "k")
+                key = prefix + b"Z" * 31
+                with open(path, "wb") as fh:
+                    fh.write(key)
+                self.assertEqual(security.load_or_create_master_key(path), key)
+
+    def test_trailing_newline_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "k")
+            key = b"\n" + b"Q" * 31
+            with open(path, "wb") as fh:
+                fh.write(key + b"\n")
+            self.assertEqual(security.load_or_create_master_key(path), key)

@@ -14,9 +14,9 @@ import Sharing from './pages/Sharing'
 import Studio from './pages/Studio'
 import Create from './pages/Create'
 import Operations from './pages/Operations'
-import ServerInfo from './pages/ServerInfo'
 import Security from './pages/Security'
 import Settings from './pages/Settings'
+import Pull from './pages/Pull'
 
 export default function App() {
   const { me, loading } = useStore()
@@ -40,10 +40,10 @@ export default function App() {
         <Route path="/cores/:projectId" element={<CoreDetail />} />
         <Route path="/nodes" element={<Nodes />} />
         <Route path="/sharing" element={<Sharing />} />
+        <Route path="/pull" element={<Pull />} />
         <Route path="/studio" element={<Studio />} />
         <Route path="/create" element={<Create />} />
         <Route path="/operations" element={<Operations />} />
-        <Route path="/server" element={<ServerInfo />} />
         <Route path="/security" element={<Security />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="*" element={<Navigate to="/" replace />} />

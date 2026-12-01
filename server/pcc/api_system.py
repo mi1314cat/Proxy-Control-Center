@@ -102,17 +102,24 @@ def register(router, ctx: Ctx) -> None:
             "WHERE t.state NOT IN ('queued','dispatched','running') "
             "ORDER BY t.ended_at DESC LIMIT 8")
 
+        kernels = [p for p in ctx.reg.projects() if p.kind == "kernel"]
+        services = [p for p in ctx.reg.projects() if p.kind == "service"]
+        kernel_ids = tuple(p.id for p in kernels) or ("",)
+        ph = ",".join("?" for _ in kernel_ids)
         totals = {
             "hosts": len(hosts),
             "hosts_online": sum(1 for h in host_out if h["online"]),
             "nodes": int(ctx.db.scalar("SELECT COUNT(*) FROM nodes", (), 0) or 0),
+            "kernels": len(kernels),
+            "services": len(services),
             "cores_installed": int(ctx.db.scalar(
-                "SELECT COUNT(*) FROM cores WHERE installed=1", (), 0) or 0),
+                f"SELECT COUNT(*) FROM cores WHERE installed=1 AND project_id IN ({ph})",
+                kernel_ids, 0) or 0),
             "cores_failed": int(ctx.db.scalar(
-                "SELECT COUNT(*) FROM cores WHERE installed=1 AND service_status IN "
-                "('failed','inactive','dead')", (), 0) or 0),
+                f"SELECT COUNT(*) FROM cores WHERE installed=1 AND project_id IN ({ph}) "
+                "AND service_status IN ('failed','inactive','dead')", kernel_ids, 0) or 0),
             "tasks_running": len(running),
-            "projects": len(ctx.reg.projects()),
+            "projects": len(kernels),
         }
         return {
             "totals": totals,

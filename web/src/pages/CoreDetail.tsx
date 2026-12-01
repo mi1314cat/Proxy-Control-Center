@@ -30,7 +30,7 @@ export default function CoreDetail() {
   const { push } = useToast()
 
   const project = projects.find((p) => p.id === projectId)
-  const role = (sp.get('role') as 'server' | 'client') ?? 'server'
+  const role: 'server' = 'server'
   const hostId = sp.get('host') ?? hosts[0]?.id ?? ''
 
   const [cores, setCores] = useState<CoreState[]>([])
@@ -110,16 +110,7 @@ export default function CoreDetail() {
                 <option key={h.id} value={h.id}>{h.name}{h.online ? '' : ' (离线)'}</option>
               ))}
             </select>
-            <div className="flex rounded-lg border border-line p-0.5">
-              {(['server', 'client'] as const).map((r) => (
-                <button key={r} onClick={() => setParam('role', r)}
-                  disabled={!project.roles[r]?.supported}
-                  className={clsx('rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors disabled:opacity-40',
-                    role === r ? 'bg-accent/15 text-accent' : 'text-muted hover:text-ink')}>
-                  {r === 'server' ? '服务端' : '客户端'}
-                </button>
-              ))}
-            </div>
+            <Badge tone="accent">服务端</Badge>
           </div>
         </div>
         {!project.roles[role]?.supported && (

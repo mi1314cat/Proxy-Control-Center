@@ -126,6 +126,12 @@ def common_actions(pid, service_verified=True):
     acts.append(act("system.diag", "主机诊断", role="any", group="system",
                     scope="system", exec_=builtin("system.diag"),
                     description="Collects system, unit and agent state from the host"))
+    acts.append(act("bundle.build", "生成客户端配置包", role="any", group="pull",
+                    scope="pull", risk="low", timeout=300,
+                    params={"kernels": {"kind": "string", "default": ""}},
+                    exec_=builtin("bundle.build"),
+                    description="Packages the client artifacts the four projects already "
+                                "generated into one one-shot bundle"))
     return acts
 
 
@@ -204,7 +210,7 @@ def xray():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "xray", "name": "Xray", "accent": "#8b5cf6",
+            "id": "xray", "kind": "kernel", "name": "Xray", "accent": "#8b5cf6",
             "repository": "https://github.com/mi1314cat/xray--core",
             "summary": "Xray 服务端/客户端管理（XHTTP、Reality、Browser Dialer）",
             "roles": {
@@ -330,7 +336,7 @@ def mihomo():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "mihomo", "name": "Mihomo", "accent": "#06b6d4",
+            "id": "mihomo", "kind": "kernel", "name": "Mihomo", "accent": "#06b6d4",
             "repository": "https://github.com/mi1314cat/mihomo--core",
             "summary": "Mihomo 服务端/客户端（YAML、节点分文件、合并与回滚）",
             "roles": {
@@ -468,7 +474,7 @@ def singbox():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "sing-box", "name": "Sing-box", "accent": "#10b981",
+            "id": "sing-box", "kind": "kernel", "name": "Sing-box", "accent": "#10b981",
             "repository": "https://github.com/mi1314cat/sing-box-core",
             "summary": "Sing-box 服务端/客户端（JSON、-C 配置目录、批量生成）",
             "roles": {
@@ -581,7 +587,7 @@ def hysteria2():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "hysteria2", "name": "Hysteria2", "accent": "#f59e0b",
+            "id": "hysteria2", "kind": "kernel", "name": "Hysteria2", "accent": "#f59e0b",
             "repository": "https://github.com/mi1314cat/hysteria2-core",
             "summary": "Hysteria2 服务端/客户端（多节点 hysteria-server@<name>）",
             "roles": {
@@ -686,11 +692,16 @@ def share_service():
             exec_=builtin("system.ping")),
         act("system.diag", "主机诊断", role="any", group="system", scope="system",
             exec_=builtin("system.diag")),
+        act("bundle.build", "生成客户端配置包", role="any", group="pull",
+            scope="pull", risk="low", timeout=300,
+            params={"kernels": {"kind": "string", "default": ""}},
+            exec_=builtin("bundle.build"),
+            description="Packages the client artifacts the four projects already generated"),
     ]
     return {
         "manifest_version": 1,
         "project": {
-            "id": "share-service", "name": "Share Service", "accent": "#ef4444",
+            "id": "share-service", "kind": "service", "name": "Share Service", "accent": "#ef4444",
             "repository": "https://github.com/mi1314cat/Share-Service",
             "summary": "独立分享服务（token / TTL / max_uses，按 provider 命名空间隔离）",
             "roles": {

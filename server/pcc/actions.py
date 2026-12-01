@@ -142,6 +142,7 @@ class Project:
         self.path = path
         p = raw.get("project", raw)
         self.id = p.get("id") or ""
+        self.kind = p.get("kind") or "kernel"      # kernel | service
         self.name = p.get("name") or self.id
         self.repository = p.get("repository", "")
         self.accent = p.get("accent", "#64748b")
@@ -185,7 +186,8 @@ class Project:
     # ------------------------------------------------------------------ public
     def to_public(self) -> dict:
         return {
-            "id": self.id, "name": self.name, "repository": self.repository,
+            "id": self.id, "name": self.name, "kind": self.kind,
+            "repository": self.repository,
             "accent": self.accent, "summary": self.summary, "notes": self.notes,
             "roles": {
                 role: {

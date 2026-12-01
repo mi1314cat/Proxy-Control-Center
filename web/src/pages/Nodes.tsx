@@ -39,7 +39,7 @@ export default function Nodes() {
       const qs = new URLSearchParams()
       if (fHost) qs.set('host_id', fHost)
       if (fProj) qs.set('project_id', fProj)
-      if (fRole) qs.set('role', fRole)
+      qs.set('role', 'server')
       if (fProto) qs.set('protocol', fProto)
       qs.set('limit', '2000')
       const r = await api.get<{ nodes: NodeRow[] }>(`/api/nodes?${qs}`)
@@ -100,11 +100,7 @@ export default function Nodes() {
               <option value="">全部内核</option>
               {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
-            <select className="input w-auto" value={fRole} onChange={(e) => setFilter('role', e.target.value)}>
-              <option value="">全部角色</option>
-              <option value="server">服务端</option>
-              <option value="client">客户端</option>
-            </select>
+
             <select className="input w-auto" value={fProto} onChange={(e) => setFilter('protocol', e.target.value)}>
               <option value="">全部协议</option>
               {protocols.map((p) => <option key={p} value={p}>{p}</option>)}

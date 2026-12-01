@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc_agent import builtins as agent_builtins  # noqa: E402
 from pcc_agent import executor as ex  # noqa: E402
-from pcc_agent import readers, signing  # noqa: E402
+from pcc_agent import proc, readers, signing  # noqa: E402
 from pcc_agent.config import AgentConfig  # noqa: E402
 
 AGENT_VERSION = "0.1.0"
@@ -259,6 +259,115 @@ class Agent:
         self._stop.set()
 
 
+# --------------------------------------------------------------------------- pull
+def cmd_pull(args) -> int:
+    """用一次性密钥拉取四个内核的客户端配置。
+
+    一个密钥只拉一次。拉到的内容属于各原项目的客户端产物，本程序只负责：
+      1) 取回
+      2) 落到暂存目录
+      3) 对**有稳定 argv 入口**的项目调用它自己的导入命令
+      4) 打印其余项目应当使用的原项目菜单路径
+    """
+    cfg = AgentConfig()
+    base = args.server or cfg.server_url
+    if not base:
+        LOG("no server url: pass --server or enrol first")
+        return 2
+    if not args.key:
+        LOG("usage: pcc-agent pull <key>")
+        return 2
+
+    client = signing.AgentClient(base, pin=args.pin or cfg.load_pin(),
+                                 insecure=args.insecure, ca_file=args.ca_file)
+    path = f"/api/pull/{args.key}"
+    if args.kernels:
+        path += "?kernels=" + args.kernels
+    LOG(f"pulling from {base}{path.split('?')[0]}")
+    try:
+        bundle = client.get(path, signed=False)
+    except signing.TransportError as e:
+        LOG(f"pull failed: {e}")
+        if e.payload:
+            LOG(json.dumps(e.payload)[:400])
+        return 1
+
+    kernels = (bundle or {}).get("kernels") or {}
+    if not kernels:
+        LOG("bundle is empty")
+        return 1
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    outdir = os.path.join(args.outdir or
+                          "/var/lib/proxy-control-center-agent/pulled", stamp)
+    os.makedirs(outdir, mode=0o700, exist_ok=True)
+    ext = {"xray": "txt", "mihomo": "yaml", "sing-box": "json", "hysteria2": "txt"}
+
+    written = []
+    for kernel, payload in kernels.items():
+        content = (payload or {}).get("content") or ""
+        if not content:
+            continue
+        fname = os.path.join(outdir, f"{kernel}.{ext.get(kernel, 'txt')}")
+        with open(fname, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(fname, 0o600)
+        written.append((kernel, fname, (payload or {}).get("count"), 
+                        (payload or {}).get("format")))
+        LOG(f"  {kernel}: {payload.get('count')} 项 → {fname}")
+
+    applied, staged = [], []
+    if args.apply:
+        for kernel, fname, _n, _f in written:
+            ok = _apply_kernel(kernel, fname)
+            (applied if ok else staged).append(kernel)
+    else:
+        staged = [k for k, _f, _n, _fmt in written]
+
+    print()
+    LOG(f"bundle {bundle.get('bundle_id')} 已拉取到 {outdir}")
+    for kernel, fname, n, fmt in written:
+        hint = _apply_hint(kernel, fname)
+        print(f"  {kernel:<10} {str(n):>3} 项  {fmt}")
+        print(f"             {hint}")
+    if applied:
+        LOG(f"已调用原项目导入命令: {', '.join(applied)}")
+    if staged:
+        LOG(f"需要你在原项目面板里确认: {', '.join(staged)}")
+    print()
+    print("  注意：局域网分发（xbd-share / sb-client-sub / config-share）"
+          "由原项目在应用配置后自行刷新，本工具不会重建它们。")
+    return 0
+
+
+def _apply_hint(kernel: str, path: str) -> str:
+    return {
+        "xray": f"xbd import-file {path}  →  xbd apply",
+        "mihomo": f"mihomo 客户端订阅入口导入 {path}（或并入 conf/config.d）",
+        "sing-box": f"sb-client → 订阅管理 / 添加节点（YAML·JSON 片段 {path}）",
+        "hysteria2": f"hy2 客户端面板 → 节点管理 → 导入 URI（{path}）",
+    }.get(kernel, path)
+
+
+def _apply_kernel(kernel: str, path: str) -> bool:
+    """只对已经核实过 argv 入口的项目自动导入。"""
+    if kernel != "xray":
+        return False          # 其余三个的导入是交互式菜单，交由操作者确认
+    xbd = "/opt/xray-browser-dialer/bin/xbd"
+    if not os.path.isfile(xbd):
+        return False
+    try:
+        r1 = proc.run_stream([xbd, "import-file", path], lambda s, l: LOG("  " + l),
+                             timeout=180)
+        if r1["exit_code"] != 0:
+            return False
+        r2 = proc.run_stream([xbd, "apply"], lambda s, l: LOG("  " + l), timeout=300)
+        return r2["exit_code"] == 0
+    except Exception as e:  # noqa: BLE001
+        LOG(f"  xray apply failed: {e}")
+        return False
+
+
 # --------------------------------------------------------------------------- commands
 def cmd_enroll(args) -> int:
     cfg = AgentConfig()
@@ -377,6 +486,18 @@ def main(argv: list[str]) -> int:
 
     dp = sub.add_parser("diag", help="print diagnostics")
     dp.set_defaults(func=cmd_diag)
+
+    pp = sub.add_parser("pull", help="pull client configs with a one-shot key")
+    pp.add_argument("key", help="one-shot pull key")
+    pp.add_argument("--server", default="")
+    pp.add_argument("--kernels", default="", help="comma separated subset")
+    pp.add_argument("--outdir", default="")
+    pp.add_argument("--apply", action="store_true",
+                    help="call each project's own import command where verified")
+    pp.add_argument("--pin", default="")
+    pp.add_argument("--insecure", action="store_true")
+    pp.add_argument("--ca-file", default="")
+    pp.set_defaults(func=cmd_pull)
 
     args = ap.parse_args(argv)
     if not getattr(args, "cmd", None):

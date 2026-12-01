@@ -98,6 +98,32 @@ class ManifestTests(unittest.TestCase):
                               f"{p.id}/{a.id}")
 
 
+class KernelVsServiceTests(unittest.TestCase):
+    """只有四个代理内核；分享服务必须被标记为服务。"""
+
+    def setUp(self):
+        self.reg = actions.Registry(MANIFEST_DIR)
+
+    def test_exactly_four_kernels(self):
+        kernels = sorted(p.id for p in self.reg.projects() if p.kind == "kernel")
+        self.assertEqual(kernels, ["hysteria2", "mihomo", "sing-box", "xray"])
+
+    def test_share_service_is_a_service_not_a_kernel(self):
+        svc = [p for p in self.reg.projects() if p.id == "share-service"]
+        self.assertEqual(len(svc), 1)
+        self.assertEqual(svc[0].kind, "service")
+
+    def test_every_project_declares_kind(self):
+        for p in self.reg.projects():
+            self.assertIn(p.kind, ("kernel", "service"), p.id)
+
+    def test_bundle_build_action_exists(self):
+        for p in self.reg.projects():
+            act = p.action("bundle.build")
+            self.assertIsNotNone(act, f"{p.id} cannot build a pull bundle")
+            self.assertEqual(act.exec.get("kind"), "builtin")
+
+
 class AgentManifestTests(unittest.TestCase):
     def test_agent_sees_the_same_actions(self):
         m = ex.Manifests(MANIFEST_DIR)

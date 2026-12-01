@@ -670,3 +670,196 @@ def _ping(params, log_cb, progress_cb):
     return {"ok": True, "hostname": socket.gethostname(), "agent_time": time.time(),
             "os": env.get("os"), "arch": env.get("arch"),
             "uptime": (env.get("metrics") or {}).get("uptime")}
+
+
+# --------------------------------------------------------------------------- 客户端配置包
+# 只打包原项目已经产出的客户端产物；不解析、不重写、不重新生成配置。
+BUNDLE_KERNELS = ["xray", "mihomo", "sing-box", "hysteria2"]
+
+APPLY_HINT = {
+    "xray": "xbd import-file {file}   # 然后 xbd apply",
+    "mihomo": "客户端订阅更新（client.sh 的订阅入口），或把 yaml 片段并入 conf",
+    "sing-box": "sb-client → 订阅管理 / 添加节点（分享链接·YAML 片段）",
+    "hysteria2": "hy2 客户端面板 → 节点管理 → 导入 URI",
+}
+
+
+def _glob_sorted(pattern: str) -> list[str]:
+    import glob as _g
+    return sorted(p for p in _g.glob(pattern) if os.path.isfile(p))
+
+
+def _read_text(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+@builtin("bundle.build")
+def _bundle_build(params, log_cb, progress_cb):
+    """按内核收集客户端产物，拼成一个可一次性下发的包。"""
+    raw = params.get("kernels") or ""
+    if isinstance(raw, str):
+        raw = [x.strip() for x in raw.split(",") if x.strip()]
+    want = [k for k in (raw or BUNDLE_KERNELS) if k in BUNDLE_KERNELS]
+    if not want:
+        want = list(BUNDLE_KERNELS)
+    out: dict = {}
+    skipped: dict = {}
+    progress_cb(5, "collecting client artifacts")
+
+    # ---------------- xray: out/*share*.txt（URI 列表）
+    if "xray" in want:
+        d = _paths("xray", "server").get("install_dir") or ""
+        files = []
+        if d:
+            files += _glob_sorted(os.path.join(d, "out", "*share*.txt"))
+            files += _glob_sorted(os.path.join(d, "out", "share", "*.txt"))
+        uris, seen = [], set()
+        for f in files:
+            for line in _read_text(f).splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or line in seen:
+                    continue
+                if "://" not in line:
+                    continue
+                # hysteria2:// 属于 Hysteria2 内核的产物，不要混进 Xray 桶
+                if line.startswith("hysteria2://"):
+                    continue
+                seen.add(line)
+                uris.append(line)
+        if uris:
+            out["xray"] = {"format": "uri-list", "content": "\n".join(uris),
+                           "count": len(uris),
+                           "sources": [os.path.basename(f) for f in files],
+                           "apply_hint": APPLY_HINT["xray"]}
+            log_cb("meta", f"xray: {len(uris)} URI(s) from {len(files)} file(s)")
+        else:
+            skipped["xray"] = f"no share artifacts under {d}/out"
+
+    # ---------------- mihomo: out/*_subscribe.yaml（proxies 片段）
+    if "mihomo" in want:
+        d = _paths("mihomo", "server").get("install_dir") or ""
+        files = _glob_sorted(os.path.join(d, "out", "*_subscribe.yaml")) if d else []
+        entries: list[str] = []
+        used = []
+        for f in files:
+            text = _read_text(f)
+            lines = [l for l in text.splitlines()]
+            first = next((l.strip() for l in lines
+                          if l.strip() and not l.strip().startswith("#")), "")
+            if not first.startswith("proxies:"):
+                continue          # 只接受纯 proxies 片段，避免拼坏完整配置
+            used.append(f)
+            started = False
+            for l in lines:
+                s = l.strip()
+                if s.startswith("proxies:"):
+                    started = True
+                    continue
+                if not started or not s or s.startswith("#"):
+                    continue
+                entries.append(l.rstrip())
+        if entries:
+            content = "proxies:\n" + "\n".join(entries) + "\n"
+            n_entries = sum(1 for e in entries if e.strip().startswith("- "))
+            out["mihomo"] = {"format": "mihomo-proxies-yaml", "content": content,
+                             "count": n_entries or len(entries),
+                             "sources": [os.path.basename(f) for f in used],
+                             "apply_hint": APPLY_HINT["mihomo"]}
+            log_cb("meta", f"mihomo: {n_entries} proxies entry(ies) from "
+                           f"{len(used)} file(s)")
+        else:
+            skipped["mihomo"] = f"no *_subscribe.yaml proxies fragment under {d}/out"
+
+    # ---------------- sing-box: out/sb_client-all.json（完整客户端 outbounds）
+    if "sing-box" in want:
+        d = _paths("sing-box", "server").get("install_dir") or ""
+        all_json = os.path.join(d, "out", "sb_client-all.json") if d else ""
+        content, src, n = "", "", 0
+        if all_json and os.path.isfile(all_json):
+            content = _read_text(all_json)
+            src = "sb_client-all.json"
+            try:
+                n = len((json.loads(content) or {}).get("outbounds") or [])
+            except Exception:
+                n = 0
+        else:
+            # 退路：合并 out/sb_client-*.json 的 outbounds
+            files = _glob_sorted(os.path.join(d, "out", "sb_client-*.json")) if d else []
+            merged, seen_tags = [], set()
+            for f in files:
+                if os.path.basename(f) == "sb_client-all.json":
+                    continue
+                try:
+                    data = json.loads(_read_text(f))
+                except Exception:
+                    continue
+                for ob in (data.get("outbounds") or []):
+                    tag = str(ob.get("tag") or "")
+                    if tag and tag in seen_tags:
+                        continue
+                    if tag:
+                        seen_tags.add(tag)
+                    merged.append(ob)
+            if merged:
+                content = json.dumps({"outbounds": merged}, ensure_ascii=False, indent=2)
+                src = f"merged {len(files)} sb_client-*.json"
+                n = len(merged)
+        if content and n:
+            out["sing-box"] = {"format": "sing-box-client-json", "content": content,
+                               "count": n, "sources": [src],
+                               "apply_hint": APPLY_HINT["sing-box"]}
+            log_cb("meta", f"sing-box: {n} outbound(s) from {src}")
+        else:
+            skipped["sing-box"] = f"no sb_client artifact under {d}/out"
+
+    # ---------------- hysteria2: nodes/<name>/share.txt（URI）
+    if "hysteria2" in want:
+        bases = ["/root/catmi/hy2", "/root/catmi/hy2_client"]
+        uris, files, seen = [], [], set()
+        for b in bases:
+            for f in _glob_sorted(os.path.join(b, "nodes", "*", "share.txt")):
+                files.append(f)
+                for line in _read_text(f).splitlines():
+                    line = line.strip()
+                    if line.startswith("hysteria2://") and line not in seen:
+                        seen.add(line)
+                        uris.append(line)
+        if not uris:
+            for f in _glob_sorted("/root/catmi/xray/out/hy2_share-*.txt"):
+                files.append(f)
+                for line in _read_text(f).splitlines():
+                    line = line.strip()
+                    if line.startswith("hysteria2://") and line not in seen:
+                        seen.add(line)
+                        uris.append(line)
+        if uris:
+            out["hysteria2"] = {"format": "uri-list", "content": "\n".join(uris),
+                                "count": len(uris),
+                                "sources": [os.path.basename(f) for f in files][:8],
+                                "apply_hint": APPLY_HINT["hysteria2"]}
+            log_cb("meta", f"hysteria2: {len(uris)} URI(s)")
+        else:
+            skipped["hysteria2"] = "no hysteria2 share.txt / hy2_share artifact found"
+
+    for k, why in skipped.items():
+        log_cb("meta", f"skip {k}: {why}")
+    if not out:
+        raise RuntimeError("没有找到任何内核的客户端产物；请先在各内核服务端生成客户端配置"
+                           f"（跳过原因: {skipped}）")
+
+    progress_cb(90, "sealing bundle")
+    bundle = {
+        "bundle_id": "b_" + os.urandom(6).hex(),
+        "built_at": time.time(),
+        "host": socket.gethostname(),
+        "kernels": out,
+        "skipped": skipped,
+        "note": "内容来自各原项目已生成的客户端产物，控制中心只做打包与一次性下发。",
+    }
+    progress_cb(100, "done")
+    return {"ok": True, "bundle": bundle,
+            "kernels": sorted(out.keys()), "skipped": skipped}
