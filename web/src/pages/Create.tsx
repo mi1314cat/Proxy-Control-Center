@@ -119,7 +119,7 @@ export default function Create() {
           <>
             <CardHeader title="第二步：选择内核" subtitle="四个项目互相独立，不合并" />
             <div className="grid gap-2 p-4 sm:grid-cols-2">
-              {projects.map((p) => (
+              {projects.filter((p) => p.kind !== 'service').map((p) => (
                 <button key={p.id} onClick={() => { setProjectId(p.id); setRole(''); setProtocol('') }}
                   className={clsx('flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors',
                     projectId === p.id ? 'border-accent bg-accent/8' : 'border-line hover:bg-elevated/50')}>
@@ -139,7 +139,7 @@ export default function Create() {
           <>
             <CardHeader title="第三步：选择角色" subtitle="服务端与客户端是两个独立的管理对象" />
             <div className="grid gap-2 p-4 sm:grid-cols-2">
-              {(['server', 'client'] as const).map((r) => {
+              {(['server'] as const).map((r) => {
                 const supported = project.roles[r]?.supported
                 const cs = host?.cores.find((c) => c.project_id === projectId && c.role === r)
                 return (

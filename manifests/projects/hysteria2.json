@@ -691,12 +691,17 @@
     },
     {
       "id": "node.batch_create",
-      "title": "导出全部客户端配置",
+      "title": "一键全协议生成",
       "role": "server",
       "group": "nodes",
       "risk": "medium",
-      "description": "node_export_all writes nodes/<n>/{client.yaml,share.txt}",
-      "params": {},
+      "description": "Hysteria2 只有一种协议；这里调用原面板的 node_export_all，导出全部节点的客户端配置与分享链接（原项目无参数字段，只能走菜单）。",
+      "params": {
+        "dry_run": {
+          "kind": "bool",
+          "default": false
+        }
+      },
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",

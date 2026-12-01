@@ -167,7 +167,14 @@ def register(router, ctx: Ctx) -> None:
     # ================================================================== nodes
     @router.get("/api/nodes")
     def list_nodes(req: Request):
+        # 节点只属于四个代理内核，且面板只管服务端；
+        # 分享服务不是内核、没有节点，绝不出现在这里。
+        kernels = tuple(p.id for p in ctx.reg.projects() if p.kind == "kernel") or ("",)
         where, args = [], []
+        where.append("n.project_id IN (" + ",".join("?" for _ in kernels) + ")")
+        args.extend(kernels)
+        if not req.q("role"):
+            where.append("n.role='server'")
         for field in ("host_id", "project_id", "role", "protocol"):
             v = req.q(field)
             if v:

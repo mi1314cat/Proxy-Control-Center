@@ -98,7 +98,7 @@ export default function Nodes() {
             </select>
             <select className="input w-auto" value={fProj} onChange={(e) => setFilter('project', e.target.value)}>
               <option value="">全部内核</option>
-              {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              {projects.filter((p) => p.kind !== 'service').map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
 
             <select className="input w-auto" value={fProto} onChange={(e) => setFilter('protocol', e.target.value)}>

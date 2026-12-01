@@ -756,20 +756,63 @@
     },
     {
       "id": "node.batch_create",
-      "title": "全协议批量生成",
+      "title": "一键全协议生成",
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "src/conf/all.sh --quick (flag + env driven, fully documented)",
+      "description": "调用 mihomo 原项目的 src/conf/all.sh --quick（ALL_* 环境变量族）。",
       "params": {
+        "port_base": {
+          "kind": "port",
+          "default": 29360
+        },
+        "port_range": {
+          "kind": "int",
+          "min": 10,
+          "max": 200,
+          "default": 40
+        },
+        "cert_mode": {
+          "kind": "enum",
+          "values": [
+            "self",
+            "real"
+          ],
+          "default": "self"
+        },
+        "reality_dest": {
+          "kind": "string",
+          "default": ""
+        },
+        "ech": {
+          "kind": "bool",
+          "default": false
+        },
+        "vmess": {
+          "kind": "bool",
+          "default": true
+        },
+        "mkcp": {
+          "kind": "bool",
+          "default": false
+        },
+        "gen_ids": {
+          "kind": "bool",
+          "default": true
+        },
+        "no_share": {
+          "kind": "bool",
+          "default": false
+        },
         "only": {
-          "kind": "string"
+          "kind": "string",
+          "default": ""
         },
         "force": {
           "kind": "bool",
           "default": false
         },
-        "self_sign": {
+        "dry_run": {
           "kind": "bool",
           "default": false
         }
@@ -780,7 +823,20 @@
         "interpreter": "bash",
         "args": [
           "--quick"
-        ]
+        ],
+        "env": {
+          "SRV_ROOT": "{_install_dir}",
+          "INSTALL_DIR": "{_install_dir}",
+          "ALL_PORT_BASE": "{port_base}",
+          "ALL_PORT_RANGE": "{port_range}",
+          "ALL_CERT_MODE": "{cert_mode}",
+          "ALL_REALITY_DEST": "{reality_dest}",
+          "ALL_ECH": "{ech}",
+          "ALL_VMESS": "{vmess}",
+          "ALL_MKCP": "{mkcp}",
+          "ALL_GEN_IDS": "{gen_ids}",
+          "NO_SHARE": "{no_share}"
+        }
       },
       "requires_confirm": true,
       "requires_backup": false,

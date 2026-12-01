@@ -789,12 +789,55 @@
     },
     {
       "id": "node.batch_create",
-      "title": "全协议批量生成",
+      "title": "一键全协议生成",
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "conf/batch.sh driven through its non-interactive menu path, then validated with sing-box.sh check (batch.sh always exits 0).",
-      "params": {},
+      "description": "调用 sing-box 原项目的 conf/batch.sh（SB_BATCH_* 环境变量族），生成后用 sing-box.sh check 判定成功（batch.sh 自己总是 exit 0）。",
+      "params": {
+        "port_start": {
+          "kind": "port",
+          "default": 31000
+        },
+        "port_end": {
+          "kind": "port",
+          "default": 31100
+        },
+        "transport": {
+          "kind": "enum",
+          "values": [
+            "tcp",
+            "ws",
+            "grpc",
+            "xhttp"
+          ],
+          "default": "ws"
+        },
+        "cert": {
+          "kind": "enum",
+          "values": [
+            "self",
+            "real"
+          ],
+          "default": "self"
+        },
+        "server_addr": {
+          "kind": "string",
+          "default": ""
+        },
+        "listen_addr": {
+          "kind": "string",
+          "default": "::"
+        },
+        "cdn_domain": {
+          "kind": "string",
+          "default": ""
+        },
+        "dry_run": {
+          "kind": "bool",
+          "default": false
+        }
+      },
       "exec": {
         "kind": "builtin",
         "name": "batch.generate"

@@ -496,68 +496,133 @@ def _share_health(params, log_cb, progress_cb):
 # --------------------------------------------------------------------------- batch
 @builtin("batch.generate")
 def _batch_generate(params, log_cb, progress_cb):
-    """Call each project's OWN full-protocol generator. Never reimplement."""
+    """调用各原项目自己的「全协议」脚本。参数由 Web UI 预先填好，这里只做映射。"""
     pid = _project(params)
     role = _role(params)
-    paths = _paths(pid, role)
-    install_dir = paths.get("install_dir") or ""
+    p = _paths(pid, role)
+    install_dir = p.get("install_dir") or ""
+    if not install_dir:
+        raise RuntimeError(f"{pid} 未安装（找不到安装目录）")
+    _ensure_scripts(pid, log_cb)
 
+    def env_get(key, default=None):
+        v = params.get(key, default)
+        if v is None:
+            return default
+        if isinstance(v, bool):
+            return "1" if v else "0"
+        return str(v)
+
+    # ---------------- sing-box: SB_BATCH_* 环境变量族
     if pid == "sing-box":
         script = os.path.join(install_dir, "sing-box.sh")
         if not os.path.isfile(script):
-            raise RuntimeError("sing-box.sh not found")
-        # batch.sh has no generator verb; the documented unattended path is menu 2
-        log_cb("meta", "running sing-box conf/batch.sh via its non-interactive menu path")
+            raise RuntimeError(f"找不到 {script}")
+        env = {
+            "SB_NONINTERACTIVE": "1",
+            "SB_BATCH": "1",
+            "SB_NO_RELOAD": "1",
+            "SB_ROOT": install_dir,
+            "SB_BATCH_PORT_START": env_get("port_start", "31000"),
+            "SB_BATCH_PORT_END": env_get("port_end", "31100"),
+            "SB_BATCH_TRANSPORT": env_get("transport", "ws"),
+            "SB_BATCH_CERT": env_get("cert", "self"),
+            "SB_LISTEN_ADDR": env_get("listen_addr", "::"),
+        }
+        if params.get("server_addr"):
+            env["SB_SERVER_ADDR"] = str(params["server_addr"])
+        if params.get("cdn_domain"):
+            env["SB_BATCH_CDN_DOMAIN"] = str(params["cdn_domain"])
+        log_cb("meta", "调用 sing-box 原项目 conf/batch.sh（非交互菜单路径）")
         res = proc.run_stream(["bash", script, "batch"], log_cb, timeout=3600,
-                              env_extra={"SB_NONINTERACTIVE": "1", "SB_ROOT": install_dir},
-                              stdin_data="2\n")
+                              env_extra=env, stdin_data="2\n")
+        progress_cb(85, "validating")
         check = proc.run_stream(["bash", script, "check"], log_cb, timeout=300,
                                 env_extra={"SB_ROOT": install_dir})
-        return {"ok": check["exit_code"] == 0, "generator_exit": res["exit_code"],
+        return {"ok": check["exit_code"] == 0,
+                "generator_exit": res["exit_code"],
                 "validate_exit": check["exit_code"],
-                "note": "batch.sh always exits 0; success is judged by the check step"}
+                "note": "batch.sh 总是 exit 0，成功与否以 check 结果为准"}
 
+    # ---------------- mihomo: all.sh --quick + ALL_* 环境变量族
     if pid == "mihomo":
         script = os.path.join(install_dir, "src", "conf", "all.sh")
         if not os.path.isfile(script):
             script = os.path.join(install_dir, "conf", "all.sh")
         if not os.path.isfile(script):
-            raise RuntimeError("mihomo all.sh (full-protocol generator) not found")
+            raise RuntimeError("找不到 mihomo 的 all.sh（全协议生成脚本）")
         argv = ["bash", script, "--quick"]
-        only = params.get("only")
-        if only:
-            argv += ["--only", str(only)]
+        if env_get("cert_mode", "self") == "self":
+            argv.append("--self-sign")
+        if params.get("only"):
+            argv += ["--only", str(params["only"])]
         if params.get("force"):
             argv.append("--force")
-        res = proc.run_stream(argv, log_cb, timeout=3600,
-                              env_extra={"SRV_ROOT": install_dir, "INSTALL_DIR": install_dir})
+        env = {
+            "SRV_ROOT": install_dir,
+            "INSTALL_DIR": install_dir,
+            "ALL_PORT_BASE": env_get("port_base", "29360"),
+            "ALL_PORT_RANGE": env_get("port_range", "40"),
+            "ALL_CERT_MODE": env_get("cert_mode", "self"),
+            "ALL_ECH": env_get("ech", "0"),
+            "ALL_VMESS": env_get("vmess", "1"),
+            "ALL_MKCP": env_get("mkcp", "0"),
+            "ALL_GEN_IDS": env_get("gen_ids", "1"),
+            "NO_SHARE": env_get("no_share", "0"),
+        }
+        if params.get("reality_dest"):
+            env["ALL_REALITY_DEST"] = str(params["reality_dest"])
+        log_cb("meta", "调用 mihomo 原项目 src/conf/all.sh --quick")
+        res = proc.run_stream(argv, log_cb, timeout=3600, env_extra=env)
+        return {"ok": res["exit_code"] == 0, "generator_exit": res["exit_code"],
+                "argv": argv}
+
+    # ---------------- xray: conf/batch.sh --auto + X_BATCH_* 环境变量族
+    if pid == "xray":
+        script = os.path.join(install_dir, "conf", "batch.sh")
+        if not os.path.isfile(script):
+            script = os.path.join(project_cache_dir("xray"), "conf", "batch.sh")
+        if not os.path.isfile(script):
+            raise RuntimeError("找不到 xray 的 conf/batch.sh（全协议生成脚本）")
+        env = {
+            "X_BATCH": "1",
+            "X_BATCH_NO_RELOAD": "1",
+            "XRAY_BASE": install_dir,
+            "X_BATCH_PORT_START": env_get("port_start", "30000"),
+            "X_BATCH_PORT_END": env_get("port_end", "30100"),
+            "X_BATCH_XHTTP": env_get("xhttp", "1"),
+            "X_BATCH_RESET_PORTS": env_get("reset_ports", "0"),
+        }
+        if params.get("domain"):
+            env["X_BATCH_DOMAIN"] = str(params["domain"])
+        log_cb("meta", "调用 xray 原项目 conf/batch.sh --auto")
+        res = proc.run_stream(["bash", script, "--auto"], log_cb, timeout=3600,
+                              env_extra=env, cwd=os.path.dirname(script))
         return {"ok": res["exit_code"] == 0, "generator_exit": res["exit_code"]}
 
-    if pid == "xray":
-        for cand in ("all.sh", "batch.sh", "xargo.sh"):
-            script = os.path.join(install_dir, cand)
-            if os.path.isfile(script):
-                res = proc.run_stream(["bash", script], log_cb, timeout=3600,
-                                      cwd=install_dir)
-                return {"ok": res["exit_code"] == 0, "generator": script,
-                        "generator_exit": res["exit_code"]}
-        raise RuntimeError("no batch/all generator found in the xray install dir")
-
-    if pid == "hysteria2":
-        # node_export_all is the closest thing to a full export; it is menu-only,
-        # so this is handled by the pty action in the manifest rather than here.
-        raise RuntimeError("hysteria2 full export is menu-only; use the pty action")
-
-    raise RuntimeError(f"no batch generator strategy for {pid}")
+    raise RuntimeError(f"{pid} 没有可用的全协议生成策略（Hysteria2 只有一个协议，"
+                       f"请用面板导出动作）")
 
 
 # --------------------------------------------------------------------------- project source cache
+def _ensure_scripts(project_id: str, log_cb) -> None:
+    """全协议脚本来自原项目源码；缓存里没有就先同步一次（同样走原项目的 git 分发）。"""
+    marker = os.path.join(project_cache_dir(project_id))
+    if os.path.isdir(os.path.join(marker, ".git")):
+        return
+    log_cb("meta", f"{project_id}: 本地缺少原项目脚本，先同步一次源码")
+    _project_sync({"project_id": project_id}, log_cb, lambda *a: None)
+
+
 PROJECTS_DIR = os.environ.get("PCC_AGENT_PROJECTS",
                               "/var/lib/proxy-control-center-agent/projects")
 
 
+def project_cache_dir(project_id: str) -> str:
+    return os.path.join(PROJECTS_DIR, project_id)
+
+
 def _manifest_for(project_id: str) -> dict:
-    """Read the project's own manifest (shipped with the agent) for its repository."""
     base = os.environ.get("PCC_MANIFESTS", "/opt/proxy-control-center-agent/manifests")
     path = os.path.join(base, "projects", f"{project_id}.json")
     try:
@@ -567,18 +632,9 @@ def _manifest_for(project_id: str) -> dict:
         return {}
 
 
-def project_cache_dir(project_id: str) -> str:
-    return os.path.join(PROJECTS_DIR, project_id)
-
-
 @builtin("project.sync")
 def _project_sync(params, log_cb, progress_cb):
-    """Fetch the ORIGINAL project source into the agent cache.
-
-    This is how the source projects distribute themselves (their installers curl
-    from these same repositories). We never vendor or edit their code; we keep a
-    read-only checkout whose entrypoints the adapter calls.
-    """
+    """把原项目源码取到 Agent 缓存（原项目自己的分发方式，不复制进本项目）。"""
     pid = _project(params)
     if not pid:
         raise RuntimeError("project_id is required")
@@ -600,8 +656,8 @@ def _project_sync(params, log_cb, progress_cb):
         remote = f"origin/{head}"
         if not _git(dest, ["rev-parse", "--verify", remote]):
             remote = "origin/main"
-        res = proc.run_stream(["git", "-C", dest, "reset", "--hard", remote],
-                              log_cb, timeout=120, env_extra=env)
+        proc.run_stream(["git", "-C", dest, "reset", "--hard", remote],
+                        log_cb, timeout=120, env_extra=env)
     else:
         progress_cb(20, "cloning")
         if os.path.isdir(dest):
@@ -625,11 +681,7 @@ def _git(cwd: str, args: list[str]) -> str:
 
 @builtin("singbox.repair_install")
 def _singbox_repair(params, log_cb, progress_cb):
-    """Finish a server install that abort-ed on the audited $ARROW defect.
-
-    We do not patch the upstream script. We reproduce exactly the steps it skips,
-    in the same order, using the project's own tooling where it exists.
-    """
+    """补完 install.sh 因 $ARROW 缺陷跳过的步骤（不修改上游脚本）。"""
     paths = _paths("sing-box", "server")
     install_dir = paths.get("install_dir") or "/root/catmi/sing-box"
     if not os.path.isdir(install_dir):
@@ -649,12 +701,9 @@ def _singbox_repair(params, log_cb, progress_cb):
     results["start"] = proc.run_stream(["systemctl", "restart", "sing-box.service"],
                                        log_cb, timeout=120)["exit_code"]
     progress_cb(85, "validate")
-    if os.path.isfile(script):
-        check = proc.run_stream(["bash", script, "check"], log_cb, timeout=300,
-                                env_extra={"SB_ROOT": install_dir})
-        results["check"] = check["exit_code"]
-    else:
-        results["check"] = None
+    results["check"] = (proc.run_stream(["bash", script, "check"], log_cb, timeout=300,
+                                        env_extra={"SB_ROOT": install_dir})["exit_code"]
+                        if os.path.isfile(script) else None)
     progress_cb(100, "done")
     state = readers.systemd_state("sing-box.service")
     results["service_state"] = state
@@ -664,7 +713,6 @@ def _singbox_repair(params, log_cb, progress_cb):
 
 @builtin("system.ping")
 def _ping(params, log_cb, progress_cb):
-    """Cheap round-trip used by the 'check connection' button."""
     env = readers.system_info()
     progress_cb(100, "pong")
     return {"ok": True, "hostname": socket.gethostname(), "agent_time": time.time(),
@@ -721,13 +769,10 @@ def _bundle_build(params, log_cb, progress_cb):
         for f in files:
             for line in _read_text(f).splitlines():
                 line = line.strip()
-                if not line or line.startswith("#") or line in seen:
+                if not line or line.startswith("#") or "://" not in line or line in seen:
                     continue
-                if "://" not in line:
-                    continue
-                # hysteria2:// 属于 Hysteria2 内核的产物，不要混进 Xray 桶
                 if line.startswith("hysteria2://"):
-                    continue
+                    continue      # 属于 Hysteria2 内核的产物，不混进 Xray 桶
                 seen.add(line)
                 uris.append(line)
         if uris:
@@ -746,35 +791,33 @@ def _bundle_build(params, log_cb, progress_cb):
         entries: list[str] = []
         used = []
         for f in files:
-            text = _read_text(f)
-            lines = [l for l in text.splitlines()]
+            lines = _read_text(f).splitlines()
             first = next((l.strip() for l in lines
                           if l.strip() and not l.strip().startswith("#")), "")
             if not first.startswith("proxies:"):
-                continue          # 只接受纯 proxies 片段，避免拼坏完整配置
+                continue
             used.append(f)
             started = False
             for l in lines:
-                s = l.strip()
-                if s.startswith("proxies:"):
+                st = l.strip()
+                if st.startswith("proxies:"):
                     started = True
                     continue
-                if not started or not s or s.startswith("#"):
+                if not started or not st or st.startswith("#"):
                     continue
                 entries.append(l.rstrip())
         if entries:
-            content = "proxies:\n" + "\n".join(entries) + "\n"
             n_entries = sum(1 for e in entries if e.strip().startswith("- "))
-            out["mihomo"] = {"format": "mihomo-proxies-yaml", "content": content,
+            out["mihomo"] = {"format": "mihomo-proxies-yaml",
+                             "content": "proxies:\n" + "\n".join(entries) + "\n",
                              "count": n_entries or len(entries),
                              "sources": [os.path.basename(f) for f in used],
                              "apply_hint": APPLY_HINT["mihomo"]}
-            log_cb("meta", f"mihomo: {n_entries} proxies entry(ies) from "
-                           f"{len(used)} file(s)")
+            log_cb("meta", f"mihomo: {n_entries} entr(ies) from {len(used)} file(s)")
         else:
             skipped["mihomo"] = f"no *_subscribe.yaml proxies fragment under {d}/out"
 
-    # ---------------- sing-box: out/sb_client-all.json（完整客户端 outbounds）
+    # ---------------- sing-box: out/sb_client-all.json
     if "sing-box" in want:
         d = _paths("sing-box", "server").get("install_dir") or ""
         all_json = os.path.join(d, "out", "sb_client-all.json") if d else ""
@@ -787,7 +830,6 @@ def _bundle_build(params, log_cb, progress_cb):
             except Exception:
                 n = 0
         else:
-            # 退路：合并 out/sb_client-*.json 的 outbounds
             files = _glob_sorted(os.path.join(d, "out", "sb_client-*.json")) if d else []
             merged, seen_tags = [], set()
             for f in files:
@@ -816,11 +858,10 @@ def _bundle_build(params, log_cb, progress_cb):
         else:
             skipped["sing-box"] = f"no sb_client artifact under {d}/out"
 
-    # ---------------- hysteria2: nodes/<name>/share.txt（URI）
+    # ---------------- hysteria2: nodes/<name>/share.txt
     if "hysteria2" in want:
-        bases = ["/root/catmi/hy2", "/root/catmi/hy2_client"]
         uris, files, seen = [], [], set()
-        for b in bases:
+        for b in ("/root/catmi/hy2", "/root/catmi/hy2_client"):
             for f in _glob_sorted(os.path.join(b, "nodes", "*", "share.txt")):
                 files.append(f)
                 for line in _read_text(f).splitlines():
@@ -861,5 +902,5 @@ def _bundle_build(params, log_cb, progress_cb):
         "note": "内容来自各原项目已生成的客户端产物，控制中心只做打包与一次性下发。",
     }
     progress_cb(100, "done")
-    return {"ok": True, "bundle": bundle,
-            "kernels": sorted(out.keys()), "skipped": skipped}
+    return {"ok": True, "bundle": bundle, "kernels": sorted(out.keys()),
+            "skipped": skipped}
