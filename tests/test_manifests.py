@@ -164,7 +164,7 @@ class AgentManifestTests(unittest.TestCase):
         m = ex.Manifests(MANIFEST_DIR)
         spec = m.get("xray", "node.create")
         with self.assertRaises(ex.ExecError):
-            ex.validate_params(spec, {"protocol": "reality", "name": "x; rm -rf /"})
+            ex.validate_params(spec, {"protocol": "Reality", "name": "x; rm -rf /"})
 
     def test_dry_run_never_executes(self):
         m = ex.Manifests(MANIFEST_DIR)
@@ -189,18 +189,18 @@ class ExecutorTemplateTests(unittest.TestCase):
         m = ex.Manifests(MANIFEST_DIR)
         spec = m.get("xray", "node.create")
         argv, env, cwd = ex.build_argv(spec, {
-            "protocol": "reality", "name": "lab", "_scripts": "/srv/xray",
-            "_install_dir": "/root/catmi/xray"})
+            "protocol": "Reality", "port": "30123", "domain": "",
+            "_scripts": "/srv/xray", "_install_dir": "/root/catmi/xray"})
         self.assertIsInstance(argv, list)
         self.assertEqual(argv[0], "bash")
-        self.assertIn("/srv/xray/conf/reality.sh", argv)
+        self.assertIn("/srv/xray/conf/Reality.sh", argv)
         self.assertEqual(env.get("X_BATCH"), "1")
 
     def test_no_shell_metacharacters_survive_validation(self):
         m = ex.Manifests(MANIFEST_DIR)
         spec = m.get("xray", "node.create")
-        clean = ex.validate_params(spec, {"protocol": "reality", "port": 30123})
-        self.assertEqual(clean["protocol"], "reality")
+        clean = ex.validate_params(spec, {"protocol": "Reality", "port": 30123})
+        self.assertEqual(clean["protocol"], "Reality")
         self.assertEqual(clean["port"], "30123")
 
 

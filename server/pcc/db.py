@@ -259,6 +259,17 @@ CREATE TABLE IF NOT EXISTS pull_log (
 );
 CREATE INDEX IF NOT EXISTS idx_pull_log_ts ON pull_log(ts DESC);
 
+CREATE TABLE IF NOT EXISTS certs (
+  host_id    TEXT NOT NULL,
+  domain     TEXT NOT NULL,
+  cert_path  TEXT,
+  key_path   TEXT,
+  expires_at TEXT,
+  source_dir TEXT,
+  seen_at    REAL NOT NULL,
+  PRIMARY KEY (host_id, domain, cert_path)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT

@@ -22,6 +22,8 @@ export default function Studio() {
   const [pick, setPick] = useState<string | null>(null)   // 正在创建哪个协议
   const [port, setPort] = useState('')
   const [addr, setAddr] = useState('')
+  const [certs, setCerts] = useState<{ domain: string; cert_path: string; key_path: string
+    expires_at: string | null }[]>([])
 
   const project = projects.find((p) => p.id === kernel)
   const batch = useMemo(
@@ -35,6 +37,13 @@ export default function Studio() {
     [hosts, kernel])
 
   const activeHost = hostId || candidateHosts[0]?.id || ''
+
+  React.useEffect(() => {
+    if (!activeHost) { setCerts([]); return }
+    api.get<{ certs: typeof certs }>(`/api/hosts/${activeHost}/certs`)
+      .then((r) => setCerts(r.certs ?? []))
+      .catch(() => setCerts([]))
+  }, [activeHost])
 
   const run = async () => {
     if (!batch || !activeHost) return
@@ -136,6 +145,7 @@ export default function Studio() {
             <div className="grid gap-3 sm:grid-cols-2">
               {Object.entries(batch.params ?? {}).filter(([n]) => n !== 'dry_run').map(([name, def]) => (
                 <Param key={name} name={name} def={def} value={values[name]}
+                  certs={certs}
                   onChange={(v) => setValues((s) => ({ ...s, [name]: v }))} />
               ))}
             </div>
@@ -212,6 +222,22 @@ export default function Studio() {
                 <input className="input" type="number" value={port}
                   placeholder="例如 30123" onChange={(e) => setPort(e.target.value)} />
               </Field>
+              {single?.params?.domain && (
+                <Field label="域名 / 证书"
+                  hint={certs.length
+                    ? '来自本机证书扫描；选空则由脚本自己扫描。证书仍由原项目处理'
+                    : '本机未扫描到证书，留空由脚本自动处理'}>
+                  <select className="input" value={String(values.domain ?? '')}
+                    onChange={(e) => setValues((s) => ({ ...s, domain: e.target.value }))}>
+                    <option value="">让脚本自动扫描</option>
+                    {certs.map((c) => (
+                      <option key={c.domain + c.cert_path} value={c.domain}>
+                        {c.domain}{c.expires_at ? `（到期 ${String(c.expires_at).slice(0, 16)}）` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              )}
               {kernel === 'sing-box' && (
                 <Field label="服务器地址" hint="写进客户端产物的地址，默认本机 IPv4">
                   <input className="input font-mono text-[12px]" value={addr}
@@ -228,6 +254,7 @@ export default function Studio() {
                   try {
                     const params: Record<string, unknown> = { protocol: pick }
                     if (port) params.port = Number(port)
+                    if (values.domain) params.domain = String(values.domain)
                     if (kernel === 'sing-box') params.server_addr = addr
                     const r = await api.post<{ task_id: string }>('/api/actions', {
                       host_id: activeHost, project_id: kernel, action_id: single.id,
@@ -270,9 +297,23 @@ export default function Studio() {
   )
 }
 
-function Param({ name, def, value, onChange }:
-  { name: string; def: ParamDef; value: unknown; onChange: (v: unknown) => void }) {
+function Param({ name, def, value, onChange, certs }:
+  { name: string; def: ParamDef; value: unknown; onChange: (v: unknown) => void
+    certs?: { domain: string; expires_at: string | null }[] }) {
   if (name === 'dry_run') return null
+  if (name === 'domain') {
+    return (
+      <Field label="域名 / 证书" hint="来自本机证书扫描；证书仍由原项目自行处理">
+        <select className="input" value={String(value ?? '')}
+          onChange={(e) => onChange(e.target.value)}>
+          <option value="">让脚本自动扫描</option>
+          {(certs ?? []).map((c) => (
+            <option key={c.domain} value={c.domain}>{c.domain}</option>
+          ))}
+        </select>
+      </Field>
+    )
+  }
   if (def.kind === 'enum') {
     return (
       <Field label={name}>

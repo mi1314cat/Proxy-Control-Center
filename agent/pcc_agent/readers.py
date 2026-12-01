@@ -898,9 +898,116 @@ def detect_all() -> dict:
         cores.append(rep.to_dict())
         enumerated.append({"project_id": pid, "role": role})
         nodes.extend(rep.nodes)
+    try:
+        certs = scan_certs()
+    except Exception:
+        certs = []
     return {
         "system": system_info(),
         "cores": cores,
         "nodes": nodes,
+        "certs": certs,
         "enumerated": enumerated,
     }
+
+
+# =========================================================================== 证书扫描（只读）
+# 复刻三个项目各自的证书搜索目录；只读取，不复制、不改权限、不动证书。
+# 只扫三个项目自身会用的证书目录（不含系统根证书库）
+CERT_SCAN_DIRS = [
+    "/root/catmi/certs",
+    "/root/catmi/cloudflare/certs",
+    "/root/catmi/mihomo/conf/certs",
+    "/etc/hysteria",
+    "/etc/nginx/certs",
+    "/etc/v2ray-agent/tls",
+    "/home/web/certs",
+    "/root/.acme.sh",
+]
+CERT_SKIP_NAMES = ("ca-certificates.crt", "ca-bundle.crt", "tls-ca-bundle.pem")
+CERT_EXT = (".crt", ".pem", ".cer")
+KEY_EXT = (".key", ".pem")
+
+
+def _cert_domain(path: str) -> dict:
+    """用 openssl 读证书的 CN/SAN 与到期时间（只读）。"""
+    info = {"domain": "", "expires_at": None, "trusted": False, "self_signed": None}
+    code, out = run(["openssl", "x509", "-in", path, "-noout", "-subject",
+                     "-enddate", "-ext", "subjectAltName"], timeout=6)
+    if code != 0:
+        return info
+    text = out or ""
+    m = re.search(r"DNS:([A-Za-z0-9.*_-]+\.[A-Za-z0-9.-]+)", text)
+    if m:
+        info["domain"] = m.group(1)
+    else:
+        m = re.search(r"CN\s*=\s*([A-Za-z0-9.*_-]+)", text)
+        if m:
+            info["domain"] = m.group(1)
+    m = re.search(r"notAfter\s*=\s*(.+)", text)
+    if m:
+        info["expires_at"] = m.group(1).strip()
+    if re.search(r"CA:(TRUE|true)", text):
+        info["self_signed"] = True
+    return info
+
+
+def scan_certs() -> list[dict]:
+    """列出本机可用证书（域名 / 证书 / 私钥 / 到期）。纯只读。"""
+    import glob as _glob
+    seen = set()
+    out: list[dict] = []
+    for base in CERT_SCAN_DIRS:
+        if not os.path.isdir(base):
+            continue
+        for path in sorted(_glob.glob(os.path.join(base, "**", "*"), recursive=True)):
+            if not os.path.isfile(path):
+                continue
+            if not path.lower().endswith(CERT_EXT):
+                continue
+            if os.path.getsize(path) > 512 * 1024:
+                continue
+            if os.path.basename(path).lower() in CERT_SKIP_NAMES:
+                continue
+            info = _cert_domain(path)
+            domain = info["domain"]
+            if not domain or (domain, path) in seen:
+                continue
+            seen.add((domain, path))
+            # 找同名私钥
+            key = ""
+            stem = os.path.splitext(path)[0]
+            for cand in (stem + ".key", stem + "-key.pem", stem.replace("cert", "key") + ".key",
+                         path.replace(".crt", ".key")):
+                if os.path.isfile(cand):
+                    key = cand
+                    break
+            out.append({
+                "domain": domain, "cert_path": path, "key_path": key,
+                "expires_at": info["expires_at"], "dir": base,
+            })
+    # 按域名去重：同一域名常有 3~6 份副本（项目会复制到不同目录）。
+    # 借鉴 sing-box 的 sb_dedup_certs_by_domain：保留"最可用"的那一张。
+    def score(c: dict) -> tuple:
+        crt, key = c.get("cert_path") or "", c.get("key_path") or ""
+        has_key = os.path.isfile(key) if key else False
+        self_signed = 0
+        try:
+            code, out = run(["openssl", "x509", "-in", crt, "-noout", "-issuer"], timeout=5)
+            issuer = (out or "")
+            self_signed = 1 if re.search(r"issuer=.*CN\s*=\s*(\S+)", issuer) and \
+                re.search(r"CN\s*=\s*\1", issuer) else 0
+        except Exception:
+            pass
+        # 到期时间越晚越好（字符串 RFC 日期可直接比较，同格式）
+        exp = c.get("expires_at") or ""
+        return (has_key, 1 - self_signed, exp, -len(crt))
+
+    best: dict[str, dict] = {}
+    for c in out:
+        dom = c["domain"]
+        cur = best.get(dom)
+        if cur is None or score(c) > score(cur):
+            best[dom] = c
+    out = sorted(best.values(), key=lambda x: x["domain"])
+    return out[:200]

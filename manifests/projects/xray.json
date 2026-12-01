@@ -680,20 +680,36 @@
           "kind": "enum",
           "required": true,
           "values": [
-            "reality",
-            "trojan",
-            "shadowsocks",
-            "hysteria2"
+            "Reality",
+            "Trojan",
+            "Shadowsocks",
+            "hysteria2",
+            "vlessxhttpecn",
+            "vlessecn",
+            "GDargo",
+            "http",
+            "sock5",
+            "tunnel"
           ],
           "presets": {
-            "reality": "VLESS+Reality（xtls-rprx-vision，最高配置）",
-            "trojan": "Trojan+TLS（自签/证书，最高配置）",
-            "shadowsocks": "SS2022（AES-128-GCM，最高配置）",
-            "hysteria2": "Hysteria2（QUIC+TLS，最高配置）"
+            "Reality": "VLESS+Reality（xtls-rprx-vision）",
+            "Trojan": "Trojan+TLS",
+            "Shadowsocks": "SS2022（AES-128-GCM）",
+            "hysteria2": "Hysteria2（QUIC+TLS）",
+            "vlessxhttpecn": "VLESS+XHTTP（XHTTP 传输，可套 CDN）",
+            "vlessecn": "VLESS Encryption（后量子加密）",
+            "GDargo": "Argo CDN 隧道（Cloudflare）",
+            "http": "HTTP 代理（裸）",
+            "sock5": "SOCKS5 代理（裸）",
+            "tunnel": "隧道中转"
           }
         },
         "port": {
           "kind": "port"
+        },
+        "domain": {
+          "kind": "string",
+          "default": ""
         },
         "dry_run": {
           "kind": "bool",
@@ -709,7 +725,8 @@
         ],
         "env": {
           "X_BATCH": "1",
-          "XRAY_BASE": "{_install_dir}"
+          "XRAY_BASE": "{_install_dir}",
+          "X_BATCH_DOMAIN": "{domain}"
         }
       },
       "requires_confirm": false,

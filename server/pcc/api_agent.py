@@ -224,6 +224,22 @@ def register(router, ctx: Ctx) -> None:
         if "shares" in body:
             _reconcile_shares(ctx, hid, body.get("shares") or [], now)
 
+        # ---- 证书索引（只读扫描结果；证书本身仍归原项目）
+        if "certs" in body:
+            ctx.db.execute("DELETE FROM certs WHERE host_id=?", (hid,))
+            for c in (body.get("certs") or [])[:500]:
+                dom = str(c.get("domain") or "")[:200]
+                if not dom:
+                    continue
+                ctx.db.insert("certs", {
+                    "host_id": hid, "domain": dom,
+                    "cert_path": str(c.get("cert_path") or "")[:500] or None,
+                    "key_path": str(c.get("key_path") or "")[:500] or None,
+                    "expires_at": str(c.get("expires_at") or "")[:60] or None,
+                    "source_dir": str(c.get("dir") or "")[:300] or None,
+                    "seen_at": now,
+                })
+
         # ---- metrics
         if system.get("metrics"):
             m = system["metrics"]

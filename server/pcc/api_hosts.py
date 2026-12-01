@@ -190,6 +190,13 @@ def register(router, ctx: Ctx) -> None:
                     "(mode 0600), then restart pcc-agent. Shown once.",
         }
 
+    @router.get("/api/hosts/{host_id}/certs")
+    def certs(req: Request, host_id: str):
+        ctx.host_or_404(host_id)
+        rows = ctx.db.q("SELECT domain, cert_path, key_path, expires_at, source_dir "
+                        "FROM certs WHERE host_id=? ORDER BY domain", (host_id,))
+        return {"certs": [dict(r) for r in rows]}
+
     # ------------------------------------------------------------------ metrics
     @router.get("/api/hosts/{host_id}/metrics")
     def metrics(req: Request, host_id: str):

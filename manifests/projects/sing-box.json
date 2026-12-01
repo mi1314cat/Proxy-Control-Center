@@ -709,6 +709,10 @@
           "required": true,
           "hint": "默认填本机公网 IP，可改"
         },
+        "domain": {
+          "kind": "string",
+          "default": ""
+        },
         "dry_run": {
           "kind": "bool",
           "default": false
@@ -727,6 +731,7 @@
           "SB_SERVER_ADDR": "{server_addr}",
           "SB_BATCH_PORT_START": "{port}",
           "SB_BATCH_PORT_END": "{port}",
+          "SB_BATCH_CERT_DOMAIN": "{domain}",
           "SB_ROOT": "{_install_dir}"
         }
       },
@@ -815,6 +820,10 @@
           "default": "::"
         },
         "cdn_domain": {
+          "kind": "string",
+          "default": ""
+        },
+        "domain": {
           "kind": "string",
           "default": ""
         },
