@@ -1,0 +1,231 @@
+"""主机清点（Phase 2 的最后一环）：不用 Agent 也能拿到四内核状态与节点。
+
+两种后端，同一份探测逻辑（`agent/pcc_agent/readers.py`，纯只读、仅标准库）：
+  * 本机：直接 import 调用 `detect_all()`
+  * SSH ：把 readers 模块源码 + 一段驱动通过 stdin 喂给远端 `python3 -`
+          —— 一次性执行，**不需要在目标机安装或常驻任何东西**。
+
+落库规则与客户端一致：显式写 role，服务端角色 = 'server'。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+from . import transport, util
+from .context import Ctx
+from .db import to_dict
+from .util import ApiError
+from .web import Request
+
+_READERS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), "agent")
+
+
+def _load_readers():
+    if _READERS_DIR not in sys.path:
+        sys.path.insert(0, _READERS_DIR)
+    from pcc_agent import readers  # noqa: PLC0415
+    return readers
+
+
+# --------------------------------------------------------------------------- 远程探测
+_DRIVER = """
+
+# ---- PCC one-shot remote probe driver (no resident service) ----
+import json as _json, sys as _sys
+_out = {"system": system_info(), "cores": [], "nodes": [], "enumerated": [],
+        "certs": []}
+try:
+    _d = detect_all()
+    _out.update(_d)
+except Exception as _e:
+    _out["error"] = f"{type(_e).__name__}: {_e}"
+try:
+    _out["certs"] = scan_certs()
+except Exception:
+    pass
+_sys.stdout.write("<<<PCC_JSON>>>" + _json.dumps(_out, default=str) + "<<<END>>>")
+"""
+
+
+def _probe_remote(ex, timeout: int = 180) -> dict:
+    """通过 SSH 把只读探测模块喂给远端 python3 一次性执行。"""
+    readers_path = os.path.join(_READERS_DIR, "pcc_agent", "readers.py")
+    with open(readers_path, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    payload = src + _DRIVER
+    res = ex.run(["python3", "-"], stdin_data=payload, timeout=timeout)
+    if not res.ok:
+        raise ApiError(502, "probe_failed",
+                       f"远程探测失败（exit {res.exit_code}）: "
+                       f"{(res.stderr or '')[-300:]}")
+    out = res.stdout or ""
+    start = out.find("<<<PCC_JSON>>>")
+    end = out.find("<<<END>>>")
+    if start < 0 or end < 0:
+        raise ApiError(502, "probe_failed",
+                       f"远程探测输出无法解析: {out[-300:]!r}")
+    return json.loads(out[start + len("<<<PCC_JSON>>>"):end])
+
+
+def _probe_local() -> dict:
+    readers = _load_readers()
+    data = readers.detect_all()
+    try:
+        data["certs"] = readers.scan_certs()
+    except Exception:
+        data["certs"] = []
+    return data
+
+
+# --------------------------------------------------------------------------- 落库
+def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
+    """把一次探测结果写入 cores / nodes / certs（显式 role）。"""
+    hid = host["id"]
+    now = util.now()
+    cores = snap.get("cores") or []
+    nodes = snap.get("nodes") or []
+    enumerated = snap.get("enumerated") or []
+
+    for c in cores:
+        pid = str(c.get("project_id") or "")
+        role = str(c.get("role") or "")
+        if not pid or role not in ("server", "client"):
+            continue
+        row = {
+            "host_id": hid, "project_id": pid, "role": role,
+            "installed": 1 if c.get("installed") else 0,
+            "project_version": (c.get("project_version") or "")[:80] or None,
+            "engine_version": (c.get("engine_version") or "")[:120] or None,
+            "service_name": (c.get("service_name") or "")[:120] or None,
+            "service_status": (c.get("service_status") or "")[:40] or None,
+            "install_dir": (c.get("install_dir") or "")[:500] or None,
+            "config_path": (c.get("config_path") or "")[:500] or None,
+            "node_count": int(c.get("node_count") or 0),
+            "config_valid": (None if c.get("config_valid") is None
+                             else (1 if c.get("config_valid") else 0)),
+            "protocols": util.dumps(c.get("protocols") or []),
+            "last_check": now,
+            "last_error": (c.get("last_error") or "")[:2000] or None,
+        }
+        existing = ctx.db.q1(
+            "SELECT id FROM cores WHERE host_id=? AND project_id=? AND role=?",
+            (hid, pid, role))
+        if existing:
+            ctx.db.update("cores", "id", existing["id"], row)
+        else:
+            ctx.db.insert("cores", row)
+
+    # 只对本次真正枚举过的 (项目, 角色) 做节点对齐，避免探测失败时误删
+    touched = {(str(s.get("project_id") or ""), str(s.get("role") or ""))
+               for s in enumerated}
+    touched = {(p, r) for (p, r) in touched if p and r in ("server", "client")}
+    written = 0
+    for pid, role in sorted(touched):
+        keys = []
+        for n in nodes:
+            if str(n.get("project_id")) != pid or str(n.get("role")) != role:
+                continue
+            key = str(n.get("node_key") or n.get("name") or "")
+            if not key:
+                continue
+            keys.append(key)
+            _upsert_node(ctx, hid, pid, role, key, n, now)
+            written += 1
+        if keys:
+            ph = ",".join("?" for _ in keys)
+            ctx.db.execute(
+                f"DELETE FROM nodes WHERE host_id=? AND project_id=? AND role=? "
+                f"AND node_key NOT IN ({ph})", [hid, pid, role, *keys])
+        else:
+            ctx.db.execute(
+                "DELETE FROM nodes WHERE host_id=? AND project_id=? AND role=?",
+                (hid, pid, role))
+        cnt = ctx.db.scalar(
+            "SELECT COUNT(*) FROM nodes WHERE host_id=? AND project_id=? AND role=?",
+            (hid, pid, role), 0)
+        ctx.db.execute(
+            "UPDATE cores SET node_count=? WHERE host_id=? AND project_id=? AND role=?",
+            (cnt, hid, pid, role))
+
+    # 证书索引（只读扫描结果）
+    certs = snap.get("certs") or []
+    if certs or snap.get("enumerated"):
+        ctx.db.execute("DELETE FROM certs WHERE host_id=?", (hid,))
+        for c in certs[:500]:
+            dom = str(c.get("domain") or "")[:200]
+            if not dom:
+                continue
+            ctx.db.insert("certs", {
+                "host_id": hid, "domain": dom,
+                "cert_path": str(c.get("cert_path") or "")[:500] or None,
+                "key_path": str(c.get("key_path") or "")[:500] or None,
+                "expires_at": str(c.get("expires_at") or "")[:60] or None,
+                "source_dir": str(c.get("dir") or "")[:300] or None,
+                "seen_at": now,
+            })
+    return {"cores": len(cores), "nodes": written, "certs": len(certs)}
+
+
+def _upsert_node(ctx: Ctx, host_id: str, project_id: str, role: str, key: str,
+                 n: dict, now: float) -> None:
+    row = ctx.db.q1(
+        "SELECT id FROM nodes WHERE host_id=? AND project_id=? AND role=? "
+        "AND node_key=?", (host_id, project_id, role, key))
+    data = {
+        "name": str(n.get("name") or key)[:200],
+        "protocol": str(n.get("protocol") or "")[:60] or None,
+        "transport": str(n.get("transport") or "")[:60] or None,
+        "security": str(n.get("security") or "")[:60] or None,
+        "address": str(n.get("address") or "")[:200] or None,
+        "port": int(n["port"]) if str(n.get("port") or "").isdigit() else None,
+        "status": str(n.get("status") or "")[:40] or None,
+        "config_state": str(n.get("config_state") or "")[:40] or None,
+        "source_config_ref": str(n.get("source_config_ref") or "")[:500] or None,
+        "extra": util.dumps(n.get("extra") or {}),
+        "updated_at": now,
+    }
+    if row:
+        ctx.db.update("nodes", "id", row["id"], data)
+    else:
+        data.update({"id": util.new_id("node", 12), "host_id": host_id,
+                     "project_id": project_id, "role": role, "node_key": key,
+                     "created_at": now})
+        ctx.db.insert("nodes", data)
+
+
+# --------------------------------------------------------------------------- 入口
+def scan_host(ctx: Ctx, host: dict, timeout: int = 180) -> dict:
+    """对一台主机做一次完整清点并落库。"""
+    tr = (host.get("transport") or "local").strip().lower()
+    ex = transport.executor_for_host(host)
+    if tr == "ssh":
+        snap = _probe_remote(ex, timeout=timeout)
+    else:
+        snap = _probe_local()
+    counts = persist_snapshot(ctx, host, snap)
+    counts["transport"] = tr
+    counts["enumerated"] = len(snap.get("enumerated") or [])
+    return counts
+
+
+def register(router, ctx: Ctx) -> None:
+
+    @router.post("/api/hosts/{host_id}/scan")
+    def scan(req: Request, host_id: str):
+        host = to_dict(ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,)))
+        if not host:
+            raise ApiError(404, "not_found", f"unknown host {host_id}")
+        if not host.get("enabled", 1):
+            raise ApiError(403, "host_disabled", "host is disabled")
+        try:
+            out = scan_host(ctx, host)
+        except ApiError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise ApiError(502, "scan_failed", f"{type(e).__name__}: {e}")
+        ctx.db.audit(req.ctx["user"]["username"], "host.scan", target=host_id,
+                     ip=req.client_ip, detail=out)
+        return {"ok": True, **out}

@@ -17,7 +17,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc import (actions, api_agent, api_auth, api_clients, api_hosts, api_pty,
-                 api_pull, api_system, api_tasks, auth, hub, util, version)
+                 api_pull, api_system, api_tasks, auth, hub, inventory, util, version)
 from pcc.pty.manager import PtyManager  # noqa: E402
 from pcc.config import CONFIG  # noqa: E402
 from pcc.context import Ctx  # noqa: E402
@@ -56,7 +56,7 @@ def _load_probes() -> dict:
 def build_app(ctx: Ctx) -> App:
     router = Router()
     for mod in (api_auth, api_hosts, api_agent, api_tasks, api_system, api_pull,
-                api_clients, api_pty):
+                api_clients, api_pty, inventory):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")

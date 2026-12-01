@@ -330,3 +330,83 @@ class PersistRoleTests(unittest.TestCase):
         self.assertEqual(row["role"], "client")
         self.assertEqual(row["project_id"], "xray")
         self.assertEqual(row["installed"], 1)
+
+
+class InventoryPersistTests(unittest.TestCase):
+    """Phase 2 收尾：没有 Agent 也要能把探测结果落到 cores/nodes/certs。"""
+
+    def _db(self):
+        import tempfile
+        from pcc.db import Database
+        db = Database(os.path.join(tempfile.mkdtemp(), "t.db")); db.init()
+        db.insert("hosts", {"id": "h1", "name": "rn", "kind": "remote",
+                            "enabled": 1, "transport": "local",
+                            "created_at": 1.0, "updated_at": 1.0})
+        return db
+
+    def test_persist_cores_and_nodes_with_explicit_role(self):
+        from pcc import inventory
+        db = self._db()
+
+        class Ctx:
+            pass
+        ctx = Ctx(); ctx.db = db
+        snap = {
+            "cores": [
+                {"project_id": "xray", "role": "server", "installed": True,
+                 "engine_version": "Xray 26.3.27", "service_name": "xrayls.service",
+                 "service_status": "active", "node_count": 2, "protocols": ["vless"]},
+                {"project_id": "sing-box", "role": "client", "installed": True,
+                 "engine_version": "1.14.2", "service_status": "active",
+                 "node_count": 1, "protocols": ["anytls"]},
+            ],
+            "nodes": [
+                {"project_id": "xray", "role": "server", "node_key": "reality-01",
+                 "name": "reality-01", "protocol": "vless", "port": 443},
+                {"project_id": "xray", "role": "server", "node_key": "trojan-01",
+                 "name": "trojan-01", "protocol": "trojan", "port": 8443},
+                {"project_id": "sing-box", "role": "client", "node_key": "sb-01",
+                 "name": "sb-01", "protocol": "anytls"},
+            ],
+            "enumerated": [{"project_id": "xray", "role": "server"},
+                           {"project_id": "sing-box", "role": "client"}],
+            "certs": [{"domain": "example.com", "cert_path": "/x/c.crt",
+                       "key_path": "/x/c.key", "expires_at": "2030", "dir": "/x"}],
+        }
+        out = inventory.persist_snapshot(ctx, {"id": "h1"}, snap)
+        self.assertEqual(out["cores"], 2)
+        self.assertEqual(out["nodes"], 3)
+        self.assertEqual(out["certs"], 1)
+        rows = db.q("SELECT project_id, role FROM cores ORDER BY project_id")
+        self.assertEqual([(r["project_id"], r["role"]) for r in rows],
+                         [("sing-box", "client"), ("xray", "server")])
+        # node_count 必须与 nodes 表一致（探测结果和索引不能各说各话）
+        for r in db.q("SELECT project_id, role, node_count FROM cores"):
+            actual = db.scalar(
+                "SELECT COUNT(*) FROM nodes WHERE host_id='h1' AND project_id=? "
+                "AND role=?", (r["project_id"], r["role"]), 0)
+            self.assertEqual(r["node_count"], actual, r["project_id"])
+
+    def test_only_enumerated_scopes_are_pruned(self):
+        """某项目探测失败（未枚举）时不能把它的历史节点删光。"""
+        from pcc import inventory
+        db = self._db()
+
+        class Ctx:
+            pass
+        ctx = Ctx(); ctx.db = db
+        base = {"nodes": [{"project_id": "xray", "role": "server",
+                           "node_key": "keep-me", "name": "keep-me"},
+                          {"project_id": "mihomo", "role": "server",
+                           "node_key": "mihomo-01", "name": "mihomo-01"}],
+                "enumerated": [{"project_id": "xray", "role": "server"},
+                               {"project_id": "mihomo", "role": "server"}],
+                "cores": [], "certs": []}
+        inventory.persist_snapshot(ctx, {"id": "h1"}, base)
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM nodes", (), 0), 2)
+        # 第二轮只枚举 xray 且节点为空 → 只清 xray，mihomo 必须保留
+        second = {"nodes": [], "enumerated": [{"project_id": "xray", "role": "server"}],
+                  "cores": [], "certs": []}
+        inventory.persist_snapshot(ctx, {"id": "h1"}, second)
+        left = [r["node_key"] for r in db.q("SELECT node_key FROM nodes")]
+        self.assertEqual(left, ["mihomo-01"])
