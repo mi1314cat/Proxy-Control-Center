@@ -51,10 +51,22 @@ def register(router, ctx: Ctx) -> None:
             raise conflict(f"host '{name}' already exists")
         hid = util.new_id("host", 10)
         now = util.now()
+        kind = "local" if body.get("kind") == "local" else "remote"
+        address = (body.get("address") or "").strip()
+        # 关键：不能把远程主机默认成 local —— 那会让动作静默跑在 PCC 自己身上。
+        # 本机 → local；远程 → 默认 ssh（用户可以随后在详情里改，但不会默默跑错机器）。
+        transport = (body.get("transport") or "").strip().lower()
+        loopback = address.lower() in ("127.0.0.1", "::1", "localhost", "")
+        if transport not in ("local", "ssh"):
+            transport = "local" if (kind == "local" or loopback) else "ssh"
         ctx.db.insert("hosts", {
             "id": hid, "name": name,
-            "address": (body.get("address") or "").strip(),
-            "kind": "local" if body.get("kind") == "local" else "remote",
+            "address": address,
+            "kind": kind,
+            "transport": transport,
+            "ssh_user": (body.get("ssh_user") or ("root" if transport == "ssh" else None)),
+            "ssh_port": body.get("ssh_port") or (22 if transport == "ssh" else None),
+            "ssh_key": (body.get("ssh_key") or "").strip() or None,
             "notes": (body.get("notes") or "")[:2000],
             "enabled": 1, "created_at": now, "updated_at": now,
         })
