@@ -128,15 +128,30 @@ class Agent:
                 data["capabilities"] = {"pty": self.cfg.allow_pty,
                                         "manifests": sorted(self.manifests.projects)}
                 data["address"] = socket.gethostname()
-                self.client.post("/api/agent/inventory", data)
-                self.last_inventory = time.time()
-                return True
-            except signing.TransportError as e:
-                LOG("inventory upload failed:", e)
-                return False
             except Exception as e:  # noqa: BLE001
-                LOG("inventory error:", e)
+                LOG("inventory collection failed:", e)
                 return False
+
+            # Inventory is the largest payload we send. On a lossy link it needs a
+            # longer budget and a couple of retries - a single timeout must not
+            # leave the host looking offline for minutes.
+            budget = self.cfg.get_int("PCC_INVENTORY_TIMEOUT", 150)
+            for attempt in range(1, 4):
+                try:
+                    self.client.post("/api/agent/inventory", data, timeout=budget)
+                    self.last_inventory = time.time()
+                    return True
+                except signing.TransportError as e:
+                    if e.status in (401, 403):
+                        LOG("inventory rejected:", e)
+                        return False
+                    LOG(f"inventory upload attempt {attempt} failed: {e}")
+                    if attempt < 3:
+                        time.sleep(3 * attempt)
+                except Exception as e:  # noqa: BLE001
+                    LOG("inventory error:", e)
+                    return False
+            return False
 
     # ------------------------------------------------------------------ tasks
     def run_task(self, task: dict) -> None:
@@ -216,7 +231,7 @@ class Agent:
             try:
                 payload = self.client.post("/api/agent/poll",
                                            {"wait": self.cfg.poll_wait},
-                                           timeout=self.cfg.poll_wait + 45)
+                                           timeout=self.cfg.poll_wait + 90)
                 backoff = 2
                 task = payload.get("task")
                 if task:

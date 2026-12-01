@@ -298,6 +298,10 @@ print_server_summary() {
   [[ -n "$pin" ]] && say "  证书指纹 : $pin   ${C_DIM}(Agent enroll --pin 使用)${C_RESET}"
   if [[ "$BIND" == "127.0.0.1" ]]; then
     say "${C_WARN}  当前只监听回环地址。远程访问请用 SSH 隧道或反向代理。${C_RESET}"
+  else
+    say "${C_WARN}  当前监听在 $BIND —— 管理 API 已可被外部访问。${C_RESET}"
+    say "${C_DIM}  建议改为 127.0.0.1 + 反向代理（见 docs/03-operations.md），"
+    say "  或限制来源 IP：ufw allow from <你的IP> to any port $PORT${C_RESET}"
   fi
   say "──────────────────────────────────────────────"
   say "  下一步：proxyctl  →  3) 安装本机 Agent（模式 C）"

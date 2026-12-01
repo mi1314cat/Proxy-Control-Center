@@ -40,7 +40,7 @@
 | 5 | 正确识别四个项目是否安装 | ✅ | rn 上 4/4 + 分享服务全部识别 |
 | 6 | 正确识别每个项目的服务端与客户端 | ✅ | rn：5 个服务端实例；CC：4 个客户端实例 + 1 个 mihomo 服务端目录 |
 | 7 | 正确读取各自版本 | ✅ | Xray 26.3.27 / Mihomo 1.19.32 / Sing-box 1.14.2 / HY2 v2.12.3 |
-| 8 | 正确读取节点 | ✅ | 两台主机合计 **70 个节点**；按 (host, project, role) 分桶 |
+| 8 | 正确读取节点 | ✅ | 两台主机合计 **70 个节点**（修复解析器后 Mihomo 单机 44 个）；按 (host, project, role) 分桶 |
 | 18 | 对接现有分享服务 | ✅ | 读到 **34 条**（30 有效 / 4 停用），跨 5 个 provider |
 | 19 | 正确识别不同内核的分享链接 | ✅ | 按 provider 分组：xray / mihomo / sing-box / hysteria2 / catmi |
 
@@ -196,8 +196,35 @@ bash scripts/e2e-ops.sh https://127.0.0.1:8788 /tmp/cj.txt local
 # dry-run 参数映射
 bash scripts/e2e-dryrun.sh
 
-# 单元测试
+# 单元测试（51 个用例）
 python3 -m unittest discover -s tests -v
 ```
+
+### 从已发布仓库自举验证
+
+```
+$ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh) --mode diag
+▸ 系统诊断
+  系统        : Debian GNU/Linux 13 (trixie)
+  Python      : Python 3.13.5
+  服务端自检
+    version         : 0.1.0 (atlas)
+    manifests       : /opt/proxy-control-center/manifests
+      - hysteria2 / mihomo / share-service / sing-box / xray   （全部加载）
+    users           : 1
+    hosts           : 2
+    web dist        : present
+  Agent 自检
+    agent version   : 0.1.0
+    secret          : present
+    pin             : ce1bce09f19e77da…
+```
+
+这一步验证了：raw 拉取安装器 → codeload 下载源码包 → 服务端与 Agent 自检全链路可用。
+
+单元测试覆盖：密码哈希与强度、主密钥原子创建（含竞态）、密钥包装/篡改检测、
+Agent 签名（body/路径篡改都必须失败）、路径穿越、脱敏、清单契约
+（每个动作的 exec 形态/参数类型/高风险必须确认）、参数注入拒绝、dry-run 不执行、
+Mihomo 监听器解析器（indent-0 列表项）、Hysteria2 listen 解析、env 文件解析。
 
 测试脚本只做只读操作与 dry-run；真正会变更的动作需要人工在 UI 上确认后才会下发。

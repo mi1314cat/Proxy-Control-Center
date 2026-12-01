@@ -70,6 +70,52 @@ ssh -N -L 8788:127.0.0.1:8788 root@<server>
 
 `proxyctl w` 会打印当前入口与隧道命令。
 
+### 1.5 反向代理（长期方案，推荐）
+
+当被管理机器与控制在公网上、或链路对高编号端口不友好时，把控制中心放到
+标准端口 443 后面会稳定得多。
+
+```nginx
+# 控制中心虚拟主机：只监听回环的上游 + 正常的 TLS
+server {
+    listen 443 ssl http2;
+    server_name cc.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/cc.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cc.example.com/privkey.pem;
+
+    # SSE（任务实时日志）必须关闭缓冲并放长超时
+    location / {
+        proxy_pass         http://127.0.0.1:8788;
+        proxy_http_version 1.1;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_buffering    off;
+        proxy_read_timeout 3600s;
+        client_max_body_size 8m;
+    }
+}
+```
+
+对应服务端配置（`/etc/proxy-control-center/server.env`）：
+
+```ini
+PCC_BIND=127.0.0.1
+PCC_PORT=8788
+PCC_PUBLIC_BASE_URL=https://cc.example.com
+PCC_COOKIE_SECURE=1
+```
+
+然后用 `https://cc.example.com` 注册 Agent。这样：
+
+- 管理端口不再单独暴露
+- 复用已有的 443 与可信证书
+- Agent 的 `--pin` 仍然建议启用（多一层）
+
+> 注意：不要用 `nginx` 的 `proxy_cache` 缓存 `/api/events`，SSE 需要直通。
+
 ---
 
 ## 2. 纳管新主机
