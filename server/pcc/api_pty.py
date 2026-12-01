@@ -47,21 +47,31 @@ def register(router, ctx: Ctx) -> None:
                 })
         return {"actions": out}
 
-    @router.post("/api/pty/sessions")
+    @router.post("/api/pty/sessions", auth="admin")
     def create_session(req: Request):
         body = req.json()
         host_id = (body.get("host_id") or "").strip()
         project_id = (body.get("project_id") or "").strip()
         action_id = (body.get("action_id") or "").strip()
         params = body.get("params") or {}
-        cols = int(body.get("cols") or 100)
-        rows = int(body.get("rows") or 30)
+        def _clamp(v, lo, hi, dflt):
+            try:
+                return max(lo, min(hi, int(v)))
+            except Exception:
+                return dflt
+        cols = _clamp(body.get("cols") or 100, 20, 500, 100)
+        rows = _clamp(body.get("rows") or 30, 5, 300, 30)
         if not (host_id and project_id and action_id):
             raise ApiError(400, "bad_request", "host_id/project_id/action_id required")
 
         host = to_dict(ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,)))
         if not host:
             raise ApiError(404, "not_found", f"unknown host {host_id}")
+        if not host.get("enabled", 1):
+            raise ApiError(403, "host_disabled", "host is disabled in the control center")
+        ok, where = transport.pty_supported(host)
+        if not ok:
+            raise ApiError(400, "pty_unavailable", where)
 
         try:
             act, clean = mgr.resolve_action(ctx.reg, project_id, action_id, params)
@@ -70,6 +80,13 @@ def register(router, ctx: Ctx) -> None:
                          target=f"{host_id}/{project_id}/{action_id}",
                          ip=req.client_ip, result="denied", detail={"reason": str(e)})
             raise ApiError(403, "pty_denied", str(e))
+
+        # 高风险动作必须显式确认（与 /api/actions 同一语义，不能从终端绕过）
+        confirm = body.get("confirm")
+        if act.requires_confirm and confirm != act.id:
+            raise ApiError(428, "confirmation_required",
+                           f"'{act.title}' 是 {act.risk} 风险操作，"
+                           f"需带 confirm='{act.id}' 才能打开终端")
 
         # 执行上下文：路径占位符
         fn = None
@@ -80,7 +97,7 @@ def register(router, ctx: Ctx) -> None:
         except Exception:
             paths = None
         install_dir = getattr(paths, "install_dir", "") or ""
-        exec_desc = _exec_context(host_id, project_id, install_dir)
+        exec_desc = _exec_context(host, project_id, install_dir)
 
         try:
             argv, env = mgr.build_argv(act, clean, ctx=exec_desc)
@@ -134,6 +151,16 @@ def register(router, ctx: Ctx) -> None:
         from . import ws as wsmod
         from .pty.session import PtyError, PtySession
 
+        # Origin 必须在消费 ticket 之前校验，否则跨域请求能白白烧掉合法 ticket
+        origin = req.header("origin")
+        if origin:
+            from urllib.parse import urlsplit
+            u = urlsplit(origin)
+            if u.netloc != (req.header("host") or "") and u.hostname not in (
+                    "127.0.0.1", "localhost", "::1"):
+                _reject(handler, 403, "bad origin")
+                return True
+
         q_ticket = (req.query.get("ticket") or [""])[0]
         actor = req.ctx.get("user", {}).get("username", "")
         try:
@@ -145,15 +172,11 @@ def register(router, ctx: Ctx) -> None:
                 not secrets.compare_digest(entry["ticket"], q_ticket):
             _reject(handler, 403, "invalid or already used session ticket")
             return True
+        # ticket 有效期 120s（创建后必须尽快连上）
+        if util.now() - float(entry.get("created_at") or 0) > 120:
+            _reject(handler, 403, "session ticket expired (120s)")
+            return True
         entry["ticket"] = ""     # 一次性
-        origin = req.header("origin")
-        if origin:
-            from urllib.parse import urlsplit
-            u = urlsplit(origin)
-            if u.netloc != (req.header("host") or "") and u.hostname not in (
-                    "127.0.0.1", "localhost", "::1"):
-                _reject(handler, 403, "bad origin")
-                return True
 
         try:
             wsmod.handshake(handler, "pcc.pty.v1")
@@ -164,8 +187,13 @@ def register(router, ctx: Ctx) -> None:
         handler.close_connection = True
 
         sess = entry["session"]
-        cols = int((req.query.get("cols") or [sess.cols])[0])
-        rows = int((req.query.get("rows") or [sess.rows])[0])
+        def _clamp(v, lo, hi, dflt):
+            try:
+                return max(lo, min(hi, int(v)))
+            except Exception:
+                return dflt
+        cols = _clamp((req.query.get("cols") or [sess.cols])[0], 20, 500, sess.cols)
+        rows = _clamp((req.query.get("rows") or [sess.rows])[0], 5, 300, sess.rows)
         try:
             sess.resize(cols, rows)
         except Exception:
@@ -182,10 +210,22 @@ def register(router, ctx: Ctx) -> None:
 
 
 # --------------------------------------------------------------------------- helpers
-def _exec_context(host_id: str, project_id: str, install_dir: str) -> dict:
-    base = "/var/lib/proxy-control-center/projects"
-    return {"_scripts": f"{base}/{project_id}", "_install_dir": install_dir,
-            "_config_path": "", "_service": ""}
+def _exec_context(host: dict, project_id: str, install_dir: str) -> dict:
+    """按主机解析占位符。
+
+    `{_scripts}` 必须指向**目标主机**上的原项目源码目录：
+      * 本机：PCC_LOCAL_SCRIPTS_BASE（默认 /var/lib/proxy-control-center/projects）
+      * 远程：host.scripts_base（显式配置），否则 PCC_REMOTE_SCRIPTS_BASE
+    绝不能用控制中心的本地路径去跑远程终端 —— 那会在错误机器上找一个不存在的脚本。
+    """
+    from .config import CONFIG
+    tr = (host.get("transport") or "local").strip().lower()
+    if tr == "ssh":
+        base = (host.get("scripts_base") or "").strip() or CONFIG.remote_scripts_base
+    else:
+        base = (host.get("scripts_base") or "").strip() or CONFIG.local_scripts_base
+    return {"_scripts": f"{base.rstrip('/')}/{project_id}",
+            "_install_dir": install_dir, "_config_path": "", "_service": ""}
 
 
 def _reject(handler, status: int, message: str) -> None:
@@ -218,16 +258,29 @@ def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:
                 conn.send_close(1000, "pty exited")
             except Exception:
                 pass
+            # 关键：PTY 结束后必须打断主循环阻塞的 conn.recv()，
+            # 否则浏览器不主动关闭就会永久占一个 handler 线程
+            try:
+                import socket as _s
+                if getattr(conn, "sock", None) is not None:
+                    conn.sock.shutdown(_s.SHUT_RDWR)
+            except Exception:
+                pass
             done.set()
 
     th = threading.Thread(target=reader, daemon=True)
     th.start()
     try:
         while not done.is_set():
-            msg = conn.recv()
+            try:
+                msg = conn.recv()
+            except Exception:   # EOFError / WSError(peer closed) 都表示客户端走了
+                break
             if msg is None:
                 break
             kind, payload = msg
+            if kind == "close":
+                break
             if kind == "text":
                 try:
                     data = json.loads(payload.decode("utf-8", "replace"))

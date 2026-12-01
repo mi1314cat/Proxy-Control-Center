@@ -308,6 +308,7 @@ class Database:
                 ("ssh_user", "ALTER TABLE hosts ADD COLUMN ssh_user TEXT"),
                 ("ssh_port", "ALTER TABLE hosts ADD COLUMN ssh_port INTEGER"),
                 ("ssh_key", "ALTER TABLE hosts ADD COLUMN ssh_key TEXT"),
+                ("scripts_base", "ALTER TABLE hosts ADD COLUMN scripts_base TEXT"),
             ):
                 if name not in cols:
                     c.execute(ddl)

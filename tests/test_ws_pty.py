@@ -49,6 +49,12 @@ DEMO_MANIFEST = {
         "group": "nodes", "risk": "low", "confidence": "verified", "params": {},
         "exec": {"kind": "pty", "path": "", "args": [], "steps": [], "env": {},
                  "initial_wait": 0.5},
+    }, {
+        "id": "core.uninstall.server", "title": "Demo uninstall", "role": "server",
+        "group": "lifecycle", "risk": "critical", "requires_confirm": True,
+        "confidence": "experimental", "params": {},
+        "exec": {"kind": "pty", "path": "", "args": [], "steps": [], "env": {},
+                 "initial_wait": 0.5},
     }],
 }
 
@@ -125,7 +131,8 @@ class WebSocketPtyE2ETests(unittest.TestCase):
         mandir = os.path.join(d, "manifests")
         os.makedirs(os.path.join(mandir, "projects"))
         man = json.loads(json.dumps(DEMO_MANIFEST))
-        man["actions"][0]["exec"]["path"] = script
+        for a in man["actions"]:
+            a["exec"]["path"] = script
         with open(os.path.join(mandir, "projects", "demo.json"), "w") as fh:
             json.dump(man, fh)
 
@@ -221,6 +228,34 @@ class WebSocketPtyE2ETests(unittest.TestCase):
                           f"交互未完成，输出: {text[-300:]!r}")
         finally:
             ws.close()
+
+    def test_requires_confirm_is_enforced(self):
+        """高风险 pty 动作必须带 confirm，不能从终端绕过确认。"""
+        # 用真实 manifest 里的一个 requires_confirm pty 动作（hysteria2 卸载）
+        st, body, _ = self._call("/api/pty/sessions",
+                                 {"host_id": self.host_id, "project_id": "demo",
+                                  "action_id": "core.uninstall.server"},
+                                 self.cookie, self.csrf)
+        self.assertEqual(st, 428, body)
+        self.assertEqual(body["error"]["code"], "confirmation_required")
+
+    def test_disabled_host_rejected(self):
+        import sqlite3
+        # 直接改库把主机禁用（同进程，无 WAL 冲突）
+        c = sqlite3.connect(self.ctx.cfg.db_path)
+        c.execute("UPDATE hosts SET enabled=0 WHERE id=?", (self.host_id,))
+        c.commit(); c.close()
+        try:
+            st, body, _ = self._call("/api/pty/sessions",
+                                     {"host_id": self.host_id, "project_id": "demo",
+                                      "action_id": "node.create"},
+                                     self.cookie, self.csrf)
+            self.assertEqual(st, 403)
+            self.assertEqual(body["error"]["code"], "host_disabled")
+        finally:
+            c = sqlite3.connect(self.ctx.cfg.db_path)
+            c.execute("UPDATE hosts SET enabled=1 WHERE id=?", (self.host_id,))
+            c.commit(); c.close()
 
     def test_ticket_is_one_shot(self):
         st, sess, _ = self._call("/api/pty/sessions",

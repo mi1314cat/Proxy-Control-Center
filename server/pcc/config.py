@@ -90,6 +90,12 @@ class Config:
     # metrics retention (days)
     metrics_retention_days: int = env_int("PCC_METRICS_RETENTION_DAYS", 30)
 
+    # 原项目源码目录（adapter 通过 {_scripts} 引用）
+    local_scripts_base: str = env("PCC_LOCAL_SCRIPTS_BASE",
+                                  "/var/lib/proxy-control-center/projects")
+    remote_scripts_base: str = env("PCC_REMOTE_SCRIPTS_BASE",
+                                   "/var/lib/proxy-control-center/projects")
+
     # behavior
     demo_mode: bool = env_bool("PCC_DEMO_MODE", False)
     dev_reload: bool = env_bool("PCC_DEV_RELOAD", False)

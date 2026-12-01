@@ -74,6 +74,12 @@ def start_reaper(ctx: Ctx) -> threading.Thread:
         while True:
             try:
                 ctx.hub.reap_timeouts()
+                # PTY 会话必须一起清扫：否则 max_seconds/idle_seconds 不生效，
+                # 结束的会话会永久留在 manager._sessions 里
+                if ctx.pty is not None:
+                    killed = ctx.pty.sweep()
+                    if killed:
+                        print(f"[pcc] pty sweep closed {len(killed)} session(s)", flush=True)
                 if time.time() - last_prune > 3600:
                     last_prune = time.time()
                     ctx.db.prune(CONFIG.metrics_retention_days)
