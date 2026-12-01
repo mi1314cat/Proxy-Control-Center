@@ -521,7 +521,8 @@ def _batch_generate(params, log_cb, progress_cb):
             raise RuntimeError(f"找不到 {script}")
         env = {
             "SB_NONINTERACTIVE": "1",
-            "SB_BATCH": "1",
+            # 注意：这里绝不能设 SB_BATCH=1 —— 它会让菜单 read 只取默认值且不消费
+            # 输入，实测导致"无效选项"后空转 32 次被强制退出。
             "SB_NO_RELOAD": "1",
             "SB_ROOT": install_dir,
             "SB_BATCH_PORT_START": env_get("port_start", "31000"),
@@ -536,7 +537,7 @@ def _batch_generate(params, log_cb, progress_cb):
             env["SB_BATCH_CDN_DOMAIN"] = str(params["cdn_domain"])
         log_cb("meta", "调用 sing-box 原项目 conf/batch.sh（非交互菜单路径）")
         res = proc.run_stream(["bash", script, "batch"], log_cb, timeout=3600,
-                              env_extra=env, stdin_data="2\n")
+                              env_extra=env, stdin_data="2\n0\n")
         progress_cb(85, "validating")
         check = proc.run_stream(["bash", script, "check"], log_cb, timeout=300,
                                 env_extra={"SB_ROOT": install_dir})
@@ -573,6 +574,18 @@ def _batch_generate(params, log_cb, progress_cb):
         }
         if params.get("reality_dest"):
             env["ALL_REALITY_DEST"] = str(params["reality_dest"])
+        # all.sh:455 硬性要求 UUID；面板也是从 install_info.env 复用
+        info = os.path.join(install_dir, "install_info.env")
+        uuid_val = ""
+        if os.path.isfile(info):
+            m = re.search(r'^UUID=["\']?([^"\'\n]+)', readers._read(info), re.M)
+            if m:
+                uuid_val = m.group(1)
+        if uuid_val:
+            env["UUID"] = uuid_val
+            log_cb("meta", "已复用 install_info.env 的 UUID")
+        else:
+            log_cb("meta", "! install_info.env 里没有 UUID，脚本可能报错")
         log_cb("meta", "调用 mihomo 原项目 src/conf/all.sh --quick")
         res = proc.run_stream(argv, log_cb, timeout=3600, env_extra=env)
         return {"ok": res["exit_code"] == 0, "generator_exit": res["exit_code"],
