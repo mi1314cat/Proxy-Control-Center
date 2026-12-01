@@ -142,7 +142,8 @@
 
 ## 七、P5 回归
 
-- 单测：`python3 -m unittest discover -s tests` → **292 OK**（本轮新增 `test_scripts.py` 32、
+- 单测：`python3 -m unittest discover -s tests` → **294 OK**（本轮新增 `test_scripts.py` 36、
+  `test_pty_abandon.py` 2、
   `test_pty_arch.py` 55、`test_clients_cc.py` 71；QA 后补 3 个回归测试）。
 - 验收脚本：`scripts/acceptance_round2.py --pty` → 除 rn 客户端（本就未安装，PARTIAL）外全 PASS；
   结果落盘 `/root/deepseek/pcc/shots/acceptance.json`。
@@ -157,8 +158,8 @@ QA 报告：`/root/deepseek/pcc/qa-report.md`（只读复核，未改仓库）�
 
 | QA 发现 | 处理 |
 |---|---|
-| **D-1 PTY 泄漏（高）**：会话建了但 WS 从未连上不会被回收，真机上 hy2 面板锁被占 9 分钟 | 已修：`consume_ticket` 记录 `ticket_consumed`；`sweep()` 对「票据过期且从未连过 WS」的会话直接判 `abandoned` 回收 |
-| **D-2 静默跑本机（高）**：`transport` 默认 `'local'`，远程地址的主机会用 LocalExecutor | 已修：`effective_transport()`（远程地址 + 未配置 transport → 拒绝执行并提示配置 ssh；回环/无地址才 local）+ `host_reachable` 同步 + 3 个回归测试 |
+| **D-1 PTY 泄漏（高）**：会话建了但 WS 从未连上不会被回收，真机上 hy2 面板锁被占 9 分钟 | 已修：`consume_ticket` 记录 `ticket_consumed`；`sweep()` 对「票据过期且从未连过 WS」的会话判 `abandoned` 回收；回归 `tests/test_pty_abandon.py`（2 例，真 forkpty） |
+| **D-2 静默跑本机（高）**：`transport` 默认 `'local'`，远程地址的主机会用 LocalExecutor | 已修两处：①`POST /api/hosts` 远程地址默认 `ssh`（回环才 local）；②`effective_transport()` 对 `kind=remote + transport=local + 非回环` 直接拒绝；`host_reachable` 同步；实测新建远程主机得到 `root@192.0.2.10:22`，脏数据扫描返回明确 ExecError；回归 `NoSilentLocalFallbackTests`/`HostCreateTransportTests` |
 | **D-6 泵崩溃**：TEXT 帧是合法 JSON 标量（`"0"`）时 `data.get` 抛 AttributeError，客户端收不到 exit 帧 | 已修：`if not isinstance(data, dict): continue` + 回归测试 |
 | 文档数字：脱敏 63→**83**；`layout-proof` 第 3 节是常量自加；docs/10 与 docs/11 的 11→10/10→11 顺序矛盾；docs/04 过期 | 已改 docs/11（数字、证据链边界）；docs/04 标注为历史记录、以 docs/11 为准；节点变化统一表述为「创建 10→11，删除 11→10」 |
 | 会话创建注入耗时 12–16s（文档未提） | 已记录：SSH 目标上脚本解析 + 菜单启动合计 12–16s，属正常（一次 ssh 往返 + 原脚本自检） |
