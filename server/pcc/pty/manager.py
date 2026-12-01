@@ -91,7 +91,15 @@ class PtyManager:
     # ------------------------------------------------------------------ 创建
     def create(self, *, actor: str, host: str, project_id: str, action_id: str,
                argv: list[str], env: dict, cwd: str | None = None,
-               cols: int = 100, rows: int = 30) -> str:
+               cols: int = 100, rows: int = 30,
+               host_row: dict | None = None) -> str:
+        # host_row 给出时，按 transport 决定在本地还是远端启动
+        # （本机 forkpty；远程 forkpty 包住 ssh -tt，这样 Ctrl-C/窗口大小才传得过去）
+        launch_argv, launch_env, launch_cwd = argv, env, cwd
+        if host_row is not None:
+            from ..transport import build_pty_launch
+            launch_argv, launch_env, launch_cwd = build_pty_launch(
+                host_row, argv, env, cwd)
         with self._lock:
             live = [s for s in self._sessions.values() if s["session"].exit_code is None]
             if len(live) >= self.max_sessions:
@@ -113,11 +121,13 @@ class PtyManager:
                 except Exception:
                     pass
 
-        sess = PtySession(argv, env=env, cwd=cwd, cols=cols, rows=rows,
+        sess = PtySession(launch_argv, env=launch_env, cwd=launch_cwd,
+                          cols=cols, rows=rows,
                           max_seconds=self.max_seconds,
                           idle_seconds=self.idle_seconds, on_audit=audit)
         entry = {
             "id": sid, "actor": actor, "host": host,
+            "launch_argv": launch_argv,
             "project_id": project_id, "action_id": action_id,
             "argv": argv, "created_at": time.time(), "session": sess,
             "closed": False,

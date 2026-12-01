@@ -106,6 +106,45 @@ class PtySessionTests(unittest.TestCase):
             PtySession([])
 
 
+class SshPtyLaunchTests(unittest.TestCase):
+    """审计发现：PTY 不能默认跑在控制中心；ssh 主机必须 forkpty 包 ssh -tt。"""
+
+    def test_local_host_uses_argv_directly(self):
+        from pcc.transport import build_pty_launch
+        argv, env, cwd = build_pty_launch(
+            {"id": "h", "name": "n"}, ["bash", "/x.sh"], {"A": "b"}, "/tmp")
+        self.assertEqual(argv, ["bash", "/x.sh"])
+        self.assertEqual(env, {"A": "b"})
+        self.assertEqual(cwd, "/tmp")
+
+    def test_ssh_host_wraps_with_tt(self):
+        from pcc.transport import build_pty_launch
+        host = {"id": "h", "name": "cc", "address": "192.0.2.10",
+                "transport": "ssh", "ssh_user": "root", "ssh_port": 22,
+                "ssh_key": "/root/.ssh/id_ed25519"}
+        argv, env, cwd = build_pty_launch(host, ["bash", "/cache/x.sh"],
+                                          {"A": "b"}, "/root/catmi")
+        self.assertEqual(argv[0], "ssh")
+        joined = " ".join(argv)
+        self.assertIn("-tt", argv)                 # 必须分配远端 tty
+        self.assertIn("root@192.0.2.10", joined)
+        self.assertNotIn("-T", argv)
+        # 远端命令是最后一条、且做了转义（含 cd 与 env）
+        remote = argv[-1]
+        self.assertIn("A=b", remote)
+        self.assertIn("cd ", remote)
+        self.assertIn("bash", remote)
+        self.assertEqual(env, {})                  # 本地不继承 PCC_* 环境
+
+    def test_pty_supported_reports_mode(self):
+        from pcc.transport import pty_supported
+        ok, why = pty_supported({"id": "h", "name": "n"})
+        self.assertTrue(ok); self.assertIn("local", why)
+        ok2, why2 = pty_supported({"id": "h2", "name": "cc", "address": "1.2.3.4",
+                                   "transport": "ssh"})
+        self.assertTrue(ok2); self.assertIn("ssh", why2)
+
+
 class PtyManagerTests(unittest.TestCase):
     def setUp(self):
         self.reg = actions.Registry(MANIFEST_DIR)
