@@ -731,22 +731,12 @@
     },
     {
       "id": "node.delete",
-      "title": "删除节点",
+      "title": "删除节点（交互菜单）",
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "server.sh node menu; deleting also revokes the tag's shares",
-      "params": {
-        "node_keys": {
-          "kind": "string",
-          "multiple": true,
-          "required": true
-        },
-        "dry_run": {
-          "kind": "bool",
-          "default": false
-        }
-      },
+      "description": "打开 mihomo server.sh 的节点菜单，在网页终端里操作；删除会吊销该 tag 的分享令牌。",
+      "params": {},
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/src/server.sh",

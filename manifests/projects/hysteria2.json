@@ -696,22 +696,12 @@
     },
     {
       "id": "node.delete",
-      "title": "删除节点",
+      "title": "删除节点（交互菜单）",
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "Node delete requires the literal token DEL; the transcript is recorded so the operator can verify it",
-      "params": {
-        "node_keys": {
-          "kind": "string",
-          "multiple": true,
-          "required": true
-        },
-        "dry_run": {
-          "kind": "bool",
-          "default": false
-        }
-      },
+      "description": "打开 hy2-panel-b.sh 的删除节点菜单；原项目要求输入字面量 DEL 作为二次确认，终端里会原样提示。",
+      "params": {},
       "exec": {
         "kind": "pty",
         "path": "{_scripts}/hy2-panel-b.sh",

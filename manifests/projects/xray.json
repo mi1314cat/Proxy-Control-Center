@@ -738,32 +738,21 @@
     },
     {
       "id": "node.delete",
-      "title": "删除节点",
+      "title": "删除节点（交互菜单）",
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "conf/node.sh delete (needs one piped confirmation).",
-      "params": {
-        "node_keys": {
-          "kind": "string",
-          "multiple": true,
-          "required": true
-        },
-        "dry_run": {
-          "kind": "bool",
-          "default": false
-        }
-      },
+      "description": "打开 Xray 自己的 conf/node.sh delete 菜单，在网页终端里选节点并确认；原项目会同步清理分享引用与 nginx CDN 站点。",
+      "params": {},
       "exec": {
-        "kind": "script",
+        "kind": "pty",
         "path": "{_scripts}/conf/node.sh",
-        "interpreter": "bash",
-        "args": [
+        "steps": [
           "delete"
         ],
-        "env": {
-          "XRAY_BASE": "{_install_dir}"
-        }
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0
       },
       "requires_confirm": true,
       "requires_backup": false,

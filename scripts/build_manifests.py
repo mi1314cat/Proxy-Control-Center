@@ -198,13 +198,12 @@ def xray():
             confidence=CONF_EXPERIMENTAL,
             description="conf/<proto>.sh add with X_BATCH=1; the audited scripts still "
                         "contain unguarded reads, so this runs with /dev/null stdin."),
-        act("node.delete", "删除节点", role="server", group="nodes", risk="high",
-            params={"node_keys": {"kind": "string", "multiple": True, "required": True},
-                    **P_DRY},
-            exec_=script("{_scripts}/conf/node.sh", args=["delete"],
-                         env={"XRAY_BASE": "{_install_dir}"}),
+        act("node.delete", "删除节点（交互菜单）", role="server", group="nodes",
+            risk="high", params={},
+            exec_=pty("{_scripts}/conf/node.sh", ["delete"], initial_wait=2.0),
             confidence=CONF_EXPERIMENTAL,
-            description="conf/node.sh delete (needs one piped confirmation)."),
+            description="打开 Xray 自己的 conf/node.sh delete 菜单，在网页终端里"
+                        "选节点并确认；原项目会同步清理分享引用与 nginx CDN 站点。"),
         act("node.batch_create", "一键全协议生成", role="server", group="nodes",
             risk="high", timeout=3600,
             params={
@@ -348,12 +347,12 @@ def mihomo():
             confidence=CONF_EXPERIMENTAL,
             description="src/conf/<Proto>.sh add is prompt-driven; the pty driver answers "
                         "the audited prompt order and records the transcript."),
-        act("node.delete", "删除节点", role="server", group="nodes", risk="high",
-            params={"node_keys": {"kind": "string", "multiple": True, "required": True},
-                    **P_DRY},
+        act("node.delete", "删除节点（交互菜单）", role="server", group="nodes",
+            risk="high", params={},
             exec_=pty("{_scripts}/src/server.sh", ["1"], initial_wait=2.5),
             confidence=CONF_EXPERIMENTAL,
-            description="server.sh node menu; deleting also revokes the tag's shares"),
+            description="打开 mihomo server.sh 的节点菜单，在网页终端里操作；"
+                        "删除会吊销该 tag 的分享令牌。"),
         act("node.batch_create", "一键全协议生成", role="server", group="nodes",
             risk="high", timeout=3600,
             params={
@@ -512,24 +511,12 @@ def singbox():
                               "SB_ROOT": "{_install_dir}"}),
             description="The audited SB_BATCH environment contract is the only way to "
                         "create a node with a real server address (lib.sh:426)."),
-        act("node.delete", "删除节点", role="server", group="nodes", risk="high",
-            params={
-                "protocol": {"kind": "enum", "required": True, "values": protos,
-                             "presets": {
-                                 "vless": "VLESS 节点", "vmess": "VMess 节点",
-                                 "trojan": "Trojan 节点", "shadowsocks": "SS 节点",
-                                 "hysteria2": "Hysteria2 节点", "tuic": "TUIC 节点",
-                                 "anytls": "AnyTLS 节点", "shadowtls": "ShadowTLS 节点",
-                                 "naive": "NaiveProxy 节点",
-                             }},
-                "node_keys": {"kind": "string", "multiple": True},
-                **P_DRY,
-            },
-            exec_=script("{_install_dir}/conf/{protocol}.sh", args=["del"],
-                         env={"SB_ROOT": "{_install_dir}"}),
+        act("node.delete", "删除节点（交互菜单）", role="server", group="nodes",
+            risk="high", params={},
+            exec_=pty("{_install_dir}/sing-box.sh", ["node"], initial_wait=2.5),
             confidence=CONF_EXPERIMENTAL,
-            description="调用协议模块自己的 del → delete_config：删除配置片段、"
-                        "吊销该 tag 的分享令牌、移除对应 nginx CDN 站点，均为原项目内部逻辑。"),
+            description="打开 sing-box 自己的节点菜单（sing-box.sh node），"
+                        "在网页终端里选协议与节点；删除会吊销分享令牌并移除 nginx 站点。"),
         act("node.batch_create", "一键全协议生成", role="server", group="nodes",
             risk="high", timeout=3600,
             params={
@@ -671,13 +658,12 @@ def hysteria2():
             description="按 hy2-panel-b.sh 的 node_add 提问顺序逐项喂入："
                         "伪装域名 / 端口 / 端口跳跃 / obfs 密码 / 拥塞控制，"
                         "其中伪装、跳跃、混淆都是可选项（留空=不启用，脚本走默认）。"),
-        act("node.delete", "删除节点", role="server", group="nodes", risk="high",
-            params={"node_keys": {"kind": "string", "multiple": True, "required": True},
-                    **P_DRY},
+        act("node.delete", "删除节点（交互菜单）", role="server", group="nodes",
+            risk="high", params={},
             exec_=pty("{_scripts}/hy2-panel-b.sh", ["1", "1", "4"], initial_wait=3.0),
             confidence=CONF_EXPERIMENTAL,
-            description="Node delete requires the literal token DEL; the transcript is "
-                        "recorded so the operator can verify it"),
+            description="打开 hy2-panel-b.sh 的删除节点菜单；原项目要求输入字面量 DEL "
+                        "作为二次确认，终端里会原样提示。"),
         act("node.batch_create", "一键全协议生成", role="server", group="nodes",
             risk="medium", timeout=900, params=P_DRY,
             exec_=pty("{_scripts}/hy2-panel-b.sh", ["1", "1", "5"], initial_wait=3.0),
