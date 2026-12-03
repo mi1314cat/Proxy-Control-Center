@@ -109,7 +109,8 @@ def register(router, ctx: Ctx) -> None:
                 except Exception:  # noqa: BLE001
                     used[kp.kernel] = []
 
-        # 清理临时证书软链目录
+        # 注意：证书目录是**持久**的（生成的配置会引用它），不能删。
+        # 只清理历史遗留的 /tmp 临时目录。
         batch.cleanup_temp([kp.env.get("CERTS_DIR", "") for kp in plan.kernels])
 
         ok_n = sum(1 for r in results if r.ok)

@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import role
+from .config import CONFIG
 from .util import ApiError
 
 #: 各内核安装目录候选
@@ -247,29 +248,34 @@ def detect(kernel: str) -> dict:
 
 # --------------------------------------------------------------------------- 证书
 def _certs_dir_for(cert: dict) -> tuple[str, list[str]]:
-    """为某个证书建一个只含它的临时目录（软链），供原生脚本的扫描器命中。
+    """为某个证书建一个只含它的**持久**目录（软链），供原生脚本的扫描器命中。
 
-    关键：**不改动、不复制、不移动**原证书；只是让上游扫描器在它自己的
-    ``CERTS_DIR`` 里只看到这一张。Mihomo 支持 ``CERTS_DIR``。
+    为什么不能用 /tmp：实测 Mihomo 会把 ``CERTS_DIR`` 里的**路径**写进生成的配置。
+    如果那是临时目录、部署后删除，配置就会指向不存在的文件（重启即坏）。
+    所以这里放在 PCC 自己的数据目录下，路径长期有效。
+
+    仍然**不改动、不复制、不移动**原证书，只做软链。
     """
     crt = cert.get("cert_path") or ""
     key = cert.get("key_path") or ""
     domain = cert.get("domain") or ""
     if not (crt and key and domain):
         return "", []
-    d = tempfile.mkdtemp(prefix="pcc-certs-")
-    os.chmod(d, 0o700)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", domain)[:80] or "cert"
+    d = os.path.join(CONFIG.data_dir, "certs", safe)
     notes = []
     try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
         c1 = os.path.join(d, f"cert-{domain}.crt")
         k1 = os.path.join(d, f"key-{domain}.key")
-        os.symlink(crt, c1)
-        os.symlink(key, k1)
-        notes.append(f"临时证书目录 {d}（软链到原证书，未修改原件）")
+        for link, target in ((c1, crt), (k1, key)):
+            if os.path.islink(link) or os.path.exists(link):
+                os.unlink(link)
+            os.symlink(target, link)
+        notes.append(f"证书目录 {d}（软链到原证书，未修改原件；持久路径，配置引用不会失效）")
         return d, notes
     except OSError as e:
-        shutil.rmtree(d, ignore_errors=True)
-        return "", [f"创建临时证书目录失败: {e}"]
+        return "", [f"准备证书目录失败: {e}"]
 
 
 # --------------------------------------------------------------------------- 规划
@@ -546,6 +552,8 @@ def used_certificates(install_dir: str) -> list[str]:
 
 
 def cleanup_temp(paths: list[str]) -> None:
+    """只清理历史遗留的**临时**证书目录；持久目录（data_dir/certs）必须保留，
+    因为生成的配置会引用它们。"""
     for p in paths:
         if p and os.path.isdir(p) and p.startswith("/tmp/pcc-certs-"):
             shutil.rmtree(p, ignore_errors=True)

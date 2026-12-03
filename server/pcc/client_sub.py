@@ -175,6 +175,32 @@ class _Runner:
             return 127, "", str(e)
 
 
+def normalize_content(kernel: str, content: str) -> tuple[str, list[dict]]:
+    """把服务端下发的通道内容规范成"可直接应用的原生文本"。
+
+    实测问题：HY2 通道下发的是 JSON 信封
+    ``{"format":"hy2-client-yaml","hysteria":"...","mihomo":"...","nodes":[{...}]}``，
+    而应用层期望的是原生 YAML；直接丢进去会被静态校验判成"缺少 server"。
+    这里解包成 hysteria 段（多节点时附带每个节点的段落）。
+    """
+    if kernel != "hysteria2":
+        return content, []
+    text = content.lstrip()
+    if not text.startswith("{"):
+        return content, []            # 已经是原生 YAML
+    try:
+        doc = json.loads(content)
+    except ValueError:
+        return content, []
+    if not isinstance(doc, dict):
+        return content, []
+    nodes = doc.get("nodes") or []
+    hy = doc.get("hysteria") or ""
+    if not hy and nodes:
+        hy = nodes[0].get("hysteria", "")
+    return (hy or content), [n for n in nodes if isinstance(n, dict)]
+
+
 def _applier(dry_run: bool = False):
     from .client_apply import ClientApplier
     return ClientApplier(_Runner(), CLIENT_PATHS,
@@ -215,7 +241,12 @@ def sync(db, kernels: list[str], *, dry_run: bool = False) -> dict:
                             "message": f"将应用 {len(content)} 字节（{ctype or 'unknown'}）"})
             continue
         fmt = "yaml" if (ctype or "").endswith("yaml") or k in ("mihomo", "hysteria2") else "json"
-        r = applier.apply(k, content, fmt=fmt)
+        apply_text, nodes = normalize_content(k, content)
+        if k == "hysteria2":
+            results_extra = {"nodes": len(nodes)} if nodes else {}
+        else:
+            results_extra = {}
+        r = applier.apply(k, apply_text, fmt=fmt)
         results.append({"kernel": k, "ok": r.ok, "stage": r.stage,
                         "message": r.message, "rolled_back": getattr(r, "rolled_back", False),
                         "validation": getattr(r, "validation", {})})
