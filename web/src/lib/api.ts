@@ -184,6 +184,38 @@ export const KERNEL_LABEL: Record<string, string> = {
   xray: 'Xray', mihomo: 'Mihomo', 'sing-box': 'Sing-box', hysteria2: 'Hysteria2',
 }
 
+/* ------------------------------------------------------------------ subscription */
+export interface ChannelStatus {
+  available: boolean
+  format: string
+  bytes: number
+  count: number
+  reason: string
+}
+
+export interface SubKernelStat {
+  fetch_count: number
+  last_fetch_at: number | null
+  last_bytes: number | null
+}
+
+export interface SubscriptionRow {
+  id: string
+  label: string
+  token_hint: string
+  masked_url: string
+  state: 'active' | 'disabled' | 'revoked' | 'expired' | 'quota_exhausted'
+  kernels: string[]
+  expires_at: number | null
+  max_syncs: number
+  sync_count: number
+  created_at: number
+  updated_at: number
+  revoked_at: number | null
+  note: string
+  kernel_stats: Record<string, SubKernelStat>
+}
+
 /* ------------------------------------------------------------------ dashboard */
 export type PccRole = 'server' | 'client'
 
