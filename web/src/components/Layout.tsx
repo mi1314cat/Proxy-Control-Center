@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import {
   LayoutDashboard, Boxes, Network, Share2, ListChecks, Settings, Moon, Sun,
   LogOut, Menu, X, ShieldCheck, MonitorSmartphone, Router,
-  Terminal as TerminalIcon, Server, KeyRound, type LucideIcon,
+  Terminal as TerminalIcon, Server, KeyRound, Rocket, type LucideIcon,
 } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
 import { Badge } from './ui'
@@ -22,6 +22,7 @@ const GROUPS_SERVER: NavGroup[] = [
     items: [
       { to: '/cores', icon: Boxes, text: '内核管理' },
       { to: '/nodes', icon: Network, text: '节点管理' },
+      { to: '/deploy', icon: Rocket, text: '一键部署' },
     ],
   },
   {
@@ -199,6 +200,7 @@ function pageTitle(path: string): string {
   if (path === '/lan') return '局域网分发'
   if (path === '/sharing') return '分享服务'
   if (path === '/subscription') return '四合一订阅'
+  if (path === '/deploy') return '一键全协议部署'
   if (path === '/console') return '交互终端'
   if (path === '/operations') return '任务与日志'
   if (path === '/security') return '安全与审计'
