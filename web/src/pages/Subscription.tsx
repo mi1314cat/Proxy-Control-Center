@@ -25,6 +25,7 @@ export default function Subscription() {
   const [rows, setRows] = useState<SubscriptionRow[]>([])
   const [channels, setChannels] = useState<Record<string, ChannelStatus>>({})
   const [loading, setLoading] = useState(true)
+  const [publicBase, setPublicBase] = useState('')
   const [err, setErr] = useState('')
   const [creating, setCreating] = useState(false)
   const [justCreated, setJustCreated] = useState<{ url: string; label: string } | null>(null)
@@ -33,8 +34,9 @@ export default function Subscription() {
   const load = useCallback(async () => {
     if (!isServer) { setLoading(false); return }
     try {
-      const d = await api.get<{ subscriptions: SubscriptionRow[]; channels: Record<string, ChannelStatus> }>('/api/subscriptions')
+      const d = await api.get<{ public_base?: string; subscriptions: SubscriptionRow[]; channels: Record<string, ChannelStatus> }>('/api/subscriptions')
       setRows(d.subscriptions ?? [])
+      setPublicBase(d.public_base ?? '')
       setChannels(d.channels ?? {})
       setErr('')
     } catch (e) {
@@ -67,6 +69,15 @@ export default function Subscription() {
 
   return (
     <div className="space-y-4">
+      {publicBase && (
+        <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+          当前对外地址：<code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10.5px]">{publicBase}</code>
+          <span className="ml-2 text-faint">
+            订阅链接应以它开头；若旧链接里是内网主机名（如 server-host），
+            请在「系统设置 → 对外地址」改好后新建订阅。
+          </span>
+        </div>
+      )}
       <PageHeader
         title="统一订阅"
         subtitle="一条主链接分发四个通道；PCC 只打包原项目产物，不生成代理配置"

@@ -16,8 +16,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -51,6 +53,7 @@ class Candidate:
 @dataclass
 class EgressState:
     choice: str = "direct"
+    scope: str = "pcc"          # pcc = 只影响 PCC；system = 整机环境变量
     candidate: dict | None = None
     verified_at: float | None = None
     verified_ok: bool = False
@@ -58,9 +61,106 @@ class EgressState:
     history: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {"choice": self.choice, "candidate": self.candidate,
+        return {"choice": self.choice, "scope": self.scope, "candidate": self.candidate,
                 "verified_at": self.verified_at, "verified_ok": self.verified_ok,
                 "detail": self.detail, "history": self.history[-10:]}
+
+
+# --------------------------------------------------------------------------- 整机出口
+# 说明：这里做的是「系统代理环境变量」，不是透明代理。
+#  - 覆盖：systemd 新启动的服务（manager environment）、登录 shell（profile.d）、
+#          PAM 会话（environment.d）
+#  - 不覆盖：不读环境变量的程序、已有进程（需重启才生效）
+#  - 不碰：iptables / TUN / 路由表
+SCOPES = ("pcc", "system")
+ENV_DIR = "/etc/environment.d"
+ENV_FILE = os.path.join(ENV_DIR, "90-pcc-proxy.conf")
+PROFILE_FILE = "/etc/profile.d/90-pcc-proxy.sh"
+_SYS_KEYS = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+             "ALL_PROXY", "no_proxy", "NO_PROXY")
+
+
+def _no_proxy() -> str:
+    return "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
+
+def system_status() -> dict:
+    """整机代理当前状态（以磁盘文件为准，不靠内存猜测）。"""
+    url = ""
+    if os.path.isfile(ENV_FILE):
+        try:
+            with open(ENV_FILE, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    for key in ("https_proxy=", "HTTPS_PROXY="):
+                        if line.startswith(key):
+                            url = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            pass
+    return {
+        "enabled": bool(url),
+        "url": url,
+        "env_file": ENV_FILE,
+        "profile_file": PROFILE_FILE,
+        "env_file_exists": os.path.isfile(ENV_FILE),
+        "profile_file_exists": os.path.isfile(PROFILE_FILE),
+    }
+
+
+def apply_system(proxy_url: str) -> dict:
+    """把代理写进整机环境（幂等）。"""
+    if not proxy_url:
+        raise ValueError("缺少代理地址")
+    lines = [f'export {k}={proxy_url}' for k in
+             ("http_proxy", "https_proxy", "all_proxy",
+              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")]
+    lines.append(f'export no_proxy="{_no_proxy()}"')
+    lines.append(f'export NO_PROXY="{_no_proxy()}"')
+    try:
+        os.makedirs(ENV_DIR, mode=0o755, exist_ok=True)
+        body = ("# 由 Proxy-Control-Center 写入：整机代理（删除本文件即可关闭）\n"
+                + "\n".join(lines) + "\n")
+        with open(ENV_FILE, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(ENV_FILE, 0o644)
+        with open(PROFILE_FILE, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(PROFILE_FILE, 0o644)
+    except OSError as e:
+        raise RuntimeError(f"写入系统代理文件失败: {e}")
+    _systemctl_env(set_env=True, proxy_url=proxy_url)
+    return system_status()
+
+
+def clear_system() -> dict:
+    """移除整机代理（幂等）。"""
+    for p in (ENV_FILE, PROFILE_FILE):
+        try:
+            if os.path.exists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+    _systemctl_env(set_env=False)
+    return system_status()
+
+
+def _systemctl_env(*, set_env: bool, proxy_url: str = "") -> None:
+    """同步 systemd manager 环境：新启动的服务才会继承。"""
+    if not shutil.which("systemctl"):
+        return
+    try:
+        if set_env:
+            args = ["systemctl", "set-environment"]
+            args += [f"{k}={proxy_url}" for k in
+                     ("http_proxy", "https_proxy", "all_proxy",
+                      "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")]
+            args.append(f"no_proxy={_no_proxy()}")
+            subprocess.run(args, capture_output=True, timeout=10)
+        else:
+            subprocess.run(["systemctl", "unset-environment", *_SYS_KEYS],
+                           capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 # --------------------------------------------------------------------------- 配置目录
@@ -400,7 +500,8 @@ def save_state(db, st: EgressState) -> None:
         db.insert("settings", {"key": SETTINGS_KEY, "value": payload})
 
 
-def set_choice(db, choice: str, candidate: Candidate | None = None) -> EgressState:
+def set_choice(db, choice: str, candidate: Candidate | None = None,
+               scope: str | None = None) -> EgressState:
     choice = (choice or "").strip().lower()
     if choice not in CHOICES:
         raise ValueError(f"未知出口: {choice}（可选 {', '.join(CHOICES)}）")
@@ -427,6 +528,27 @@ def set_choice(db, choice: str, candidate: Candidate | None = None) -> EgressSta
         st.verified_ok = bool(res["ok"])
         st.verified_at = time.time()
         st.detail = res["detail"]
+    if scope is not None:
+        want = (scope or "pcc").strip().lower()
+        if want not in SCOPES:
+            raise ValueError(f"未知作用域: {scope}（可选 {', '.join(SCOPES)}）")
+        st.scope = want
+    # 整机作用域时把代理写进系统环境；否则确保系统环境已清空
+    if st.scope == "system" and st.choice != "direct":
+        cand = st.candidate or {}
+        host, port = cand.get("host"), cand.get("port")
+        scheme = cand.get("scheme") or "http"
+        if host and port:
+            try:
+                info = apply_system(f"{scheme}://{host}:{port}")
+                st.detail = f"{st.detail}；已写入整机代理 {info['url']}"
+            except (RuntimeError, ValueError) as e:
+                st.detail = f"{st.detail}；整机代理写入失败：{e}"
+                st.verified_ok = False
+    else:
+        clear_system()
+        if st.scope == "pcc":
+            st.detail = f"{st.detail}（仅 PCC 自身）"
     save_state(db, st)
     return st
 

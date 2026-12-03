@@ -13,7 +13,7 @@ import {
 import { useStore } from '../lib/store'
 import {
   Badge, Card, CardHeader, EmptyState, Field, KV, PageHeader, ProjectMark,
-  RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton,
+  RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal,
 } from '../components/ui'
 import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
 
@@ -236,8 +236,8 @@ export default function KernelWorkspace() {
             onRun={runAction} currentRole={currentRole} structuredOf={structuredOf} />
         )}
         {tab === 'share' && (
-          <ShareTab kernel={projectId} actions={shareActions} readonly={readonly}
-            onRun={runAction} onTask={setTaskId} />
+          <ShareTab kernel={projectId} role={currentRole} hostId={hostId}
+            actions={shareActions} readonly={readonly} onRun={runAction} />
         )}
         {tab === 'config' && (
           <ConfigTab project={project} actions={byGroup('config', 'lifecycle')} readonly={readonly}
@@ -553,26 +553,9 @@ function ServiceTab({ project, core, actions, logs, readonly, onRun }:
 }
 
 /* ------------------------------------------------------------------ 分享 */
-function ShareTab({ kernel, actions, readonly, onRun, onTask }:
-  { kernel: string; actions: ActionDef[]; readonly: boolean
-    onRun: (a: ActionDef) => void; onTask: (id: string) => void }) {
-  const [rows, setRows] = useState<NodeRow[]>([])
-  const [shares, setShares] = useState<any[]>([])
-  const [loading, setLoading] = useState(true)
-  const [taskId, setTaskId] = useState<string | null>(null)
-
-  useEffect(() => {
-    let alive = true
-    ;(async () => {
-      try {
-        const s = await api.get<{ shares: any[] }>(`/api/shares?project_id=${kernel}&limit=100`)
-        if (alive) setShares(s.shares ?? [])
-      } catch { if (alive) setShares([]) }
-      finally { if (alive) setLoading(false) }
-    })()
-    return () => { alive = false }
-  }, [kernel])
-
+function ShareTab({ kernel, role, hostId, actions, readonly, onRun }:
+  { kernel: string; role: 'server' | 'client'; hostId: string
+    actions: ActionDef[]; readonly: boolean; onRun: (a: ActionDef) => void }) {
   if (readonly) {
     return (
       <Card>
@@ -581,44 +564,147 @@ function ShareTab({ kernel, actions, readonly, onRun, onTask }:
       </Card>
     )
   }
+  return role === 'client'
+    ? <ClientLanShare kernel={kernel} hostId={hostId} />
+    : <ServerShareManage kernel={kernel} actions={actions} onRun={onRun} />
+}
+
+/** 服务端「分享管理」：对齐原面板的 生成/列表/启停/改次数/改有效期/服务状态 */
+function ServerShareManage({ kernel, actions, onRun }:
+  { kernel: string; actions: ActionDef[]; onRun: (a: ActionDef) => void }) {
+  const { push } = useToast()
+  const [shares, setShares] = useState<any[]>([])
+  const [serviceOk, setServiceOk] = useState<boolean | null>(null)
+  const [err, setErr] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [editing, setEditing] = useState<{ row: any; kind: 'max' | 'ttl' } | null>(null)
+  const [value, setValue] = useState('')
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const r = await api.get<{ ok: boolean; service_ok?: boolean; shares: any[]; error?: string }>(
+        `/api/shares/live?provider=${kernel}`)
+      setShares(r.shares ?? [])
+      setServiceOk(Boolean(r.service_ok))
+      setErr(r.ok ? '' : (r.error || '分享服务不可用'))
+    } catch (e) {
+      setServiceOk(false)
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally { setLoading(false) }
+  }, [kernel])
+  useEffect(() => { void load() }, [load])
+
+  const act = async (row: any, op: string) => {
+    if (['revoke', 'delete', 'regenerate'].includes(op)) {
+      const label = op === 'delete' ? '删除' : op === 'revoke' ? '撤销' : '重新生成'
+      if (!confirm(`确认${label}分享 ${row.token_masked}？${op === 'delete' ? '不可恢复。' : ''}`)) return
+    }
+    setBusy(op + row.token_masked)
+    try {
+      await api.post('/api/shares/live/action', { op, token: row.token, provider: kernel })
+      push('ok', '已执行：' + op)
+      await load()
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
+  const saveEdit = async () => {
+    if (!editing) return
+    setBusy('edit')
+    try {
+      const body: any = { token: editing.row.token, provider: kernel }
+      if (editing.kind === 'max') { body.op = 'set_max_uses'; body.max_uses = Number(value) || 0 }
+      else { body.op = 'set_ttl'; body.ttl_hours = Number(value) || 0 }
+      await api.post('/api/shares/live/action', body)
+      push('ok', '已更新')
+      setEditing(null); await load()
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
+  const generate = () => {
+    const a = actions.find((x) => /share/i.test(x.id)) ?? actions[0]
+    if (a) onRun(a)
+    else push('err', '该项目未登记分享动作')
+  }
 
   return (
     <div className="space-y-3">
       <Card>
-        <CardHeader title="分享操作" icon={<Share2 size={13} />} dense
-          subtitle="调用原项目的分享入口（Share-Service provider = 该内核）" />
-        <div className="space-y-1.5 p-3">
-          {actions.length ? actions.map((a) => (
-            <ActionRow key={a.id} action={a} onRun={onRun} />
-          )) : (
-            <div className="text-[11.5px] text-faint">该项目未登记分享动作</div>
-          )}
+        <CardHeader title="分享管理" icon={<Share2 size={13} />} dense
+          subtitle={`provider = ${kernel} · 数据来自 Share-Service（实时）`}
+          right={
+            <div className="flex items-center gap-1.5">
+              <button className="btn-ghost btn-sm" onClick={() => void load()}>
+                <RefreshCw size={12} /> 刷新
+              </button>
+              <button className="btn-primary btn-sm" onClick={generate}>
+                <Plus size={12} /> 生成分享
+              </button>
+            </div>
+          } />
+        <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2 text-[11.5px]">
+          <span className="text-muted">分享服务</span>
+          {serviceOk === null ? <Badge>检测中</Badge>
+            : serviceOk ? <Badge tone="ok" dot>可达</Badge> : <Badge tone="bad" dot>不可达</Badge>}
+          <span className="text-faint">·</span>
+          <span className="text-muted">共 {shares.length} 条</span>
+          {err && <span className="text-danger">{err}</span>}
         </div>
-      </Card>
 
-      <Card>
-        <CardHeader title="该内核的分享记录" icon={<ListTree size={13} />} dense
-          subtitle={`provider = ${kernel}`} />
         {loading ? (
-          <div className="flex h-20 items-center justify-center"><Spinner /></div>
+          <div className="flex h-24 items-center justify-center"><Spinner /></div>
         ) : shares.length === 0 ? (
-          <EmptyState compact icon={<Share2 size={18} />} title="本地索引暂无记录"
-            hint="PCC 只镜像分享索引；真实数据在 Share-Service。点上方「读取分享」可实时拉取。" />
+          <EmptyState compact icon={<Share2 size={18} />} title="还没有分享"
+            hint="点右上「生成分享」进入原项目分享菜单；生成后的链接会出现在这里" />
         ) : (
           <div className="overflow-x-auto">
             <table className="table">
               <thead>
-                <tr><th>分享 ID</th><th>协议</th><th>状态</th><th>已用</th><th>链接</th></tr>
+                <tr>
+                  <th>Token</th><th>类型</th><th>已用 / 上限</th><th>到期</th>
+                  <th>状态</th><th>链接</th><th className="text-right">操作</th>
+                </tr>
               </thead>
               <tbody>
                 {shares.map((r) => (
-                  <tr key={r.share_id}>
-                    <td className="font-mono text-[11px]">{String(r.share_id ?? '').slice(0, 12)}…</td>
-                    <td><span className="tag">{r.protocol || '—'}</span></td>
-                    <td><Badge tone={r.state === 'active' ? 'ok' : 'warn'}>{r.state || '—'}</Badge></td>
-                    <td className="tabular-nums">{r.used_count ?? 0}/{r.max_uses ?? 0}</td>
-                    <td className="max-w-[220px] truncate font-mono text-[10.5px] text-muted" title={r.url ?? ''}>
-                      {r.url ? <CopyButton text={r.url} label="复制" /> : '—'}
+                  <tr key={r.token}>
+                    <td className="font-mono text-[11px]">{r.token_masked}</td>
+                    <td><span className="tag">{r.type || '—'}</span></td>
+                    <td className="tabular-nums">{r.used_count ?? 0} / {r.max_uses || '∞'}</td>
+                    <td className="text-[11px] text-muted">
+                      {r.expires_at ? fmtTime(r.expires_at) : '永久'}
+                    </td>
+                    <td>
+                      <Badge tone={r.state === 'active' ? 'ok' : r.state === 'used_up' ? 'warn' : 'neutral'}>
+                        {r.state || '—'}
+                      </Badge>
+                    </td>
+                    <td className="max-w-[200px]">
+                      {r.url
+                        ? <CopyButton text={r.url} label="复制链接" />
+                        : <span className="text-[11px] text-faint">—</span>}
+                    </td>
+                    <td className="text-right">
+                      <div className="flex flex-wrap justify-end gap-1">
+                        <button className="btn-ghost btn-sm"
+                          onClick={() => { setEditing({ row: r, kind: 'max' }); setValue(String(r.max_uses ?? 0)) }}>
+                          改次数
+                        </button>
+                        <button className="btn-ghost btn-sm"
+                          onClick={() => { setEditing({ row: r, kind: 'ttl' }); setValue('24') }}>
+                          改有效期
+                        </button>
+                        {r.state === 'active'
+                          ? <button className="btn-ghost btn-sm" onClick={() => void act(r, 'disable')}>停用</button>
+                          : <button className="btn-ghost btn-sm" onClick={() => void act(r, 'enable')}>启用</button>}
+                        <button className="btn-ghost btn-sm text-danger"
+                          onClick={() => void act(r, 'revoke')}>撤销</button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -626,6 +712,104 @@ function ShareTab({ kernel, actions, readonly, onRun, onTask }:
             </table>
           </div>
         )}
+      </Card>
+
+      <Modal open={!!editing} onClose={() => setEditing(null)}
+        title={editing?.kind === 'max' ? '修改最大使用次数' : '修改有效期'}
+        footer={<>
+          <button className="btn-ghost btn-sm" onClick={() => setEditing(null)}>取消</button>
+          <button className="btn-primary btn-sm" disabled={busy === 'edit'} onClick={() => void saveEdit()}>
+            {busy === 'edit' ? <Spinner /> : null} 保存
+          </button>
+        </>}>
+        <Field label={editing?.kind === 'max' ? '最大使用次数（0 = 不限）' : '有效期（小时，0 = 永久）'}>
+          <input className="input" value={value} onChange={(e) => setValue(e.target.value)} />
+        </Field>
+      </Modal>
+    </div>
+  )
+}
+
+/** 客户端「分享」= 局域网分发：LAN 设备可通过下列地址直接取配置 */
+function ClientLanShare({ kernel, hostId }: { kernel: string; hostId: string }) {
+  const { push } = useToast()
+  const [rows, setRows] = useState<any[]>([])
+  const [lanIp, setLanIp] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const r = await api.get<{ host: any; lan: any[] }>(`/api/hosts/${hostId}/lan`)
+      setRows(r.lan ?? [])
+      setLanIp(r.host?.lan_ip ?? '')
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setLoading(false) }
+  }, [hostId, push])
+  useEffect(() => { void load() }, [load])
+
+  const refresh = async () => {
+    setBusy(true)
+    try {
+      await api.post(`/api/hosts/${hostId}/clients/${kernel}/refresh`)
+      push('ok', '已请求刷新')
+      await load()
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(false) }
+  }
+
+  const mine = rows.filter((r) => r.client_id === kernel)
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+        客户端的「分享」是**局域网分发**：本机已经有原项目自己的分发服务，
+        同一局域网内的设备可以直接用下列地址取到配置。PCC 只读取与展示，不接管该服务。
+      </div>
+      <Card>
+        <CardHeader title="局域网分发" icon={<Share2 size={13} />} dense
+          subtitle={lanIp ? `本机局域网地址 ${lanIp}` : '未识别到局域网地址'}
+          right={<button className="btn-outline btn-sm" onClick={() => void refresh()} disabled={busy}>
+            {busy ? <Spinner /> : <RefreshCw size={12} />} 刷新
+          </button>} />
+        {loading ? (
+          <div className="flex h-24 items-center justify-center"><Spinner /></div>
+        ) : mine.length === 0 ? (
+          <EmptyState compact icon={<Share2 size={18} />} title="该内核没有局域网分发入口"
+            hint="可能要安装/启用该项目的客户端分发服务" />
+        ) : mine.map((r) => (
+          <div key={r.client_id} className="border-b border-line px-4 py-3 last:border-b-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <ProjectMark projectId={kernel} name={KERNEL_LABEL[kernel]} size="sm" />
+              <span className="text-[12.5px] font-medium">{r.service || '无 systemd 单元'}</span>
+              <Badge tone={r.status === 'active' ? 'ok' : r.status ? 'warn' : 'neutral'} dot>
+                {r.status || '未知'}
+              </Badge>
+              {r.pid ? <span className="text-[10.5px] text-faint">pid {r.pid}</span> : null}
+              {r.port ? <span className="text-[10.5px] text-faint">端口 {r.port}</span> : null}
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              {r.url ? (
+                <>
+                  <code className="min-w-0 flex-1 truncate rounded bg-elevated px-2 py-1 font-mono text-[10.5px]">
+                    {r.url}
+                  </code>
+                  <CopyButton text={r.url} label="复制" />
+                </>
+              ) : (
+                <span className="text-[11px] text-faint">
+                  {r.url_masked || '暂无可用地址'}{r.notes ? ` · ${r.notes}` : ''}
+                </span>
+              )}
+            </div>
+            {r.token_path && (
+              <div className="mt-1 text-[10px] text-faint">token 文件：{r.token_path}</div>
+            )}
+          </div>
+        ))}
       </Card>
     </div>
   )

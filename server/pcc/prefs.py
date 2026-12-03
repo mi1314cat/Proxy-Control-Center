@@ -9,6 +9,7 @@ import re
 
 SITE_TITLE = "site.title"
 SITE_SUBTITLE = "site.subtitle"
+PUBLIC_URL = "site.public_url"
 DEFAULT_TITLE = "Proxy Control Center"
 DEFAULT_SUBTITLE = "统一代理基础设施"
 
@@ -38,11 +39,13 @@ def site_info(db) -> dict:
     return {
         "title": get_setting(db, SITE_TITLE, DEFAULT_TITLE) or DEFAULT_TITLE,
         "subtitle": get_setting(db, SITE_SUBTITLE, DEFAULT_SUBTITLE) or "",
+        "public_url": get_setting(db, PUBLIC_URL, ""),
     }
 
 
 def save_site_info(db, *, title: str | None = None,
-                   subtitle: str | None = None) -> dict:
+                   subtitle: str | None = None,
+                   public_url: str | None = None) -> dict:
     if title is not None:
         t = title.strip()[:64]
         if not t:
@@ -50,6 +53,8 @@ def save_site_info(db, *, title: str | None = None,
         set_setting(db, SITE_TITLE, t)
     if subtitle is not None:
         set_setting(db, SITE_SUBTITLE, subtitle.strip()[:96])
+    if public_url is not None:
+        set_setting(db, PUBLIC_URL, public_url.strip().rstrip("/")[:200])
     return site_info(db)
 
 

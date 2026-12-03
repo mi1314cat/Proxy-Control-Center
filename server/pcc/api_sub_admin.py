@@ -27,6 +27,49 @@ def _require_server() -> None:
         raise ApiError(403, "role_mismatch", ROLE_HINT)
 
 
+def resolve_public_base(ctx: Ctx) -> str:
+    """订阅主链接的对外基础地址。
+
+    优先级：站点设置 → server.env → 自动探测。
+    **内网主机名（如 server-host）不可对外解析**，遇到这种值会自动换成公网 IP，
+    避免生成 `https://server-host:18788/sub/...` 这种发出去就用不了的链接。
+    """
+    import re as _re
+
+    from .config import CONFIG
+    from . import prefs as _prefs
+
+    def _usable(base: str) -> str:
+        base = (base or "").strip().rstrip("/")
+        if not base:
+            return ""
+        m = _re.match(r"^(https?)://([^/:]+)(?::(\d+))?(/.*)?$", base)
+        if not m:
+            return ""
+        host = m.group(2)
+        # 无点的主机名 = 内网短名，不能对外
+        if "." not in host and ":" not in host:
+            return ""
+        return base
+
+    configured = _prefs.get_setting(ctx.db, "site.public_url", "")
+    for cand in (configured, CONFIG.public_base_url):
+        ok = _usable(cand)
+        if ok:
+            return ok
+
+    # 自动探测：公网 IPv4 + 当前端口
+    try:
+        from . import readers
+        ip4, _ip6 = readers.addresses()
+    except Exception:  # noqa: BLE001
+        ip4 = ""
+    if ip4:
+        scheme = "https" if CONFIG.tls_cert else "http"
+        return f"{scheme}://{ip4}:{CONFIG.port}"
+    return f"{CONFIG.mount_path or ''}"
+
+
 def _manager(ctx: Ctx) -> SubscriptionManager:
     mgr = getattr(ctx, "subscriptions", None)
     if mgr is None:
@@ -91,7 +134,10 @@ def register(router, ctx: Ctx) -> None:
             }
         out = [_public(r, by_sub.get(r["id"], {})) for r in rows]
         # 顺带给出「当前有哪些通道真的有内容」，供创建时提示
-        return {"subscriptions": out, "channels": sub_content.dump_status()}
+        # public_base：当前解析出的对外地址。旧订阅创建时可能用了内网主机名，
+        # UI 用它提示用户"链接前缀应为这个"，或新建订阅拿到正确链接。
+        return {"subscriptions": out, "channels": sub_content.dump_status(),
+                "public_base": resolve_public_base(ctx)}
 
     @router.post("/api/subscriptions")
     def create_sub(req: Request):
@@ -127,8 +173,8 @@ def register(router, ctx: Ctx) -> None:
                                                "ttl_seconds": ttl_seconds,
                                                "max_syncs": max_syncs})
         # 明文 token 只在创建时返回一次
-        url = f"{CONFIG.public_base_url.rstrip('/')}/sub/{token}" if CONFIG.public_base_url \
-            else f"{CONFIG.mount_path}/sub/{token}"
+        base = resolve_public_base(ctx)
+        url = f"{base}/sub/{token}" if base.startswith("http") else f"{CONFIG.mount_path}/sub/{token}"
         return {"ok": True, "id": sub_id, "token": token, "url": url,
                 "subscription": {k: v for k, v in res.items() if k != "token"}}
 
