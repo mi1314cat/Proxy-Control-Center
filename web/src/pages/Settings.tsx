@@ -54,7 +54,7 @@ export default function Settings() {
 
       <Card>
         <CardHeader title="安装与部署" icon={<Terminal size={13} />}
-          subtitle="统一安装脚本：服务端 / 客户端 Agent / 同机部署" />
+          subtitle="统一安装脚本：服务端 Web（RN）/ 客户端 Web（CC）" />
         <div className="space-y-3 p-4">
           <div className="rounded-lg bg-[#08090d] p-3">
             <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-300">
@@ -62,23 +62,17 @@ export default function Settings() {
             </pre>
             <div className="mt-2 flex justify-end"><CopyButton text={installCmd} label="复制" /></div>
           </div>
-          <div className="grid gap-2 sm:grid-cols-3">
+          <div className="grid gap-2 sm:grid-cols-2">
             <div className="rounded-lg border border-line p-3">
-              <div className="text-[12px] font-medium">模式 A · 仅服务端</div>
+              <div className="text-[12px] font-medium">Server · 服务端 Web</div>
               <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                菜单 1：安装 Web UI + API + 数据库，并自动注册本机 Agent。
+                只装在服务端机（RN）。管理四个服务端内核、一键部署与四合一订阅。
               </div>
             </div>
             <div className="rounded-lg border border-line p-3">
-              <div className="text-[12px] font-medium">模式 B · 仅 Agent</div>
+              <div className="text-[12px] font-medium">Client · 客户端 Web</div>
               <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                菜单 2：只装 Agent，连接已有控制中心，不建独立站点。
-              </div>
-            </div>
-            <div className="rounded-lg border border-line p-3">
-              <div className="text-[12px] font-medium">模式 C · 服务端 + Agent</div>
-              <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                菜单 3：单机部署，逻辑上仍然彼此独立，后续可拆分。
+                只装在客户端机（CC）。管理四个原生客户端、订阅同步与本机出口。
               </div>
             </div>
           </div>
@@ -124,14 +118,17 @@ export default function Settings() {
       </Card>
 
       <Card>
-        <CardHeader title="本机 Agent（模式 C）" subtitle="同一台机器同时运行控制中心与 Agent" icon={<Server size={13} />} />
+        <CardHeader title="角色与边界" subtitle="两台机器各自自治，客户端单向拉取" icon={<Server size={13} />} />
         <div className="space-y-2 p-4 text-[11.5px] leading-relaxed text-muted">
           <p>
-            同机部署时，Agent 仍然通过正常注册流程连接本机控制中心，和远程主机完全一致。
-            这样以后把 Agent 拆到其他机器不需要改架构。
+            服务端只记录订阅与分享的请求事实，<b>不需要</b>知道客户端机器的
+            CPU、内存、端口或内核状态；客户端只通过 HTTPS 主动拉取配置。
           </p>
           <p className="flex items-center gap-1.5 text-emerald-400">
-            <CheckCircle2 size={13} /> Agent 只做出站连接，被管理机器不需要额外开放管理端口。
+            <CheckCircle2 size={13} /> 同一台机器只安装一个角色，两个角色的配置、数据库、端口完全独立。
+          </p>
+          <p className="flex items-center gap-1.5 text-emerald-400">
+            <CheckCircle2 size={13} /> 初始密码保存在 <span className="mono">initial-admin</span>（0600，仅 root），改密后自动销毁。
           </p>
         </div>
       </Card>

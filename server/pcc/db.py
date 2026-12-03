@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS users (
   created_at  REAL NOT NULL,
   last_login  REAL,
   fail_count  INTEGER NOT NULL DEFAULT 0,
-  locked_until REAL
+  locked_until REAL,
+  must_change_password INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -287,10 +288,25 @@ class Database:
             ):
                 if name not in cols:
                     c.execute(ddl)
+
+            # --- v2: 强制改密标记 -------------------------------------------------
+            self._add_column(c, "users", "must_change_password",
+                             "ALTER TABLE users ADD COLUMN must_change_password "
+                             "INTEGER NOT NULL DEFAULT 0")
+
+            # 版本号必须随迁移一起推进；只增不减，且写入真实值。
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             if row is None:
                 c.execute("INSERT INTO meta(key,value) VALUES('schema_version',?)",
                           (str(SCHEMA_VERSION),))
+            else:
+                try:
+                    current = int(row[0])
+                except (TypeError, ValueError):
+                    current = 0
+                if current < SCHEMA_VERSION:
+                    c.execute("UPDATE meta SET value=? WHERE key='schema_version'",
+                              (str(SCHEMA_VERSION),))
             # Agent 架构已取消：清掉遗留的注册/凭据表（升级自旧版本时才会存在）
             for legacy in ("agents", "enroll_tokens"):
                 c.execute(f"DROP TABLE IF EXISTS {legacy}")
@@ -298,6 +314,41 @@ class Database:
             c.execute(
                 "UPDATE tasks SET state='failed', error=COALESCE(error,'server restarted while task was in flight'),"
                 " ended_at=? WHERE state IN ('dispatched','running')", (time.time(),))
+
+    @staticmethod
+    def _add_column(c: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+        """幂等增列：只在该列确实缺失时执行 ALTER。"""
+        try:
+            cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+        except sqlite3.Error:
+            return
+        if cols and column not in cols:
+            c.execute(ddl)
+
+    # ------------------------------------------------------------------ metrics
+    def record_metric(self, host_id: str, snapshot: dict, ts: float | None = None) -> None:
+        """写入一条本机资源快照。
+
+        Phase 0 审计发现：`metrics` 表从来没有 INSERT，导致仪表盘永远是空的。
+        采集必须在这里落库，否则"真实数据"无从谈起。
+        """
+        if not snapshot:
+            return
+        self.insert("metrics", {
+            "host_id": host_id,
+            "ts": float(ts if ts is not None else time.time()),
+            "cpu": snapshot.get("cpu"),
+            "mem": snapshot.get("mem"),
+            "disk": snapshot.get("disk"),
+            "net_rx": snapshot.get("net_rx"),
+            "net_tx": snapshot.get("net_tx"),
+            "load1": snapshot.get("load1"),
+            "uptime": snapshot.get("uptime"),
+        })
+
+    def latest_metric(self, host_id: str):
+        return self.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1",
+                       (host_id,))
 
     # ------------------------------------------------------------------ query
     def q(self, sql: str, args: Iterable = ()) -> list[sqlite3.Row]:

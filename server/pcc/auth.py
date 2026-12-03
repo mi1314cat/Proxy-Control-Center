@@ -1,6 +1,7 @@
 """请求认证：只处理浏览器会话（已取消 Agent 的签名认证）。"""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -26,7 +27,8 @@ class AuthManager:
     def user_count(self) -> int:
         return int(self.db.scalar("SELECT COUNT(*) FROM users", (), 0) or 0)
 
-    def create_user(self, username: str, password: str, role: str = "admin") -> int:
+    def create_user(self, username: str, password: str, role: str = "admin",
+                    must_change: bool = False) -> int:
         ok, why = security.password_strength_ok(password)
         if not ok:
             raise util.bad_request(why)
@@ -38,16 +40,58 @@ class AuthManager:
         self.db.insert("users", {
             "username": username, "password": security.hash_password(password),
             "role": role, "created_at": util.now(), "disabled": 0,
+            "must_change_password": 1 if must_change else 0,
         })
         return int(self.db.scalar("SELECT id FROM users WHERE username=?", (username,), 0))
 
-    def set_password(self, user_id: int, password: str) -> None:
+    def set_password(self, user_id: int, password: str,
+                     *, clear_must_change: bool = True) -> None:
         ok, why = security.password_strength_ok(password)
         if not ok:
             raise util.bad_request(why)
-        self.db.execute("UPDATE users SET password=?, fail_count=0, locked_until=NULL WHERE id=?",
-                        (security.hash_password(password), user_id))
+        if clear_must_change:
+            self.db.execute(
+                "UPDATE users SET password=?, fail_count=0, locked_until=NULL, "
+                "must_change_password=0 WHERE id=?",
+                (security.hash_password(password), user_id))
+            # 改密成功后销毁初始凭据文件（只在文件确属初始管理员时）
+            self._destroy_initial_credential(user_id)
+        else:
+            self.db.execute(
+                "UPDATE users SET password=?, fail_count=0, locked_until=NULL WHERE id=?",
+                (security.hash_password(password), user_id))
         self.db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+
+    def _destroy_initial_credential(self, user_id: int) -> None:
+        """删除 ``initial-admin``：它只对"尚未改密的初始管理员"有意义。"""
+        path = CONFIG.initial_admin_path
+        try:
+            row = self.db.q1("SELECT username FROM users WHERE id=?", (user_id,))
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    first = fh.readline().strip()
+                # 只在文件对应的就是该用户时删除，避免误删别人的凭据记录
+                if not first or first.endswith(f"={row['username']}" if row else "=__none__"):
+                    os.remove(path)
+                elif row is not None and first == f"username={row['username']}":
+                    os.remove(path)
+        except OSError:
+            pass
+
+    def must_change(self, user_id: int) -> bool:
+        v = self.db.scalar("SELECT must_change_password FROM users WHERE id=?",
+                           (user_id,), 0)
+        return bool(int(v or 0))
+
+    def kick_all(self, user_id: int) -> int:
+        """撤销该用户的全部会话。返回受影响条数。"""
+        return self.db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+
+    def session_count(self, user_id: int | None = None) -> int:
+        if user_id is None:
+            return int(self.db.scalar("SELECT COUNT(*) FROM sessions", (), 0) or 0)
+        return int(self.db.scalar("SELECT COUNT(*) FROM sessions WHERE user_id=?",
+                                  (user_id,), 0) or 0)
 
     # ------------------------------------------------------------------ login
     def _rate_key(self, username: str, ip: str) -> str:
@@ -101,8 +145,8 @@ class AuthManager:
         if not sid:
             return None
         row = self.db.q1(
-            "SELECT s.*, u.username, u.role, u.disabled FROM sessions s "
-            "JOIN users u ON u.id=s.user_id WHERE s.id=?",
+            "SELECT s.*, u.username, u.role, u.disabled, u.must_change_password "
+            "FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?",
             (security.sha256_hex(sid),))
         if row is None:
             return None
@@ -123,6 +167,11 @@ class AuthManager:
         req.ctx["user"] = {"id": row["user_id"], "username": row["username"],
                            "role": row["role"]}
         req.ctx["csrf"] = row["csrf"]
+        # 首次登录强制改密：由 App.handle 统一拦截（见 web.py）
+        try:
+            req.ctx["must_change_password"] = bool(int(row["must_change_password"] or 0))
+        except (KeyError, TypeError, ValueError):
+            req.ctx["must_change_password"] = False
         # refresh at most once a minute to keep writes cheap
         if row["last_seen"] + 60 < util.now():
             self.db.execute("UPDATE sessions SET last_seen=? WHERE id=?", (util.now(), row["id"]))

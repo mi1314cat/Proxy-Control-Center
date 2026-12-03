@@ -54,6 +54,9 @@ def env_bool(key: str, default: bool = False) -> bool:
 
 @dataclass
 class Config:
+    # 部署角色（server | client）。空值会让进程拒绝启动，避免"悄悄降级"。
+    role: str = env("PCC_ROLE", "")
+
     # layout
     install_root: str = env("PCC_ROOT", "/opt/proxy-control-center")
     data_dir: str = env("PCC_DATA_DIR", "/var/lib/proxy-control-center")
@@ -63,9 +66,13 @@ class Config:
     # network
     bind: str = env("PCC_BIND", "127.0.0.1")
     port: int = env_int("PCC_PORT", 8788)
+    # 挂载子路径（例如经 Nginx 反代到 https://host/pcc/ 时设为 /pcc）
+    base_path: str = env("PCC_BASE_PATH", "")
     public_base_url: str = env("PCC_PUBLIC_BASE_URL", "")
     behind_proxy: bool = env_bool("PCC_BEHIND_PROXY", True)
+    # 只有显式开启、且请求确实来自可信代理（默认回环）时才采信 X-Forwarded-For
     trust_proxy_header: bool = env_bool("PCC_TRUST_PROXY_HEADER", False)
+    trusted_proxies: str = env("PCC_TRUSTED_PROXIES", "127.0.0.1,::1")
 
     # tls (used when PCC_BIND is not loopback and no reverse proxy)
     tls_cert: str = env("PCC_TLS_CERT", "")
@@ -122,6 +129,26 @@ class Config:
     def manifests_dir(self) -> str:
         # 允许显式覆盖（测试 / 自定义目录布局）；默认在安装根目录下
         return env("PCC_MANIFESTS", os.path.join(self.install_root, "manifests"))
+
+    @property
+    def initial_admin_path(self) -> str:
+        """初始管理员凭据文件。改密成功后必须销毁。只允许 root 读（0600）。"""
+        return os.path.join(self.etc_dir, "initial-admin")
+
+    @property
+    def mount_path(self) -> str:
+        """规范化后的子路径：'' 或 '/pcc'。"""
+        p = (self.base_path or "").strip()
+        if not p or p == "/":
+            return ""
+        if not p.startswith("/"):
+            p = "/" + p
+        return p.rstrip("/")
+
+    @property
+    def is_https(self) -> bool:
+        return bool(self.tls_cert and self.tls_key) or (
+            self.behind_proxy and self.cookie_secure)
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.etc_dir, self.state_dir):

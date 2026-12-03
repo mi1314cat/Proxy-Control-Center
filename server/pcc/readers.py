@@ -842,6 +842,41 @@ def metrics() -> dict:
         out["net_tx"] = tx
     except Exception:
         pass
+    # ---- 绝对值（仪表盘需要，百分比不够用）----
+    try:
+        info = {}
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                k, _, v = line.partition(":")
+                info[k.strip()] = int(v.strip().split()[0])
+        total_kb = info.get("MemTotal", 0)
+        avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+        out["mem_total_mb"] = round(total_kb / 1024.0, 1)
+        out["mem_used_mb"] = round((total_kb - avail_kb) / 1024.0, 1)
+        out["swap_total_mb"] = round(info.get("SwapTotal", 0) / 1024.0, 1)
+        out["swap_used_mb"] = round(
+            (info.get("SwapTotal", 0) - info.get("SwapFree", 0)) / 1024.0, 1)
+    except Exception:
+        pass
+    try:
+        st = os.statvfs("/")
+        out["disk_total_gb"] = round(st.f_blocks * st.f_frsize / (1024.0 ** 3), 1)
+        out["disk_used_gb"] = round(
+            (st.f_blocks - st.f_bfree) * st.f_frsize / (1024.0 ** 3), 1)
+        out["disk_free_gb"] = round(st.f_bavail * st.f_frsize / (1024.0 ** 3), 1)
+    except Exception:
+        pass
+    try:
+        out["cpu_count"] = os.cpu_count()
+    except Exception:
+        pass
+    try:
+        with open("/proc/loadavg") as fh:
+            parts = fh.read().split()
+        out["load5"] = float(parts[1])
+        out["load15"] = float(parts[2])
+    except Exception:
+        pass
     return out
 
 

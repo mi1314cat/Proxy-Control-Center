@@ -1,4 +1,5 @@
 /** Typed API client. Every request carries the session cookie + CSRF token. */
+import { withBase } from './base'
 
 export class ApiError extends Error {
   status: number
@@ -20,7 +21,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (csrfToken) headers['X-CSRF-Token'] = csrfToken
-  const res = await fetch(path, {
+  const res = await fetch(withBase(path), {
     method,
     headers,
     credentials: 'same-origin',
@@ -181,4 +182,44 @@ export interface PullLogEntry {
 export const KERNELS = ['xray', 'mihomo', 'sing-box', 'hysteria2'] as const
 export const KERNEL_LABEL: Record<string, string> = {
   xray: 'Xray', mihomo: 'Mihomo', 'sing-box': 'Sing-box', hysteria2: 'Hysteria2',
+}
+
+/* ------------------------------------------------------------------ dashboard */
+export type PccRole = 'server' | 'client'
+
+export interface ResourceSnapshot {
+  cpu: number | null; cpu_count: number | null
+  load1: number | null; load5: number | null; load15: number | null
+  mem: number | null; mem_used_mb: number | null; mem_total_mb: number | null
+  swap_used_mb: number | null; swap_total_mb: number | null
+  disk: number | null; disk_used_gb: number | null; disk_total_gb: number | null
+  disk_free_gb: number | null
+  net_rx: number | null; net_tx: number | null
+  net_rx_rate: number | null; net_tx_rate: number | null
+  uptime: number | null
+}
+
+export interface DashboardCore {
+  project_id: string; role: PccRole; installed: boolean
+  service_status: string; config_valid: boolean | null
+  project_version: string; engine_version: string
+  node_count: number; last_check: number | null; error: string
+}
+
+export interface DashboardAlert {
+  level: string; kind: string; project_id?: string; role?: string; message: string
+}
+
+export interface Dashboard {
+  role: PccRole
+  host: {
+    id: string; name: string; os: string; arch: string
+    kernel: string; ipv4: string; ipv6: string
+  }
+  resources: ResourceSnapshot
+  cores: DashboardCore[]
+  share_service: { ok: boolean; reason?: string; detail?: unknown } | null
+  alerts: DashboardAlert[]
+  recent_errors: TaskRow[]
+  collected_at: number
 }

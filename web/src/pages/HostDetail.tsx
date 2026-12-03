@@ -248,10 +248,10 @@ export default function HostDetail() {
 
       {tab === 'metrics' && (
         <Card>
-          <CardHeader title="资源趋势（最近 6 小时）" subtitle="Agent 每次上报采样一次" />
+          <CardHeader title="资源趋势（最近 6 小时）" subtitle="每次打开仪表盘采集一次并入库" />
           <div className="p-4">
             {!metrics || metrics.points.length === 0 ? (
-              <EmptyState title="还没有历史采样" hint="Agent 上报后开始积累数据。" />
+              <EmptyState title="还没有历史采样" hint="访问仪表盘后开始积累数据。" />
             ) : (
               <div className="space-y-4">
                 <Spark points={metrics.points} field="cpu" label="CPU %" max={100} />

@@ -249,6 +249,14 @@ def _file_response(full: str, rel: str, method: str, cache: bool) -> Response:
     st = os.stat(full)
     with open(full, "rb") as fh:
         data = fh.read()
+    if rel.endswith(".html"):
+        # 子路径挂载：把 <base href="/"> 改写成 /pcc/，让相对静态资源与 SPA
+        # 深层路由都能正确解析。未挂载时保持原样。
+        mount = _mount_path()
+        if mount:
+            text = data.decode("utf-8", errors="replace")
+            text = text.replace('<base href="/"', f'<base href="{mount}/"')
+            data = text.encode("utf-8")
     headers = [
         ("Cache-Control", "public, max-age=31536000, immutable" if cache else "no-cache"),
         ("Last-Modified", email.utils.formatdate(st.st_mtime, usegmt=True)),
@@ -291,11 +299,26 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------- dispatch
     def _client_ip(self) -> str:
-        for h in ("x-real-ip", "x-forwarded-for"):
-            v = self.headers.get(h)
-            if v:
-                return v.split(",")[0].strip()
-        return self.client_address[0] if self.client_address else ""
+        """真实来源 IP。
+
+        Phase 0 审计发现：旧实现无条件信任 ``X-Forwarded-For``，任何客户端都能
+        伪造它改写审计日志。现在只有同时满足以下条件才采信代理头：
+          1. 配置里显式开启 ``PCC_TRUST_PROXY_HEADER``
+          2. TCP 对端本身是可信代理（``PCC_TRUSTED_PROXIES``，默认仅回环）
+        """
+        peer = self.client_address[0] if self.client_address else ""
+        try:
+            from .config import CONFIG
+            trusted = CONFIG.trust_proxy_header
+            peers = {p.strip() for p in (CONFIG.trusted_proxies or "").split(",") if p.strip()}
+        except Exception:  # noqa: BLE001
+            trusted, peers = False, set()
+        if trusted and peer in peers:
+            for h in ("x-real-ip", "x-forwarded-for"):
+                v = self.headers.get(h)
+                if v:
+                    return v.split(",")[0].strip()
+        return peer
 
     def _read_body(self) -> bytes:
         te = (self.headers.get("transfer-encoding") or "").lower()
@@ -467,6 +490,31 @@ class _Server(ThreadingHTTPServer):
         super().server_bind()
 
 
+#: 首次登录强制改密期间仍然允许的端点（否则用户无法自助改密）
+_MUST_CHANGE_ALLOW = (
+    "/api/me",
+    "/api/me/password",
+    "/api/auth/logout",
+    "/api/auth/login",
+    "/api/health",
+    "/api/bootstrap",
+    "/api/setup",
+)
+
+
+def _MUST_CHANGE_ALLOWED(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _MUST_CHANGE_ALLOW)
+
+
+def _mount_path() -> str:
+    """子路径挂载前缀（'' 或 '/pcc'）。读取失败时按未挂载处理。"""
+    try:
+        from .config import CONFIG
+        return CONFIG.mount_path
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 class App:
     """Owns the router plus the auth/CSRF hooks and error mapping."""
 
@@ -477,6 +525,17 @@ class App:
 
     def handle(self, req: Request) -> Response:
         method = "GET" if req.method == "HEAD" else req.method
+
+        # 子路径挂载：经 Nginx 反代到 https://host/pcc/ 时，剥掉前缀再匹配路由。
+        # 同时兼容未剥前缀的直连 /api/ 调用。
+        mount = _mount_path()
+        if mount:
+            p = req.path
+            if p == mount:
+                req.path = "/"
+            elif p.startswith(mount + "/"):
+                req.path = p[len(mount):] or "/"
+
         route, params = self.router.match(method, req.path)
         if route is None:
             if self.router.static_dir and not req.path.startswith("/api/"):
@@ -494,12 +553,15 @@ class App:
             self.auth.authenticate_user(req)
             self.auth.check_csrf(req)
             self.auth.require_admin(req)
-        elif route.auth == "agent":
-            self.auth.authenticate_agent(req)
         elif route.auth == "public":
             pass
         elif route.auth == "optional":
             self.auth.try_authenticate_user(req)
+
+        # ---- 首次登录强制改密：除白名单外一律拒绝
+        if req.ctx.get("must_change_password") and not _MUST_CHANGE_ALLOWED(req.path):
+            raise ApiError(403, "must_change_password",
+                           "the initial password must be changed before using this API")
 
         result = route.handler(req, **(params or {}))
         if isinstance(result, Response):

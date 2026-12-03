@@ -17,7 +17,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
-                 api_pull, api_system, api_tasks, auth, hub, inventory, util, version)
+                 api_pull, api_system, api_tasks, auth, hub, inventory, role,
+                 selfhost, util, version)
 from pcc.pty.manager import PtyManager
 from pcc.runner import Runner  # noqa: E402
 from pcc.config import CONFIG  # noqa: E402
@@ -27,6 +28,12 @@ from pcc.web import App, Router  # noqa: E402
 
 
 def build() -> Ctx:
+    # 角色必须在启动时确定且合法：宁可拒绝启动，也不要"悄悄按 server 跑"。
+    try:
+        current_role = role.current()
+    except RuntimeError as e:
+        print(f"[pcc] FATAL: {e}", flush=True)
+        raise SystemExit(4)
     CONFIG.ensure_dirs()
     db = Database(CONFIG.db_path)
     db.init()
@@ -34,11 +41,14 @@ def build() -> Ctx:
     hb = hub.Hub(db)
     reg = actions.init_registry()
     probes = _load_probes()
-    return Ctx(db=db, auth=am, hub=hb, reg=reg, cfg=CONFIG,
-               pty=PtyManager(db=db,
-                              idle_seconds=CONFIG.pty_idle_seconds,
-                              max_seconds=CONFIG.pty_max_seconds),
-               ws_routes=[], probes=probes)
+    ctx = Ctx(db=db, auth=am, hub=hb, reg=reg, cfg=CONFIG,
+              pty=PtyManager(db=db,
+                             idle_seconds=CONFIG.pty_idle_seconds,
+                             max_seconds=CONFIG.pty_max_seconds),
+              ws_routes=[], probes=probes)
+    selfhost.ensure(ctx)
+    print(f"[pcc] role={current_role} base_path={CONFIG.mount_path or '/'}", flush=True)
+    return ctx
 
 
 def _load_probes() -> dict:
@@ -167,17 +177,24 @@ def cmd_init(args) -> int:
         except Exception as e:  # noqa: BLE001
             print(f"[pcc] cannot reset: {e}")
             return 1
-    ctx.auth.create_user(user, pw, role="admin")
-    print(f"[pcc] created administrator '{user}'")
+    # 安装器创建的初始管理员：首次登录必须改密
+    ctx.auth.create_user(user, pw, role="admin",
+                         must_change=bool(getattr(args, "must_change", False)))
+    print(f"[pcc] created administrator '{user}'"
+          f"{' (password change required at first login)' if getattr(args, 'must_change', False) else ''}")
     return 0
 
 
 def cmd_diag(args) -> int:
     ctx = build()
     print(f"version         : {version.VERSION} ({version.CODENAME})")
+    print(f"role            : {role.current()}")
+    print(f"base path       : {CONFIG.mount_path or '/'}")
     print(f"data dir        : {CONFIG.data_dir}")
     print(f"db              : {CONFIG.db_path} "
           f"({os.path.getsize(CONFIG.db_path) if os.path.exists(CONFIG.db_path) else 0} bytes)")
+    schema = ctx.db.scalar("SELECT value FROM meta WHERE key='schema_version'", (), "?")
+    print(f"schema version  : {schema}")
     print(f"manifests       : {CONFIG.manifests_dir}")
     for p in ctx.reg.projects():
         roles = ", ".join(r for r in ("server", "client") if p.role_supported(r)) or "none"
@@ -185,10 +202,221 @@ def cmd_diag(args) -> int:
     for e in ctx.reg.errors:
         print(f"  ! manifest error: {e}")
     print(f"users           : {ctx.auth.user_count()}")
-    print(f"hosts           : {ctx.db.scalar('SELECT COUNT(*) FROM hosts', (), 0)}")
+    print(f"sessions        : {ctx.auth.session_count()}")
+    print(f"metrics rows    : {ctx.db.scalar('SELECT COUNT(*) FROM metrics', (), 0)}")
     print(f"web dist        : {CONFIG.web_dist} "
           f"({'present' if os.path.isdir(CONFIG.web_dist) else 'MISSING'})")
+    print(f"initial cred    : {'present' if os.path.isfile(CONFIG.initial_admin_path) else 'none'}")
     return 0
+
+
+def cmd_admin(args) -> int:
+    """SSH 侧账户管理。Web 挂了也必须能用。"""
+    ctx = build()
+    action = args.action or "status"
+
+    if action == "status":
+        print(f"role            : {role.current()}")
+        print(f"env             : {os.environ.get('PCC_ENV_FILE', CONFIG.etc_dir)}")
+        rows = ctx.db.q("SELECT id, username, role, disabled, last_login, "
+                        "must_change_password FROM users ORDER BY id")
+        if not rows:
+            print("users           : (none)")
+        for r in rows:
+            first_login = "never" if not r["last_login"] else "yes"
+            print(f"user            : {r['username']} "
+                  f"(role={r['role']}, disabled={bool(r['disabled'])}, "
+                  f"must_change={bool(r['must_change_password'])}, logged_in={first_login})")
+        print(f"sessions        : {ctx.auth.session_count()}")
+        path = CONFIG.initial_admin_path
+        if os.path.isfile(path):
+            print(f"initial cred    : present at {path} (0600) — password not yet changed")
+        else:
+            print("initial cred    : destroyed (initial password already replaced)")
+        return 0
+
+    if action == "show-initial":
+        if os.geteuid() != 0:
+            print("[pcc] must run as root", file=sys.stderr)
+            return 1
+        path = CONFIG.initial_admin_path
+        if not os.path.isfile(path):
+            print("[pcc] 初始凭据已不存在（密码已被修改并销毁文件）。")
+            print("[pcc] 如需重置密码：proxyctl admin reset-password")
+            return 1
+        with open(path, "r", encoding="utf-8") as fh:
+            data = dict(line.split("=", 1) for line in fh.read().splitlines() if "=" in line)
+        print("── 初始管理员凭据（首次登录必须修改）──")
+        print(f"  用户名 : {data.get('username', '')}")
+        print(f"  初始密码: {data.get('password', '')}")
+        print(f"  Web 地址: {data.get('url', '')}")
+        print(f"  创建时间: {data.get('created_at', '')}")
+        return 0
+
+    if action in ("reset-password", "change-password"):
+        if os.geteuid() != 0:
+            print("[pcc] must run as root", file=sys.stderr)
+            return 1
+        user = args.admin_user or "admin"
+        row = ctx.db.q1("SELECT id FROM users WHERE username=?", (user,))
+        if row is None:
+            print(f"[pcc] no such user: {user}", file=sys.stderr)
+            return 1
+        pw = args.admin_pass
+        if not pw:
+            if not sys.stdin.isatty():
+                print("[pcc] --admin-pass required in non-interactive mode", file=sys.stderr)
+                return 2
+            pw = getpass.getpass(f"new password for {user}: ")
+            pw2 = getpass.getpass("repeat: ")
+            if pw != pw2:
+                print("[pcc] passwords do not match", file=sys.stderr)
+                return 2
+        try:
+            ctx.auth.set_password(int(row["id"]), pw)
+        except Exception as e:  # noqa: BLE001
+            print(f"[pcc] cannot set password: {e}", file=sys.stderr)
+            return 1
+        ctx.db.audit(f"cli:root", "auth.password_reset", target=f"user:{user}",
+                     detail={"via": "proxyctl"})
+        print(f"[pcc] password updated for {user}; all sessions revoked")
+        if not os.path.isfile(CONFIG.initial_admin_path):
+            print("[pcc] initial credential file: already absent")
+        return 0
+
+    if action == "kick-all":
+        if os.geteuid() != 0:
+            print("[pcc] must run as root", file=sys.stderr)
+            return 1
+        n = int(ctx.db.scalar("SELECT COUNT(*) FROM sessions", (), 0) or 0)
+        ctx.db.execute("DELETE FROM sessions")
+        ctx.db.audit("cli:root", "auth.kick_all", detail={"sessions": n})
+        print(f"[pcc] revoked {n} session(s)")
+        return 0
+
+    print(f"[pcc] unknown admin action: {action}", file=sys.stderr)
+    return 2
+
+
+def cmd_port(args) -> int:
+    """端口查询与可用性校验（真正的改端口由 proxyctl 做，带回滚）。"""
+    action = args.action or "show"
+    env_file = os.environ.get("PCC_ENV_FILE") or os.path.join(
+        CONFIG.etc_dir, "server.env")
+    if action == "show":
+        print(f"bind : {CONFIG.bind}")
+        print(f"port : {CONFIG.port}")
+        print(f"base : {CONFIG.mount_path or '/'}")
+        print(f"env  : {env_file}")
+        return 0
+    if action == "check":
+        if not args.value:
+            print("[pcc] port check requires a value", file=sys.stderr)
+            return 2
+        port = int(args.value)
+        ok = _port_available(CONFIG.bind, port)
+        print("free" if ok else "busy")
+        return 0 if ok else 1
+    if action == "pick":
+        start = int(args.value or CONFIG.port)
+        for p in range(start, min(start + 200, 65536)):
+            if _port_available(CONFIG.bind, p):
+                print(p)
+                return 0
+        print("[pcc] no free port found in range", file=sys.stderr)
+        return 1
+    print(f"[pcc] unknown port action: {action}", file=sys.stderr)
+    return 2
+
+
+def _listening_ports() -> set[int]:
+    """当前被监听的端口集合（TCP LISTEN + UDP 绑定）。
+
+    多个来源合并，任一可用即可；都不可用时返回空集，由 bind 探测兜底：
+      1. ``ss``（最准，但依赖 iproute2 与权限）
+      2. ``/proc/net/tcp{,6}/udp{,6}``（内核视图；在受限容器里可能是空文件）
+    """
+    import subprocess
+    ports: set[int] = set()
+
+    for args in (["ss", "-lntH"], ["ss", "-lnuH"]):
+        try:
+            out = subprocess.run(args, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            break
+        if out.returncode != 0:
+            continue
+        for line in out.stdout.splitlines():
+            f = line.split()
+            if len(f) >= 4:
+                try:
+                    ports.add(int(f[3].rsplit(":", 1)[1]))
+                except (ValueError, IndexError):
+                    continue
+
+    for path, need_listen in (("/proc/net/tcp", True), ("/proc/net/tcp6", True),
+                              ("/proc/net/udp", False), ("/proc/net/udp6", False)):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                next(fh, None)
+                for line in fh:
+                    f = line.split()
+                    if len(f) < 4:
+                        continue
+                    if need_listen and f[3] != "0A":
+                        continue
+                    try:
+                        ports.add(int(f[1].rsplit(":", 1)[1], 16))
+                    except (ValueError, IndexError):
+                        continue
+        except OSError:
+            continue
+    return ports
+
+
+def _port_available(host: str, port: int) -> bool:
+    """端口是否可用。
+
+    双重判定，缺一不可：
+      1. /proc 里没有任何监听占用该端口（覆盖"别的地址已监听"的情形）；
+      2. 目标地址能真正 bind 成功。
+    只做 bind 会漏判：Linux 上已有 127.0.0.1:P 在监听时，
+    再 bind 0.0.0.0:P 仍可能成功（SO_REUSEADDR 语义）。
+    """
+    import socket as _s
+    if port in _listening_ports():
+        return False
+    # 独立信号：若真有进程在该端口监听，TCP 连接会成功。
+    # 这是对"通配 bind 假成功"的补充判定（限制容器里 ss/proc 可能不可见）。
+    for probe_host, fam in (("127.0.0.1", _s.AF_INET), ("::1", _s.AF_INET6)):
+        try:
+            c = _s.socket(fam, _s.SOCK_STREAM)
+            c.settimeout(0.35)
+            try:
+                if c.connect_ex((probe_host, port)) == 0:
+                    return False
+            finally:
+                c.close()
+        except OSError:
+            continue
+    fams = []
+    if host in ("0.0.0.0", "::", ""):
+        fams = [(_s.AF_INET, "0.0.0.0"), (_s.AF_INET6, "::")]
+    elif ":" in host:
+        fams = [(_s.AF_INET6, host)]
+    else:
+        fams = [(_s.AF_INET, host)]
+    # 注意：探测socket**不能**设置 SO_REUSEADDR —— 否则在已有监听占用时
+    # bind(0.0.0.0) 仍会"成功"，得到假阳性的"端口可用"。
+    for fam, h in fams:
+        s = _s.socket(fam, _s.SOCK_STREAM)
+        try:
+            s.bind((h, port))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
 
 
 def main(argv: list[str]) -> int:
@@ -207,10 +435,25 @@ def main(argv: list[str]) -> int:
     ip = sub.add_parser("init", help="create or reset an administrator")
     ip.add_argument("--admin-user")
     ip.add_argument("--admin-pass")
+    ip.add_argument("--must-change", action="store_true",
+                    help="require a password change at first login (installer default)")
     ip.set_defaults(func=cmd_init)
 
     dp = sub.add_parser("diag", help="print diagnostics")
     dp.set_defaults(func=cmd_diag)
+
+    ad = sub.add_parser("admin", help="account management over SSH")
+    ad.add_argument("action", nargs="?",
+                    choices=["status", "show-initial", "reset-password",
+                             "change-password", "kick-all"])
+    ad.add_argument("--admin-user")
+    ad.add_argument("--admin-pass")
+    ad.set_defaults(func=cmd_admin)
+
+    pp = sub.add_parser("port", help="port info / availability check")
+    pp.add_argument("action", nargs="?", choices=["show", "check", "pick"])
+    pp.add_argument("value", nargs="?")
+    pp.set_defaults(func=cmd_port)
 
     args = ap.parse_args(argv)
     if not getattr(args, "cmd", None):

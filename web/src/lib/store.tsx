@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, setCsrf, type Host, type ProjectDef } from './api'
+import { api, setCsrf, type Host, type ProjectDef, type PccRole } from './api'
+import { withBase } from './base'
 
 export interface Me {
   user: { id: number; username: string; role: string }
@@ -7,16 +8,23 @@ export interface Me {
   version: { version: string; codename: string; commit: string; protocol_version: number }
   demo_mode?: boolean
   session_expires_at?: number
+  role: PccRole
+  capabilities: string[]
+  base_path?: string
+  must_change_password?: boolean
+  session_count?: number
 }
 
 interface Store {
   me: Me | null
   loading: boolean
+  role: PccRole | null
   projects: ProjectDef[]
   hosts: Host[]
   manifestErrors: string[]
   connected: boolean
   events: { seq: number; event: string; data: unknown }[]
+  can: (capability: string) => boolean
   login: (u: string, p: string) => Promise<void>
   setup: (u: string, p: string) => Promise<void>
   logout: () => Promise<void>
@@ -107,7 +115,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     let stopped = false
     const connect = () => {
       if (stopped) return
-      const es = new EventSource('/api/events')
+      const es = new EventSource(withBase('/api/events'))
       esRef.current = es
       es.onopen = () => setConnected(true)
       es.onerror = () => {
@@ -144,7 +152,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const value = useMemo<Store>(() => ({
-    me, loading, projects, hosts, manifestErrors, connected, events,
+    me, loading,
+    role: me?.role ?? null,
+    projects, hosts, manifestErrors, connected, events,
+    can: (capability: string) => Boolean(me?.capabilities?.includes(capability)),
     login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll,
   }), [me, loading, projects, hosts, manifestErrors, connected, events,
     login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll])

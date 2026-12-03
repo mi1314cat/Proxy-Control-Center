@@ -1,12 +1,30 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import util
+from . import readers, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
 from .util import ApiError, bad_request, conflict, forbidden, not_found
 from .web import Request
+
+
+def _share_health_safe(ctx: Ctx) -> dict:
+    """只读查询 Share-Service 健康状态；失败不抛错，只报不可用。
+
+    注意：不再读取本地 `shares` 影子表 —— 那张表全库没有任何 INSERT，
+    永远是 0 行（Phase 0 审计结论）。真实数字只能来自 Share-Service 自己的 API。
+    """
+    try:
+        from . import builtins as _bi
+        fn = _bi.BUILTINS.get("share.health")
+        if fn is None:
+            return {"ok": False, "reason": "share.health builtin unavailable"}
+        res = fn({"project_id": "share-service"}, lambda *a, **k: None,
+                 lambda *a, **k: None)
+        return {"ok": True, "detail": res}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
 
 
 def register(router, ctx: Ctx) -> None:
@@ -26,109 +44,106 @@ def register(router, ctx: Ctx) -> None:
     # ================================================================== dashboard
     @router.get("/api/dashboard")
     def dashboard(req: Request):
-        hosts = ctx.db.q("SELECT * FROM hosts ORDER BY name COLLATE NOCASE")
-        host_out = []
-        alerts = []
-        for h in hosts:
-            hid = h["id"]
-            online, _why = util.host_reachable(h)
-            m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))
-            cores = ctx.db.q("SELECT * FROM cores WHERE host_id=?", (hid,))
-            host_out.append({
-                "id": hid, "name": h["name"], "kind": h["kind"], "enabled": bool(h["enabled"]),
-                "online": online, "os": h["os"], "arch": h["arch"],
-                "address": h["address"], "ipv4": h["ipv4"], "ipv6": h["ipv6"],
-                "metrics": to_dict(m) if m else None,
-                "cores": [_core_public(c) for c in cores],
-                "node_total": int(ctx.db.scalar(
-                    "SELECT COUNT(*) FROM nodes WHERE host_id=?", (hid,), 0) or 0),
+        """本机资源与状态仪表盘。
+
+        Phase 0 审计发现：`metrics` 表从来没有 INSERT，仪表盘因此永远是空的。
+        这里每次读取都真实采集一次并落库，保证「显示的就是真实数据」。
+        """
+        from . import role, selfhost
+        hid = selfhost.ensure(ctx)
+        snap = readers.metrics()
+        ctx.db.record_metric(hid, snap)
+        sysinfo = readers.system_info()
+
+        # 网络速率：用最近两条采样求差值
+        prev = ctx.db.q("SELECT net_rx, net_tx, ts FROM metrics WHERE host_id=? "
+                        "ORDER BY ts DESC LIMIT 2", (hid,))
+        rate_rx = rate_tx = None
+        if len(prev) == 2:
+            cur, old = prev[0], prev[1]
+            dt = float(cur["ts"]) - float(old["ts"])
+            if dt > 0 and cur["net_rx"] is not None and old["net_rx"] is not None:
+                rate_rx = max(0.0, (float(cur["net_rx"]) - float(old["net_rx"])) / dt)
+                rate_tx = max(0.0, (float(cur["net_tx"]) - float(old["net_tx"])) / dt)
+
+        alerts: list[dict] = []
+        cores_out = []
+        for c in ctx.db.q("SELECT * FROM cores WHERE host_id=? ORDER BY project_id, role",
+                          (hid,)):
+            st = (c["service_status"] or "").lower()
+            cores_out.append({
+                "project_id": c["project_id"],
+                "role": c["role"],
+                "installed": bool(c["installed"]),
+                "service_status": c["service_status"] or "",
+                "config_valid": None if c["config_valid"] is None else bool(c["config_valid"]),
+                "project_version": c["project_version"] or "",
+                "engine_version": c["engine_version"] or "",
+                "node_count": int(c["node_count"] or 0),
+                "last_check": c["last_check"],
+                "error": c["last_error"] or "",
             })
-            if not online:
-                alerts.append({"level": "critical", "kind": "agent_offline", "host_id": hid,
-                               "host": h["name"],
-                               "message": f"Agent on {h['name']} is offline; "
-                                          f"values shown are the last known state."})
-            if m:
-                if (m["disk"] or 0) >= 90:
-                    alerts.append({"level": "critical", "kind": "disk", "host_id": hid,
-                                   "host": h["name"], "message": f"Disk usage {m['disk']:.0f}%"})
-                elif (m["disk"] or 0) >= 80:
-                    alerts.append({"level": "warning", "kind": "disk", "host_id": hid,
-                                   "host": h["name"], "message": f"Disk usage {m['disk']:.0f}%"})
-                if (m["mem"] or 0) >= 92:
-                    alerts.append({"level": "warning", "kind": "memory", "host_id": hid,
-                                   "host": h["name"], "message": f"Memory usage {m['mem']:.0f}%"})
-                if (m["cpu"] or 0) >= 95:
-                    alerts.append({"level": "warning", "kind": "cpu", "host_id": hid,
-                                   "host": h["name"], "message": f"CPU usage {m['cpu']:.0f}%"})
-            for c in cores:
-                if not c["installed"]:
-                    continue
-                st = (c["service_status"] or "").lower()
-                if st and st not in ("active", "running", "enabled", "n/a", "-"):
-                    alerts.append({
-                        "level": "critical" if st in ("failed", "inactive", "dead") else "warning",
-                        "kind": "service", "host_id": hid, "host": h["name"],
-                        "project_id": c["project_id"], "role": c["role"],
-                        "message": f"{c['project_id']} {c['role']} service is {st}",
-                    })
-                if c["config_valid"] == 0:
-                    alerts.append({"level": "critical", "kind": "config", "host_id": hid,
-                                   "host": h["name"], "project_id": c["project_id"],
-                                   "role": c["role"],
-                                   "message": f"{c['project_id']} {c['role']} config "
-                                              f"failed validation"})
-                if c["last_error"]:
-                    alerts.append({"level": "warning", "kind": "adapter", "host_id": hid,
-                                   "host": h["name"], "project_id": c["project_id"],
-                                   "role": c["role"], "message": c["last_error"][:300]})
+            if c["installed"] and st and st not in ("active", "running", "enabled", "n/a", "-"):
+                alerts.append({
+                    "level": "critical" if st in ("failed", "inactive", "dead") else "warning",
+                    "kind": "service", "project_id": c["project_id"], "role": c["role"],
+                    "message": f"{c['project_id']} {c['role']} 服务状态 {st}",
+                })
+            if c["installed"] and c["config_valid"] == 0:
+                alerts.append({"level": "critical", "kind": "config",
+                               "project_id": c["project_id"], "role": c["role"],
+                               "message": f"{c['project_id']} {c['role']} 配置校验失败"})
 
-        # share service health is derived from the mirrored index + agent reports
-        share_hosts = ctx.db.q("SELECT DISTINCT host_id FROM shares")
-        share_summary = {
-            "total": int(ctx.db.scalar("SELECT COUNT(*) FROM shares", (), 0) or 0),
-            "active": int(ctx.db.scalar("SELECT COUNT(*) FROM shares WHERE state='active'",
-                                        (), 0) or 0),
-            "disabled": int(ctx.db.scalar("SELECT COUNT(*) FROM shares WHERE state<>'active'",
-                                          (), 0) or 0),
-            "hosts": len(share_hosts),
-        }
+        if (snap.get("disk") or 0) >= 90:
+            alerts.append({"level": "critical", "kind": "disk",
+                           "message": f"磁盘使用率 {snap['disk']:.0f}%"})
+        elif (snap.get("disk") or 0) >= 80:
+            alerts.append({"level": "warning", "kind": "disk",
+                           "message": f"磁盘使用率 {snap['disk']:.1f}%"})
+        if (snap.get("mem") or 0) >= 95:
+            alerts.append({"level": "critical", "kind": "memory",
+                           "message": f"内存使用率 {snap['mem']:.0f}%"})
+        if (snap.get("cpu") or 0) >= 95:
+            alerts.append({"level": "warning", "kind": "cpu",
+                           "message": f"CPU 使用率 {snap['cpu']:.0f}%"})
 
-        running = ctx.db.q(
-            "SELECT t.*, h.name AS host_name FROM tasks t LEFT JOIN hosts h ON h.id=t.host_id "
-            "WHERE t.state IN ('queued','dispatched','running') ORDER BY t.created_at DESC")
-        recent = ctx.db.q(
-            "SELECT t.*, h.name AS host_name FROM tasks t LEFT JOIN hosts h ON h.id=t.host_id "
-            "WHERE t.state NOT IN ('queued','dispatched','running') "
-            "ORDER BY t.ended_at DESC LIMIT 8")
+        recent_errors = [to_dict(r) for r in ctx.db.q(
+            "SELECT * FROM tasks WHERE state='failed' "
+            "ORDER BY COALESCE(ended_at, created_at) DESC LIMIT 5")]
 
-        kernels = [p for p in ctx.reg.projects() if p.kind == "kernel"]
-        services = [p for p in ctx.reg.projects() if p.kind == "service"]
-        kernel_ids = tuple(p.id for p in kernels) or ("",)
-        ph = ",".join("?" for _ in kernel_ids)
-        totals = {
-            "hosts": len(hosts),
-            "hosts_online": sum(1 for h in host_out if h["online"]),
-            "nodes": int(ctx.db.scalar("SELECT COUNT(*) FROM nodes", (), 0) or 0),
-            "kernels": len(kernels),
-            "services": len(services),
-            "cores_installed": int(ctx.db.scalar(
-                f"SELECT COUNT(*) FROM cores WHERE installed=1 AND project_id IN ({ph})",
-                kernel_ids, 0) or 0),
-            "cores_failed": int(ctx.db.scalar(
-                f"SELECT COUNT(*) FROM cores WHERE installed=1 AND project_id IN ({ph}) "
-                "AND service_status IN ('failed','inactive','dead')", kernel_ids, 0) or 0),
-            "tasks_running": len(running),
-            "projects": len(kernels),
-        }
+        share = _share_health_safe(ctx) if role.is_server() else None
+
         return {
-            "totals": totals,
-            "hosts": host_out,
+            "role": role.current(),
+            "host": {
+                "id": hid,
+                "name": sysinfo.get("hostname") or "",
+                "os": sysinfo.get("os") or "",
+                "arch": sysinfo.get("arch") or "",
+                "kernel": sysinfo.get("kernel") or "",
+                "ipv4": sysinfo.get("ipv4") or "",
+                "ipv6": sysinfo.get("ipv6") or "",
+            },
+            "resources": {
+                "cpu": snap.get("cpu"), "cpu_count": snap.get("cpu_count"),
+                "load1": snap.get("load1"), "load5": snap.get("load5"),
+                "load15": snap.get("load15"),
+                "mem": snap.get("mem"), "mem_used_mb": snap.get("mem_used_mb"),
+                "mem_total_mb": snap.get("mem_total_mb"),
+                "swap_used_mb": snap.get("swap_used_mb"),
+                "swap_total_mb": snap.get("swap_total_mb"),
+                "disk": snap.get("disk"), "disk_used_gb": snap.get("disk_used_gb"),
+                "disk_total_gb": snap.get("disk_total_gb"),
+                "disk_free_gb": snap.get("disk_free_gb"),
+                "net_rx": snap.get("net_rx"), "net_tx": snap.get("net_tx"),
+                "net_rx_rate": rate_rx, "net_tx_rate": rate_tx,
+                "uptime": snap.get("uptime"),
+            },
+            "cores": cores_out,
+            "share_service": share,
             "alerts": alerts,
-            "shares": share_summary,
-            "running_tasks": [to_dict(r) for r in running],
-            "recent_tasks": [to_dict(r) for r in recent],
-            "server_time": util.now(),
+            "recent_errors": recent_errors,
+            "collected_at": util.now(),
         }
 
     # ================================================================== cores

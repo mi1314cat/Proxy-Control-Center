@@ -138,6 +138,7 @@ class WebSocketPtyE2ETests(unittest.TestCase):
 
         os.environ.update(PCC_DATA_DIR=d, PCC_ETC_DIR=os.path.join(d, "etc"),
                           PCC_ROOT=ROOT, PCC_MANIFESTS=mandir,
+                          PCC_ROLE="server",
                           PCC_TLS_CERT="", PCC_TLS_KEY="")
         for mod in [m for m in list(sys.modules) if m == "main" or m.startswith("pcc.")]:
             del sys.modules[mod]
