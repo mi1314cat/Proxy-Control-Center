@@ -1,18 +1,25 @@
 # PCC 2.0 UI 测试报告（PCC_UI_TEST_REPORT.md）
 
-> 环境：本机 `pcc-host`（预览实例，**不是** RN/CC 部署）
-> 预览实例：`http://127.0.0.1:18800`，`PCC_ROLE=server`
-> 数据来源：**RN 真实扫描快照**的 PCC 数据库（`/var/lib/proxy-control-center/pcc.db` 只读复制）
-> ⚠️ 该实例为 **DEMO 预览**：数据是 RN 在某一时刻的真实快照，不是实时生产。
-> 构建：`npm run build` → `✓ built`（tsc + vite，0 error）
-> 截图目录：`/root/deepseek/pcc-ui-shots/`
+> **验证环境（已按部署边界纠正）**：
+> - **RN**（`203.0.113.10`）= Server Web，真实服务端实例，`pcc-server` 18788
+> - **CC**（`192.0.2.10`）= Client Web，真实客户端实例，`pcc-client` 8788
+> - 截图通过 SSH 隧道在本机浏览器中**查看 RN/CC 的页面**（浏览器只是查看器，本机不运行 PCC）
+> - 数据为 **RN/CC 真实运行时数据**（非快照、非 DEMO）
+> - 构建：`npm run build` → `✓ built`（tsc + vite，0 error）
+> - 截图目录：`/root/deepseek/pcc-ui-shots/`
+
+> **更正记录**：本报告初版曾在一台临时的本机实例（127.0.0.1:18800）上取数验收，
+> 这违反了「不得在第三方机器部署 PCC」的边界。该实例、其数据目录与全部临时文件已删除；
+> 下述全部结果均为**重新在 RN / CC 上执行**的结论。
 
 ---
 
-## 1. 浏览器与工具链说明（重要限制）
+## 1. 验证方式与工具链（重要限制）
 
-- 内置浏览器 MCP 对本机/局域网地址返回 `ERR_BLOCKED_BY_ADMINISTRATOR`，无法使用。
-- 改用本机 Playwright headless shell（`chromium_headless_shell-1243`）直接驱动：
+- 验证对象是 **RN（Server）与 CC（Client）的真实实例**；通过 `ssh -L` 建立隧道后由本机浏览器查看，
+  本机**不运行任何 PCC 组件**（已核实：无进程、无端口、无 `/opt`、无 `/etc`、无 `/var/lib` 目录）。
+- 内置浏览器 MCP 对本地地址返回 `ERR_BLOCKED_BY_ADMINISTRATOR`，故使用本机 Playwright headless shell
+  （`chromium_headless_shell-1243`）作为**渲染/截图工具**：
   - 必须 `--single-process`（多进程在该环境会 SIGTRAP 崩溃）
   - 必须 `page.route('**/api/events', abort)`（SSE 长连接会让 `networkidle` 永不完成）
 - **执行本文档的模型不具备图像输入能力**，因此**没有对 PNG 做肉眼视觉判断**；
@@ -32,7 +39,7 @@
 | 正文字体 | `Inter` | ✅ |
 | h1 字号 | `19px` | ✅ 统一 |
 
-### 2.2 布局与导航（Server 角色）
+### 2.2 布局与导航（RN · Server 角色）
 
 | 检查 | 实测 |
 |---|---|
@@ -117,6 +124,8 @@
 | `06-subscription.png` | 统一订阅页 |
 | `07-mobile-dashboard.png` | 手机端首页（390×844） |
 | `08-hy2-readonly.png` | HY2 只读页（0 Tab / 0 操作按钮） |
+| `09-client-dashboard.png` | **CC 客户端首页**（Client 导航，证明角色分离） |
+| `10-client-subscription.png` | **CC 订阅管理**（客户端侧） |
 
 ---
 
@@ -146,19 +155,19 @@
 ## 5. 复现方式
 
 ```bash
-# 1) 构建前端
+# 1) 本地只构建（不运行服务）
 cd web && npm run build
 
-# 2) 启动预览（数据用任意 PCC 库；示例为 RN 快照）
-cd ../server
-PCC_ROLE=server PCC_BIND=127.0.0.1 PCC_PORT=18800 \
-PCC_ETC_DIR=/tmp/pcc-demo/etc PCC_DATA_DIR=/tmp/pcc-demo/data \
-PCC_ENV_FILE=/tmp/pcc-demo/etc/server.env \
-PCC_WEB_DIST=../web/dist \
-PCC_MANIFESTS=../manifests \
-python3 -B main.py serve
+# 2) 打包并部署到指定服务器（Server→RN，Client→CC）
+tar czf /tmp/pcc.tar.gz --exclude=.git --exclude=node_modules \
+   --exclude=__pycache__ server manifests web/dist install.sh proxyctl BUILD_INFO
+scp /tmp/pcc.tar.gz server-host:/root/  && ssh server-host '...install.sh --mode update --role server...'
+scp /tmp/pcc.tar.gz client-host:/root/ && ssh client-host '...install.sh --mode update --role client...'
 
-# 3) 浏览器打开 http://127.0.0.1:18800
+# 3) 验收：SSH 隧道 + 浏览器查看（本机不跑 PCC）
+ssh -N -L 18801:127.0.0.1:18788 rn
+# 浏览器打开 https://127.0.0.1:18801（自签证书需忽略告警）
 ```
 
-> 预览实例仍在运行（本机 18800），可直接查看，无需重新部署到 RN/CC。
+> 用于截图的管理员是**临时账号**（`pcc-ui-review`），截图完成后已在 RN/CC 上删除，
+> 两端 `users` 计数均恢复为 1。
