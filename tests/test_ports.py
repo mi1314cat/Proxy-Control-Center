@@ -68,5 +68,22 @@ class PortsPlanTests(unittest.TestCase):
             sock.close()
 
 
+
+    def test_explicit_proto_overrides_name_inference(self):
+        """协议不能靠名字猜：显式声明 (name, proto) 必须优先。"""
+        needs = [
+            ports.KernelPortNeed("xray", ["reality", ("custom-slot", "udp")]),
+            ports.KernelPortNeed("sing-box", ["hy2", "tuic"]),
+        ]
+        p = ports.plan(33100, needs, occupied=set())
+        self.assertTrue(p.ok)
+        by_slot = {(a.kernel, a.slot): a.proto for a in p.allocations}
+        self.assertEqual(by_slot[("xray", "reality")], "tcp")
+        self.assertEqual(by_slot[("xray", "custom-slot")], "udp")
+        # hy2 / tuic 是 UDP 协议，不能因为名字不含 "hysteria" 就判成 tcp
+        self.assertEqual(by_slot[("sing-box", "hy2")], "udp")
+        self.assertEqual(by_slot[("sing-box", "tuic")], "udp")
+
+
 if __name__ == "__main__":
     unittest.main()

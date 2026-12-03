@@ -37,13 +37,46 @@ class Plan:
     reason: str = ""
 
 
-def _slot_proto(slot: str) -> str:
-    low = (slot or "").lower()
-    if any(k in low for k in ("hysteria", "tuic", "quic", "udp")):
+_UDP_HINTS = ("hysteria", "hy2", "tuic", "quic", "udp", "wireguard", "awg")
+_BOTH_HINTS = ("both", "mixed", "dual")
+
+
+def _slot_proto(slot) -> str:
+    """推断端口位所需的传输层。
+
+    slot 可以是字符串（按名字推断），也可以是显式的 proto；
+    但**协议不应该靠名字猜**——调用方最好传 (name, proto) 或 {"name","proto"}。
+    这里保留名字推断仅作为兜底。
+    """
+    if isinstance(slot, (tuple, list)) and len(slot) >= 2:
+        return _norm_proto(slot[1])
+    if isinstance(slot, dict):
+        if slot.get("proto"):
+            return _norm_proto(slot["proto"])
+        slot = slot.get("name") or slot.get("slot") or ""
+    low = str(slot or "").lower()
+    if any(k in low for k in _UDP_HINTS):
         return "udp"
-    if "both" in low or "mixed" in low or "dual" in low:
+    if any(k in low for k in _BOTH_HINTS):
         return "both"
     return "tcp"
+
+
+def _norm_proto(value) -> str:
+    v = str(value or "").strip().lower()
+    if v in ("udp", "u"):
+        return "udp"
+    if v in ("both", "tcp+udp", "any"):
+        return "both"
+    return "tcp"
+
+
+def _slot_name(slot) -> str:
+    if isinstance(slot, (tuple, list)):
+        return str(slot[0])
+    if isinstance(slot, dict):
+        return str(slot.get("name") or slot.get("slot") or "")
+    return str(slot)
 
 
 def listening_ports() -> set[int]:
@@ -254,7 +287,7 @@ def plan(base_port: int, needs: list[KernelPortNeed],
                         reason=f"在 span={span} 范围内无法为 {need.kernel} 分配 {n} 个连续端口")
         for i, slot in enumerate(slots):
             p = start + i
-            allocations.append(Allocation(kernel=need.kernel, slot=slot,
+            allocations.append(Allocation(kernel=need.kernel, slot=_slot_name(slot),
                                          port=p, proto=_slot_proto(slot)))
             used.add(p)
         cursor = start + n + GAP
