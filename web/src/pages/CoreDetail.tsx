@@ -118,12 +118,14 @@ export default function CoreDetail() {
   const { projectId = '' } = useParams()
   const [sp, setSp] = useSearchParams()
   const navigate = useNavigate()
-  const { projects, hosts, refreshHosts } = useStore()
+  const { projects, hosts, refreshHosts, role: currentRole } = useStore()
   const { push } = useToast()
 
   const project = projects.find((p) => p.id === projectId)
-  const role: 'server' = 'server'
-  const hostId = sp.get('host') ?? hosts[0]?.id ?? ''
+  // 角色由部署决定，不能让详情页写死 server（客户端实例上会查不到任何记录）
+  const role: 'server' | 'client' = (sp.get('role') as 'server' | 'client')
+    ?? (currentRole === 'client' ? 'client' : 'server')
+  const hostId = sp.get('host') ?? hosts.find((h) => h.kind === 'local')?.id ?? hosts[0]?.id ?? ''
 
   const [cores, setCores] = useState<CoreState[]>([])
   const [nodes, setNodes] = useState<NodeRow[]>([])

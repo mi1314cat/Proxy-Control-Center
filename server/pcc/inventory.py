@@ -72,7 +72,12 @@ def _probe_remote(ex, timeout: int = 180) -> dict:
 
 def _probe_local() -> dict:
     readers = _load_readers()
-    data = readers.detect_all()
+    try:
+        from . import role as _role
+        cur = _role.current()
+    except Exception:  # noqa: BLE001
+        cur = None
+    data = readers.detect_all(only_role=cur)
     try:
         data["certs"] = readers.scan_certs()
     except Exception:
@@ -214,6 +219,13 @@ def scan_host(ctx: Ctx, host: dict, timeout: int = 180) -> dict:
     counts = persist_snapshot(ctx, host, snap)
     ctx.db.execute("UPDATE hosts SET last_scan_at=?, updated_at=? WHERE id=?",
                    (util.now(), util.now(), host["id"]))
+    # 双角色：扫描后清掉不属于当前角色的残留行（历史版本可能两套都写过）
+    try:
+        from . import selfhost as _sh
+        _sh.prune_other_role(ctx)
+        _sh.merge_legacy_hosts(ctx)
+    except Exception:  # noqa: BLE001
+        pass
     counts["transport"] = tr
     counts["enumerated"] = len(snap.get("enumerated") or [])
     return counts

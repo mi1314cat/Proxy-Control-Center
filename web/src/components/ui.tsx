@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import { timeAgo } from '../lib/api'
 import { copyHint, copyText } from '../lib/clipboard'
 import clsx from 'clsx'
+import { KernelIcon } from './KernelIcon'
 
 /* ------------------------------------------------------------------ primitives */
 export function Card({ className, children, ...rest }: React.HTMLAttributes<HTMLDivElement>) {
@@ -74,18 +75,8 @@ export function ConfidenceBadge({ confidence }: { confidence: string }) {
 
 export function ProjectMark({ projectId, name, size = 'md' }:
   { projectId: string; name?: string; size?: 'sm' | 'md' | 'lg' }) {
-  const colors: Record<string, string> = {
-    xray: '#8b5cf6', mihomo: '#06b6d4', 'sing-box': '#10b981',
-    hysteria2: '#f59e0b', 'share-service': '#ef4444',
-  }
-  const label = name ?? projectId
-  const dim = size === 'sm' ? 'h-5 w-5 text-[10px]' : size === 'lg' ? 'h-10 w-10 text-sm' : 'h-7 w-7 text-[11px]'
-  return (
-    <span className={clsx('inline-flex shrink-0 items-center justify-center rounded-md font-bold text-white', dim)}
-      style={{ backgroundColor: colors[projectId] ?? '#64748b' }}>
-      {label.replace(/[^A-Za-z]/g, '').slice(0, 2).toUpperCase() || '?'}
-    </span>
-  )
+  // 统一使用官方图标（见 components/KernelIcon.tsx 与 assets/kernels/README.md）
+  return <KernelIcon projectId={projectId} name={name} size={size} />
 }
 
 export function Spinner({ className }: { className?: string }) {

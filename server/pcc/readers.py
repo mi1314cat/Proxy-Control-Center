@@ -920,12 +920,18 @@ PROBES = {
 }
 
 
-def detect_all() -> dict:
-    """Full inventory: every project/role we know how to inspect."""
+def detect_all(only_role: str | None = None) -> dict:
+    """Full inventory: every project/role we know how to inspect.
+
+    ``only_role`` 用于双角色部署：Server 实例只探测 server 角色，Client 只探测 client，
+    避免在一台机器上把两套角色都扫出来（既是浪费，也会让 UI 出现不该有的条目）。
+    """
     cores = []
     nodes = []
     enumerated = []
     for (pid, role), fn in PROBES.items():
+        if only_role and role != only_role:
+            continue
         try:
             rep = fn()
         except Exception as e:  # noqa: BLE001
