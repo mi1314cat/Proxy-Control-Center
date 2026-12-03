@@ -148,7 +148,8 @@ export default function Dashboard() {
           {MANAGED.map((k) => (
             <KernelStatusCard key={k} kernel={k} core={byKernel.get(k)} />
           ))}
-          <ReadonlyKernelCard core={hy2} />
+          {/* HY2 只在**已安装**时显示；未安装直接不出现（产品要求） */}
+          {hy2?.installed ? <ReadonlyKernelCard core={hy2} /> : null}
         </div>
       </section>
 
@@ -275,12 +276,7 @@ function ReadonlyKernelCard({ core }: { core?: DashboardCore }) {
           : <Badge tone="neutral" dot>未知</Badge>}
       </div>
       <div className="mt-3 text-[11px] leading-relaxed text-muted">
-        {known
-          ? 'Hysteria2 由 PCC 只读展示，不提供节点/配置编辑。'
-          : '未采集到 Hysteria2 状态；可能未安装或探测失败。'}
-      </div>
-      <div className="mt-2 flex items-center gap-1.5 text-[10.5px] text-faint">
-        <TerminalSquare size={11} /> 请通过 SSH 管理（hy2-panel）
+        {known ? (running ? '服务正在运行' : '服务未运行') : '状态未知'}
       </div>
     </div>
   )

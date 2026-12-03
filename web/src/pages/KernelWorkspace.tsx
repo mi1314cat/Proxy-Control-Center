@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   Activity, Boxes, ChevronLeft, FileCode2, Info, ListTree, Play, RefreshCw,
-  ScrollText, ServerCog, Settings2, Trash2, Plus, Search, TerminalSquare,
+  ScrollText, ServerCog, Settings2, Trash2, Plus, Search, TerminalSquare, Share2,
   type LucideIcon,
 } from 'lucide-react'
 import {
@@ -13,19 +13,20 @@ import {
 import { useStore } from '../lib/store'
 import {
   Badge, Card, CardHeader, EmptyState, Field, KV, PageHeader, ProjectMark,
-  RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast,
+  RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton,
 } from '../components/ui'
 import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
 
 /** 只读内核：不提供任何写操作入口 */
 const READONLY = new Set(['hysteria2'])
 
-type TabId = 'overview' | 'nodes' | 'protocols' | 'config' | 'service' | 'logs'
+type TabId = 'overview' | 'nodes' | 'protocols' | 'share' | 'config' | 'service' | 'logs'
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: '概览', icon: Info },
   { id: 'nodes', label: '节点', icon: ListTree },
   { id: 'protocols', label: '协议', icon: Boxes },
+  { id: 'share', label: '分享', icon: Share2 },
   { id: 'config', label: '配置', icon: Settings2 },
   { id: 'service', label: '服务', icon: ServerCog },
   { id: 'logs', label: '日志', icon: ScrollText },
@@ -92,6 +93,8 @@ export default function KernelWorkspace() {
     () => actions.filter((a) => a.id.startsWith('logs.')), [actions])
   /** 节点/协议动作（group = nodes） */
   const nodeActions = useMemo(() => byGroup('nodes'), [byGroup])
+  /** 分享动作（group = sharing） */
+  const shareActions = useMemo(() => byGroup('sharing'), [byGroup])
 
   /** 优先选「带参数的结构化动作」做 Web 表单；纯 PTY 只作兜底 */
   const structuredOf = useCallback((list: ActionDef[]) => {
@@ -231,6 +234,10 @@ export default function KernelWorkspace() {
         {tab === 'protocols' && (
           <ProtocolsTab project={project} actions={nodeActions} readonly={readonly}
             onRun={runAction} currentRole={currentRole} structuredOf={structuredOf} />
+        )}
+        {tab === 'share' && (
+          <ShareTab kernel={projectId} actions={shareActions} readonly={readonly}
+            onRun={runAction} onTask={setTaskId} />
         )}
         {tab === 'config' && (
           <ConfigTab project={project} actions={byGroup('config', 'lifecycle')} readonly={readonly}
@@ -540,6 +547,85 @@ function ServiceTab({ project, core, actions, logs, readonly, onRun }:
           {logs.length ? logs.map((a) => <ActionRow key={a.id} action={a} onRun={onRun} />)
             : <div className="text-[11.5px] text-faint">没有登记日志动作</div>}
         </div>
+      </Card>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 分享 */
+function ShareTab({ kernel, actions, readonly, onRun, onTask }:
+  { kernel: string; actions: ActionDef[]; readonly: boolean
+    onRun: (a: ActionDef) => void; onTask: (id: string) => void }) {
+  const [rows, setRows] = useState<NodeRow[]>([])
+  const [shares, setShares] = useState<any[]>([])
+  const [loading, setLoading] = useState(true)
+  const [taskId, setTaskId] = useState<string | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    ;(async () => {
+      try {
+        const s = await api.get<{ shares: any[] }>(`/api/shares?project_id=${kernel}&limit=100`)
+        if (alive) setShares(s.shares ?? [])
+      } catch { if (alive) setShares([]) }
+      finally { if (alive) setLoading(false) }
+    })()
+    return () => { alive = false }
+  }, [kernel])
+
+  if (readonly) {
+    return (
+      <Card>
+        <EmptyState compact icon={<Share2 size={18} />} title="只读内核"
+          hint="Hysteria2 的分享请通过 SSH 管理。" />
+      </Card>
+    )
+  }
+
+  return (
+    <div className="space-y-3">
+      <Card>
+        <CardHeader title="分享操作" icon={<Share2 size={13} />} dense
+          subtitle="调用原项目的分享入口（Share-Service provider = 该内核）" />
+        <div className="space-y-1.5 p-3">
+          {actions.length ? actions.map((a) => (
+            <ActionRow key={a.id} action={a} onRun={onRun} />
+          )) : (
+            <div className="text-[11.5px] text-faint">该项目未登记分享动作</div>
+          )}
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader title="该内核的分享记录" icon={<ListTree size={13} />} dense
+          subtitle={`provider = ${kernel}`} />
+        {loading ? (
+          <div className="flex h-20 items-center justify-center"><Spinner /></div>
+        ) : shares.length === 0 ? (
+          <EmptyState compact icon={<Share2 size={18} />} title="本地索引暂无记录"
+            hint="PCC 只镜像分享索引；真实数据在 Share-Service。点上方「读取分享」可实时拉取。" />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table">
+              <thead>
+                <tr><th>分享 ID</th><th>协议</th><th>状态</th><th>已用</th><th>链接</th></tr>
+              </thead>
+              <tbody>
+                {shares.map((r) => (
+                  <tr key={r.share_id}>
+                    <td className="font-mono text-[11px]">{String(r.share_id ?? '').slice(0, 12)}…</td>
+                    <td><span className="tag">{r.protocol || '—'}</span></td>
+                    <td><Badge tone={r.state === 'active' ? 'ok' : 'warn'}>{r.state || '—'}</Badge></td>
+                    <td className="tabular-nums">{r.used_count ?? 0}/{r.max_uses ?? 0}</td>
+                    <td className="max-w-[220px] truncate font-mono text-[10.5px] text-muted" title={r.url ?? ''}>
+                      {r.url ? <CopyButton text={r.url} label="复制" /> : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Card>
     </div>
   )

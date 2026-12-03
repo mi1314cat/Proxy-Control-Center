@@ -73,7 +73,13 @@ def register(router, ctx: Ctx) -> None:
     @router.get("/api/me")
     def me(req: Request):
         user = req.ctx["user"]
+        try:
+            from . import prefs as _prefs
+            avatar = _prefs.user_avatar(ctx.db, int(user["id"]))
+        except Exception:  # noqa: BLE001
+            avatar = {"preset": "accent", "text": ""}
         return {
+            "avatar": avatar,
             "user": user,
             "csrf": req.ctx["csrf"],
             "session_expires_at": req.ctx["session"]["expires_at"],

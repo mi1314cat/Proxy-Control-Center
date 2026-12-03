@@ -169,10 +169,12 @@ def detect(kernel: str) -> dict:
     """返回该内核的全协议入口可用性。"""
     d = _dir_for(kernel)
     out = {"kernel": kernel, "install_dir": d, "script": "", "available": False,
-           "reason": "", "source": "local", "notes": []}
+           "state": "not_installed", "reason": "", "source": "local", "notes": []}
 
     if not d:
-        out["reason"] = f"未找到 {kernel} 安装目录（候选：{INSTALL_DIRS.get(kernel)}）"
+        out["state"] = "not_installed"
+        out["reason"] = (f"本机未安装 {kernel}（找不到 {INSTALL_DIRS.get(kernel)}）；"
+                         "需先运行该项目的安装脚本")
         return out
 
     if kernel == "mihomo":
@@ -183,7 +185,10 @@ def detect(kernel: str) -> dict:
         out["script"] = s
         out["available"] = bool(s)
         if not s:
-            out["reason"] = f"{d} 下没有 src/conf/all.sh"
+            out["state"] = "no_entry"
+            out["reason"] = f"已安装但缺少全协议入口：{d} 下没有 src/conf/all.sh"
+        else:
+            out["state"] = "ready"
         return out
 
     if kernel == "sing-box":
@@ -194,7 +199,10 @@ def detect(kernel: str) -> dict:
         out["script"] = s
         out["available"] = bool(s)
         if not s:
-            out["reason"] = f"{d} 下没有 sing-box.sh / conf/batch.sh"
+            out["state"] = "no_entry"
+            out["reason"] = f"已安装但缺少全协议入口：{d} 下没有 sing-box.sh / conf/batch.sh"
+        else:
+            out["state"] = "ready"
         return out
 
     if kernel == "xray":
@@ -205,6 +213,7 @@ def detect(kernel: str) -> dict:
         if s:
             out["script"] = s
             out["available"] = True
+            out["state"] = "ready"
             return out
         cached = os.path.join(SOURCE_CACHE, "xray", "conf", "batch.sh")
         if os.path.isfile(cached) and _is_wrapper(cached):
@@ -213,11 +222,13 @@ def detect(kernel: str) -> dict:
         if os.path.isfile(cached):
             out["script"] = cached
             out["available"] = True
+            out["state"] = "ready"
             out["source"] = "cache"
             out["notes"].append("使用源码缓存里的 conf/batch.sh（安装目录中不存在）")
             return out
-        out["reason"] = ("安装目录里没有 conf/batch.sh；源码缓存也没有。"
-                         "需先执行「同步原项目源码」把脚本取到 "
+        out["state"] = "no_entry"
+        out["reason"] = ("已安装但缺少全协议入口：安装目录里没有 conf/batch.sh，"
+                         "源码缓存也没有。需先执行「同步原项目源码」把脚本取到 "
                          f"{SOURCE_CACHE}/xray")
         return out
 
@@ -240,6 +251,7 @@ def detect(kernel: str) -> dict:
         if not out["reason"]:
             out["reason"] = "HY2 没有可编排的全协议入口（单协议 + 纯交互）"
         out["available"] = False
+        out["state"] = "no_entry" if d else "not_installed"
         return out
 
     out["reason"] = f"未知内核: {kernel}"

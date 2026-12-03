@@ -40,10 +40,14 @@ export default function Sharing() {
   }
   useEffect(() => { void load() }, [fProj, fState])
 
+  /** 分享管理只服务三个完整管理内核；share-service 等非内核条目不显示 */
+  const KERNEL_ONLY = ['xray', 'mihomo', 'sing-box']
+
   const filtered = useMemo(() => {
+    const base = rows.filter((r) => KERNEL_ONLY.includes(String(r.project_id ?? '')))
     const n = q.trim().toLowerCase()
-    if (!n) return rows
-    return rows.filter((r) =>
+    if (!n) return base
+    return base.filter((r) =>
       [r.share_id, r.node_id, r.protocol, r.project_id, r.url].some((v) =>
         String(v ?? '').toLowerCase().includes(n)))
   }, [rows, q])

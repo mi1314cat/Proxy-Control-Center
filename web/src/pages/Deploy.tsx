@@ -6,10 +6,12 @@ import clsx from 'clsx'
 import { api, KERNELS, KERNEL_LABEL } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Badge, Card, CardHeader, Field, ProjectMark, Spinner, useToast } from '../components/ui'
+import { KernelInstallPanel } from '../components/KernelInstall'
 
 interface KernelAvail {
   kernel: string
   available: boolean
+  state?: string
   reason: string
   script: string
   install_dir: string
@@ -146,6 +148,9 @@ export default function Deploy() {
 
   return (
     <div className="space-y-4">
+      {/* 前置：内核与服务安装（缺内核时先在这里装） */}
+      <KernelInstallPanel compact />
+
       {/* 入口可用性 */}
       <Card>
         <CardHeader title="原生入口探测" subtitle="只调用各项目自己的全协议脚本，PCC 不生成配置"
@@ -168,7 +173,9 @@ export default function Deploy() {
                   <span className="text-[12.5px] font-medium">{KERNEL_LABEL[k.kernel]}</span>
                   {k.available
                     ? <Badge tone="ok">入口就绪</Badge>
-                    : <Badge tone="warn">不可用</Badge>}
+                    : k.state === 'not_installed'
+                      ? <Badge tone="warn">未安装</Badge>
+                      : <Badge tone="warn">入口缺失</Badge>}
                   {k.source === 'cache' && <Badge>源码缓存</Badge>}
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[10px] text-muted">

@@ -75,6 +75,18 @@
 
 ---
 
+## 2.1 本轮新增并已实现的接口
+
+| 用途 | 接口 |
+|---|---|
+| 站点标题（公开读取） | `GET /api/site` |
+| 站点设置（管理员） | `GET/PUT /api/system/settings` |
+| 个人资料 | `GET/PATCH /api/me/profile`、`POST /api/me/avatar` |
+| 内核安装状态 | `GET /api/deploy/status` 的 `state` 字段（`ready/no_entry/not_installed`） |
+
+> 内核安装本身仍走 `POST /api/actions` 调用各项目的 `core.install.server|client`，
+> 未新增"安装"专属接口（避免与 manifest 白名单重复）。
+
 ## 3. 前端已做但依赖人工确认的点
 
 | 场景 | 说明 |

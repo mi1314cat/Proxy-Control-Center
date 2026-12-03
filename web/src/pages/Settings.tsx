@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, CheckCircle2, Info, Server, Terminal } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Info, Server, Terminal, UserRound, Palette } from 'lucide-react'
 import { api, fmtBytes } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, CopyButton, EmptyState, KV, ProjectMark, useToast } from '../components/ui'
+import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, KV, PageHeader, ProjectMark, Spinner, useToast } from '../components/ui'
 
 interface SystemInfo {
   server: {
@@ -16,17 +16,30 @@ interface SystemInfo {
 }
 
 export default function Settings() {
-  const { me, projects, manifestErrors } = useStore()
+  const { me, projects, manifestErrors, role, refreshMe, site } = useStore()
   const [info, setInfo] = useState<SystemInfo | null>(null)
 
   useEffect(() => {
     void api.get<SystemInfo>('/api/system').then(setInfo).catch(() => {})
   }, [])
 
+  // 未使用的占位，避免 lint 报错
+
   const installCmd = 'bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)'
 
   return (
     <div className="space-y-4">
+      <PageHeader
+        title="系统设置"
+        subtitle="站点展示、管理员账户与运行信息"
+        badge={<Badge tone={role === 'server' ? 'accent' : 'info'}>{role === 'server' ? 'Server' : 'Client'}</Badge>}
+      />
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <SiteCard />
+        <ProfileCard />
+      </div>
+
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader title="控制中心" subtitle="服务端运行信息" icon={<Info size={13} />} />
@@ -133,5 +146,154 @@ export default function Settings() {
         </div>
       </Card>
     </div>
+  )
+}
+
+
+/* ------------------------------------------------------------------ 站点标题 */
+function SiteCard() {
+  const { me, role, refreshMe, site } = useStore()
+  const { push } = useToast()
+  const [title, setTitle] = useState(site.title)
+  const [subtitle, setSubtitle] = useState(site.subtitle)
+  const [busy, setBusy] = useState(false)
+  const isAdmin = me?.user.role === 'admin'
+
+  useEffect(() => { setTitle(site.title); setSubtitle(site.subtitle) }, [site.title, site.subtitle])
+
+  const save = async () => {
+    setBusy(true)
+    try {
+      await api.put('/api/system/settings', { title, subtitle })
+      await refreshMe()
+      // 立刻刷新页面标题与侧栏
+      const s = await api.get<{ title: string; subtitle: string }>('/api/site')
+      document.title = s.title
+      push('ok', '站点标题已更新')
+      window.location.reload()
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(false) }
+  }
+
+  return (
+    <Card>
+      <CardHeader title="站点标题" icon={<Palette size={13} />}
+        subtitle={isAdmin ? '显示在浏览器标签与登录页' : '仅管理员可修改'} />
+      <div className="space-y-3 p-4">
+        <Field label="标题" hint="留空则恢复默认 Proxy Control Center">
+          <input className="input" value={title} disabled={!isAdmin}
+            onChange={(e) => setTitle(e.target.value)} placeholder="Proxy Control Center" />
+        </Field>
+        <Field label="副标题" hint="登录页的一句话说明">
+          <input className="input" value={subtitle} disabled={!isAdmin}
+            onChange={(e) => setSubtitle(e.target.value)} placeholder="统一代理基础设施" />
+        </Field>
+        <div className="flex items-center gap-2">
+          <button className="btn-primary btn-sm" disabled={!isAdmin || busy} onClick={() => void save()}>
+            {busy ? <Spinner /> : null} 保存
+          </button>
+          <button className="btn-ghost btn-sm" disabled={!isAdmin || busy}
+            onClick={() => { setTitle('Proxy Control Center'); setSubtitle('统一代理基础设施') }}>
+            恢复默认
+          </button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+/* ------------------------------------------------------------------ 账户资料 */
+const AVATAR_LABEL: Record<string, string> = {
+  accent: '靛蓝', ok: '绿色', warn: '琥珀', info: '天蓝',
+  danger: '红色', violet: '紫色', slate: '石板',
+}
+
+function ProfileCard() {
+  const { me, refreshMe } = useStore()
+  const { push } = useToast()
+  const [username, setUsername] = useState(me?.user.username ?? '')
+  const [preset, setPreset] = useState(me?.avatar?.preset ?? 'accent')
+  const [text, setText] = useState(me?.avatar?.text ?? '')
+  const [curPw, setCurPw] = useState('')
+  const [newPw, setNewPw] = useState('')
+  const [newPw2, setNewPw2] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const presets = ['accent', 'ok', 'warn', 'info', 'danger', 'violet', 'slate']
+
+  const saveProfile = async () => {
+    setBusy('profile')
+    try {
+      const r = await api.patch<{ username: string }>('/api/me/profile', {
+        username, avatar: { preset, text },
+      })
+      await refreshMe()
+      push('ok', `已保存：${r.username}`)
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
+  const changePw = async () => {
+    if (newPw !== newPw2) { push('err', '两次输入的新密码不一致'); return }
+    if (newPw.length < 10) { push('err', '新密码至少 10 位'); return }
+    setBusy('pw')
+    try {
+      await api.post('/api/me/password', { current: curPw, new: newPw })
+      push('ok', '密码已修改，请重新登录')
+      window.location.reload()
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
+  return (
+    <Card>
+      <CardHeader title="我的账户" icon={<UserRound size={13} />}
+        subtitle="头像、用户名与密码" />
+      <div className="space-y-3 p-4">
+        <div className="flex items-center gap-3">
+          <Avatar name={username} avatar={{ preset, text }} size={44} />
+          <div className="min-w-0 flex-1">
+            <Field label="头像配色">
+              <div className="flex flex-wrap gap-1.5">
+                {presets.map((p) => (
+                  <button key={p} onClick={() => setPreset(p)}
+                    className={`rounded-md border px-2 py-1 text-[11px] ${preset === p ? 'border-accent text-accent' : 'border-line text-muted'}`}>
+                    {AVATAR_LABEL[p] ?? p}
+                  </button>
+                ))}
+              </div>
+            </Field>
+          </div>
+        </div>
+        <Field label="头像文字" hint="最多 4 个字符；留空则显示用户名首字母">
+          <input className="input" maxLength={4} value={text} onChange={(e) => setText(e.target.value)} placeholder="如 A 或 管" />
+        </Field>
+        <Field label="用户名" hint="字母/数字/_.-，2-32 位；修改后下次登录生效">
+          <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} />
+        </Field>
+        <button className="btn-primary btn-sm" disabled={busy === 'profile'} onClick={() => void saveProfile()}>
+          {busy === 'profile' ? <Spinner /> : null} 保存资料
+        </button>
+
+        <div className="border-t border-line pt-3">
+          <div className="mb-2 text-[12px] font-medium">修改密码</div>
+          <div className="space-y-2">
+            <input className="input" type="password" placeholder="当前密码" value={curPw}
+              autoComplete="current-password" onChange={(e) => setCurPw(e.target.value)} />
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input className="input" type="password" placeholder="新密码（≥10 位）" value={newPw}
+                autoComplete="new-password" onChange={(e) => setNewPw(e.target.value)} />
+              <input className="input" type="password" placeholder="确认新密码" value={newPw2}
+                autoComplete="new-password" onChange={(e) => setNewPw2(e.target.value)} />
+            </div>
+            <button className="btn-outline btn-sm" disabled={busy === 'pw'} onClick={() => void changePw()}>
+              {busy === 'pw' ? <Spinner /> : null} 更新密码
+            </button>
+          </div>
+        </div>
+      </div>
+    </Card>
   )
 }

@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, setCsrf, type Host, type ProjectDef, type PccRole } from './api'
+import { api, setCsrf, type Host, type ProjectDef, type PccRole, type SiteInfo } from './api'
 import { withBase } from './base'
 
 export interface Me {
@@ -13,12 +13,14 @@ export interface Me {
   base_path?: string
   must_change_password?: boolean
   session_count?: number
+  avatar?: { preset: string; text: string }
 }
 
 interface Store {
   me: Me | null
   loading: boolean
   role: PccRole | null
+  site: SiteInfo
   projects: ProjectDef[]
   hosts: Host[]
   manifestErrors: string[]
@@ -45,6 +47,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [manifestErrors, setManifestErrors] = useState<string[]>([])
   const [connected, setConnected] = useState(false)
   const [events, setEvents] = useState<Store['events']>([])
+  const [site, setSite] = useState<SiteInfo>({ title: 'Proxy Control Center', subtitle: '统一代理基础设施' })
   const esRef = useRef<EventSource | null>(null)
 
   const refreshMe = useCallback(async () => {
@@ -95,13 +98,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setMe(null)
   }, [])
 
+  const refreshSite = useCallback(async () => {
+    try {
+      const s = await api.get<SiteInfo>('/api/site')
+      setSite(s)
+      document.title = s.title || 'Proxy Control Center'
+    } catch { /* 站点信息失败不影响使用 */ }
+  }, [])
+
   // boot
   useEffect(() => {
     ;(async () => {
+      await refreshSite()
       await refreshMe()
       setLoading(false)
     })()
-  }, [refreshMe])
+  }, [refreshMe, refreshSite])
 
   // load data once authenticated
   useEffect(() => {
@@ -154,10 +166,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<Store>(() => ({
     me, loading,
     role: me?.role ?? null,
+    site,
     projects, hosts, manifestErrors, connected, events,
     can: (capability: string) => Boolean(me?.capabilities?.includes(capability)),
     login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll,
-  }), [me, loading, projects, hosts, manifestErrors, connected, events,
+  }), [me, loading, site, projects, hosts, manifestErrors, connected, events,
     login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll])
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
