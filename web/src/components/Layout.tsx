@@ -2,79 +2,46 @@ import React, { useEffect, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  LayoutDashboard, Boxes, Network, Share2, ListChecks, Settings, Moon, Sun,
-  LogOut, Menu, X, ShieldCheck, MonitorSmartphone, Router,
-  Terminal as TerminalIcon, Server, KeyRound, Rocket, Plug, type LucideIcon,
+  LayoutDashboard, Boxes, Rocket, Link2, Share2, ListChecks, Settings,
+  Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, type LucideIcon,
 } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
 import { Badge } from './ui'
 
 interface NavItem { to: string; icon: LucideIcon; text: string; end?: boolean }
-interface NavGroup { label: string; items: NavItem[] }
+interface NavGroup { label?: string; items: NavItem[] }
 
-const GROUPS_SERVER: NavGroup[] = [
-  {
-    label: '总览',
-    items: [{ to: '/', icon: LayoutDashboard, text: '仪表盘', end: true }],
-  },
-  {
-    label: '代理资源',
-    items: [
-      { to: '/cores', icon: Boxes, text: '内核管理' },
-      { to: '/nodes', icon: Network, text: '节点管理' },
-      { to: '/deploy', icon: Rocket, text: '一键部署' },
-    ],
-  },
-  {
-    label: '服务',
-    items: [{ to: '/sharing', icon: Share2, text: '分享服务' }],
-  },
-  {
-    label: '运维',
-    items: [
-      { to: '/console', icon: TerminalIcon, text: '交互终端' },
-      { to: '/operations', icon: ListChecks, text: '任务与日志' },
-    ],
-  },
-  {
-    label: '系统',
-    items: [
-      { to: '/security', icon: ShieldCheck, text: '安全与审计' },
-      { to: '/settings', icon: Settings, text: '设置' },
-    ],
-  },
+/** Server Web 主导航（产品要求 §8） */
+const SERVER_NAV: NavGroup[] = [
+  { items: [
+    { to: '/', icon: LayoutDashboard, text: '总览', end: true },
+    { to: '/cores', icon: Boxes, text: '内核管理' },
+    { to: '/deploy', icon: Rocket, text: '一键部署' },
+  ] },
+  { label: '分发', items: [
+    { to: '/subscription', icon: Link2, text: '统一订阅' },
+    { to: '/sharing', icon: Share2, text: '分享管理' },
+  ] },
+  { label: '系统', items: [
+    { to: '/operations', icon: ListChecks, text: '活动与日志' },
+    { to: '/settings', icon: Settings, text: '系统设置' },
+  ] },
 ]
 
-const GROUPS_CLIENT: NavGroup[] = [
-  {
-    label: '总览',
-    items: [{ to: '/', icon: LayoutDashboard, text: '仪表盘', end: true }],
-  },
-  {
-    label: '本机代理',
-    items: [
-      { to: '/cores', icon: Boxes, text: '内核管理' },
-      { to: '/clients', icon: MonitorSmartphone, text: '客户端状态' },
-      { to: '/nodes', icon: Network, text: '节点列表' },
-      { to: '/lan', icon: Router, text: '局域网分发' },
-      { to: '/subscription', icon: KeyRound, text: '四合一订阅' },
-      { to: '/egress', icon: Plug, text: '出口选择' },
-    ],
-  },
-  {
-    label: '运维',
-    items: [
-      { to: '/console', icon: TerminalIcon, text: '交互终端' },
-      { to: '/operations', icon: ListChecks, text: '任务与日志' },
-    ],
-  },
-  {
-    label: '系统',
-    items: [
-      { to: '/security', icon: ShieldCheck, text: '安全与审计' },
-      { to: '/settings', icon: Settings, text: '设置' },
-    ],
-  },
+/** Client Web 主导航（产品要求 §8） */
+const CLIENT_NAV: NavGroup[] = [
+  { items: [
+    { to: '/', icon: LayoutDashboard, text: '总览', end: true },
+    { to: '/cores', icon: Boxes, text: '内核管理' },
+  ] },
+  { label: '本机', items: [
+    { to: '/subscription', icon: Link2, text: '订阅管理' },
+    { to: '/egress', icon: Plug, text: '代理出口' },
+  ] },
+  { label: '系统', items: [
+    { to: '/operations', icon: ListChecks, text: '活动与日志' },
+    { to: '/settings', icon: Settings, text: '系统设置' },
+  ] },
 ]
 
 export default function Layout() {
@@ -86,76 +53,84 @@ export default function Layout() {
   useEffect(() => { setOpen(false) }, [loc.pathname])
 
   const isServer = role === 'server'
-  const groups = isServer ? GROUPS_SERVER : GROUPS_CLIENT
-  // 终端页要占满高度，不套通用内边距
+  const groups = isServer ? SERVER_NAV : CLIENT_NAV
   const fullBleed = loc.pathname === '/console'
 
   return (
     <div className="flex min-h-screen bg-bg text-ink">
-      {open && (
-        <div className="fixed inset-0 z-30 bg-black/50 lg:hidden" onClick={() => setOpen(false)} />
-      )}
+      {open && <div className="fixed inset-0 z-30 bg-ink/25 backdrop-blur-[2px] lg:hidden" onClick={() => setOpen(false)} />}
 
       <aside className={clsx(
-        'fixed inset-y-0 left-0 z-40 flex w-60 shrink-0 flex-col border-r border-line bg-surface',
+        'fixed inset-y-0 left-0 z-40 flex w-[228px] shrink-0 flex-col border-r border-line bg-surface',
         'transition-transform duration-200 lg:static lg:translate-x-0',
         open ? 'translate-x-0' : '-translate-x-full')}>
+        {/* 品牌 */}
         <div className="flex h-14 items-center gap-2.5 border-b border-line px-4">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-sm font-black text-white">
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent text-[13px] font-black text-white">
             P
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold leading-tight">Proxy Control Center</div>
-            <div className="truncate text-[10px] text-muted">
-              {isServer ? '服务端 · Server' : '客户端 · Client'}
+          <div className="min-w-0 flex-1 leading-tight">
+            <div className="truncate text-[12.5px] font-semibold">Proxy Control</div>
+            <div className="truncate text-[10.5px] text-muted">
+              {isServer ? 'Server · 服务端' : 'Client · 客户端'}
             </div>
           </div>
-          <button className="btn-ghost btn-sm lg:hidden" onClick={() => setOpen(false)}>
-            <X size={16} />
+          <button className="btn-ghost btn-sm lg:hidden" onClick={() => setOpen(false)} aria-label="关闭菜单">
+            <X size={15} />
           </button>
         </div>
 
+        {/* 主导航 */}
         <nav className="flex-1 overflow-y-auto px-2 py-3 scroll-thin">
-          {groups.map((group) => (
-            <div key={group.label} className="mb-4">
-              <div className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-widest text-muted/70">
-                {group.label}
-              </div>
+          {groups.map((g, gi) => (
+            <div key={g.label ?? gi} className="mb-3">
+              {g.label && (
+                <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-faint">
+                  {g.label}
+                </div>
+              )}
               <div className="space-y-0.5">
-                {group.items.map((it) => (
+                {g.items.map((it) => (
                   <NavLink key={it.to} to={it.to} end={it.end}
                     className={({ isActive }) => clsx(
                       'flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors',
-                      isActive ? 'bg-accent/12 text-accent' : 'text-muted hover:bg-elevated hover:text-ink')}>
-                    <it.icon size={16} strokeWidth={2} />
+                      isActive
+                        ? 'bg-accent-soft text-accent-ink'
+                        : 'text-muted hover:bg-elevated hover:text-ink')}>
+                    <it.icon size={15} strokeWidth={2} />
                     <span className="flex-1 truncate">{it.text}</span>
                   </NavLink>
                 ))}
               </div>
             </div>
           ))}
+
+          {/* 辅助入口：PTY 终端不占主导航 */}
+          <div className="mt-1 border-t border-line pt-2">
+            <NavLink to="/console"
+              className={({ isActive }) => clsx(
+                'flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] transition-colors',
+                isActive ? 'bg-elevated text-ink' : 'text-faint hover:bg-elevated hover:text-muted')}>
+              <TerminalSquare size={14} strokeWidth={2} />
+              <span className="flex-1 truncate">原生菜单 / 终端</span>
+            </NavLink>
+          </div>
         </nav>
 
-        <div className="border-t border-line px-3 py-3">
-          <div className="mb-2 flex items-center justify-between text-[11px] text-muted">
-            <span className="flex items-center gap-1.5">
-              <span className={clsx('h-1.5 w-1.5 rounded-full',
-                connected ? 'bg-emerald-500 live-dot' : 'bg-red-500')} />
-              {connected ? '实时连接' : '未连接'}
-            </span>
-            <Badge tone={isServer ? 'accent' : 'neutral'}>
-              {isServer ? 'Server' : 'Client'}
-            </Badge>
+        {/* 底部账户 */}
+        <div className="border-t border-line px-3 py-2.5">
+          <div className="mb-2 flex items-center gap-1.5 text-[10.5px] text-faint">
+            <span className={clsx('h-1.5 w-1.5 rounded-full', connected ? 'bg-ok live-dot' : 'bg-danger')} />
+            {connected ? '实时连接' : '连接断开'}
           </div>
           <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-full bg-elevated text-[11px] font-semibold">
+            <div className="flex items-center justify-center rounded-full bg-accent-soft text-[11px] font-semibold text-accent-ink"
+              style={{ height: 26, width: 26 }}>
               {me?.user.username?.[0]?.toUpperCase() ?? '?'}
             </div>
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 leading-tight">
               <div className="truncate text-[12px] font-medium">{me?.user.username}</div>
-              <div className="truncate text-[10px] text-muted">
-                v{me?.version.version} · {me?.version.codename}
-              </div>
+              <div className="truncate text-[10px] text-faint">v{me?.version.version}</div>
             </div>
             <button className="btn-ghost btn-sm" title="切换主题" onClick={toggle}>
               {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
@@ -168,16 +143,16 @@ export default function Layout() {
       </aside>
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="z-20 flex h-14 shrink-0 items-center gap-3 border-b border-line bg-bg/85 px-4 backdrop-blur">
-          <button className="btn-ghost btn-sm lg:hidden" onClick={() => setOpen(true)}>
-            <Menu size={18} />
+        <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-3 border-b border-line bg-bg/85 px-4 backdrop-blur sm:px-6">
+          <button className="btn-ghost btn-sm lg:hidden" onClick={() => setOpen(true)} aria-label="打开菜单">
+            <Menu size={17} />
           </button>
-          <div className="min-w-0 flex-1 truncate text-sm font-medium">{pageTitle(loc.pathname)}</div>
-          <div className="flex items-center gap-2 text-[11px] text-muted">
-            <span className={clsx('h-1.5 w-1.5 rounded-full',
-              connected ? 'bg-emerald-500' : 'bg-red-500')} />
-            <span className="hidden sm:inline">{connected ? 'SSE 已连接' : 'SSE 断开'}</span>
+          <div className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-muted">
+            {pageTitle(loc.pathname)}
           </div>
+          <Badge tone={isServer ? 'accent' : 'info'}>
+            {isServer ? 'Server' : 'Client'}
+          </Badge>
         </header>
         <main
           className={clsx(
@@ -186,7 +161,9 @@ export default function Layout() {
           )}
           key={loc.pathname}
         >
-          <Outlet />
+          <div className={fullBleed ? 'flex min-h-0 flex-1 flex-col' : 'mx-auto w-full max-w-[1400px]'}>
+            <Outlet />
+          </div>
         </main>
       </div>
     </div>
@@ -194,23 +171,23 @@ export default function Layout() {
 }
 
 function pageTitle(path: string): string {
-  if (path === '/') return '仪表盘'
-  if (path.startsWith('/cores/')) return '内核详情'
-  if (path === '/cores') return '内核管理'
-  if (path === '/nodes') return '节点管理'
-  if (path === '/clients') return '客户端状态'
-  if (path === '/lan') return '局域网分发'
-  if (path === '/sharing') return '分享服务'
-  if (path === '/subscription') return '四合一订阅'
-  if (path === '/deploy') return '一键全协议部署'
-  if (path === '/egress') return '出口选择'
-  if (path === '/console') return '交互终端'
-  if (path === '/operations') return '任务与日志'
-  if (path === '/security') return '安全与审计'
-  if (path === '/settings') return '设置'
-  if (path === '/hosts' || path.startsWith('/hosts/')) return '主机'
-  if (path === '/pull') return '拉取配置'
-  if (path === '/studio') return '协议工作台'
-  if (path === '/create') return '创建节点'
-  return 'Proxy Control Center'
+  const map: Record<string, string> = {
+    '/': '总览',
+    '/cores': '内核管理',
+    '/deploy': '一键部署',
+    '/subscription': '订阅',
+    '/sharing': '分享管理',
+    '/egress': '代理出口',
+    '/operations': '活动与日志',
+    '/settings': '系统设置',
+    '/security': '安全与审计',
+    '/console': '原生菜单 / 终端',
+    '/nodes': '节点',
+    '/hosts': '主机',
+    '/clients': '客户端',
+    '/lan': '局域网分发',
+    '/pull': '拉取配置',
+  }
+  if (path.startsWith('/cores/')) return '内核工作区'
+  return map[path] ?? 'Proxy Control Center'
 }

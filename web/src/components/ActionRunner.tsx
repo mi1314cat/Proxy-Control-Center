@@ -280,12 +280,47 @@ export function ActionRunner({
 }
 
 /* ------------------------------------------------------------------ param widgets */
+/** 常见参数的中文名；未登记的保留原始 key（不让用户猜） */
+const PARAM_LABELS: Record<string, string> = {
+  protocol: '协议',
+  port: '端口',
+  port_start: '起始端口',
+  port_end: '结束端口',
+  port_base: '基础端口',
+  port_range: '端口数量',
+  server_addr: '服务器地址',
+  listen_addr: '监听地址',
+  domain: '域名',
+  cert: '证书方案',
+  cert_mode: '证书方案',
+  cdn_domain: 'CDN 域名',
+  transport: '传输方式',
+  dry_run: '仅预览（不落盘）',
+  force: '强制重建',
+  only: '只处理指定项',
+  ech: '启用 ECH',
+  vmess: '生成 VMess',
+  mkcp: '生成 mKCP',
+  gen_ids: '重新生成 ID',
+  no_share: '不生成分享',
+  reality_dest: 'Reality 伪装目标',
+  tier: '档位',
+  specs: '自定义规格',
+  host_id: '目标主机',
+  role: '角色',
+  node_id: '节点',
+  name: '名称',
+  node_key: '节点标识',
+  proxy: '代理出口',
+}
+
 function ParamInput({ name, def, value, onChange }:
   { name: string; def: ParamDef; value: unknown; onChange: (v: unknown) => void }) {
-  const label = name
+  const label = PARAM_LABELS[name] ?? name
+  const rawHint = PARAM_LABELS[name] ? name : undefined
   if (def.kind === 'enum') {
     return (
-      <Field label={label} required={def.required}>
+      <Field label={label} required={def.required} hint={[rawHint, def.hint].filter(Boolean).join(' · ') || undefined}>
         <select className="input" value={String(value ?? def.default ?? '')}
           onChange={(e) => onChange(e.target.value)}>
           <option value="">— 选择 —</option>
@@ -304,7 +339,7 @@ function ParamInput({ name, def, value, onChange }:
   }
   if (def.kind === 'multiline') {
     return (
-      <Field label={label} required={def.required}>
+      <Field label={label} required={def.required} hint={[rawHint, def.hint].filter(Boolean).join(' · ') || undefined}>
         <textarea className="input min-h-[120px] font-mono text-[12px]" value={String(value ?? '')}
           onChange={(e) => onChange(e.target.value)} />
       </Field>
@@ -322,7 +357,8 @@ function ParamInput({ name, def, value, onChange }:
   const type = def.kind === 'int' || def.kind === 'port' ? 'number' : 'text'
   return (
     <Field label={label} required={def.required}
-      hint={def.kind === 'port' ? '1-65535' : def.kind === 'path' ? '必须是绝对路径' : undefined}>
+      hint={[def.kind === 'port' ? '1-65535' : def.kind === 'path' ? '必须是绝对路径' : '', rawHint]
+        .filter(Boolean).join(' · ') || undefined}>
       <input className="input" type={type} value={String(value ?? def.default ?? '')}
         placeholder={def.default != null ? String(def.default) : ''}
         onChange={(e) => onChange(def.kind === 'int' || def.kind === 'port'

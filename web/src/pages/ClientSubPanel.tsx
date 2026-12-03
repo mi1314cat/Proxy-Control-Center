@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Download, Link2, Save, Trash2, XCircle } from 'lucide-react'
 import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL } from '../lib/api'
-import { Badge, Card, CardHeader, Field, Spinner, useToast, ProjectMark } from '../components/ui'
+import { Badge, Card, CardHeader, Field, PageHeader, Spinner, useToast, ProjectMark } from '../components/ui'
 
 interface SubState {
   configured: boolean
@@ -106,14 +106,20 @@ export default function ClientSubPanel() {
 
   return (
     <div className="space-y-4">
+      <PageHeader
+        title="订阅管理"
+        subtitle="只需保存一条主链接；同步时按内核分别调用原生导入"
+        badge={<Badge tone="info">Client</Badge>}
+        actions={sub?.configured ? (
+          <button className="btn-outline btn-sm" onClick={() => void clear()}>
+            <Trash2 size={13} /> 清除订阅
+          </button>
+        ) : undefined}
+      />
       <Card>
         <CardHeader title="四合一订阅" icon={<Link2 size={14} />}
           subtitle="只需保存一条主链接；同步时按内核分别调用原生导入"
-          right={sub?.configured ? (
-            <button className="btn-ghost btn-sm" onClick={() => void clear()}>
-              <Trash2 size={13} /> 清除
-            </button>
-          ) : undefined} />
+ />
 
         <div className="space-y-3 p-4">
           {!sub?.configured ? (

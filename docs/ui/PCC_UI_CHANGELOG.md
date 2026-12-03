@@ -1,0 +1,133 @@
+# PCC 2.0 UI 变更记录（PCC_UI_CHANGELOG.md）
+
+> 本次范围：**纯前端**。后端接口、数据库、订阅协议、四个内核脚本、Share-Service 全部未改动。
+> 基线提交：`8fca791` · 分支：`pcc/2.0-implementation`
+
+---
+
+## 1. 设计系统（新增 / 重写）
+
+| 文件 | 变更 |
+|---|---|
+| `web/src/index.css` | **重写** Token 体系：新增 `--line-strong / --faint / --ok / --warn / --danger / --info / --accent-soft`；统一 `h1/h2/h3`、`.card`、`.btn*`、`.input`、`.table`、`.tag`、`.kbd`；**保留**旧类名 `.th/.td/.row/.table-wrap/.animate-in` 与终端工作区样式（其它页面仍在用） |
+| `web/tailwind.config.js` | 映射全部语义色到 Tailwind（`text-ok`、`bg-danger-soft`…），新增 `line-strong`/`faint` |
+| `web/src/components/ui.tsx` | **重写**：Badge 语义色改用 token（不再用 emerald/amber/red 荧光色）；新增 `PageHeader`、`Tabs`、`StatCard`、`Toolbar`；`Modal` 更轻的遮罩与更大圆角；`EmptyState` 支持 `compact`；`Toast` 适配浅色 |
+| `web/index.html` | 移除 `class="dark"`（默认浅色，避免首屏闪深色） |
+| `web/src/lib/store.tsx` | 主题默认值 `dark` → `light`（深色仍可在侧栏切换） |
+
+---
+
+## 2. 布局与导航
+
+**`web/src/components/Layout.tsx`（重写）**
+
+- 侧栏 228px（原 240），白底 + 1px 右边框；选中项 `accent-soft` 背景。
+- 导航严格按角色（产品要求 §8）：
+  - Server：总览 / 内核管理 / 一键部署 / 统一订阅 / 分享管理 / 活动与日志 / 系统设置
+  - Client：总览 / 内核管理 / 订阅管理 / 代理出口 / 活动与日志 / 系统设置
+- **PTY 终端降级为辅助入口**（侧栏底部），不再占主导航。
+- 去掉「主机管理 / 拉取配置 / 协议工作台 / 创建节点」等重复或失效入口。
+- 内容区 `max-w-[1400px]` 居中；顶栏 48px 显示页面标题 + 角色徽标。
+
+---
+
+## 3. 页面
+
+### 3.1 首页 `pages/Dashboard.tsx`（重写）
+
+结构（自上而下）：
+
+1. **页头**：主机名 / OS / 架构 + 采集时间 + 刷新
+2. **资源**：CPU、内存（含用量 GiB）、磁盘（含 GB）、网络（上下行速率 + 累计）、运行时间（含 load/swap）
+3. **内核状态**：Xray / Mihomo / Sing-box 卡片（状态、版本、节点数、最近检查、进入工作区）+ **HY2 只读卡**
+4. **快捷操作**：一键部署 / 内核管理 / 订阅 / 分享 / 终端（按角色与能力裁剪）
+5. **告警与最近异常**：各最多 5 条
+
+数据全部来自 `GET /api/dashboard`（真实采集并落库），无静态假数据。
+
+### 3.2 内核列表 `pages/Cores.tsx`（重写）
+
+- 三个完整内核卡片（官方图标、状态、版本、节点、配置校验、协议数）。
+- **Hysteria2 独立一张只读卡**：只显示是否运行、状态未知时明确写「状态未知」，无进入按钮。
+- 右上「扫描本机」调用既有 `POST /api/hosts/{id}/scan`。
+
+### 3.3 内核工作区 `pages/KernelWorkspace.tsx`（**新增**）
+
+统一一套 Tab：**概览 / 节点 / 协议 / 配置 / 服务 / 日志**，替换原 599 行的 `CoreDetail.tsx`。
+
+- **概览**：服务状态、安装/版本、节点数、配置校验、目录与路径、最后检查；右侧「协议」「常用操作」。
+- **节点**：表格（勾选、名称、协议、传输、地址、端口、状态、来源）+ 搜索 + **批量删除（二次确认）** + 「添加节点」。
+- **协议**：展示该项目清单里的协议（**不硬编码统一列表**），创建入口来自 manifest 的 `nodes` 组动作。
+- **配置**：校验/备份/恢复（调用原项目动作）+ 配置路径 + 明确说明「不在 Web 直接编辑原始文件」。
+- **服务**：启停/重启（走 manifest 动作，高风险需确认）+ 状态。
+- **日志**：通过原项目日志动作读取。
+
+所有写操作最终都走 `POST /api/actions`（manifest 白名单），不重写协议生成逻辑。
+
+**HY2 例外**：`/cores/hysteria2` 不再渲染 Tab，只给只读状态页 + SSH 提示；实测页面 **0 个 Tab、0 个操作按钮**。
+
+### 3.4 创建节点（Web-first）
+
+- 「添加节点」打开 `ActionRunner` 弹窗（既有组件），**优先选择带参数的 `.batch` 非交互动作**（如 `node.create.batch`），PTY 菜单只作兜底。
+- **新增中文参数标签映射**（`components/ActionRunner.tsx`）：`protocol→协议`、`port→端口`、`server_addr→服务器地址`、`domain→域名`、`dry_run→仅预览` 等 30+ 项；原始 key 作为 hint 保留。
+- 弹窗内展示动作标题、风险徽标、置信度、说明，参数按 manifest schema 渲染（enum/bool/port/string/path/multiline）。
+
+### 3.5 订阅
+
+- `pages/Subscription.tsx`：补 `PageHeader`（原来没有 h1）；四通道状态卡 + 订阅列表 + 创建向导 + 访问记录。
+- `pages/ClientSubPanel.tsx`：补 `PageHeader`（Client 角色），保存链接 / 同步全部 / 单内核 / 预览。
+
+---
+
+## 4. 删除的页面（去重与清理）
+
+| 删除文件 | 原因 | 替代 |
+|---|---|---|
+| `pages/Hosts.tsx`、`pages/HostDetail.tsx` | 多主机 Agent 时代残留，与双角色架构冲突 | 本机 identity（`selfhost`） |
+| `pages/Pull.tsx` | 一次性密钥模型已被四合一订阅取代 | `/subscription` |
+| `pages/Studio.tsx`、`pages/Create.tsx` | 与内核工作区重复（都调 `/api/pty/actions`） | 内核工作区「协议」Tab |
+| `pages/Nodes.tsx` | 节点列表已并入内核工作区 | 工作区「节点」Tab |
+| `pages/Clients.tsx`、`pages/LanDistribution.tsx` | 客户端观测页与新导航不符，且大量依赖旧主机模型 | 内核工作区（按角色） |
+| `pages/ServerInfo.tsx` | 无路由引用的死代码 | — |
+| `pages/CoreDetail.tsx` | 被 599 行的单页堆叠实现，改为工作区 | `KernelWorkspace.tsx` |
+
+**保留的组件与页面**（未重写）：
+`Login`、`ChangePassword`、`NodeConsole`（真实双向 PTY）、`Operations`、`Security`、`Settings`、
+`Sharing`、`Deploy`、`Egress`、`ActionRunner`/`TaskDrawer`、`Terminal`、`KernelIcon`、`lib/api.ts`、`lib/store.tsx`。
+
+---
+
+## 5. 路由变化
+
+```
+/                    总览
+/cores               内核列表（3 完整 + HY2 只读）
+/cores/:projectId    内核工作区（HY2 为只读页）
+/deploy              一键部署（Server）
+/subscription        订阅（Server 统一订阅 / Client 订阅管理）
+/sharing             分享管理（Server）
+/egress              代理出口（Client）
+/operations          活动与日志
+/settings            系统设置
+/security            安全与审计
+/console             原生菜单 / 终端（辅助）
+*                    → /
+```
+
+---
+
+## 6. HY2 调整说明（只调 UI，不动后端）
+
+- 首页：只读卡片（状态 / 版本 / 「请通过 SSH 管理」），无进入按钮。
+- 内核列表：只读卡，无链接。
+- `/cores/hysteria2`：只读状态页，无 Tab、无操作按钮。
+- 订阅：**后端仍保留 HY2 通道**（见 `PCC_UI_API_GAPS.md` §4），UI 未删除任何订阅能力，也未改动订阅数据。
+
+---
+
+## 7. 未做（明确边界）
+
+- 未改后端任何接口/表结构。
+- 未实现「配置原文查看」（无对应 API，见 API 缺口）。
+- 未实现 Mihomo Provider/策略组、Sing-box 订阅来源的结构化面板（后端只有 manifest 动作/PTY）。
+- 深色模式沿用旧配色，未与浅色逐项对齐（任务要求浅色优先）。
