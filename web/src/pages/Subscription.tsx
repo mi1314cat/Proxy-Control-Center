@@ -7,6 +7,7 @@ import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL, type ChannelStatus, type SubscriptionRow } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Badge, Card, CardHeader, EmptyState, Field, Modal, Spinner, useToast } from '../components/ui'
+import ClientSubPanel from './ClientSubPanel'
 
 const STATE_LABEL: Record<string, string> = {
   active: '生效中', disabled: '已禁用', revoked: '已撤销',
@@ -57,14 +58,7 @@ export default function Subscription() {
   }
 
   if (!isServer) {
-    return (
-      <Card>
-        <CardHeader title="四合一订阅" icon={<Link2 size={14} />} subtitle="客户端角色" />
-        <div className="p-4 text-[12.5px] text-muted">
-          订阅的保存与同步在客户端侧完成（Phase 5 交付）。此处只展示服务端管理功能。
-        </div>
-      </Card>
-    )
+    return <ClientSubPanel />
   }
 
   if (loading) {

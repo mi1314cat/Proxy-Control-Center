@@ -20,6 +20,7 @@ import Settings from './pages/Settings'
 import Pull from './pages/Pull'
 import Subscription from './pages/Subscription'
 import Deploy from './pages/Deploy'
+import Egress from './pages/Egress'
 import Clients from './pages/Clients'
 import LanDistribution from './pages/LanDistribution'
 const NodeConsole = React.lazy(() => import('./pages/NodeConsole'))
@@ -59,12 +60,13 @@ export default function App() {
 
         {/* 服务端专属 */}
         {isServer && <Route path="/sharing" element={<Sharing />} />}
-        {isServer && <Route path="/subscription" element={<Subscription />} />}
+        <Route path="/subscription" element={<Subscription />} />
         {isServer && <Route path="/deploy" element={<Deploy />} />}
 
         {/* 客户端专属 */}
         {!isServer && <Route path="/clients" element={<Clients />} />}
         {!isServer && <Route path="/lan" element={<LanDistribution />} />}
+        {!isServer && <Route path="/egress" element={<Egress />} />}
 
         {/* 过渡期保留（P2 内核工作区、P3 订阅页会替换它们） */}
         <Route path="/hosts" element={<Hosts />} />
