@@ -17,7 +17,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
-                 api_client, api_deploy, api_prefs, api_pull, api_share_live,
+                 api_client, api_deploy, api_panels, api_prefs, api_pull, api_share_live,
                  api_sub, api_sub_admin,
                  api_system, api_tasks,
                  auth, hub,
@@ -82,7 +82,7 @@ def build_app(ctx: Ctx) -> App:
     router = Router()
     for mod in (api_auth, api_hosts, api_tasks, api_system, api_pull,
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
-                api_deploy, api_client, api_prefs, api_share_live):
+                api_deploy, api_client, api_panels, api_prefs, api_share_live):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")

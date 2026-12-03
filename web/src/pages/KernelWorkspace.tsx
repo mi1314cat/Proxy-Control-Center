@@ -4,6 +4,7 @@ import clsx from 'clsx'
 import {
   Activity, Boxes, ChevronLeft, FileCode2, Info, ListTree, Play, RefreshCw,
   ScrollText, ServerCog, Settings2, Trash2, Plus, Search, TerminalSquare, Share2,
+  ExternalLink, Wrench,
   type LucideIcon,
 } from 'lucide-react'
 import {
@@ -20,7 +21,17 @@ import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
 /** 只读内核：不提供任何写操作入口 */
 const READONLY = new Set(['hysteria2'])
 
-type TabId = 'overview' | 'nodes' | 'protocols' | 'share' | 'config' | 'service' | 'logs'
+type TabId = 'overview' | 'nodes' | 'protocols' | 'share' | 'config' | 'service' | 'logs' | 'native'
+
+interface PanelInfo {
+  kernel: string
+  supported: boolean
+  listening: boolean
+  port: number
+  url: string
+  secret: string
+  reason: string
+}
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: '概览', icon: Info },
@@ -30,6 +41,7 @@ const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'config', label: '配置', icon: Settings2 },
   { id: 'service', label: '服务', icon: ServerCog },
   { id: 'logs', label: '日志', icon: ScrollText },
+  { id: 'native', label: '原生功能', icon: Wrench },
 ]
 
 export default function KernelWorkspace() {
@@ -45,6 +57,7 @@ export default function KernelWorkspace() {
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [runner, setRunner] = useState<ActionDef | null>(null)
+  const [panel, setPanel] = useState<PanelInfo | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
 
   const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
@@ -65,6 +78,9 @@ export default function KernelWorkspace() {
       setCore((cs.cores ?? []).find((c) => c.project_id === projectId && c.role === currentRole) ?? null)
       setNodes(ns.nodes ?? [])
       setErr('')
+      api.get<{ panels: PanelInfo[] }>(`/api/panels?host_id=${hostId}`)
+        .then((r) => setPanel((r.panels ?? []).find((x) => x.kernel === projectId) ?? null))
+        .catch(() => setPanel(null))
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -187,6 +203,15 @@ export default function KernelWorkspace() {
             <button className="btn-outline btn-sm" onClick={() => void load()}>
               <RefreshCw size={13} /> 刷新
             </button>
+            {panel?.url ? (
+              <a className="btn-outline btn-sm" href={panel.url} target="_blank" rel="noreferrer">
+                <ExternalLink size={13} /> 打开原生面板
+              </a>
+            ) : panel ? (
+              <button className="btn-outline btn-sm opacity-60" disabled title={panel.reason || '该内核未启用原生 Web 面板'}>
+                <ExternalLink size={13} /> 无原生面板
+              </button>
+            ) : null}
             {!readonly && (
               <Link to="/console" className="btn-ghost btn-sm">
                 <TerminalSquare size={13} /> 原生菜单
@@ -218,7 +243,8 @@ export default function KernelWorkspace() {
       <div className="pt-1">
         {tab === 'overview' && (
           <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
-            actions={serviceActions} onRun={runAction} currentRole={currentRole} />
+            actions={serviceActions} onRun={runAction} currentRole={currentRole}
+            panel={panel} />
         )}
         {tab === 'nodes' && (
           <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
@@ -252,6 +278,10 @@ export default function KernelWorkspace() {
         )}
       </div>
 
+        {tab === 'native' && (
+          <NativeTab actions={actions} readonly={readonly} onRun={runAction} />
+        )}
+
       {project && (
         <ActionRunner
           open={!!runner}
@@ -270,10 +300,10 @@ export default function KernelWorkspace() {
 }
 
 /* ------------------------------------------------------------------ 概览 */
-function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRole }:
+function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRole, panel }:
   { project: ProjectDef | null; core: CoreState | null; nodes: NodeRow[]
     readonly: boolean; actions: ActionDef[]; onRun: (a: ActionDef) => void
-    currentRole: 'server' | 'client' }) {
+    currentRole: 'server' | 'client'; panel?: PanelInfo | null }) {
   const protocols = project?.roles?.[currentRole]?.protocols ?? []
   return (
     <div className="grid gap-3 lg:grid-cols-3">
@@ -301,6 +331,36 @@ function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRo
       </Card>
 
       <div className="space-y-3">
+        <Card>
+          <CardHeader title="原生 Web 面板" icon={<ExternalLink size={13} />} dense
+            subtitle="该内核自带的管理 UI（PCC 不接管）" />
+          <div className="p-3">
+            {panel?.url ? (
+              <div className="space-y-2">
+                <code className="block truncate rounded bg-elevated px-2 py-1 font-mono text-[10.5px]">
+                  {panel.url}
+                </code>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <a className="btn-primary btn-sm" href={panel.url} target="_blank" rel="noreferrer">
+                    <ExternalLink size={12} /> 打开
+                  </a>
+                  <CopyButton text={panel.url} label="复制地址" />
+                  {panel.secret && <CopyButton text={panel.secret} label="复制密钥" />}
+                </div>
+                {panel.secret && (
+                  <div className="text-[10.5px] text-faint">
+                    面板需要密钥，已提供「复制密钥」，粘到面板登录框即可。
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="text-[11.5px] leading-relaxed text-muted">
+                {panel?.reason || '未检测到该内核的原生 Web 面板。'}
+              </div>
+            )}
+          </div>
+        </Card>
+
         <Card>
           <CardHeader title="协议" icon={<Boxes size={13} />} dense
             subtitle={`${protocols.length} 种`} />
@@ -840,6 +900,84 @@ function LogsTab({ project, actions, readonly, onRun }:
         )}
       </div>
     </Card>
+  )
+}
+
+/* ------------------------------------------------------------------ 原生功能 */
+/** 把 manifest 里登记的全部原项目动作列出来（按 group 分组 + 搜索）。
+ *  目的：原面板有什么，Web 里就能找到什么，不因为导航设计而藏功能。 */
+function NativeTab({ actions, readonly, onRun }:
+  { actions: ActionDef[]; readonly: boolean; onRun: (a: ActionDef) => void }) {
+  const [q, setQ] = useState('')
+  const groups = useMemo(() => {
+    const kw = q.trim().toLowerCase()
+    const list = kw
+      ? actions.filter((a) => (a.id + ' ' + a.title + ' ' + (a.description || ''))
+        .toLowerCase().includes(kw))
+      : actions
+    const map = new Map<string, ActionDef[]>()
+    for (const a of list) {
+      const g = a.group || 'other'
+      if (!map.has(g)) map.set(g, [])
+      map.get(g)!.push(a)
+    }
+    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+  }, [actions, q])
+
+  const GROUP_LABEL: Record<string, string> = {
+    service: '服务', config: '配置', nodes: '节点', lifecycle: '安装与内核',
+    sharing: '分享', system: '诊断', pull: '订阅产物', core: '内核', other: '其它',
+  }
+
+  if (readonly) {
+    return (
+      <Card>
+        <EmptyState compact icon={<Wrench size={18} />} title="只读内核"
+          hint="Hysteria2 在 PCC 中不提供功能入口，请用 SSH。" />
+      </Card>
+    )
+  }
+
+  return (
+    <div className="space-y-3">
+      <Card>
+        <Toolbar>
+          <div className="relative">
+            <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint" />
+            <input className="input h-8 w-64 pl-8 text-[12.5px]" placeholder="搜索原项目功能（如：证书 / DNS / 测速）"
+              value={q} onChange={(e) => setQ(e.target.value)} />
+          </div>
+          <span className="text-[11px] text-faint">共 {actions.length} 项</span>
+        </Toolbar>
+        <div className="divide-y divide-line">
+          {groups.length === 0 && (
+            <EmptyState compact icon={<Search size={18} />} title="没有匹配的功能" />
+          )}
+          {groups.map(([g, list]) => (
+            <div key={g} className="p-3">
+              <div className="mb-1.5 flex items-center gap-1.5">
+                <span className="label">{GROUP_LABEL[g] ?? g}</span>
+                <span className="text-[10px] text-faint">{list.length}</span>
+              </div>
+              <div className="grid gap-1.5 sm:grid-cols-2">
+                {list.map((a) => (
+                  <div key={a.id} className="flex items-center justify-between gap-2 rounded-lg border border-line px-2.5 py-1.5">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[12px] font-medium">{a.title}</span>
+                        {['high', 'critical'].includes(a.risk) && <RiskBadge risk={a.risk} />}
+                      </div>
+                      <div className="truncate text-[10px] text-faint">{a.id}</div>
+                    </div>
+                    <button className="btn-outline btn-sm shrink-0" onClick={() => onRun(a)}>执行</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
   )
 }
 
