@@ -18,6 +18,8 @@ class Ctx:
     pty: object = None                 # PtyManager
     ws_routes: list = None             # [(regex, handler(ws_handler, req, **params))]
     probes: dict = None                # (project_id, role) -> probe fn
+    subscriptions: object = None       # SubscriptionManager（Server 角色）
+    content_provider: object = None    # kernel -> 内容 dict（读取原项目产物）
 
     def __post_init__(self):
         if self.ws_routes is None:
