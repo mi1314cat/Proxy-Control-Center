@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, CheckCircle2, CircleSlash, Plug, RefreshCw, ShieldAlert, XCircle } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, CircleSlash, Plug, RefreshCw, ShieldAlert, XCircle, Network } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../lib/api'
 import { Badge, Card, CardHeader, Spinner, useToast, ProjectMark } from '../components/ui'
@@ -14,14 +14,24 @@ interface Candidate {
   url: string
 }
 interface EgressState {
+  scope?: 'pcc' | 'system' 
   choice: string
   candidate: any
   verified_at: number | null
   verified_ok: boolean
   detail: string
 }
+interface SystemInfo {
+  enabled: boolean
+  url: string
+  env_file: string
+  profile_file: string
+  env_file_exists: boolean
+  profile_file_exists: boolean
+}
 interface EgressResp {
   state: EgressState
+  system?: SystemInfo
   choices: string[]
   candidates: Candidate[]
   excluded: Candidate[]
@@ -37,6 +47,27 @@ export default function Egress() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<Record<string, any>>({})
+
+  const setScope = async (scope: 'pcc' | 'system') => {
+    if (scope === 'system') {
+      const ok = window.confirm(
+        '整机代理会把代理写入 /etc/environment.d 与 /etc/profile.d，\n' +
+        '影响本机之后新启动的、读取环境变量的程序（含其他服务）。\n\n' +
+        '注意：\n' +
+        '• 不改变 iptables/TUN，不读环境变量的程序不受影响\n' +
+        '• 已经在运行的进程需要重启才会生效\n\n' +
+        '继续开启整机出口？')
+      if (!ok) return
+    }
+    setBusy('scope')
+    try {
+      await api.post('/api/client/egress', { choice: data?.state.choice ?? 'direct', scope })
+      push('ok', scope === 'system' ? '已切换为整机出口' : '已切换为仅 PCC')
+      await load()
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -87,6 +118,50 @@ export default function Egress() {
 
   return (
     <div className="space-y-4">
+      <Card>
+        <CardHeader title="作用范围" icon={<Network size={13} />} dense
+          subtitle="决定代理是只给 PCC 用，还是给整台机器用" />
+        <div className="grid gap-2 p-3 sm:grid-cols-2">
+          <button onClick={() => void setScope('pcc')} disabled={busy === 'scope'}
+            className={`rounded-lg border p-3 text-left transition-colors ${
+              (data?.state.scope ?? 'pcc') === 'pcc'
+                ? 'border-accent bg-accent-soft' : 'border-line hover:border-line-strong'}`}>
+            <div className="flex items-center gap-1.5 text-[12.5px] font-medium">
+              仅 PCC 自身
+              {(data?.state.scope ?? 'pcc') === 'pcc' && <Badge tone="accent">当前</Badge>}
+            </div>
+            <div className="mt-1 text-[11px] leading-relaxed text-muted">
+              PCC 访问外网（同步订阅、检查更新）时走该出口；不影响本机其他程序。
+            </div>
+          </button>
+          <button onClick={() => void setScope('system')} disabled={busy === 'scope'}
+            className={`rounded-lg border p-3 text-left transition-colors ${
+              data?.state.scope === 'system'
+                ? 'border-accent bg-accent-soft' : 'border-line hover:border-line-strong'}`}>
+            <div className="flex items-center gap-1.5 text-[12.5px] font-medium">
+              整台机器
+              {data?.state.scope === 'system' && <Badge tone="accent">当前</Badge>}
+            </div>
+            <div className="mt-1 text-[11px] leading-relaxed text-muted">
+              写入系统环境变量，本机其他服务（新启动的）也会走该出口。
+              已运行的进程需重启才生效。
+            </div>
+          </button>
+        </div>
+        {data?.system && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-2 text-[11px]">
+            <span className="text-muted">系统代理</span>
+            {data.system.enabled
+              ? <Badge tone="ok" dot>已启用</Badge>
+              : <Badge tone="neutral" dot>未启用</Badge>}
+            {data.system.enabled && (
+              <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10.5px]">{data.system.url}</code>
+            )}
+            <span className="text-faint">·</span>
+            <span className="mono text-faint">{data.system.env_file}</span>
+          </div>
+        )}
+      </Card>
       <Card>
         <CardHeader title="PCC 自身出口" icon={<Plug size={14} />}
           subtitle="只影响 PCC Client 自己的网络请求，不影响其它程序"

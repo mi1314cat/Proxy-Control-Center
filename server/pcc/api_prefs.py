@@ -29,11 +29,15 @@ def register(router, ctx: Ctx) -> None:
         body = req.json()
         title = body.get("title")
         subtitle = body.get("subtitle")
+        public_url = body.get("public_url")
         if title is not None and not isinstance(title, str):
             raise bad_request("title 必须是字符串")
         if subtitle is not None and not isinstance(subtitle, str):
             raise bad_request("subtitle 必须是字符串")
-        info = prefs.save_site_info(ctx.db, title=title, subtitle=subtitle)
+        if public_url is not None and not isinstance(public_url, str):
+            raise bad_request("public_url 必须是字符串")
+        info = prefs.save_site_info(ctx.db, title=title, subtitle=subtitle,
+                                    public_url=public_url)
         ctx.db.audit(req.ctx["user"]["username"], "system.settings.update",
                      ip=req.client_ip, detail=info)
         return {"ok": True, "site": info}

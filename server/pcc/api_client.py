@@ -82,7 +82,8 @@ def register(router, ctx: Ctx) -> None:
     def get_egress(req: Request):
         _require_client(req)
         st = egress.load_state(ctx.db)
-        return {"state": st.to_dict(), **egress.status()}
+        return {"state": st.to_dict(), "system": egress.system_status(),
+                **egress.status()}
 
     @router.post("/api/client/egress")
     def set_egress(req: Request):
@@ -99,14 +100,16 @@ def register(router, ctx: Ctx) -> None:
                 scheme=(body.get("scheme") or "http").strip(),
                 source="manual",
             )
+        scope = (body.get("scope") or "").strip().lower() or None
         try:
-            st = egress.set_choice(ctx.db, choice, cand)
+            st = egress.set_choice(ctx.db, choice, cand, scope=scope)
         except (ValueError, RuntimeError) as e:
             raise ApiError(400, "egress_failed", str(e))
         ctx.db.audit(req.ctx["user"]["username"], "client.egress.set",
-                     ip=req.client_ip, detail={"choice": choice,
+                     ip=req.client_ip, detail={"choice": choice, "scope": st.scope,
                                                "ok": st.verified_ok})
-        return {"state": st.to_dict(), **egress.status()}
+        return {"state": st.to_dict(), "system": egress.system_status(),
+                **egress.status()}
 
     @router.post("/api/client/egress/test")
     def test_egress(req: Request):

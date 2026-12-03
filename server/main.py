@@ -17,7 +17,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
-                 api_client, api_deploy, api_prefs, api_pull, api_sub, api_sub_admin,
+                 api_client, api_deploy, api_prefs, api_pull, api_share_live,
+                 api_sub, api_sub_admin,
                  api_system, api_tasks,
                  auth, hub,
                  inventory, role, selfhost, sub_content, util, version)
@@ -81,7 +82,7 @@ def build_app(ctx: Ctx) -> App:
     router = Router()
     for mod in (api_auth, api_hosts, api_tasks, api_system, api_pull,
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
-                api_deploy, api_client, api_prefs):
+                api_deploy, api_client, api_prefs, api_share_live):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")
@@ -332,6 +333,9 @@ def cmd_egress(args) -> int:
             print(f"candidate   : {st.candidate.get('host')}:{st.candidate.get('port')} "
                   f"({st.candidate.get('scheme')})")
         print(f"verified    : {st.verified_ok} ({st.detail})")
+        sysinfo = eg.system_status()
+        print(f"scope       : {st.scope}")
+        print(f"system proxy: {'ON ' + sysinfo['url'] if sysinfo['enabled'] else 'off'}")
         print("candidates  :")
         for c in info["candidates"]:
             print(f"  - {c['kernel']:<9} {c['url']:<28} {c['source']}")
@@ -343,6 +347,34 @@ def cmd_egress(args) -> int:
     if action == "off":
         st = eg.set_choice(ctx.db, "direct")
         print(f"[pcc] egress -> direct (verified={st.verified_ok})")
+        return 0
+    if action == "system":
+        # proxyctl egress system [on|off]
+        sub = (getattr(args, "value", "") or "").strip().lower()
+        if sub in ("off", "disable", "0"):
+            info = eg.clear_system()
+            st = eg.load_state(ctx.db)
+            st.scope = "pcc"
+            eg.save_state(ctx.db, st)
+            print(f"整机代理已关闭（已删除 {info['env_file']}）")
+            return 0
+        if sub in ("on", "enable", "1"):
+            st = eg.load_state(ctx.db)
+            cand = st.candidate or {}
+            if st.choice == "direct" or not cand.get("host"):
+                print("当前是直连，没有可写入的代理；请先 proxyctl egress set <kernel>", file=sys.stderr)
+                return 2
+            url = f"{cand.get('scheme') or 'http'}://{cand.get('host')}:{cand.get('port')}"
+            info = eg.apply_system(url)
+            st.scope = "system"
+            eg.save_state(ctx.db, st)
+            print(f"整机代理已启用：{info['url']}")
+            print(f"  写入 {info['env_file']} 与 {info['profile_file']}")
+            print("  只对**新启动**且读取环境变量的程序生效；已运行进程需重启")
+            return 0
+        info = eg.system_status()
+        print(f"整机代理：{'ON ' + info['url'] if info['enabled'] else 'off'}")
+        print(f"  文件 {info['env_file']} 存在={info['env_file_exists']}")
         return 0
     if action == "set":
         choice = (args.value or "").strip().lower()
@@ -512,7 +544,7 @@ def main(argv: list[str]) -> int:
     ad.set_defaults(func=cmd_admin)
 
     eg = sub.add_parser("egress", help="client egress (outbound proxy) control")
-    eg.add_argument("action", nargs="?", choices=["status", "off", "set"])
+    eg.add_argument("action", nargs="?", choices=["status", "off", "set", "system"])
     eg.add_argument("value", nargs="?")
     eg.set_defaults(func=cmd_egress)
 

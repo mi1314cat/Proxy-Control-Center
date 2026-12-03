@@ -156,6 +156,7 @@ function SiteCard() {
   const { push } = useToast()
   const [title, setTitle] = useState(site.title)
   const [subtitle, setSubtitle] = useState(site.subtitle)
+  const [publicUrl, setPublicUrl] = useState((site as any).public_url ?? '')
   const [busy, setBusy] = useState(false)
   const isAdmin = me?.user.role === 'admin'
 
@@ -164,7 +165,7 @@ function SiteCard() {
   const save = async () => {
     setBusy(true)
     try {
-      await api.put('/api/system/settings', { title, subtitle })
+      await api.put('/api/system/settings', { title, subtitle, public_url: publicUrl })
       await refreshMe()
       // 立刻刷新页面标题与侧栏
       const s = await api.get<{ title: string; subtitle: string }>('/api/site')
@@ -188,6 +189,12 @@ function SiteCard() {
         <Field label="副标题" hint="登录页的一句话说明">
           <input className="input" value={subtitle} disabled={!isAdmin}
             onChange={(e) => setSubtitle(e.target.value)} placeholder="统一代理基础设施" />
+        </Field>
+        <Field label="对外地址"
+          hint="生成订阅链接用，例如 https://203.0.113.10:18788；留空则自动用公网 IP">
+          <input className="input" value={publicUrl} disabled={!isAdmin}
+            onChange={(e) => setPublicUrl(e.target.value)}
+            placeholder="https://<公网IP或域名>:<端口>" />
         </Field>
         <div className="flex items-center gap-2">
           <button className="btn-primary btn-sm" disabled={!isAdmin || busy} onClick={() => void save()}>
