@@ -2,45 +2,21 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Activity, AlertTriangle, ArrowDown, ArrowUp, Boxes, Cpu, HardDrive,
-  MemoryStick, RefreshCw, Server, Share2, Timer, type LucideIcon,
+  Activity, AlertTriangle, ArrowDown, ArrowUp, Boxes, ChevronRight, Cpu,
+  HardDrive, Link2, MemoryStick, RefreshCw, Rocket, Share2, Timer, TerminalSquare,
 } from 'lucide-react'
-import { api, fmtBytes, fmtDuration, fmtTime, KERNEL_LABEL, type Dashboard as DashboardData } from '../lib/api'
+import {
+  api, fmtBytes, fmtDuration, fmtTime, KERNEL_LABEL, STATE_LABEL,
+  type Dashboard as DashboardData, type DashboardCore,
+} from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, EmptyState, Progress, Spinner, StatusPill } from '../components/ui'
+import {
+  Badge, Card, CardHeader, PageHeader, ProjectMark, Spinner, StatCard, StatusPill,
+} from '../components/ui'
 
-function pct(v: number | null | undefined): number {
-  return Math.max(0, Math.min(100, Number(v ?? 0)))
-}
-function ratioTone(v: number | null | undefined): 'ok' | 'accent' | 'bad' {
-  const n = Number(v ?? 0)
-  if (n >= 90) return 'bad'
-  if (n >= 75) return 'accent'
-  return 'ok'
-}
-
-function StatCard({ icon: Icon, label, value, sub, ratio }: {
-  icon: LucideIcon
-  label: string
-  value: string
-  sub?: string
-  ratio?: number | null
-}) {
-  return (
-    <Card className="p-4">
-      <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted">
-        <Icon size={13} /> {label}
-      </div>
-      <div className="mt-1.5 text-[20px] font-semibold leading-none tabular-nums">{value}</div>
-      {sub && <div className="mt-1.5 truncate text-[11px] text-muted">{sub}</div>}
-      {ratio != null && (
-        <div className="mt-2.5">
-          <Progress value={pct(ratio)} tone={ratioTone(ratio)} />
-        </div>
-      )}
-    </Card>
-  )
-}
+/** 三个完整管理的内核；HY2 只读（产品决策） */
+const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
+const READONLY = 'hysteria2'
 
 export default function Dashboard() {
   const { role, can } = useStore()
@@ -69,184 +45,266 @@ export default function Dashboard() {
 
   if (!data && !err) {
     return (
-      <div className="flex h-64 items-center justify-center gap-3 text-sm text-muted">
-        <Spinner /> 正在采集本机资源…
+      <div className="flex h-64 items-center justify-center gap-2.5 text-[13px] text-muted">
+        <Spinner /> 正在读取本机状态…
       </div>
     )
   }
 
   const isServer = role === 'server'
   const r = data?.resources
-  const cores = data?.cores ?? []
-  const installed = cores.filter((c) => c.installed)
+  const byKernel = new Map<string, DashboardCore>()
+  for (const c of data?.cores ?? []) byKernel.set(c.project_id, c)
+
+  const hy2 = byKernel.get(READONLY)
+  const alerts = data?.alerts ?? []
+  const errors = data?.recent_errors ?? []
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <Server size={15} />
-            {data?.host.name || '本机'}
-            <Badge tone={isServer ? 'accent' : 'neutral'}>
-              {isServer ? 'Server' : 'Client'}
-            </Badge>
-          </div>
-          <div className="mt-0.5 truncate text-[11px] text-muted">
-            {data?.host.os} · {data?.host.arch} · {data?.host.ipv4 || data?.host.ipv6 || '无公网地址'}
-          </div>
-        </div>
-        <div className="flex items-center gap-2 text-[11px] text-muted">
-          <span>采集于 {data ? fmtTime(data.collected_at) : '—'}</span>
-          <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>
-            <RefreshCw size={13} className={busy ? 'animate-spin' : undefined} />
-          </button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        title="总览"
+        subtitle={`${data?.host.name || '本机'} · ${data?.host.os || ''} ${data?.host.arch || ''}`}
+        badge={<Badge tone={isServer ? 'accent' : 'info'}>{isServer ? 'Server' : 'Client'}</Badge>}
+        actions={
+          <>
+            <span className="text-[11px] text-faint">
+              采集于 {data ? fmtTime(data.collected_at) : '—'}
+            </span>
+            <button className="btn-outline btn-sm" onClick={() => void load()} disabled={busy}>
+              <RefreshCw size={13} className={busy ? 'animate-spin' : undefined} /> 刷新
+            </button>
+          </>
+        }
+      />
 
       {err && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">
-          采集失败：{err}
+        <div className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[12px] text-danger">
+          读取失败：{err}
         </div>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard icon={Cpu} label="CPU"
-          value={r?.cpu != null ? `${r.cpu.toFixed(1)}%` : '—'}
-          sub={`${r?.cpu_count ?? '?'} 核 · load ${r?.load1 ?? '—'} / ${r?.load5 ?? '—'} / ${r?.load15 ?? '—'}`}
+      {/* ---------- 服务器资源 ---------- */}
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <StatCard label="CPU" icon={<Cpu size={14} />}
+          value={r?.cpu != null ? r.cpu.toFixed(1) : '—'} unit="%"
+          sub={`${r?.cpu_count ?? '?'} 核 · load ${r?.load1 ?? '—'}`}
           ratio={r?.cpu} />
-        <StatCard icon={MemoryStick} label="内存"
-          value={r?.mem != null ? `${r.mem.toFixed(1)}%` : '—'}
+        <StatCard label="内存" icon={<MemoryStick size={14} />}
+          value={r?.mem != null ? r.mem.toFixed(1) : '—'} unit="%"
           sub={r?.mem_used_mb != null
-            ? `${(r.mem_used_mb / 1024).toFixed(2)} / ${((r.mem_total_mb ?? 0) / 1024).toFixed(2)} GiB`
-              + (r.swap_total_mb ? ` · swap ${r.swap_used_mb}/${r.swap_total_mb} MB` : '')
-            : '—'}
+            ? `${(r.mem_used_mb / 1024).toFixed(1)} / ${((r.mem_total_mb ?? 0) / 1024).toFixed(1)} GiB`
+            : '未采集'}
           ratio={r?.mem} />
-        <StatCard icon={HardDrive} label="磁盘"
-          value={r?.disk != null ? `${r.disk.toFixed(1)}%` : '—'}
-          sub={`${r?.disk_used_gb ?? '—'} / ${r?.disk_total_gb ?? '—'} GB · 剩余 ${r?.disk_free_gb ?? '—'} GB`}
+        <StatCard label="磁盘" icon={<HardDrive size={14} />}
+          value={r?.disk != null ? r.disk.toFixed(1) : '—'} unit="%"
+          sub={`${r?.disk_used_gb ?? '—'} / ${r?.disk_total_gb ?? '—'} GB`}
           ratio={r?.disk} />
         <Card className="p-4">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted">
-            <Activity size={13} /> 网络
+          <div className="flex items-center justify-between">
+            <div className="text-[11.5px] font-medium text-muted">网络</div>
+            <Activity size={14} className="text-faint" />
           </div>
-          <div className="mt-2 space-y-1.5 text-[12px] tabular-nums">
+          <div className="mt-2 space-y-1 text-[12.5px] tabular-nums">
             <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-muted"><ArrowDown size={12} /> 接收</span>
-              <span>{r?.net_rx_rate != null ? `${fmtBytes(r.net_rx_rate)}/s` : '—'}</span>
+              <span className="flex items-center gap-1 text-muted"><ArrowDown size={11} /> 下行</span>
+              <span className="font-medium">{r?.net_rx_rate != null ? `${fmtBytes(r.net_rx_rate)}/s` : '—'}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-muted"><ArrowUp size={12} /> 发送</span>
-              <span>{r?.net_tx_rate != null ? `${fmtBytes(r.net_tx_rate)}/s` : '—'}</span>
-            </div>
-            <div className="flex items-center justify-between text-[11px] text-muted">
-              <span>累计</span>
-              <span className="truncate">↓{fmtBytes(r?.net_rx)} ↑{fmtBytes(r?.net_tx)}</span>
+              <span className="flex items-center gap-1 text-muted"><ArrowUp size={11} /> 上行</span>
+              <span className="font-medium">{r?.net_tx_rate != null ? `${fmtBytes(r.net_tx_rate)}/s` : '—'}</span>
             </div>
           </div>
-          <div className="mt-2.5 flex items-center gap-1 text-[11px] text-muted">
-            <Timer size={12} /> 运行 {fmtDuration(r?.uptime)}
+          <div className="mt-2 text-[10.5px] text-faint tabular-nums">
+            ↓{fmtBytes(r?.net_rx)} · ↑{fmtBytes(r?.net_tx)}
           </div>
         </Card>
-      </div>
-
-      <Card>
-        <CardHeader title="内核状态" icon={<Boxes size={14} />}
-          subtitle={`本机${isServer ? '服务端' : '客户端'}内核 · 已安装 ${installed.length}/${cores.length}`}
-          right={<Link className="btn-ghost btn-sm" to="/cores">内核管理</Link>} />
-        {cores.length === 0 ? (
-          <EmptyState icon={<Boxes size={18} />} title="尚未扫描到内核"
-            hint="在本机安装四个原项目后，点「内核管理」执行扫描" />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>内核</th><th>角色</th><th>安装</th><th>服务</th>
-                  <th>配置</th><th className="text-right">节点</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cores.map((c) => (
-                  <tr key={`${c.project_id}-${c.role}`}>
-                    <td className="font-medium">{KERNEL_LABEL[c.project_id] ?? c.project_id}</td>
-                    <td className="text-muted">{c.role}</td>
-                    <td>{c.installed ? <Badge tone="ok">已安装</Badge> : <Badge>未安装</Badge>}</td>
-                    <td><StatusPill state={c.service_status} /></td>
-                    <td>
-                      {c.config_valid === null ? <span className="text-muted">—</span>
-                        : c.config_valid ? <Badge tone="ok">通过</Badge> : <Badge tone="bad">失败</Badge>}
-                    </td>
-                    <td className="text-right tabular-nums">{c.node_count}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        <Card className="p-4">
+          <div className="flex items-center justify-between">
+            <div className="text-[11.5px] font-medium text-muted">运行时间</div>
+            <Timer size={14} className="text-faint" />
           </div>
-        )}
-      </Card>
-
-      {isServer && can('share.manage') && (
-        <Card>
-          <CardHeader title="分享服务" icon={<Share2 size={14} />}
-            subtitle="独立服务，不是代理内核"
-            right={<Link className="btn-ghost btn-sm" to="/sharing">打开</Link>} />
-          <div className="flex flex-wrap items-center gap-3 text-[12px]">
-            {data?.share_service == null ? (
-              <span className="text-muted">未检测</span>
-            ) : data.share_service.ok ? (
-              <Badge tone="ok">可访问</Badge>
-            ) : (
-              <Badge tone="bad">不可访问</Badge>
-            )}
-            {data?.share_service && !data.share_service.ok && (
-              <span className="text-muted">{data.share_service.reason}</span>
-            )}
+          <div className="mt-2 text-[18px] font-semibold leading-tight tracking-tight">
+            {fmtDuration(r?.uptime)}
           </div>
+          <div className="mt-1.5 text-[10.5px] text-faint">
+            load {r?.load1 ?? '—'} / {r?.load5 ?? '—'} / {r?.load15 ?? '—'}
+          </div>
+          {r?.swap_total_mb ? (
+            <div className="mt-1.5 text-[10.5px] text-faint">
+              swap {r.swap_used_mb} / {r.swap_total_mb} MB
+            </div>
+          ) : null}
         </Card>
-      )}
+      </section>
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      {/* ---------- 内核状态 ---------- */}
+      <section>
+        <div className="mb-2.5 flex items-center justify-between">
+          <h2>内核状态</h2>
+          <Link to="/cores" className="btn-ghost btn-sm">管理内核 <ChevronRight size={13} /></Link>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          {MANAGED.map((k) => (
+            <KernelStatusCard key={k} kernel={k} core={byKernel.get(k)} />
+          ))}
+          <ReadonlyKernelCard core={hy2} />
+        </div>
+      </section>
+
+      {/* ---------- 快捷操作 ---------- */}
+      <section>
+        <div className="mb-2.5"><h2>快捷操作</h2></div>
+        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+          {isServer && can('batch.deploy') && (
+            <QuickAction to="/deploy" icon={<Rocket size={16} />} title="一键全协议部署"
+              desc="一个基础端口 + 已有证书" tone="accent" />
+          )}
+          <QuickAction to="/cores" icon={<Boxes size={16} />} title="内核管理"
+            desc={isServer ? 'Xray / Mihomo / Sing-box' : '三个客户端内核'} />
+          <QuickAction to="/subscription" icon={<Link2 size={16} />}
+            title={isServer ? '统一订阅' : '订阅管理'}
+            desc={isServer ? '一条链接管理四个通道' : '同步全部或单个内核'} />
+          {isServer && can('share.manage') && (
+            <QuickAction to="/sharing" icon={<Share2 size={16} />} title="分享管理"
+              desc="独立分享服务（只读索引）" />
+          )}
+          <QuickAction to="/console" icon={<TerminalSquare size={16} />} title="原生菜单 / 终端"
+            desc="复杂操作用真实 PTY" />
+        </div>
+      </section>
+
+      {/* ---------- 告警与异常 ---------- */}
+      <section className="grid gap-3 lg:grid-cols-2">
         <Card>
-          <CardHeader title="告警" icon={<AlertTriangle size={14} />}
-            subtitle={data?.alerts.length ? `${data.alerts.length} 项` : '无异常'} />
-          {data?.alerts.length ? (
-            <div className="space-y-1.5">
-              {data.alerts.slice(0, 6).map((a, i) => (
+          <CardHeader title="告警" icon={<AlertTriangle size={13} />} dense
+            subtitle={alerts.length ? `${alerts.length} 项` : '无异常'} />
+          {alerts.length === 0 ? (
+            <div className="px-4 py-6 text-center text-[12px] text-faint">一切正常</div>
+          ) : (
+            <div className="space-y-1.5 p-3">
+              {alerts.slice(0, 5).map((a, i) => (
                 <div key={i} className={clsx(
-                  'flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[12px]',
+                  'flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px]',
                   a.level === 'critical'
-                    ? 'border-red-500/30 bg-red-500/8 text-red-300'
-                    : 'border-amber-500/30 bg-amber-500/8 text-amber-300')}>
-                  <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                  <span>{a.message}</span>
+                    ? 'border-danger/25 bg-danger-soft text-danger'
+                    : 'border-warn/25 bg-warn-soft text-warn')}>
+                  <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                  <span className="min-w-0">{a.message}</span>
                 </div>
               ))}
             </div>
-          ) : (
-            <div className="text-[12px] text-muted">一切正常</div>
           )}
         </Card>
-
         <Card>
-          <CardHeader title="最近异常" icon={<Activity size={14} />}
-            subtitle="失败的任务"
-            right={<Link className="btn-ghost btn-sm" to="/operations">全部</Link>} />
-          {data?.recent_errors.length ? (
-            <div className="space-y-1.5">
-              {data.recent_errors.map((t) => (
-                <div key={t.id} className="rounded-lg border border-line px-2.5 py-1.5 text-[12px]">
-                  <div className="truncate font-medium">{t.title || t.action}</div>
-                  <div className="truncate text-[11px] text-muted">
+          <CardHeader title="最近异常" icon={<Activity size={13} />} dense
+            subtitle="失败的任务" right={<Link to="/operations" className="btn-ghost btn-sm">全部</Link>} />
+          {errors.length === 0 ? (
+            <div className="px-4 py-6 text-center text-[12px] text-faint">没有失败记录</div>
+          ) : (
+            <div className="divide-y divide-line">
+              {errors.slice(0, 5).map((t) => (
+                <div key={t.id} className="px-4 py-2">
+                  <div className="truncate text-[12px] font-medium">{t.title || t.action}</div>
+                  <div className="mt-0.5 truncate text-[10.5px] text-faint">
                     {fmtTime(t.ended_at ?? t.created_at)} · {t.error || '无详情'}
                   </div>
                 </div>
               ))}
             </div>
-          ) : (
-            <div className="text-[12px] text-muted">没有失败记录</div>
           )}
         </Card>
+      </section>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 子组件 */
+function KernelStatusCard({ kernel, core }: { kernel: string; core?: DashboardCore }) {
+  const installed = Boolean(core?.installed)
+  const status = core?.service_status ?? ''
+  const running = ['active', 'running', 'enabled'].includes(status.toLowerCase())
+  return (
+    <Link to={`/cores/${kernel}`}
+      className="card card-hover group flex flex-col p-4 transition-colors">
+      <div className="flex items-start gap-2.5">
+        <ProjectMark projectId={kernel} name={KERNEL_LABEL[kernel]} size="md" />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[13px] font-semibold">{KERNEL_LABEL[kernel] ?? kernel}</div>
+          <div className="mt-0.5 truncate text-[10.5px] text-faint">
+            {core?.project_version || (installed ? '版本未知' : '未安装')}
+          </div>
+        </div>
+        <StatusPill state={installed ? status : 'n/a'} />
+      </div>
+      <div className="mt-3 flex items-center justify-between text-[11px]">
+        <span className="text-muted">
+          {installed ? `${core?.node_count ?? 0} 个节点` : '未检出'}
+        </span>
+        <span className="text-faint">
+          {core?.last_check ? fmtTime(core.last_check) : '未检查'}
+        </span>
+      </div>
+      <div className="mt-2.5 flex items-center gap-1 text-[11px] font-medium text-accent-ink opacity-0 transition-opacity group-hover:opacity-100">
+        进入工作区 <ChevronRight size={12} />
+      </div>
+    </Link>
+  )
+}
+
+/** HY2：只读监控（产品决策：不作为完整管理内核） */
+function ReadonlyKernelCard({ core }: { core?: DashboardCore }) {
+  const status = (core?.service_status ?? '').toLowerCase()
+  const known = Boolean(core?.installed) && Boolean(status) && status !== 'n/a'
+  const running = ['active', 'running'].includes(status)
+  return (
+    <div className="card flex flex-col p-4">
+      <div className="flex items-start gap-2.5">
+        <ProjectMark projectId="hysteria2" name="Hysteria2" size="md" />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-[13px] font-semibold">Hysteria2</span>
+            <Badge tone="neutral">只读</Badge>
+          </div>
+          <div className="mt-0.5 truncate text-[10.5px] text-faint">
+            {known ? (core?.project_version || '版本未知') : '状态未知'}
+          </div>
+        </div>
+        {known
+          ? <Badge tone={running ? 'ok' : 'warn'} dot>{running ? '运行中' : (STATE_LABEL[status] ?? status)}</Badge>
+          : <Badge tone="neutral" dot>未知</Badge>}
+      </div>
+      <div className="mt-3 text-[11px] leading-relaxed text-muted">
+        {known
+          ? 'Hysteria2 由 PCC 只读展示，不提供节点/配置编辑。'
+          : '未采集到 Hysteria2 状态；可能未安装或探测失败。'}
+      </div>
+      <div className="mt-2 flex items-center gap-1.5 text-[10.5px] text-faint">
+        <TerminalSquare size={11} /> 请通过 SSH 管理（hy2-panel）
       </div>
     </div>
+  )
+}
+
+function QuickAction({ to, icon, title, desc, tone }:
+  { to: string; icon: React.ReactNode; title: string; desc: string
+    tone?: 'accent' }) {
+  return (
+    <Link to={to} className={clsx(
+      'group flex items-center gap-3 rounded-xl border p-3 transition-colors',
+      tone === 'accent'
+        ? 'border-accent/25 bg-accent-soft hover:border-accent/40'
+        : 'border-line bg-surface hover:border-line-strong')}>
+      <div className={clsx('flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+        tone === 'accent' ? 'bg-accent text-white' : 'bg-elevated text-muted')}>
+        {icon}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[12.5px] font-medium">{title}</div>
+        <div className={clsx('truncate text-[10.5px]',
+          tone === 'accent' ? 'text-accent-ink/70' : 'text-faint')}>{desc}</div>
+      </div>
+      <ChevronRight size={14} className="shrink-0 text-faint transition-transform group-hover:translate-x-0.5" />
+    </Link>
   )
 }

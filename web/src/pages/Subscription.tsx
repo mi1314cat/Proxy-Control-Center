@@ -6,7 +6,7 @@ import {
 import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL, type ChannelStatus, type SubscriptionRow } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, EmptyState, Field, Modal, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, EmptyState, Field, Modal, PageHeader, Spinner, useToast } from '../components/ui'
 import ClientSubPanel from './ClientSubPanel'
 
 const STATE_LABEL: Record<string, string> = {
@@ -67,6 +67,16 @@ export default function Subscription() {
 
   return (
     <div className="space-y-4">
+      <PageHeader
+        title="统一订阅"
+        subtitle="一条主链接分发四个通道；PCC 只打包原项目产物，不生成代理配置"
+        badge={<Badge tone="accent">Server</Badge>}
+        actions={
+          <button className="btn-primary btn-sm" onClick={() => setCreating(true)}>
+            <Plus size={13} /> 新建订阅
+          </button>
+        }
+      />
       {err && (
         <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">{err}</div>
       )}
@@ -100,9 +110,7 @@ export default function Subscription() {
       <Card>
         <CardHeader title="订阅" icon={<KeyRound size={14} />}
           subtitle="一条主链接管理四个内核"
-          right={<button className="btn-primary btn-sm" onClick={() => setCreating(true)}>
-            <Plus size={14} /> 新建订阅
-          </button>} />
+ />
         {rows.length === 0 ? (
           <EmptyState icon={<KeyRound size={18} />} title="还没有订阅"
             hint="新建一条订阅，客户端只需保存这一个链接" />

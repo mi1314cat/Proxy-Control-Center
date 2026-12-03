@@ -4,35 +4,82 @@ import { copyHint, copyText } from '../lib/clipboard'
 import clsx from 'clsx'
 import { KernelIcon } from './KernelIcon'
 
-/* ------------------------------------------------------------------ primitives */
+/* ==========================================================================
+   基础组件库（PCC 2.0 设计系统）
+   语义色统一走 ok / warn / danger / info token，浅色模式下不再用荧光色。
+   ========================================================================== */
+
 export function Card({ className, children, ...rest }: React.HTMLAttributes<HTMLDivElement>) {
   return <div className={clsx('card', className)} {...rest}>{children}</div>
 }
 
-export function CardHeader({ title, subtitle, right, icon }:
-  { title: React.ReactNode; subtitle?: React.ReactNode; right?: React.ReactNode; icon?: React.ReactNode }) {
+export function CardHeader({ title, subtitle, right, icon, dense }:
+  { title: React.ReactNode; subtitle?: React.ReactNode; right?: React.ReactNode
+    icon?: React.ReactNode; dense?: boolean }) {
   return (
-    <div className="flex items-start justify-between gap-3 border-b border-line/70 px-4 py-3">
-      <div className="flex min-w-0 items-start gap-2.5">
-        {icon && <div className="mt-0.5 text-muted">{icon}</div>}
+    <div className={clsx('flex items-start justify-between gap-3 border-b border-line px-4',
+      dense ? 'py-2.5' : 'py-3')}>
+      <div className="flex min-w-0 items-start gap-2">
+        {icon && <div className="mt-[3px] shrink-0 text-muted">{icon}</div>}
         <div className="min-w-0">
-          <div className="truncate text-sm font-semibold">{title}</div>
-          {subtitle && <div className="mt-0.5 truncate text-xs text-muted">{subtitle}</div>}
+          <div className="truncate text-[13.5px] font-semibold">{title}</div>
+          {subtitle && <div className="mt-0.5 truncate text-[11.5px] text-muted">{subtitle}</div>}
         </div>
       </div>
-      {right}
+      {right && <div className="shrink-0">{right}</div>}
     </div>
   )
 }
 
+/* ------------------------------------------------------------------ 页面骨架 */
+export function PageHeader({ title, subtitle, actions, badge }:
+  { title: React.ReactNode; subtitle?: React.ReactNode
+    actions?: React.ReactNode; badge?: React.ReactNode }) {
+  return (
+    <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <h1 className="truncate">{title}</h1>
+          {badge}
+        </div>
+        {subtitle && <div className="mt-1 truncate text-[12px] text-muted">{subtitle}</div>}
+      </div>
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 标签页 */
+export function Tabs<T extends string>({ tabs, value, onChange, className }:
+  { tabs: { id: T; label: React.ReactNode; badge?: React.ReactNode }[]
+    value: T; onChange: (v: T) => void; className?: string }) {
+  return (
+    <div className={clsx('flex gap-1 overflow-x-auto border-b border-line scroll-thin', className)}>
+      {tabs.map((t) => (
+        <button key={t.id} onClick={() => onChange(t.id)}
+          className={clsx(
+            'relative -mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5',
+            'text-[13px] font-medium transition-colors',
+            value === t.id
+              ? 'border-accent text-accent'
+              : 'border-transparent text-muted hover:text-ink')}>
+          {t.label}
+          {t.badge}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 徽标 */
 type Tone = 'neutral' | 'ok' | 'warn' | 'bad' | 'info' | 'accent'
 const TONE: Record<Tone, string> = {
   neutral: 'bg-elevated text-muted border-line',
-  ok: 'bg-emerald-500/12 text-emerald-500 border-emerald-500/25',
-  warn: 'bg-amber-500/12 text-amber-500 border-amber-500/25',
-  bad: 'bg-red-500/12 text-red-400 border-red-500/25',
-  info: 'bg-sky-500/12 text-sky-400 border-sky-500/25',
-  accent: 'bg-accent/12 text-accent border-accent/25',
+  ok: 'bg-ok-soft text-ok border-ok/25',
+  warn: 'bg-warn-soft text-warn border-warn/25',
+  bad: 'bg-danger-soft text-danger border-danger/25',
+  info: 'bg-info-soft text-info border-info/25',
+  accent: 'bg-accent-soft text-accent-ink border-accent/25',
 }
 
 export function Badge({ tone = 'neutral', children, className, dot }:
@@ -49,7 +96,7 @@ export function Badge({ tone = 'neutral', children, className, dot }:
 
 export function StatusPill({ state }: { state: string | null | undefined }) {
   const s = (state ?? '').toLowerCase()
-  if (!s || s === 'n/a') return <Badge tone="neutral">—</Badge>
+  if (!s || s === 'n/a') return <Badge tone="neutral">未知</Badge>
   if (s === 'active' || s === 'running' || s === 'enabled' || s === 'succeeded')
     return <Badge tone="ok" dot>运行中</Badge>
   if (s === 'failed' || s === 'timeout') return <Badge tone="bad" dot>失败</Badge>
@@ -75,41 +122,42 @@ export function ConfidenceBadge({ confidence }: { confidence: string }) {
 
 export function ProjectMark({ projectId, name, size = 'md' }:
   { projectId: string; name?: string; size?: 'sm' | 'md' | 'lg' }) {
-  // 统一使用官方图标（见 components/KernelIcon.tsx 与 assets/kernels/README.md）
   return <KernelIcon projectId={projectId} name={name} size={size} />
 }
 
 export function Spinner({ className }: { className?: string }) {
   return (
     <svg className={clsx('h-4 w-4 animate-spin', className)} viewBox="0 0 24 24" fill="none">
-      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".2" strokeWidth="3" />
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".18" strokeWidth="3" />
       <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
     </svg>
   )
 }
 
-export function EmptyState({ icon, title, hint, action }:
-  { icon?: React.ReactNode; title: string; hint?: string; action?: React.ReactNode }) {
+export function EmptyState({ icon, title, hint, action, compact }:
+  { icon?: React.ReactNode; title: string; hint?: string
+    action?: React.ReactNode; compact?: boolean }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2 px-6 py-14 text-center">
-      {icon && <div className="mb-1 rounded-full bg-elevated p-3 text-muted">{icon}</div>}
-      <div className="text-sm font-medium">{title}</div>
-      {hint && <div className="max-w-md text-xs leading-relaxed text-muted">{hint}</div>}
+    <div className={clsx('flex flex-col items-center justify-center gap-2 text-center',
+      compact ? 'px-4 py-8' : 'px-6 py-14')}>
+      {icon && <div className="mb-0.5 rounded-full bg-elevated p-2.5 text-faint">{icon}</div>}
+      <div className="text-[13px] font-medium">{title}</div>
+      {hint && <div className="max-w-sm text-[11.5px] leading-relaxed text-muted">{hint}</div>}
       {action && <div className="mt-2">{action}</div>}
     </div>
   )
 }
 
-/* ------------------------------------------------------------------ form controls */
+/* ------------------------------------------------------------------ 表单 */
 export function Field({ label, hint, children, required }:
   { label: string; hint?: string; children: React.ReactNode; required?: boolean }) {
   return (
     <label className="block">
-      <div className="mb-1.5 flex items-center gap-1 text-xs font-medium text-muted">
-        {label}{required && <span className="text-red-400">*</span>}
+      <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
+        {label}{required && <span className="text-danger">*</span>}
       </div>
       {children}
-      {hint && <div className="mt-1 text-[11px] leading-relaxed text-muted/80">{hint}</div>}
+      {hint && <div className="mt-1 text-[11px] leading-relaxed text-faint">{hint}</div>}
     </label>
   )
 }
@@ -119,24 +167,26 @@ export function Toggle({ checked, onChange, label }:
   return (
     <button type="button" onClick={() => onChange(!checked)}
       className={clsx('relative h-5 w-9 shrink-0 rounded-full transition-colors focus-ring',
-        checked ? 'bg-accent' : 'bg-line')} aria-pressed={checked} aria-label={label}>
-      <span className={clsx('absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all',
+        checked ? 'bg-accent' : 'bg-line-strong')} aria-pressed={checked} aria-label={label}>
+      <span className={clsx('absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all',
         checked ? 'left-[18px]' : 'left-0.5')} />
     </button>
   )
 }
 
-export function Progress({ value, tone = 'accent' }: { value: number; tone?: 'accent' | 'ok' | 'bad' }) {
-  const color = tone === 'ok' ? 'bg-emerald-500' : tone === 'bad' ? 'bg-red-500' : 'bg-accent'
+export function Progress({ value, tone = 'accent' }:
+  { value: number; tone?: 'accent' | 'ok' | 'warn' | 'bad' }) {
+  const color = tone === 'ok' ? 'bg-ok' : tone === 'bad' ? 'bg-danger'
+    : tone === 'warn' ? 'bg-warn' : 'bg-accent'
   return (
     <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
-      <div className={clsx('h-full rounded-full transition-all duration-300', color)}
+      <div className={clsx('h-full rounded-full transition-all duration-500', color)}
         style={{ width: `${Math.max(0, Math.min(100, value))}%` }} />
     </div>
   )
 }
 
-/* ------------------------------------------------------------------ modal */
+/* ------------------------------------------------------------------ 弹窗 */
 export function Modal({ open, onClose, title, children, footer, width = 'md' }:
   { open: boolean; onClose: () => void; title: React.ReactNode; children: React.ReactNode
     footer?: React.ReactNode; width?: 'sm' | 'md' | 'lg' | 'xl' }) {
@@ -149,21 +199,22 @@ export function Modal({ open, onClose, title, children, footer, width = 'md' }:
   if (!open) return null
   const w = { sm: 'max-w-md', md: 'max-w-xl', lg: 'max-w-3xl', xl: 'max-w-5xl' }[width]
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/55 p-4 backdrop-blur-sm sm:p-8">
-      <div className={clsx('animate-in w-full rounded-xl border border-line bg-surface shadow-2xl', w)}
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink/25 p-4 backdrop-blur-[2px] sm:p-10"
+      onClick={onClose}>
+      <div className={clsx('animate-in w-full rounded-2xl border border-line bg-surface shadow-xl', w)}
         onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
-          <div className="text-sm font-semibold">{title}</div>
+          <div className="text-[13.5px] font-semibold">{title}</div>
           <button className="btn-ghost btn-sm" onClick={onClose} aria-label="关闭">✕</button>
         </div>
-        <div className="max-h-[70vh] overflow-y-auto px-4 py-4 scroll-thin">{children}</div>
-        {footer && <div className="flex justify-end gap-2 border-t border-line px-4 py-3">{footer}</div>}
+        <div className="max-h-[72vh] overflow-y-auto px-4 py-4 scroll-thin">{children}</div>
+        {footer && <div className="flex justify-end gap-2 border-t border-line bg-elevated/40 px-4 py-3">{footer}</div>}
       </div>
     </div>
   )
 }
 
-/* ------------------------------------------------------------------ toast */
+/* ------------------------------------------------------------------ 提示 */
 type Toast = { id: number; kind: 'ok' | 'err' | 'info'; msg: string }
 const ToastCtx = createContext<{ push: (k: Toast['kind'], m: string) => void }>({ push: () => {} })
 export const useToast = () => useContext(ToastCtx)
@@ -179,14 +230,14 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastCtx.Provider value={value}>
       {children}
-      <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(92vw,26rem)] flex-col gap-2">
+      <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(92vw,24rem)] flex-col gap-2">
         {items.map((t) => (
           <div key={t.id} className={clsx(
-            'animate-in pointer-events-auto flex items-start gap-2 rounded-lg border px-3 py-2.5 text-sm shadow-xl backdrop-blur',
-            t.kind === 'ok' ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-200'
-              : t.kind === 'err' ? 'border-red-500/35 bg-red-500/14 text-red-200'
-                : 'border-line bg-elevated text-ink')}>
-            <span className="mt-0.5 text-xs">{t.kind === 'ok' ? '✓' : t.kind === 'err' ? '✕' : 'ℹ'}</span>
+            'animate-in pointer-events-auto flex items-start gap-2 rounded-xl border px-3 py-2.5 text-[12.5px] shadow-lg',
+            t.kind === 'ok' ? 'border-ok/30 bg-ok-soft text-ok'
+              : t.kind === 'err' ? 'border-danger/30 bg-danger-soft text-danger'
+                : 'border-line bg-surface text-ink')}>
+            <span className="mt-px text-[11px]">{t.kind === 'ok' ? '✓' : t.kind === 'err' ? '✕' : 'ℹ'}</span>
             <span className="min-w-0 break-words leading-relaxed">{t.msg}</span>
           </div>
         ))}
@@ -195,25 +246,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   )
 }
 
-/* ------------------------------------------------------------------ misc */
+/* ------------------------------------------------------------------ 杂项 */
 export function KV({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boolean }) {
   return (
     <div className="flex items-start justify-between gap-4 py-1.5">
-      <div className="shrink-0 text-xs text-muted">{k}</div>
-      <div className={clsx('min-w-0 break-all text-right text-xs', mono && 'font-mono text-[11.5px]')}>{v}</div>
+      <div className="shrink-0 text-[11.5px] text-muted">{k}</div>
+      <div className={clsx('min-w-0 break-all text-right text-[12px]', mono && 'font-mono text-[11px]')}>{v}</div>
     </div>
   )
 }
 
-
-/** 主机可达性的三态展示：只有"从未连通"才用红色，避免把"5 分钟没扫描"
- *  这种正常状态显示成离线，让客户端机器看起来到处是红的。 */
 export function HostLinkBadge({ online, lastScanAt, transport, reason }:
   { online: boolean; lastScanAt?: number | null; transport?: string | null; reason?: string | null }) {
   if (online) return <Badge tone="ok" dot>{transport === 'ssh' ? '可执行' : '本机'}</Badge>
-  if (lastScanAt) {
-    return <Badge tone="info" dot>待刷新（{timeAgo(lastScanAt)}）</Badge>
-  }
+  if (lastScanAt) return <Badge tone="info" dot>待刷新（{timeAgo(lastScanAt)}）</Badge>
   return <Badge tone="bad" dot>未连接</Badge>
 }
 
@@ -235,8 +281,45 @@ export function SectionTitle({ children, right }:
   { children: React.ReactNode; right?: React.ReactNode }) {
   return (
     <div className="mb-3 flex items-center justify-between">
-      <h2 className="text-sm font-semibold tracking-tight">{children}</h2>
+      <h2 className="tracking-tight">{children}</h2>
       {right}
+    </div>
+  )
+}
+
+/** 统计块：首页与概览页共用，保证视觉一致。 */
+export function StatCard({ label, value, unit, sub, ratio, icon, tone = 'accent' }:
+  { label: string; value: React.ReactNode; unit?: string; sub?: React.ReactNode
+    ratio?: number | null; icon?: React.ReactNode
+    tone?: 'accent' | 'ok' | 'warn' | 'bad' }) {
+  const ratioTone = (v: number) => (v >= 90 ? 'bad' : v >= 75 ? 'warn' : 'ok')
+  return (
+    <div className="card p-4">
+      <div className="flex items-center justify-between">
+        <div className="text-[11.5px] font-medium text-muted">{label}</div>
+        {icon && <div className="text-faint">{icon}</div>}
+      </div>
+      <div className="mt-2 flex items-baseline gap-1">
+        <span className="text-[22px] font-semibold leading-none tabular-nums tracking-tight">{value}</span>
+        {unit && <span className="text-[12px] text-muted">{unit}</span>}
+      </div>
+      {sub && <div className="mt-1.5 truncate text-[11px] text-faint">{sub}</div>}
+      {ratio != null && (
+        <div className="mt-2.5">
+          <Progress value={ratio} tone={tone === 'accent' ? ratioTone(ratio) : tone} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** 顶部工具条：搜索 + 筛选 + 操作按钮，表格页统一用它。 */
+export function Toolbar({ children, right }:
+  { children?: React.ReactNode; right?: React.ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2.5">
+      <div className="flex flex-wrap items-center gap-2">{children}</div>
+      {right && <div className="flex items-center gap-2">{right}</div>}
     </div>
   )
 }

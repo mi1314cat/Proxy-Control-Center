@@ -166,7 +166,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 /* ------------------------------------------------------------------ theme */
 export function useTheme() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() =>
-    (localStorage.getItem('pcc-theme') as 'dark' | 'light') ?? 'dark')
+    (localStorage.getItem('pcc-theme') as 'dark' | 'light') ?? 'light')
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark')
     localStorage.setItem('pcc-theme', theme)
