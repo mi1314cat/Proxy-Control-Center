@@ -226,5 +226,86 @@ class PortAvailabilityTests(unittest.TestCase):
         self.assertTrue(M._port_available("0.0.0.0", port))
 
 
+
+
+class HostNormalizationTests(unittest.TestCase):
+    """回归：历史遗留 host 行会让扫描结果挂在旧 id 上，导致「内核看不见」。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-host-")
+        os.environ["PCC_ROLE"] = "server"
+        os.environ["PCC_ETC_DIR"] = os.path.join(self.tmp, "etc")
+        os.environ["PCC_DATA_DIR"] = os.path.join(self.tmp, "data")
+        _fresh_modules()
+        from pcc.config import CONFIG
+        from pcc.db import Database
+        CONFIG.ensure_dirs()
+        self.db = Database(CONFIG.db_path)
+        self.db.init()
+        self.CONFIG = CONFIG
+
+    def tearDown(self):
+        for k in ("PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR"):
+            os.environ.pop(k, None)
+        _fresh_modules()
+
+    def _ctx(self):
+        from pcc.context import Ctx
+        return Ctx(db=self.db, auth=None, hub=None, reg=None, cfg=self.CONFIG,
+                   pty=None, ws_routes=[], probes={})
+
+    def _host(self, hid, kind="local"):
+        self.db.insert("hosts", {
+            "id": hid, "name": hid, "address": "127.0.0.1", "kind": kind,
+            "enabled": 1, "created_at": 1.0, "updated_at": 1.0,
+            "transport": "local",
+        })
+
+    def _core(self, hid, pid, role, installed=1):
+        self.db.insert("cores", {
+            "host_id": hid, "project_id": pid, "role": role,
+            "installed": installed,
+        })
+
+    def test_legacy_host_rows_are_merged_into_local(self):
+        from pcc.selfhost import LOCAL_HOST_ID, merge_legacy_hosts
+        self._host(LOCAL_HOST_ID)
+        self._host("host_legacy")
+        self._core("host_legacy", "xray", "server")
+        self._core("host_legacy", "mihomo", "server")
+
+        ctx = self._ctx()
+        merged = merge_legacy_hosts(ctx)
+
+        self.assertEqual(merged, 1)
+        rows = self.db.q("SELECT id FROM hosts")
+        self.assertEqual([r["id"] for r in rows], [LOCAL_HOST_ID])
+        cores = self.db.q("SELECT project_id FROM cores WHERE host_id=?", (LOCAL_HOST_ID,))
+        self.assertEqual(len(cores), 2, "扫描结果必须改挂到 local，否则仪表盘看不见内核")
+
+    def test_conflicting_core_is_not_duplicated(self):
+        from pcc.selfhost import LOCAL_HOST_ID, merge_legacy_hosts
+        self._host(LOCAL_HOST_ID)
+        self._host("host_legacy")
+        self._core(LOCAL_HOST_ID, "xray", "server")
+        self._core("host_legacy", "xray", "server")   # 同一 (project, role) 冲突
+
+        merge_legacy_hosts(self._ctx())
+        n = self.db.scalar("SELECT COUNT(*) FROM cores WHERE project_id='xray' AND role='server'")
+        self.assertEqual(int(n), 1, "迁移不能让 (project,role) 重复")
+
+    def test_other_role_rows_are_pruned(self):
+        from pcc.selfhost import LOCAL_HOST_ID, prune_other_role
+        self._host(LOCAL_HOST_ID)
+        self._core(LOCAL_HOST_ID, "xray", "server")
+        self._core(LOCAL_HOST_ID, "xray", "client")   # 服务端机上不该有客户端行
+
+        ctx = self._ctx()
+        removed = prune_other_role(ctx)
+        self.assertGreaterEqual(removed, 1)
+        roles = [r["role"] for r in self.db.q("SELECT role FROM cores")]
+        self.assertEqual(roles, ["server"], "Server 实例只能保留 server 角色的内核行")
+
+
 if __name__ == "__main__":
     unittest.main()

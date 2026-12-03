@@ -51,6 +51,16 @@ def build() -> Ctx:
     # 订阅内容一律来自原项目产物；PCC 不生成任何代理配置
     ctx.subscriptions = SubscriptionManager(db, content_provider=sub_content.content_for)
     selfhost.ensure(ctx)
+    # 把历史遗留的 host 行并进本机 'local'，并清掉不属于当前角色的内核行。
+    # 否则扫描结果会挂在旧 host_id 上，仪表盘/内核页只查 'local' 而"看不见内核"。
+    try:
+        merged = selfhost.merge_legacy_hosts(ctx)
+        pruned = selfhost.prune_other_role(ctx)
+        if merged or pruned:
+            print(f"[pcc] host normalize: merged={merged} hosts, pruned={pruned} foreign-role rows",
+                  flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[pcc] host normalize failed: {e}", flush=True)
     print(f"[pcc] role={current_role} base_path={CONFIG.mount_path or '/'}", flush=True)
     return ctx
 
