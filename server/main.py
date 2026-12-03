@@ -17,8 +17,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
-                 api_pull, api_system, api_tasks, auth, hub, inventory, role,
-                 selfhost, util, version)
+                 api_pull, api_sub, api_sub_admin, api_system, api_tasks, auth, hub,
+                 inventory, role, selfhost, sub_content, util, version)
+from pcc.subscriptions import SubscriptionManager
 from pcc.pty.manager import PtyManager
 from pcc.runner import Runner  # noqa: E402
 from pcc.config import CONFIG  # noqa: E402
@@ -45,7 +46,10 @@ def build() -> Ctx:
               pty=PtyManager(db=db,
                              idle_seconds=CONFIG.pty_idle_seconds,
                              max_seconds=CONFIG.pty_max_seconds),
-              ws_routes=[], probes=probes)
+              ws_routes=[], probes=probes,
+              content_provider=sub_content.content_for)
+    # 订阅内容一律来自原项目产物；PCC 不生成任何代理配置
+    ctx.subscriptions = SubscriptionManager(db, content_provider=sub_content.content_for)
     selfhost.ensure(ctx)
     print(f"[pcc] role={current_role} base_path={CONFIG.mount_path or '/'}", flush=True)
     return ctx
@@ -64,7 +68,7 @@ def _load_probes() -> dict:
 def build_app(ctx: Ctx) -> App:
     router = Router()
     for mod in (api_auth, api_hosts, api_tasks, api_system, api_pull,
-                api_clients, api_pty, inventory):
+                api_clients, api_pty, inventory, api_sub, api_sub_admin):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")

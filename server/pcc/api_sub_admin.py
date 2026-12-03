@@ -1,0 +1,171 @@
+"""四合一订阅的**管理**接口（Server 角色）。
+
+公共下发接口在 ``api_sub.py``（``/sub/{token}``）；本模块只做登录用户的管理操作：
+创建 / 列表 / 禁用 / 启用 / 撤销 / 删除 / 查看访问记录。
+
+订阅内容一律来自 ``sub_content``（读取原项目产物），PCC 不生成任何代理配置。
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from . import role, sub_content, util
+from .config import CONFIG
+from .context import Ctx
+from .subscriptions import SubscriptionManager
+from .util import ApiError, bad_request, not_found
+from .web import Request
+
+KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
+
+ROLE_HINT = "四合一订阅只能在 Server 角色下管理"
+
+
+def _require_server() -> None:
+    if not role.is_server():
+        raise ApiError(403, "role_mismatch", ROLE_HINT)
+
+
+def _manager(ctx: Ctx) -> SubscriptionManager:
+    mgr = getattr(ctx, "subscriptions", None)
+    if mgr is None:
+        mgr = SubscriptionManager(ctx.db, content_provider=sub_content.content_for)
+        ctx.subscriptions = mgr
+    return mgr
+
+
+def _kernels(raw) -> list[str]:
+    try:
+        val = json.loads(raw) if isinstance(raw, str) else (raw or [])
+    except ValueError:
+        val = []
+    return [k for k in val if k in KERNELS]
+
+
+def _public(row, stats: dict[str, dict] | None = None) -> dict:
+    stats = stats or {}
+    token_hint = row["token_hint"] or ""
+    kernels = _kernels(row["kernels"])
+    expires = row["ttl_expires_at"]
+    now = time.time()
+    if row["state"] != "active":
+        state = row["state"]
+    elif expires and now > float(expires):
+        state = "expired"
+    elif int(row["max_syncs"] or 0) and int(row["sync_count"] or 0) >= int(row["max_syncs"]):
+        state = "quota_exhausted"
+    else:
+        state = "active"
+    return {
+        "id": row["id"],
+        "label": row["label"] or "",
+        "token_hint": token_hint,
+        "masked_url": f"{CONFIG.mount_path}/sub/{token_hint}…" if token_hint else "",
+        "state": state,
+        "kernels": kernels,
+        "expires_at": expires,
+        "max_syncs": int(row["max_syncs"] or 0),
+        "sync_count": int(row["sync_count"] or 0),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "revoked_at": row["revoked_at"],
+        "note": row["note"] or "",
+        "kernel_stats": stats,
+    }
+
+
+def register(router, ctx: Ctx) -> None:
+
+    @router.get("/api/subscriptions")
+    def list_subs(req: Request):
+        _require_server()
+        rows = ctx.db.q("SELECT * FROM subscriptions ORDER BY created_at DESC")
+        stat_rows = ctx.db.q("SELECT * FROM subscription_kernel_stats")
+        by_sub: dict[str, dict] = {}
+        for s in stat_rows:
+            by_sub.setdefault(s["subscription_id"], {})[s["kernel"]] = {
+                "fetch_count": int(s["fetch_count"] or 0),
+                "last_fetch_at": s["last_fetch_at"],
+                "last_bytes": s["last_bytes"],
+            }
+        out = [_public(r, by_sub.get(r["id"], {})) for r in rows]
+        # 顺带给出「当前有哪些通道真的有内容」，供创建时提示
+        return {"subscriptions": out, "channels": sub_content.dump_status()}
+
+    @router.post("/api/subscriptions")
+    def create_sub(req: Request):
+        _require_server()
+        body = req.json()
+        label = (body.get("label") or "").strip()[:80]
+        kernels = [k for k in (body.get("kernels") or list(KERNELS)) if k in KERNELS]
+        if not kernels:
+            raise bad_request("至少选择一个通道")
+        ttl_days = body.get("ttl_days")
+        try:
+            ttl_seconds = float(ttl_days) * 86400 if ttl_days not in (None, "", 0) else None
+        except (TypeError, ValueError):
+            raise bad_request("ttl_days 必须是数字")
+        try:
+            max_syncs = int(body.get("max_syncs") or 0)
+        except (TypeError, ValueError):
+            raise bad_request("max_syncs 必须是整数")
+        if max_syncs < 0:
+            raise bad_request("max_syncs 不能为负")
+
+        mgr = _manager(ctx)
+        res = mgr.create(label=label, kernels=kernels, ttl_seconds=ttl_seconds,
+                         max_syncs=max_syncs,
+                         created_by=req.ctx.get("user", {}).get("username", "admin"))
+        # SubscriptionManager.create() 返回扁平 dict：{"id","subscription","token",...}
+        token = res.get("token") or ""
+        sub_id = res.get("id") or (res.get("subscription")
+                                   if isinstance(res.get("subscription"), str) else "")
+        ctx.db.audit(f"user:{req.ctx.get('user', {}).get('username', '?')}",
+                     "subscription.create", target=str(sub_id),
+                     ip=req.client_ip, detail={"kernels": kernels,
+                                               "ttl_seconds": ttl_seconds,
+                                               "max_syncs": max_syncs})
+        # 明文 token 只在创建时返回一次
+        url = f"{CONFIG.public_base_url.rstrip('/')}/sub/{token}" if CONFIG.public_base_url \
+            else f"{CONFIG.mount_path}/sub/{token}"
+        return {"ok": True, "id": sub_id, "token": token, "url": url,
+                "subscription": {k: v for k, v in res.items() if k != "token"}}
+
+    @router.post("/api/subscriptions/{sub_id}/action")
+    def act(req: Request, sub_id: str):
+        _require_server()
+        body = req.json()
+        action = (body.get("action") or "").strip()
+        mgr = _manager(ctx)
+        if mgr.get_by_id(sub_id) is None:
+            raise not_found("subscription not found")
+        if action == "disable":
+            mgr.disable(sub_id)
+        elif action == "enable":
+            mgr.enable(sub_id)
+        elif action == "revoke":
+            mgr.revoke(sub_id)
+        elif action == "delete":
+            ctx.db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
+            ctx.db.execute("DELETE FROM subscription_kernel_stats WHERE subscription_id=?",
+                           (sub_id,))
+            ctx.db.execute("DELETE FROM subscription_tickets WHERE subscription_id=?",
+                           (sub_id,))
+        else:
+            raise bad_request(f"未知操作: {action}")
+        ctx.db.audit(f"user:{req.ctx.get('user', {}).get('username', '?')}",
+                     f"subscription.{action}", target=sub_id, ip=req.client_ip)
+        return {"ok": True}
+
+    @router.get("/api/subscriptions/{sub_id}/logs")
+    def logs(req: Request, sub_id: str):
+        _require_server()
+        limit = min(int(req.q("limit") or 100), 500)
+        rows = ctx.db.q(
+            "SELECT id, ts, label, ip, ua, kernels, bytes, result, detail "
+            "FROM pull_log WHERE key_id=? ORDER BY ts DESC LIMIT ?", (sub_id, limit))
+        return {"logs": [dict(r) for r in rows],
+                "kernel_stats": [dict(r) for r in ctx.db.q(
+                    "SELECT * FROM subscription_kernel_stats WHERE subscription_id=?",
+                    (sub_id,))]}
