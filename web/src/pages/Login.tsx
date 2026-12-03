@@ -5,7 +5,7 @@ import { useStore } from '../lib/store'
 import { Spinner, useToast } from '../components/ui'
 
 export default function Login() {
-  const { login, setup } = useStore()
+  const { login, setup, site } = useStore()
   const { push } = useToast()
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null)
   const [username, setUsername] = useState('admin')
@@ -56,9 +56,9 @@ export default function Login() {
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center gap-2 text-center">
           <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent text-lg font-black text-white">P</div>
-          <div className="text-lg font-semibold">Proxy Control Center</div>
+          <div className="text-lg font-semibold">{site.title || 'Proxy Control Center'}</div>
           <div className="text-xs text-muted">
-            {needsSetup ? '首次部署 — 创建管理员账户' : '登录以管理你的代理基础设施'}
+            {needsSetup ? '首次部署 — 创建管理员账户' : (site.subtitle || '登录以管理你的代理基础设施')}
           </div>
         </div>
 

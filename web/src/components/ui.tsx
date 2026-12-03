@@ -323,3 +323,31 @@ export function Toolbar({ children, right }:
     </div>
   )
 }
+
+
+/** 用户头像：预设配色 + 可选文字（不存图片，避免上传与存储风险）。 */
+const AVATAR_BG: Record<string, string> = {
+  accent: 'bg-accent text-white',
+  ok: 'bg-ok text-white',
+  warn: 'bg-warn text-white',
+  info: 'bg-info text-white',
+  danger: 'bg-danger text-white',
+  violet: 'bg-[#7c3aed] text-white',
+  slate: 'bg-slate-500 text-white',
+}
+
+export function Avatar({ name, avatar, size = 26 }: {
+  name?: string
+  avatar?: { preset?: string; text?: string } | null
+  size?: number
+}) {
+  const preset = avatar?.preset && AVATAR_BG[avatar.preset] ? avatar.preset : 'accent'
+  const label = (avatar?.text || name || '?').trim().slice(0, 2).toUpperCase() || '?'
+  return (
+    <span className={clsx('inline-flex items-center justify-center rounded-full font-semibold',
+      AVATAR_BG[preset])}
+      style={{ height: size, width: size, fontSize: Math.max(10, Math.round(size * 0.42)) }}>
+      {label}
+    </span>
+  )
+}

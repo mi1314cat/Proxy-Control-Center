@@ -49,6 +49,7 @@ def register(router, ctx: Ctx) -> None:
             kernels.append({
                 "kernel": k,
                 "available": det["available"],
+                "state": det.get("state", ""),
                 "reason": det["reason"],
                 "script": det["script"],
                 "install_dir": det["install_dir"],

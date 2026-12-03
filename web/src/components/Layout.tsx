@@ -3,10 +3,10 @@ import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   LayoutDashboard, Boxes, Rocket, Link2, Share2, ListChecks, Settings,
-  Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, type LucideIcon,
+  Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, Download, type LucideIcon,
 } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
-import { Badge } from './ui'
+import { Avatar, Badge } from './ui'
 
 interface NavItem { to: string; icon: LucideIcon; text: string; end?: boolean }
 interface NavGroup { label?: string; items: NavItem[] }
@@ -35,6 +35,7 @@ const CLIENT_NAV: NavGroup[] = [
     { to: '/cores', icon: Boxes, text: '内核管理' },
   ] },
   { label: '本机', items: [
+    { to: '/setup', icon: Download, text: '一键安装' },
     { to: '/subscription', icon: Link2, text: '订阅管理' },
     { to: '/egress', icon: Plug, text: '代理出口' },
   ] },
@@ -45,7 +46,7 @@ const CLIENT_NAV: NavGroup[] = [
 ]
 
 export default function Layout() {
-  const { me, connected, logout, role } = useStore()
+  const { me, connected, logout, role, site } = useStore()
   const { theme, toggle } = useTheme()
   const [open, setOpen] = useState(false)
   const loc = useLocation()
@@ -70,7 +71,9 @@ export default function Layout() {
             P
           </div>
           <div className="min-w-0 flex-1 leading-tight">
-            <div className="truncate text-[12.5px] font-semibold">Proxy Control</div>
+            <div className="truncate text-[12.5px] font-semibold" title={site.title}>
+              {site.title || 'Proxy Control Center'}
+            </div>
             <div className="truncate text-[10.5px] text-muted">
               {isServer ? 'Server · 服务端' : 'Client · 客户端'}
             </div>
@@ -124,10 +127,7 @@ export default function Layout() {
             {connected ? '实时连接' : '连接断开'}
           </div>
           <div className="flex items-center gap-2">
-            <div className="flex items-center justify-center rounded-full bg-accent-soft text-[11px] font-semibold text-accent-ink"
-              style={{ height: 26, width: 26 }}>
-              {me?.user.username?.[0]?.toUpperCase() ?? '?'}
-            </div>
+            <Avatar name={me?.user.username} avatar={me?.avatar} size={26} />
             <div className="min-w-0 flex-1 leading-tight">
               <div className="truncate text-[12px] font-medium">{me?.user.username}</div>
               <div className="truncate text-[10px] text-faint">v{me?.version.version}</div>
@@ -176,6 +176,7 @@ function pageTitle(path: string): string {
     '/cores': '内核管理',
     '/deploy': '一键部署',
     '/subscription': '订阅',
+    '/setup': '一键安装',
     '/sharing': '分享管理',
     '/egress': '代理出口',
     '/operations': '活动与日志',

@@ -140,8 +140,8 @@ export default function Cores() {
         })}
       </div>
 
-      {/* HY2 只读 */}
-      <Card className="p-4">
+      {/* HY2 只读：未安装则不显示 */}
+      {byKernel.get(READONLY)?.installed ? <Card className="p-4">
         <div className="flex flex-wrap items-start gap-3">
           <ProjectMark projectId={READONLY} name="Hysteria2" size="lg" />
           <div className="min-w-0 flex-1">
@@ -168,7 +168,7 @@ export default function Cores() {
             </div>
           </div>
         </div>
-      </Card>
+      </Card> : null}
 
       {MANAGED.every((k) => !byKernel.get(k)?.installed) && (
         <Card>

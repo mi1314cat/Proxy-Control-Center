@@ -12,6 +12,7 @@ import Deploy from './pages/Deploy'
 import Subscription from './pages/Subscription'
 import Sharing from './pages/Sharing'
 import Egress from './pages/Egress'
+import Setup from './pages/Setup'
 import Operations from './pages/Operations'
 import Settings from './pages/Settings'
 import Security from './pages/Security'
@@ -39,6 +40,7 @@ export default function App() {
         <Route path="/" element={<Dashboard />} />
         <Route path="/cores" element={<Cores />} />
         <Route path="/cores/:projectId" element={<KernelWorkspace />} />
+        <Route path="/setup" element={<Setup />} />
         <Route path="/subscription" element={<Subscription />} />
         <Route path="/operations" element={<Operations />} />
         <Route path="/settings" element={<Settings />} />
