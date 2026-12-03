@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -249,6 +249,46 @@ CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT
 );
+
+-- ===== 四合一订阅（v3）==================================================
+-- 一个订阅 = 一条主链接；额度单位是「一次同步」，不是一次 HTTP 请求。
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id             TEXT PRIMARY KEY,
+  token_hash     TEXT NOT NULL UNIQUE,
+  token_hint     TEXT,
+  label          TEXT,
+  state          TEXT NOT NULL DEFAULT 'active',   -- active|disabled|revoked
+  kernels        TEXT NOT NULL,                    -- JSON 数组
+  ttl_expires_at REAL,
+  max_syncs      INTEGER NOT NULL DEFAULT 0,       -- 0 = 不限
+  sync_count     INTEGER NOT NULL DEFAULT 0,
+  created_by     TEXT,
+  created_at     REAL NOT NULL,
+  updated_at     REAL NOT NULL,
+  revoked_at     REAL,
+  note           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subs_expires ON subscriptions(ttl_expires_at);
+
+CREATE TABLE IF NOT EXISTS subscription_kernel_stats (
+  subscription_id TEXT NOT NULL,
+  kernel          TEXT NOT NULL,
+  fetch_count     INTEGER NOT NULL DEFAULT 0,
+  last_fetch_at   REAL,
+  last_bytes      INTEGER,
+  PRIMARY KEY (subscription_id, kernel)
+);
+
+-- 同步票据：一次 manifest 签发一张，60s 内多个通道请求共用，不再扣额度
+CREATE TABLE IF NOT EXISTS subscription_tickets (
+  id              TEXT PRIMARY KEY,
+  subscription_id TEXT NOT NULL,
+  issued_at       REAL NOT NULL,
+  expires_at      REAL NOT NULL,
+  kernels         TEXT NOT NULL,
+  consumed        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_exp ON subscription_tickets(expires_at);
 """
 
 

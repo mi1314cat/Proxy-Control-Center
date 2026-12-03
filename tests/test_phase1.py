@@ -93,7 +93,9 @@ class DatabaseMigrationTests(unittest.TestCase):
     def test_schema_version_is_two(self):
         db = self.Database(self.path)
         db.init()
-        self.assertEqual(str(db.scalar("SELECT value FROM meta WHERE key='schema_version'")), "2")
+        from pcc.db import SCHEMA_VERSION
+        self.assertEqual(str(db.scalar("SELECT value FROM meta WHERE key='schema_version'")),
+                         str(SCHEMA_VERSION))
 
     def test_v1_database_gains_must_change_column(self):
         # 造一个 v1 库：有 users 但缺 must_change_password
@@ -113,7 +115,9 @@ class DatabaseMigrationTests(unittest.TestCase):
         db.init()
         cols = {r[1] for r in db.conn().execute("PRAGMA table_info(users)")}
         self.assertIn("must_change_password", cols)
-        self.assertEqual(str(db.scalar("SELECT value FROM meta WHERE key='schema_version'")), "2")
+        from pcc.db import SCHEMA_VERSION
+        self.assertEqual(str(db.scalar("SELECT value FROM meta WHERE key='schema_version'")),
+                         str(SCHEMA_VERSION))
 
     def test_metric_is_actually_persisted(self):
         db = self.Database(self.path)
