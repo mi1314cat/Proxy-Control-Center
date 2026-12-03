@@ -18,6 +18,7 @@ import Operations from './pages/Operations'
 import Security from './pages/Security'
 import Settings from './pages/Settings'
 import Pull from './pages/Pull'
+import Subscription from './pages/Subscription'
 import Clients from './pages/Clients'
 import LanDistribution from './pages/LanDistribution'
 const NodeConsole = React.lazy(() => import('./pages/NodeConsole'))
@@ -57,6 +58,7 @@ export default function App() {
 
         {/* 服务端专属 */}
         {isServer && <Route path="/sharing" element={<Sharing />} />}
+        {isServer && <Route path="/subscription" element={<Subscription />} />}
 
         {/* 客户端专属 */}
         {!isServer && <Route path="/clients" element={<Clients />} />}

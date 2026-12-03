@@ -198,6 +198,7 @@ function pageTitle(path: string): string {
   if (path === '/clients') return '客户端状态'
   if (path === '/lan') return '局域网分发'
   if (path === '/sharing') return '分享服务'
+  if (path === '/subscription') return '四合一订阅'
   if (path === '/console') return '交互终端'
   if (path === '/operations') return '任务与日志'
   if (path === '/security') return '安全与审计'
