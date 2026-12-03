@@ -46,10 +46,14 @@ detect_role() {
   echo ""
 }
 
+#: 设置全局 ROLE/ROOT/ETC/DATA/UNIT/ENVFILE/LABEL。
+#: 必须**在当前 shell** 里执行 —— 用 $(current_role) 会进子 shell，
+#: 变量丢失（历史 bug：admin 命令报 ROOT unbound）。
 current_role() {
   local r; r="$(detect_role)"
   [[ -z "$r" ]] && die "本机没有安装任何角色。先运行 install.sh"
-  role_paths "$r"; echo "$r"
+  ROLE="$r"
+  role_paths "$r"
 }
 
 run_py() { ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py "$@" ); }
@@ -91,7 +95,7 @@ open_web() {
 # ---------------------------------------------------------------- admin
 admin_cmd() {
   need_root
-  local role; role="$(current_role)"
+  current_role
   case "${1:-status}" in
     status)            run_py admin status ;;
     show-initial)      run_py admin show-initial ;;
@@ -105,7 +109,7 @@ admin_cmd() {
 # ---------------------------------------------------------------- port
 port_cmd() {
   need_root
-  local role; role="$(current_role)"
+  current_role
   local action="${1:-show}"
   case "$action" in
     show)
