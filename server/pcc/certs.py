@@ -439,7 +439,11 @@ def scan(extra_dirs: list[str] | None = None) -> list[CertInfo]:
     seen_paths: set[str] = set()
     records: list[CertInfo] = []
     for base in bases:
-        for root, _, files in os.walk(base):
+        try:
+            walker = os.walk(base)
+        except OSError:
+            continue
+        for root, _, files in walker:
             for f in files:
                 if not f.lower().endswith(CERT_EXT):
                     continue
@@ -471,7 +475,13 @@ def scan(extra_dirs: list[str] | None = None) -> list[CertInfo]:
     return out
 
 
-def usable_certs() -> list[CertInfo]:
+def usable_certs(*, include_self_signed: bool = False) -> list[CertInfo]:
+    """可用于「一键部署」的证书。
+
+    默认**排除自签**：产品要求是复用服务器**已有可信证书**，而不是拿自签
+    （例如 /home/web/certs/default_server.crt 这种默认站点证书）去对外服务。
+    需要排查时可用 ``include_self_signed=True``。
+    """
     now = time.time()
     out = []
     for c in scan():
@@ -480,6 +490,8 @@ def usable_certs() -> list[CertInfo]:
         if c.days_left is not None and c.days_left < 0:
             continue
         if c.expires_ts is not None and c.expires_ts < now:
+            continue
+        if c.self_signed and not include_self_signed:
             continue
         out.append(c)
     return out

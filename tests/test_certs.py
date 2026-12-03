@@ -41,8 +41,7 @@ class CertScanTests(unittest.TestCase):
         _gen_self_signed(cert, key, "example.com", days=365,
                          san="DNS:example.com")
         out = certs.scan(extra_dirs=[d])
-        self.assertEqual(len(out), 1)
-        ci = out[0]
+        ci = next(c for c in out if c.domain == "example.com")
         self.assertTrue(ci.usable, ci.reasons)
         self.assertEqual(ci.sans, ["example.com"])
         self.assertTrue(ci.key_matches)
@@ -57,9 +56,12 @@ class CertScanTests(unittest.TestCase):
         _run(["openssl", "req", "-new", "-x509", "-key", keyA, "-out", cert,
               "-days", "365", "-subj", "/CN=example.com",
               "-addext", "subjectAltName=DNS:example.com"]).check_returncode()
+        try:
+            os.remove(keyA)
+        except OSError:
+            pass
         out = certs.scan(extra_dirs=[d])
-        self.assertEqual(len(out), 1)
-        ci = out[0]
+        ci = next(c for c in out if c.domain == "example.com")
         self.assertFalse(ci.usable)
         self.assertFalse(ci.key_matches)
         self.assertTrue(any("不匹配" in r for r in ci.reasons), ci.reasons)
@@ -80,8 +82,7 @@ class CertScanTests(unittest.TestCase):
         except OSError:
             pass
         out = certs.scan(extra_dirs=[d])
-        self.assertEqual(len(out), 1)
-        ci = out[0]
+        ci = next(c for c in out if c.domain == "bing.com")
         self.assertTrue(ci.reality_disguise, ci.reasons)
         self.assertFalse(ci.usable)
 
@@ -92,8 +93,7 @@ class CertScanTests(unittest.TestCase):
         _gen_self_signed(cert, key, "example.com", days=365,
                          san="DNS:example.com,DNS:www.example.com,DNS:api.example.com")
         out = certs.scan(extra_dirs=[d])
-        self.assertEqual(len(out), 1)
-        ci = out[0]
+        ci = next(c for c in out if c.domain == "example.com")
         self.assertGreaterEqual(len(ci.sans), 2)
         self.assertIn("www.example.com", ci.sans)
         self.assertIn("api.example.com", ci.sans)
@@ -109,8 +109,7 @@ class CertScanTests(unittest.TestCase):
         _run(["openssl", "x509", "-req", "-in", csr, "-signkey", key,
               "-days", "-1", "-out", cert]).check_returncode()
         out = certs.scan(extra_dirs=[d])
-        self.assertEqual(len(out), 1)
-        ci = out[0]
+        ci = next(c for c in out if c.domain == "expired.com")
         self.assertFalse(ci.usable)
         self.assertTrue(ci.days_left is not None and ci.days_left < 0)
 
@@ -131,8 +130,9 @@ class CertScanTests(unittest.TestCase):
         _gen_self_signed(cert2, key2, "dup.com", days=365,
                          san="DNS:dup.com")
         out = certs.scan(extra_dirs=[d1, d2])
-        self.assertEqual(len(out), 1)
-        ci = out[0]
+        dup = [c for c in out if c.domain == "dup.com"]
+        self.assertEqual(len(dup), 1)
+        ci = dup[0]
         self.assertTrue(ci.key_matches)
 
     def test_missing_or_broken(self):
