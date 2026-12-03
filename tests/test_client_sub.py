@@ -124,6 +124,36 @@ class ParseUrlTests(Base):
                 client_sub.parse_url(bad)
 
 
+class NormalizeContentTests(Base):
+    def test_hy2_json_envelope_is_unwrapped(self):
+        """实测 bug：HY2 下发 JSON 信封，直接应用会被判"缺少 server"。"""
+        from pcc import client_sub
+        envelope = json.dumps({
+            "format": "hy2-client-yaml",
+            "hysteria": "server: 1.2.3.4:59860\nauth: pw\ntls:\n  sni: e.com\n",
+            "mihomo": "proxies:\n  - name: x\n",
+            "nodes": [{"name": "n1", "hysteria": "server: 1.2.3.4:59860\nauth: pw\n"}],
+        })
+        text, nodes = client_sub.normalize_content("hysteria2", envelope)
+        self.assertTrue(text.startswith("server:"))
+        self.assertIn("auth:", text)
+        self.assertNotIn("proxies:", text)
+        self.assertEqual(len(nodes), 1)
+
+    def test_hy2_plain_yaml_passthrough(self):
+        from pcc import client_sub
+        raw = "server: 1.2.3.4:59860\nauth: pw\n"
+        text, nodes = client_sub.normalize_content("hysteria2", raw)
+        self.assertEqual(text, raw)
+        self.assertEqual(nodes, [])
+
+    def test_other_kernels_untouched(self):
+        from pcc import client_sub
+        raw = '{"outbounds": []}'
+        text, nodes = client_sub.normalize_content("sing-box", raw)
+        self.assertEqual(text, raw)
+
+
 class EgressDiscoverTests(Base):
     def _kernel_dir(self, kernel: str, files: dict[str, str]) -> str:
         d = os.path.join(self.tmp, "k-" + kernel)

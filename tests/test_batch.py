@@ -137,9 +137,16 @@ class PlanTests(Base):
         self.assertTrue(kp.available)
         self.assertEqual(kp.cert_mode, "real")
         self.assertIn("CERTS_DIR", kp.env)
-        self.assertTrue(os.path.isdir(kp.env["CERTS_DIR"]))
-        self.batch.cleanup_temp([kp.env["CERTS_DIR"]])
-        self.assertFalse(os.path.exists(kp.env.get("CERTS_DIR", "")))
+        cert_dir = kp.env["CERTS_DIR"]
+        self.assertTrue(os.path.isdir(cert_dir))
+        # 必须是**持久**路径：Mihomo 会把该路径写进生成的配置，删掉就会指向不存在的文件。
+        # 判据是"位于 PCC 数据目录下"，而不是"不在 /tmp"（测试环境的数据目录本身就在 /tmp）。
+        from pcc.config import CONFIG
+        self.assertTrue(cert_dir.startswith(CONFIG.data_dir),
+                        f"证书目录必须在 PCC 数据目录内，实际 {cert_dir}")
+        # cleanup_temp 不得删除持久目录
+        self.batch.cleanup_temp([cert_dir])
+        self.assertTrue(os.path.isdir(cert_dir), "持久证书目录不能被清理")
 
     def test_singbox_notes_cert_cannot_be_injected(self):
         self.fake_kernel("sing-box", {"sing-box.sh": "#!/bin/bash\nexit 0\n"})
