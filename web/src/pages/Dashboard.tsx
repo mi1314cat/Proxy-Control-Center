@@ -1,280 +1,252 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
-import { ArrowRight, CheckCircle2, ChevronDown, KeyRound, Server, Wrench, XCircle } from 'lucide-react'
 import {
-  api, KERNELS, KERNEL_LABEL, timeAgo,
-  type CoreState, type PullKey, type PullLogEntry, type TaskRow,
-} from '../lib/api'
+  Activity, AlertTriangle, ArrowDown, ArrowUp, Boxes, Cpu, HardDrive,
+  MemoryStick, RefreshCw, Server, Share2, Timer, type LucideIcon,
+} from 'lucide-react'
+import { api, fmtBytes, fmtDuration, fmtTime, KERNEL_LABEL, type Dashboard as DashboardData } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, EmptyState, KV, ProjectMark, Spinner, StatusPill } from '../components/ui'
+import { Badge, Card, CardHeader, EmptyState, Progress, Spinner, StatusPill } from '../components/ui'
 
-interface Dash {
-  totals: { hosts: number; hosts_online: number; nodes: number; kernels: number
-    services: number; cores_installed: number; cores_failed: number; tasks_running: number }
-  hosts: { id: string; name: string; online: boolean; cores: CoreState[] }[]
-  shares: { total: number; active: number; disabled: number }
-  running_tasks: TaskRow[]
-  recent_tasks: TaskRow[]
+function pct(v: number | null | undefined): number {
+  return Math.max(0, Math.min(100, Number(v ?? 0)))
+}
+function ratioTone(v: number | null | undefined): 'ok' | 'accent' | 'bad' {
+  const n = Number(v ?? 0)
+  if (n >= 90) return 'bad'
+  if (n >= 75) return 'accent'
+  return 'ok'
+}
+
+function StatCard({ icon: Icon, label, value, sub, ratio }: {
+  icon: LucideIcon
+  label: string
+  value: string
+  sub?: string
+  ratio?: number | null
+}) {
+  return (
+    <Card className="p-4">
+      <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted">
+        <Icon size={13} /> {label}
+      </div>
+      <div className="mt-1.5 text-[20px] font-semibold leading-none tabular-nums">{value}</div>
+      {sub && <div className="mt-1.5 truncate text-[11px] text-muted">{sub}</div>}
+      {ratio != null && (
+        <div className="mt-2.5">
+          <Progress value={pct(ratio)} tone={ratioTone(ratio)} />
+        </div>
+      )}
+    </Card>
+  )
 }
 
 export default function Dashboard() {
-  const { projects, hosts } = useStore()
-  const [d, setD] = useState<Dash | null>(null)
-  const [keys, setKeys] = useState<PullKey[]>([])
-  const [log, setLog] = useState<PullLogEntry[]>([])
+  const { role, can } = useStore()
+  const [data, setData] = useState<DashboardData | null>(null)
   const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
 
-  useEffect(() => {
-    const load = async () => {
-      try {
-        const [dash, k, l] = await Promise.all([
-          api.get<Dash>('/api/dashboard'),
-          api.get<{ keys: PullKey[] }>('/api/pull-keys'),
-          api.get<{ entries: PullLogEntry[] }>('/api/pull-log?limit=8'),
-        ])
-        setD(dash); setKeys(k.keys ?? []); setLog(l.entries ?? []); setErr('')
-      } catch (e) { setErr(e instanceof Error ? e.message : String(e)) }
+  const load = useCallback(async () => {
+    setBusy(true)
+    try {
+      const d = await api.get<DashboardData>('/api/dashboard')
+      setData(d)
+      setErr('')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
     }
-    void load()
-    const t = setInterval(load, 8000)
-    return () => clearInterval(t)
   }, [])
 
-  if (err && !d) return <div className="text-sm text-red-400">{err}</div>
-  if (!d) return <div className="flex items-center gap-2 text-sm text-muted"><Spinner /> 加载中…</div>
+  useEffect(() => {
+    void load()
+    const t = setInterval(() => { void load() }, 15000)
+    return () => clearInterval(t)
+  }, [load])
 
-  const shareHosts = d.hosts.filter((h) =>
-    h.cores.some((c) => c.project_id === 'share-service' && c.installed))
-  const readyKeys = keys.filter((k) => k.state === 'ready').length
-  const usedKeys = keys.filter((k) => k.state === 'used').length
-  const okPulls = log.filter((e) => e.result === 'ok').length
+  if (!data && !err) {
+    return (
+      <div className="flex h-64 items-center justify-center gap-3 text-sm text-muted">
+        <Spinner /> 正在采集本机资源…
+      </div>
+    )
+  }
+
+  const isServer = role === 'server'
+  const r = data?.resources
+  const cores = data?.cores ?? []
+  const installed = cores.filter((c) => c.installed)
 
   return (
-    <div className="space-y-5">
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat label="代理内核" value={String(d.totals.kernels)}
-          hint="Xray / Mihomo / Sing-box / Hysteria2" to="/cores" />
-        <Stat label="已安装内核实例" value={String(d.totals.cores_installed)}
-          hint={`${d.totals.nodes} 个节点`} to="/nodes" />
-        <Stat label="可用拉取密钥" value={String(readyKeys)}
-          hint={`已用 ${usedKeys} · 成功拉取 ${okPulls}`}
-          to="/pull" tone={readyKeys ? 'ok' : undefined} />
-        <Stat label="分享服务" value={shareHosts.length ? '运行中' : '未部署'}
-          hint={`${d.shares.active} 条有效分享`} to="/sharing"
-          tone={shareHosts.length ? 'ok' : 'warn'} />
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Server size={15} />
+            {data?.host.name || '本机'}
+            <Badge tone={isServer ? 'accent' : 'neutral'}>
+              {isServer ? 'Server' : 'Client'}
+            </Badge>
+          </div>
+          <div className="mt-0.5 truncate text-[11px] text-muted">
+            {data?.host.os} · {data?.host.arch} · {data?.host.ipv4 || data?.host.ipv6 || '无公网地址'}
+          </div>
+        </div>
+        <div className="flex items-center gap-2 text-[11px] text-muted">
+          <span>采集于 {data ? fmtTime(data.collected_at) : '—'}</span>
+          <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>
+            <RefreshCw size={13} className={busy ? 'animate-spin' : undefined} />
+          </button>
+        </div>
       </div>
 
-      <Card>
-        <CardHeader title="内核状态"
-          subtitle="四个代理内核；分享服务是独立服务，单独在右侧"
-          right={<Link className="btn-ghost btn-sm" to="/cores">管理 <ArrowRight size={13} /></Link>} />
-        <div className="overflow-x-auto scroll-thin">
-          <table className="w-full min-w-[640px]">
-            <thead className="bg-elevated/40">
-              <tr>
-                <th className="th">内核</th>
-                {d.hosts.map((h) => (
-                  <th key={h.id} className="th text-center" title={`${h.name}${h.online ? ' · 在线' : ' · 离线'}`}>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className={clsx('h-1.5 w-1.5 rounded-full',
-                        h.online ? 'bg-emerald-500' : 'bg-red-500')} />
-                      {h.name}
-                    </span>
-                  </th>
-                ))}
-                <th className="th text-right">协议</th>
-              </tr>
-            </thead>
-            <tbody>
-              {KERNELS.map((kid) => {
-                const p = projects.find((x) => x.id === kid)
-                return (
-                  <tr key={kid} className="row">
-                    <td className="td">
-                      <div className="flex items-center gap-2">
-                        <ProjectMark projectId={kid} name={KERNEL_LABEL[kid]} size="sm" />
-                        <span className="text-[12.5px] font-medium">{KERNEL_LABEL[kid]}</span>
-                      </div>
-                    </td>
-                    {d.hosts.map((h) => {
-                      const c = h.cores.find((x) => x.project_id === kid && x.installed)
-                      if (!c || !c.installed) {
-                        // 未安装保持安静：只一个灰色占位，细节放到 title
-                        return <td key={h.id} className="td text-center">
-                          <span className="text-[11px] text-muted/60" title="未安装">—</span>
-                        </td>
-                      }
-                      return (
-                        <td key={h.id} className="td text-center">
-                          <div className="flex flex-col items-center gap-1">
-                            <StatusPill state={c.service_status} />
-                            <Link to={`/cores/${kid}?host=${h.id}`}
-                              className="font-mono text-[10px] text-muted hover:text-accent">
-                              {c.node_count} 节点
-                            </Link>
-                          </div>
-                        </td>
-                      )
-                    })}
-                    <td className="td text-right">
-                      <span className="text-[10.5px] text-muted">
-                        {p?.roles?.server?.protocols?.length ?? 0} 种
-                      </span>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+      {err && (
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">
+          采集失败：{err}
         </div>
-      </Card>
+      )}
 
-      <div className="grid gap-4 xl:grid-cols-3">
-        <div className="xl:col-span-2">
-          <Card>
-            <CardHeader title="客户端拉取" subtitle="一个链接拉走四个内核的客户端配置，密钥一次性"
-              right={<Link className="btn-ghost btn-sm" to="/pull">生成 / 日志 <ArrowRight size={13} /></Link>} />
-            {log.length === 0 ? (
-              <EmptyState icon={<KeyRound size={18} />} title="还没有拉取记录"
-                hint="生成一条密钥，在客户端执行 proxyctl pull <key> 即可拉取。" />
-            ) : (
-              <div className="divide-y divide-line/60">
-                {log.slice(0, 6).map((e) => (
-                  <div key={e.id} className="flex items-center justify-between gap-3 px-4 py-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      {e.result === 'ok'
-                        ? <CheckCircle2 size={13} className="shrink-0 text-emerald-500" />
-                        : <XCircle size={13} className="shrink-0 text-amber-500" />}
-                      <span className="truncate text-[12px]">
-                        {e.result === 'ok' ? '拉取成功' : '拉取被拒'}
-                        {e.kernels ? ` · ${e.kernels}` : ''}
-                      </span>
-                    </div>
-                    <span className="shrink-0 text-[10.5px] text-muted">{timeAgo(e.ts)}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </Card>
-        </div>
-
-        <Card>
-          <CardHeader title="分享服务" subtitle="独立服务，不是代理内核"
-            right={<Link className="btn-ghost btn-sm" to="/sharing">打开 <ArrowRight size={13} /></Link>} />
-          <div className="space-y-2 p-4">
-            {shareHosts.length === 0 ? (
-              <div className="text-[11.5px] text-muted">未检测到分享服务。</div>
-            ) : shareHosts.map((h) => {
-              const c = h.cores.find((x) => x.project_id === 'share-service')
-              return (
-                <div key={h.id} className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <ProjectMark projectId="share-service" size="sm" />
-                    <span className="text-[12px]">{h.name}</span>
-                  </div>
-                  <StatusPill state={c?.service_status} />
-                </div>
-              )
-            })}
-            <div className="grid grid-cols-3 gap-2 pt-2">
-              <MiniKV k="总数" v={String(d.shares.total)} />
-              <MiniKV k="有效" v={String(d.shares.active)} />
-              <MiniKV k="停用" v={String(d.shares.disabled)} />
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard icon={Cpu} label="CPU"
+          value={r?.cpu != null ? `${r.cpu.toFixed(1)}%` : '—'}
+          sub={`${r?.cpu_count ?? '?'} 核 · load ${r?.load1 ?? '—'} / ${r?.load5 ?? '—'} / ${r?.load15 ?? '—'}`}
+          ratio={r?.cpu} />
+        <StatCard icon={MemoryStick} label="内存"
+          value={r?.mem != null ? `${r.mem.toFixed(1)}%` : '—'}
+          sub={r?.mem_used_mb != null
+            ? `${(r.mem_used_mb / 1024).toFixed(2)} / ${((r.mem_total_mb ?? 0) / 1024).toFixed(2)} GiB`
+              + (r.swap_total_mb ? ` · swap ${r.swap_used_mb}/${r.swap_total_mb} MB` : '')
+            : '—'}
+          ratio={r?.mem} />
+        <StatCard icon={HardDrive} label="磁盘"
+          value={r?.disk != null ? `${r.disk.toFixed(1)}%` : '—'}
+          sub={`${r?.disk_used_gb ?? '—'} / ${r?.disk_total_gb ?? '—'} GB · 剩余 ${r?.disk_free_gb ?? '—'} GB`}
+          ratio={r?.disk} />
+        <Card className="p-4">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted">
+            <Activity size={13} /> 网络
+          </div>
+          <div className="mt-2 space-y-1.5 text-[12px] tabular-nums">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1 text-muted"><ArrowDown size={12} /> 接收</span>
+              <span>{r?.net_rx_rate != null ? `${fmtBytes(r.net_rx_rate)}/s` : '—'}</span>
             </div>
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1 text-muted"><ArrowUp size={12} /> 发送</span>
+              <span>{r?.net_tx_rate != null ? `${fmtBytes(r.net_tx_rate)}/s` : '—'}</span>
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-muted">
+              <span>累计</span>
+              <span className="truncate">↓{fmtBytes(r?.net_rx)} ↑{fmtBytes(r?.net_tx)}</span>
+            </div>
+          </div>
+          <div className="mt-2.5 flex items-center gap-1 text-[11px] text-muted">
+            <Timer size={12} /> 运行 {fmtDuration(r?.uptime)}
           </div>
         </Card>
       </div>
 
       <Card>
-        <CardHeader title="最近任务"
-          right={<Link className="btn-ghost btn-sm" to="/operations">全部 <ArrowRight size={13} /></Link>} />
-        {(d.running_tasks.length + d.recent_tasks.length) === 0 ? (
-          <EmptyState title="还没有任务" />
+        <CardHeader title="内核状态" icon={<Boxes size={14} />}
+          subtitle={`本机${isServer ? '服务端' : '客户端'}内核 · 已安装 ${installed.length}/${cores.length}`}
+          right={<Link className="btn-ghost btn-sm" to="/cores">内核管理</Link>} />
+        {cores.length === 0 ? (
+          <EmptyState icon={<Boxes size={18} />} title="尚未扫描到内核"
+            hint="在本机安装四个原项目后，点「内核管理」执行扫描" />
         ) : (
-          <div className="divide-y divide-line/60">
-            {[...d.running_tasks, ...d.recent_tasks].slice(0, 6).map((t) => (
-              <Link key={t.id} to="/operations"
-                className="flex items-center justify-between gap-3 px-4 py-2 hover:bg-elevated/50">
-                <div className="flex min-w-0 items-center gap-2">
-                  {t.project_id && <ProjectMark projectId={t.project_id} size="sm" />}
-                  <span className="truncate text-[12px]">{t.title}</span>
-                </div>
-                <StatusPill state={t.state} />
-              </Link>
-            ))}
+          <div className="overflow-x-auto">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>内核</th><th>角色</th><th>安装</th><th>服务</th>
+                  <th>配置</th><th className="text-right">节点</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cores.map((c) => (
+                  <tr key={`${c.project_id}-${c.role}`}>
+                    <td className="font-medium">{KERNEL_LABEL[c.project_id] ?? c.project_id}</td>
+                    <td className="text-muted">{c.role}</td>
+                    <td>{c.installed ? <Badge tone="ok">已安装</Badge> : <Badge>未安装</Badge>}</td>
+                    <td><StatusPill state={c.service_status} /></td>
+                    <td>
+                      {c.config_valid === null ? <span className="text-muted">—</span>
+                        : c.config_valid ? <Badge tone="ok">通过</Badge> : <Badge tone="bad">失败</Badge>}
+                    </td>
+                    <td className="text-right tabular-nums">{c.node_count}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </Card>
 
-      {/* ============================================================ 高级诊断 */}
-      <Card>
-        <details className="group">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-[12.5px] font-medium [&::-webkit-details-marker]:hidden">
-            <span className="flex min-w-0 items-center gap-2">
-              <Wrench size={13} className="shrink-0 text-muted" />
-              <span className="truncate">高级诊断（执行器 / 脚本缓存路径 / 原始版本号）</span>
-            </span>
-            <ChevronDown size={14} className="shrink-0 text-muted transition-transform group-open:rotate-180" />
-          </summary>
-          <div className="divide-y divide-line/60 border-t border-line/70">
-            {hosts.length === 0 && (
-              <div className="px-4 py-3 text-[11.5px] text-muted">还没有主机。</div>
+      {isServer && can('share.manage') && (
+        <Card>
+          <CardHeader title="分享服务" icon={<Share2 size={14} />}
+            subtitle="独立服务，不是代理内核"
+            right={<Link className="btn-ghost btn-sm" to="/sharing">打开</Link>} />
+          <div className="flex flex-wrap items-center gap-3 text-[12px]">
+            {data?.share_service == null ? (
+              <span className="text-muted">未检测</span>
+            ) : data.share_service.ok ? (
+              <Badge tone="ok">可访问</Badge>
+            ) : (
+              <Badge tone="bad">不可访问</Badge>
             )}
-            {hosts.map((h) => {
-              const installed = (h.cores ?? []).filter((c) => c.installed)
-              return (
-                <div key={h.id} className="px-4 py-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Server size={13} className="text-muted" />
-                    <span className="text-[12.5px] font-medium">{h.name}</span>
-                    <Badge tone={h.online ? 'ok' : 'bad'} dot>{h.online ? '可执行' : '不可达'}</Badge>
-                    <Badge tone="neutral">{h.transport === 'ssh' ? 'SSH 执行器' : '本机执行器'}</Badge>
-                  </div>
-                  <div className="mt-1 grid gap-x-6 sm:grid-cols-2">
-                    <KV k="执行器" v={h.exec?.detail ?? '—'} mono />
-                    <KV k="脚本缓存目录" v={h.scripts_base || '（默认）'} mono />
-                    <KV k="最近采集" v={h.last_scan_at ? timeAgo(h.last_scan_at) : '尚未采集'} />
-                    <KV k="已安装内核" v={String(installed.length)} />
-                  </div>
-                  {installed.length > 0 && (
-                    <div className="mt-1 flex flex-wrap gap-1">
-                      {installed.map((c) => (
-                        <span key={`${c.project_id}/${c.role}`}
-                          className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                          {c.project_id}/{c.role} · {c.engine_version ?? '版本未知'}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
+            {data?.share_service && !data.share_service.ok && (
+              <span className="text-muted">{data.share_service.reason}</span>
+            )}
           </div>
-        </details>
-      </Card>
-    </div>
-  )
-}
+        </Card>
+      )}
 
-function Stat({ label, value, hint, to, tone }:
-  { label: string; value: string; hint?: string; to?: string; tone?: 'ok' | 'warn' }) {
-  const inner = (
-    <div className="card card-hover px-3.5 py-3">
-      <div className="text-[11px] text-muted">{label}</div>
-      <div className={clsx('mt-1 text-xl font-semibold tabular-nums',
-        tone === 'ok' ? 'text-emerald-400' : tone === 'warn' ? 'text-amber-400' : '')}>{value}</div>
-      {hint && <div className="mt-0.5 truncate text-[10.5px] text-muted">{hint}</div>}
-    </div>
-  )
-  return to ? <Link to={to}>{inner}</Link> : inner
-}
+      <div className="grid gap-3 lg:grid-cols-2">
+        <Card>
+          <CardHeader title="告警" icon={<AlertTriangle size={14} />}
+            subtitle={data?.alerts.length ? `${data.alerts.length} 项` : '无异常'} />
+          {data?.alerts.length ? (
+            <div className="space-y-1.5">
+              {data.alerts.slice(0, 6).map((a, i) => (
+                <div key={i} className={clsx(
+                  'flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[12px]',
+                  a.level === 'critical'
+                    ? 'border-red-500/30 bg-red-500/8 text-red-300'
+                    : 'border-amber-500/30 bg-amber-500/8 text-amber-300')}>
+                  <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                  <span>{a.message}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[12px] text-muted">一切正常</div>
+          )}
+        </Card>
 
-function MiniKV({ k, v }: { k: string; v: string }) {
-  return (
-    <div className="rounded-lg border border-line px-2 py-1.5 text-center">
-      <div className="text-[10px] text-muted">{k}</div>
-      <div className="font-mono text-[13px]">{v}</div>
+        <Card>
+          <CardHeader title="最近异常" icon={<Activity size={14} />}
+            subtitle="失败的任务"
+            right={<Link className="btn-ghost btn-sm" to="/operations">全部</Link>} />
+          {data?.recent_errors.length ? (
+            <div className="space-y-1.5">
+              {data.recent_errors.map((t) => (
+                <div key={t.id} className="rounded-lg border border-line px-2.5 py-1.5 text-[12px]">
+                  <div className="truncate font-medium">{t.title || t.action}</div>
+                  <div className="truncate text-[11px] text-muted">
+                    {fmtTime(t.ended_at ?? t.created_at)} · {t.error || '无详情'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[12px] text-muted">没有失败记录</div>
+          )}
+        </Card>
+      </div>
     </div>
   )
 }

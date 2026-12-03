@@ -1,43 +1,43 @@
 #!/usr/bin/env bash
-# Proxy Control Center - 统一安装 / 更新 / 卸载管理器
+# Proxy Control Center 2.0 - 统一安装 / 更新 / 卸载管理器（双角色）
 #
 #   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)
 #
-# 这个脚本只管理系统中心本身（服务端 / 一次性拉取客户端），
-# 不会安装、修改或卸载四个代理内核 —— 那些在 Web UI 里按需操作。
-set -euo pipefail
+# 只安装/管理系统中心本身（Server Web 或 Client Web），
+# 不安装、不修改、不卸载四个代理内核 —— 那些由 Web UI 通过原生脚本按需调用。
+#
+# 两个角色互斥：一台机器只允许装其中一个（除非显式 --force-role-switch）。
+set -uo pipefail
 
-PCC_VERSION="0.1.0"
-PCC_CODENAME="atlas"
+PCC_VERSION="0.2.0"
+PCC_CODENAME="atlas-2"
 REPO_SLUG="mi1314cat/Proxy-Control-Center"
 REPO_URL="https://github.com/${REPO_SLUG}"
-RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}/main"
-TBALL_URL="https://codeload.github.com/${REPO_SLUG}/tar.gz/refs/heads/main"
 
-SRV_ROOT="${PCC_ROOT:-/opt/proxy-control-center}"
-CLIENT_ROOT="${PCC_CLIENT_PREFIX:-/opt/proxy-control-center-client}"
-DATA_DIR="${PCC_DATA_DIR:-/var/lib/proxy-control-center}"
-ETC_DIR="${PCC_ETC_DIR:-/etc/proxy-control-center}"
-CLIENT_ETC="${PCC_CLIENT_ETC:-/etc/proxy-control-center-client}"
-CLIENT_STATE="${PCC_CLIENT_STATE:-/var/lib/pcc-client}"
-# 旧架构遗留（只用于清理，不再安装）
-AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"
-SRV_UNIT="pcc-server.service"
-AGT_UNIT="pcc-agent.service"
-
+# ---------------------------------------------------------------- defaults
+ROLE="${PCC_ROLE:-}"
+BIND="127.0.0.1"
+PORT=""                       # 空 = 用角色默认
+PORT_RANGE=""
+PUBLIC_URL=""
+BASE_PATH=""
+ADMIN_USER="admin"
+ADMIN_PASS=""
+ADMIN_PASS_STDIN=0
+WANT_TLS="off"                # off | existing | self-signed
+TLS_CERT=""
+TLS_KEY=""
 DEPLOY_TAG="${PCC_DEPLOY_TAG:-}"
 NO_COLOR="${NO_COLOR:-}"
 ASSUME_YES=0
+PURGE=0
+FORCE_ROLE_SWITCH=0
 MODE=""
-BIND="127.0.0.1"
-PORT="8788"
-PUBLIC_URL=""
-ADMIN_USER="admin"
-ADMIN_PASS=""
-WANT_TLS="auto"
-SERVER_URL=""
-TLS_PIN=""
-INSECURE=0
+PCC_SRC="${PCC_SRC:-}"
+
+# 旧架构遗留（仅用于清理）
+AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"
+AGT_UNIT="pcc-agent.service"
 
 # ---------------------------------------------------------------- presentation
 if [[ -t 1 && -z "$NO_COLOR" ]]; then
@@ -58,471 +58,521 @@ step() { printf '\n%s▸ %s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
 banner() {
   printf '%s' "$C_HEAD"
   cat <<'EOF'
-╔══════════════════════════════════════════╗
-║          Proxy Control Center            ║
-║       Unified Proxy Management           ║
-╚══════════════════════════════════════════╝
+   ____   ____ ____
+  |  _ \ / ___/ ___|   Proxy Control Center
+  | |_) | |  | |      统一代理基础设施管理平台
+  |  __/| |__| |___
+  |_|    \____\____|
 EOF
   printf '%s' "$C_RESET"
-  printf '%s  v%s (%s) · 管理中心安装与管理%s\n' "$C_DIM" "$PCC_VERSION" "$PCC_CODENAME" "$C_RESET"
+  printf '  %sv%s (%s)%s\n' "$C_DIM" "$PCC_VERSION" "$PCC_CODENAME" "$C_RESET"
 }
 
 need_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "请用 root 运行（sudo bash install.sh）"; }
-
-confirm() {
-  local prompt="$1"
-  if [[ "$ASSUME_YES" == "1" ]]; then return 0; fi
-  local ans
-  read -r -p "$prompt [y/N] " ans || true
-  [[ "$ans" =~ ^[Yy]$ ]]
-}
-
 have() { command -v "$1" >/dev/null 2>&1; }
 
-detect_os() {
-  local id="" like=""
-  [[ -r /etc/os-release ]] && . /etc/os-release
-  OS_ID="${ID:-unknown}"; OS_NAME="${PRETTY_NAME:-${NAME:-unknown}}"
-  ARCH="$(uname -m)"
-  case "$OS_ID" in
-    ubuntu|debian|linuxmint|raspbian|devuan|kali) OS_FAMILY=debian ;;
-    centos|rhel|rocky|almalinux|fedora|openEuler) OS_FAMILY=rhel ;;
-    alpine) OS_FAMILY=alpine ;;
-    *) OS_FAMILY=unknown ;;
+confirm() {
+  [[ "$ASSUME_YES" == 1 ]] && return 0
+  local prompt="${1:-继续？}" ans
+  read -r -p "  $prompt [y/N]: " ans || return 1
+  [[ "$ans" == y || "$ans" == Y || "$ans" == yes ]]
+}
+
+# ---------------------------------------------------------------- role layout
+role_paths() {
+  case "$ROLE" in
+    server)
+      ROOT="/opt/proxy-control-center"
+      ETC="/etc/proxy-control-center"
+      DATA="/var/lib/proxy-control-center"
+      UNIT="pcc-server.service"
+      ENVFILE="$ETC/server.env"
+      DEFAULT_PORT=8788
+      ROLE_LABEL="服务端 Web（Server）"
+      ;;
+    client)
+      ROOT="/opt/proxy-control-center-client"
+      ETC="/etc/proxy-control-center-client"
+      DATA="/var/lib/pcc-client"
+      UNIT="pcc-client.service"
+      ENVFILE="$ETC/client.env"
+      DEFAULT_PORT=8789
+      ROLE_LABEL="客户端 Web（Client）"
+      ;;
+    *) die "未知角色: '$ROLE'（只允许 server 或 client）" ;;
   esac
+  OTHER_UNIT="pcc-client.service"; OTHER_ROLE="client"
+  [[ "$ROLE" == "client" ]] && { OTHER_UNIT="pcc-server.service"; OTHER_ROLE="server"; }
 }
 
-check_python() {
-  if ! have python3; then
-    die "缺少 python3。Debian/Ubuntu: apt-get install -y python3"
-  fi
-  local v
-  v="$(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')"
-  local major="${v%%.*}" minor="${v##*.}"
-  if (( major < 3 || (major == 3 && minor < 8) )); then
-    die "需要 Python 3.8+（当前 $v）"
-  fi
-  info "Python $v"
+# ---------------------------------------------------------------- port helpers
+# 已登记监听的端口（TCP+UDP 各自的命名空间分开记录）
+LISTEN_TCP=" "
+LISTEN_UDP=" "
+collect_listeners() {
+  local out
+  out="$(ss -lntH 2>/dev/null || true)"
+  while read -r _ _ _ local_addr _; do
+    [[ -z "${local_addr:-}" ]] && continue
+    LISTEN_TCP+="${local_addr##*:} "
+  done <<< "$out"
+  out="$(ss -lnuH 2>/dev/null || true)"
+  while read -r _ _ _ local_addr _; do
+    [[ -z "${local_addr:-}" ]] && continue
+    LISTEN_UDP+="${local_addr##*:} "
+  done <<< "$out"
 }
 
-# ---------------------------------------------------------------- source tree
-SRC_DIR=""
+port_in_use() { # $1=port
+  [[ "$LISTEN_TCP" == *" $1 "* || "$LISTEN_UDP" == *" $1 "* ]]
+}
 
-resolve_src() {
-  if [[ -n "${PCC_SRC:-}" && -d "${PCC_SRC}/server/pcc" ]]; then
-    SRC_DIR="$PCC_SRC"; return 0
-  fi
-  local self_dir=""
-  if [[ -n "${BASH_SOURCE[0]:-}" && "${BASH_SOURCE[0]}" != /dev/fd/* && -f "${BASH_SOURCE[0]}" ]]; then
-    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -d "$self_dir/server/pcc" ]]; then SRC_DIR="$self_dir"; return 0; fi
-  fi
-  step "获取项目源码"
-  local tmp
-  tmp="$(mktemp -d /tmp/pcc-src.XXXXXX)"
-  if have curl; then
-    info "下载 $TBALL_URL"
-    if curl -fsSL --max-time 180 "$TBALL_URL" -o "$tmp/src.tgz"; then
-      tar xzf "$tmp/src.tgz" -C "$tmp"
-      local d
-      d="$(find "$tmp" -maxdepth 2 -type d -name 'Proxy-Control-Center*' | head -1)"
-      [[ -n "$d" && -d "$d/server/pcc" ]] || die "下载的源码包结构异常"
-      SRC_DIR="$d"; return 0
+# 真实 bind 验证：不能因为 ss 显示空闲就直接认定可用
+port_bindable() { # $1=port
+  python3 - "$BIND" "$1" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+cands = []
+if host in ("0.0.0.0", "::", ""):
+    cands = [("0.0.0.0", port, socket.AF_INET), ("::", port, socket.AF_INET6)]
+else:
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    cands = [(host, port, fam)]
+for h, p, af in cands:
+    s = socket.socket(af, socket.SOCK_STREAM)
+    try:
+        # 不设 SO_REUSEADDR：否则已占用时也会 bind 成功，导致误判可用
+        s.bind((h, p))
+    except OSError as e:
+        print(f"EADDRINUSE {h}:{p} {e}" if e.errno == 98 else f"ERROR {h}:{p} {e}")
+        sys.exit(1)
+    finally:
+        s.close()
+print("OK")
+PY
+}
+
+port_pick() { # $1=preferred $2=range_end(optional) -> echoes port
+  local p="$1" end="${2:-}"
+  collect_listeners
+  while :; do
+    if ! port_in_use "$p"; then
+      local res; res="$(port_bindable "$p" 2>&1)"
+      if [[ "$res" == "OK" ]]; then printf '%s' "$p"; return 0; fi
+      [[ "$res" == ERROR* ]] && { warn "端口 $p 无法绑定：$res"; return 1; }
     fi
-  fi
-  if have git; then
-    info "改用 git clone"
-    git clone --depth 1 "$REPO_URL" "$tmp/repo" >/dev/null 2>&1 || die "无法获取源码"
-    SRC_DIR="$tmp/repo"; return 0
-  fi
-  die "无法获取源码：请安装 curl 或 git，或用 PCC_SRC=/path 指定本地目录"
+    [[ -z "$end" || "$p" -ge "$end" ]] && break
+    p=$((p + 1))
+  done
+  return 1
 }
 
-# ---------------------------------------------------------------- tag marker
-write_tag() {
-  local component="$1"
-  [[ -z "$DEPLOY_TAG" ]] && return 0
-  mkdir -p /etc/proxy-control-center
-  echo "$component $DEPLOY_TAG $(date -u +%FT%TZ)" >> /etc/proxy-control-center/DEPLOY-TAGS
-  info "已标记部署: $component / $DEPLOY_TAG（便于测试后清理）"
-}
-
-# ---------------------------------------------------------------- server install
-install_server() {
-  need_root; detect_os; check_python
-  step "安装管理中心服务端"
-
-  mkdir -p "$SRV_ROOT" "$DATA_DIR" "$ETC_DIR" /var/lib/proxy-control-center/state
-  chmod 755 "$SRV_ROOT"; chmod 700 "$DATA_DIR" "$ETC_DIR"
-
-  info "复制程序文件到 $SRV_ROOT"
-  rm -rf "$SRV_ROOT/server" "$SRV_ROOT/web" "$SRV_ROOT/manifests"
-  cp -a "$SRC_DIR/server" "$SRV_ROOT/server"
-  cp -a "$SRC_DIR/manifests" "$SRV_ROOT/manifests"
-  if [[ -d "$SRC_DIR/web/dist" ]]; then
-    mkdir -p "$SRV_ROOT/web"
-    cp -a "$SRC_DIR/web/dist" "$SRV_ROOT/web/dist"
+resolve_port() {
+  local want="${PORT:-$DEFAULT_PORT}" end=""
+  if [[ -n "$PORT_RANGE" ]]; then
+    want="${PORT_RANGE%%-*}"
+    end="${PORT_RANGE##*-}"
+    [[ "$end" =~ ^[0-9]+$ ]] || end=""
   else
-    warn "未找到已构建的前端（web/dist），Web UI 将不可用"
+    end=$((want + 200))
   fi
-  [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
-  local commit=""
-  if [[ -d "$SRC_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
-    commit="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  local chosen
+  if chosen="$(port_pick "$want" "$end")"; then
+    PORT="$chosen"
+    if [[ "$chosen" != "${PORT_RANGE%%-*}" ]]; then
+      info "端口 ${PORT_RANGE%%-*} 不可用，已自动选用 $chosen"
+    fi
+  else
+    die "在 $want..${end} 范围内找不到可用端口（不会无限重试，请用 --port/--port-range 指定）"
   fi
-  printf 'version=%s\ncommit=%s\ninstalled_at=%s\n' \
-    "$PCC_VERSION" "$commit" "$(date -u +%FT%TZ)" > "$SRV_ROOT/BUILD_INFO"
-  find "$SRV_ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  # 二次确认：拿锁前再验一次，缩小竞态窗口
+  [[ "$(port_bindable "$PORT" 2>&1)" == "OK" ]] || die "端口 $PORT 在绑定验证时失败"
+}
 
-  if [[ "$WANT_TLS" != "off" ]]; then
-    local tlsdir="$ETC_DIR/tls"
-    mkdir -p "$tlsdir"; chmod 700 "$tlsdir"
-    if [[ ! -f "$tlsdir/server.crt" ]]; then
-      info "生成自签证书（生产环境请换成可信证书）"
+# ---------------------------------------------------------------- source
+resolve_src() {
+  [[ -n "$PCC_SRC" ]] && { SRC_DIR="$PCC_SRC"; return 0; }
+  local here; here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "$here/server/main.py" ]]; then SRC_DIR="$here"; return 0; fi
+  local tmp; tmp="$(mktemp -d /tmp/pcc-src.XXXXXX)"
+  info "从 GitHub 获取源码（$REPO_SLUG）"
+  if have git; then
+    git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$tmp/src" >/dev/null 2>&1 \
+      || die "git clone 失败"
+  else
+    die "未找到本地源码，且系统没有 git。请用 --src DIR 指定源码目录。"
+  fi
+  SRC_DIR="$tmp/src"
+  CLEANUP_SRC=1
+}
+
+cleanup_src() { [[ "${CLEANUP_SRC:-0}" == 1 && -n "${SRC_DIR:-}" ]] && rm -rf "$SRC_DIR" || true; }
+trap cleanup_src EXIT
+
+detect_os() {
+  [[ -f /etc/os-release ]] || warn "无法识别发行版，继续尝试"
+  have python3 || die "缺少 python3"
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,8) else 1)' \
+    || die "需要 Python 3.8+"
+  have systemctl || die "需要 systemd（systemctl）"
+}
+
+# ---------------------------------------------------------------- password
+gen_password() {
+  python3 - <<'PY'
+import secrets, string
+# 去掉会被 shell 解释的 ^ & * 等，避免复制粘贴出错
+alphabet = string.ascii_letters + string.digits + "!@%+=_-"
+print("".join(secrets.choice(alphabet) for _ in range(20)))
+PY
+}
+
+read_admin_pass() {
+  if [[ "$ADMIN_PASS_STDIN" == 1 ]]; then
+    IFS= read -r ADMIN_PASS || true
+    [[ -n "$ADMIN_PASS" ]] || die "--admin-pass-stdin 没有读到内容"
+  fi
+}
+
+# ---------------------------------------------------------------- env file
+write_env() {
+  local proto="http"
+  [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
+  local shown="$BIND"
+  [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && shown="$(hostname -f 2>/dev/null || hostname)"
+  local default_url="$proto://${shown}:${PORT}${BASE_PATH}"
+  local url="${PUBLIC_URL:-$default_url}"
+  {
+    echo "# Proxy Control Center ${ROLE} configuration (managed by install.sh)"
+    echo "PCC_ROLE=${ROLE}"
+    echo "PCC_BIND=${BIND}"
+    echo "PCC_PORT=${PORT}"
+    echo "PCC_BASE_PATH=${BASE_PATH}"
+    echo "PCC_DATA_DIR=${DATA}"
+    echo "PCC_ETC_DIR=${ETC}"
+    echo "PCC_ROOT=${ROOT}"
+    echo "PCC_PUBLIC_BASE_URL=${url}"
+    echo "PCC_COOKIE_SECURE=$([[ "$proto" == "https" ]] && echo 1 || echo 0)"
+    echo "PCC_TLS_CERT=${TLS_CERT}"
+    echo "PCC_TLS_KEY=${TLS_KEY}"
+    echo "PCC_BEHIND_PROXY=$([[ "$BIND" == "127.0.0.1" || "$BIND" == "::1" ]] && echo 1 || echo 0)"
+    echo "PCC_TRUST_PROXY_HEADER=$([[ "$BIND" == "127.0.0.1" || "$BIND" == "::1" ]] && echo 1 || echo 0)"
+    echo "PCC_METRICS_RETENTION_DAYS=${PCC_METRICS_RETENTION_DAYS:-30}"
+  } > "$ENVFILE"
+  chmod 600 "$ENVFILE"
+  chown root:root "$ENVFILE" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------- install
+install_role() {
+  need_root; detect_os
+  role_paths
+  step "安装 $ROLE_LABEL"
+
+  # 角色互斥
+  if [[ -f "/etc/systemd/system/$OTHER_UNIT" && "$FORCE_ROLE_SWITCH" != 1 ]]; then
+    die "本机已安装 $OTHER_ROLE 角色（/etc/systemd/system/$OTHER_UNIT）。
+  双角色不允许装在同一台机器上。确认要切换请加 --force-role-switch。"
+  fi
+
+  resolve_src
+  mkdir -p "$ROOT" "$DATA" "$ETC" "$DATA/state"
+  chmod 755 "$ROOT"; chmod 700 "$DATA" "$ETC"
+
+  resolve_port
+  info "使用端口 $PORT（已通过真实 bind 验证）"
+
+  # 备份旧配置
+  if [[ -d "$ETC" ]]; then
+    local bdir="/root/pcc-install-backup-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$bdir"
+    cp -a "$ETC/." "$bdir/" 2>/dev/null || true
+    [[ -f "/etc/systemd/system/$UNIT" ]] && cp -a "/etc/systemd/system/$UNIT" "$bdir/" 2>/dev/null || true
+    info "已备份旧配置到 $bdir"
+  fi
+
+  info "复制程序文件到 $ROOT"
+  rm -rf "$ROOT/server" "$ROOT/web"
+  cp -a "$SRC_DIR/server" "$ROOT/server"
+  cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || mkdir -p "$ROOT/manifests"
+  if [[ -d "$SRC_DIR/web/dist" ]]; then
+    mkdir -p "$ROOT/web"; cp -a "$SRC_DIR/web/dist" "$ROOT/web/dist"
+  else
+    warn "未找到已构建前端（web/dist），Web UI 将不可用"
+  fi
+  install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  find "$ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+
+  local commit=""
+  [[ -d "$SRC_DIR/.git" ]] && commit="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  printf 'version=%s\nrole=%s\ncommit=%s\ninstalled_at=%s\n' \
+    "$PCC_VERSION" "$ROLE" "$commit" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+
+  # TLS：默认不生成自签。只有显式 --self-signed 才生成。
+  case "$WANT_TLS" in
+    existing)
+      [[ -n "$TLS_CERT" && -n "$TLS_KEY" ]] || die "--tls-existing 需要 --cert 与 --key"
+      [[ -f "$TLS_CERT" && -f "$TLS_KEY" ]] || die "证书或私钥不存在：$TLS_CERT / $TLS_KEY"
+      ;;
+    self-signed)
+      warn "按显式要求生成自签证书（不推荐；仅限内网自测）"
+      local tlsdir="$ETC/tls"; mkdir -p "$tlsdir"; chmod 700 "$tlsdir"
       local cn; cn="$(hostname -f 2>/dev/null || hostname)"
       openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
         -keyout "$tlsdir/server.key" -out "$tlsdir/server.crt" \
         -subj "/CN=$cn" -addext "subjectAltName=DNS:$cn,IP:127.0.0.1" >/dev/null 2>&1 \
-        || warn "openssl 生成证书失败，服务端将使用 HTTP"
-    fi
-    [[ -f "$tlsdir/server.crt" ]] && TLS_CERT="$tlsdir/server.crt" && TLS_KEY="$tlsdir/server.key"
-  fi
+        || die "生成自签证书失败"
+      TLS_CERT="$tlsdir/server.crt"; TLS_KEY="$tlsdir/server.key"
+      ;;
+    off|"")
+      WANT_TLS="off"; TLS_CERT=""; TLS_KEY=""
+      ;;
+    *) die "未知 --tls 取值: $WANT_TLS" ;;
+  esac
 
-  write_server_env
-  install -m 0644 /dev/stdin "/etc/systemd/system/$SRV_UNIT" <<EOF
+  write_env
+
+  install -m 0644 /dev/stdin "/etc/systemd/system/$UNIT" <<EOF
 [Unit]
-Description=Proxy Control Center Server
+Description=Proxy Control Center ${ROLE_LABEL}
 Documentation=$REPO_URL
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 $SRV_ROOT/server/main.py serve
-EnvironmentFile=-$ETC_DIR/server.env
+ExecStart=/usr/bin/python3 $ROOT/server/main.py serve
+EnvironmentFile=-$ENVFILE
 Environment=PYTHONUNBUFFERED=1
+Environment=PCC_ENV_FILE=$ENVFILE
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
-ReadWritePaths=$DATA_DIR $ETC_DIR
+ReadWritePaths=$DATA $ETC
+RuntimeDirectory=pcc-$ROLE
+StateDirectory=pcc-$ROLE
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
-  systemctl enable "$SRV_UNIT" >/dev/null 2>&1 || true
-  systemctl restart "$SRV_UNIT"
-  sleep 1.2
-  if ! systemctl is-active --quiet "$SRV_UNIT"; then
-    journalctl -u "$SRV_UNIT" -n 25 --no-pager || true
-    die "服务端启动失败，请查看上面的日志"
+  systemctl enable "$UNIT" >/dev/null 2>&1 || true
+  systemctl restart "$UNIT"
+  sleep 1.5
+  if ! systemctl is-active --quiet "$UNIT"; then
+    journalctl -u "$UNIT" -n 30 --no-pager || true
+    die "$UNIT 启动失败（见上方日志）"
   fi
-  ok "服务端已启动: $SRV_UNIT"
+  ok "$UNIT 已启动"
 
-  # administrator
-  local pass="$ADMIN_PASS"
-  if [[ -z "$pass" ]]; then
-    pass="$(python3 - <<'PY'
-import secrets, string
-alphabet = string.ascii_letters + string.digits + "!@#%^&*"
-print("".join(secrets.choice(alphabet) for _ in range(20)))
-PY
-)"
-    GENERATED_PASS="$pass"
-  fi
-  info "初始化管理员账户"
-  ( cd "$SRV_ROOT" && python3 server/main.py init --admin-user "$ADMIN_USER" --admin-pass "$pass" ) \
-    || warn "管理员初始化失败（可能已存在）。可在 proxyctl 中重置。"
+  # 端口文件（供其它组件与排障读取）
+  mkdir -p "/run/pcc-$ROLE" 2>/dev/null || true
+  echo "$PORT" > "$DATA/port" 2>/dev/null || true
+  echo "$PORT" > "/run/pcc-$ROLE/port" 2>/dev/null || true
 
-  cat > "$ETC_DIR/install-info" <<EOF
+  bootstrap_admin
+  write_tag "$ROLE"
+
+  cat > "$ETC/install-info" <<EOF
 version=$PCC_VERSION
+role=$ROLE
 installed_at=$(date -u +%FT%TZ)
 source=$SRC_DIR
 bind=$BIND
 port=$PORT
-tls=${TLS_CERT:-none}
-unit=$SRV_UNIT
+base_path=$BASE_PATH
+tls=${WANT_TLS}
+unit=$UNIT
 EOF
-  write_tag "server"
-
-  print_server_summary
+  print_summary
 }
 
-write_server_env() {
-  local proto="http"
-  [[ -n "${TLS_CERT:-}" && -n "${TLS_KEY:-}" ]] && proto="https"
-  local scheme_host="$BIND"
-  [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && scheme_host="$(hostname -f 2>/dev/null || hostname)"
-  PUBLIC_URL="${PUBLIC_URL:-$proto://$scheme_host:$PORT}"
-  cat > "$ETC_DIR/server.env" <<EOF
-# Proxy Control Center server configuration (managed by install.sh)
-PCC_BIND=$BIND
-PCC_PORT=$PORT
-PCC_DATA_DIR=$DATA_DIR
-PCC_ETC_DIR=$ETC_DIR
-PCC_ROOT=$SRV_ROOT
-PCC_PUBLIC_BASE_URL=$PUBLIC_URL
-PCC_COOKIE_SECURE=$([[ "$proto" == "https" ]] && echo 1 || echo 0)
-PCC_TLS_CERT=${TLS_CERT:-}
-PCC_TLS_KEY=${TLS_KEY:-}
-PCC_AGENT_OFFLINE_AFTER=${PCC_AGENT_OFFLINE_AFTER:-90}
-PCC_METRICS_RETENTION_DAYS=${PCC_METRICS_RETENTION_DAYS:-30}
-EOF
-  chmod 600 "$ETC_DIR/server.env"
-}
-
-print_server_summary() {
-  local proto="http"
-  [[ -n "${TLS_CERT:-}" && -n "${TLS_KEY:-}" ]] && proto="https"
-  local shown="$BIND"
-  [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && shown="$(hostname -f 2>/dev/null || hostname)"
-  local pin=""
-  if [[ -n "${TLS_CERT:-}" && -f "$TLS_CERT" ]]; then
-    pin="$(openssl x509 -in "$TLS_CERT" -noout -fingerprint -sha256 2>/dev/null \
-      | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')"
+bootstrap_admin() {
+  local created=0
+  read_admin_pass
+  if [[ -z "$ADMIN_PASS" ]]; then
+    ADMIN_PASS="$(gen_password)"
+    created=1
+    GENERATED_PASS="$ADMIN_PASS"
   fi
-  printf '\n'
-  say "──────────────────────────────────────────────"
-  say "${C_BOLD}管理中心已就绪${C_RESET}"
-  say "  Web 入口 : ${C_ACC}$proto://${shown}:${PORT}${C_RESET}"
-  say "  管理员   : ${C_BOLD}$ADMIN_USER${C_RESET}"
-  if [[ -n "${GENERATED_PASS:-}" ]]; then
-    say "  初始密码 : ${C_WARN}$GENERATED_PASS${C_RESET}   ${C_DIM}(仅显示一次，请立即保存)${C_RESET}"
-  fi
-  say "  数据目录 : $DATA_DIR"
-  say "  服务单元 : $SRV_UNIT"
-  [[ -n "$pin" ]] && say "  证书指纹 : $pin   ${C_DIM}(Agent enroll --pin 使用)${C_RESET}"
-  if [[ "$BIND" == "127.0.0.1" ]]; then
-    say "${C_WARN}  当前只监听回环地址。远程访问请用 SSH 隧道或反向代理。${C_RESET}"
-  else
-    say "${C_WARN}  当前监听在 $BIND —— 管理 API 已可被外部访问。${C_RESET}"
-    say "${C_DIM}  建议改为 127.0.0.1 + 反向代理（见 docs/03-operations.md），"
-    say "  或限制来源 IP：ufw allow from <你的IP> to any port $PORT${C_RESET}"
-  fi
-  say "──────────────────────────────────────────────"
-  say "  下一步：打开 Web UI，主机列表会自动出现本机（local）；"
-  say "          其它服务器在「主机管理」里用 SSH 纳管。"
-  say "──────────────────────────────────────────────"
-}
-
-# ---------------------------------------------------------------- pull-only client
-install_pull_client() {
-  need_root; check_python
-  step "安装一次性拉取客户端（单个脚本，无守护进程）"
-  [[ -f "$SRC_DIR/client/pcc-pull.py" ]] || die "源码里缺少 client/pcc-pull.py"
-
-  mkdir -p "$CLIENT_ROOT" "$CLIENT_ETC" "$CLIENT_STATE"
-  chmod 700 "$CLIENT_ETC" "$CLIENT_STATE"
-  install -m 0755 "$SRC_DIR/client/pcc-pull.py" "$CLIENT_ROOT/pcc-pull.py"
-  install -m 0755 "$SRC_DIR/client/pcc-pull.py" /usr/local/bin/pcc-pull
-  [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
-
-  if [[ -n "${SERVER_URL:-}" ]]; then
-    cat > "$CLIENT_ETC/client.env" <<ENVEOF
-# 一次性拉取客户端（无常驻服务）。由 install.sh 写入。
-PCC_SERVER_URL=$SERVER_URL
-ENVEOF
-    chmod 600 "$CLIENT_ETC/client.env"
-  fi
-  if [[ -n "${TLS_PIN:-}" ]]; then
-    printf 'PCC_TLS_PIN=%s\n' "$TLS_PIN" >> "$CLIENT_ETC/client.env"
-    chmod 600 "$CLIENT_ETC/client.env"
-  fi
-  write_tag "pull-client"
-  printf '\n'
-  say "──────────────────────────────────────────────"
-  say "${C_BOLD}拉取客户端已就绪${C_RESET}"
-  say "  在控制中心「拉取配置」生成一条一次性密钥，然后执行："
-  say "    ${C_ACC}pcc-pull --key <密钥>${C_RESET}          # 四个内核一起拉"
-  say "  只拉某个内核：${C_DIM}pcc-pull --key <密钥> --kernels xray${C_RESET}"
-  say "  使用说明：    ${C_DIM}pcc-pull --help${C_RESET}"
-  say "  ${C_DIM}本机不安装守护进程、不注册任何 Agent；"
-  say "  密钥拉一次即作废；局域网分发仍由各原项目自己负责。${C_RESET}"
-  say "──────────────────────────────────────────────"
-}
-
-# ---------------------------------------------------------------- remote host (SSH)
-ssh_host_hint() {
-  cat <<'HINT'
-
-远程主机通过 SSH 纳管，**不需要在目标机安装任何东西**。
-
-  1) 在控制中心这台机器上，确保能免密登录目标机：
-       ssh-copy-id -i ~/.ssh/id_ed25519.pub root@<目标IP>
-       ssh -o BatchMode=yes root@<目标IP> true   # 能返回 0 才算通
-
-  2) 打开 Web UI → 主机管理 → 添加主机，填名称与地址；
-     然后在主机详情里设置执行方式：
-       传输方式: ssh
-       SSH 用户: root
-       SSH 端口: 22
-       SSH 密钥: /root/.ssh/id_ed25519
-
-  3) 点「扫描」即可读取该机的四个内核状态、节点与证书。
-
-  安全：只允许 manifest 登记的动作；SSH 使用 BatchMode（绝不交互要密码）；
-        程序有白名单；每次执行都写审计。
-
-HINT
-}
-
-update_pull_client() {
-  need_root
-  step "更新拉取客户端"
-  [[ -f "$SRC_DIR/client/pcc-pull.py" ]] || die "源码里缺少 client/pcc-pull.py"
-  install -m 0755 "$SRC_DIR/client/pcc-pull.py" "$CLIENT_ROOT/pcc-pull.py"
-  install -m 0755 "$SRC_DIR/client/pcc-pull.py" /usr/local/bin/pcc-pull
-  [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
-  ok "拉取客户端已更新（无常驻服务，密钥配置保持不变）"
-}
-
-# ---------------------------------------------------------------- update / uninstall
-update_server() {
-  need_root
-  step "更新管理中心服务端"
-  local was_active=0
-  systemctl is-active --quiet "$SRV_UNIT" && was_active=1
-  local old_env=""
-  [[ -f "$ETC_DIR/server.env" ]] && old_env="$(cat "$ETC_DIR/server.env")"
-  local old_ver=""
-  [[ -f "$ETC_DIR/install-info" ]] && old_ver="$(sed -n 's/^version=//p' "$ETC_DIR/install-info")"
-
-  # keep identity + settings, just swap code
-  rm -rf "$SRV_ROOT/server.new"
-  cp -a "$SRC_DIR/server" "$SRV_ROOT/server.new"
-  rm -rf "$SRV_ROOT/server"
-  mv "$SRV_ROOT/server.new" "$SRV_ROOT/server"
-  rm -rf "$SRV_ROOT/manifests" && cp -a "$SRC_DIR/manifests" "$SRV_ROOT/manifests"
-  if [[ -d "$SRC_DIR/web/dist" ]]; then
-    rm -rf "$SRV_ROOT/web/dist"
-    mkdir -p "$SRV_ROOT/web"
-    cp -a "$SRC_DIR/web/dist" "$SRV_ROOT/web/dist"
-  fi
-  [[ -f "$SRC_DIR/proxyctl" ]] && install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl
-  [[ -n "$old_env" ]] && printf '%s\n' "$old_env" > "$ETC_DIR/server.env" && chmod 600 "$ETC_DIR/server.env"
-  find "$SRV_ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
-
-  systemctl daemon-reload
-  if (( was_active )); then systemctl restart "$SRV_UNIT"; fi
-  sed -i "s/^version=.*/version=$PCC_VERSION/" "$ETC_DIR/install-info" 2>/dev/null || true
-  ok "服务端已更新 ${old_ver:-?} → $PCC_VERSION（数据库与配置未改动）"
-}
-
-uninstall_server() {
-  need_root
-  step "卸载管理中心服务端"
-  local purge=0
-  [[ "${1:-}" == "--purge" ]] && purge=1
-  say "  将停止并删除: $SRV_UNIT, $SRV_ROOT/server, $SRV_ROOT/web, $SRV_ROOT/manifests"
-  say "  数据库目录: $DATA_DIR"
-  if (( purge )); then
-    say "  ${C_ERR}--purge: 数据库与全部历史记录也会删除${C_RESET}"
-  else
-    say "  默认保留数据库与配置（可重新安装后继续使用）"
-  fi
-  confirm "继续卸载服务端？" || { info "已取消"; return 0; }
-
-  systemctl stop "$SRV_UNIT" 2>/dev/null || true
-  systemctl disable "$SRV_UNIT" 2>/dev/null || true
-  rm -f "/etc/systemd/system/$SRV_UNIT"
-  systemctl daemon-reload
-  rm -rf "$SRV_ROOT/server" "$SRV_ROOT/web" "$SRV_ROOT/manifests"
-  rmdir "$SRV_ROOT" 2>/dev/null || true
-  if (( purge )); then
-    rm -rf "$DATA_DIR" "$ETC_DIR"
-    rm -f /usr/local/bin/proxyctl
-    ok "服务端与数据已完全删除"
-  else
-    ok "服务端已卸载；数据库保留在 $DATA_DIR"
-  fi
-  # 不碰四个代理内核，也不碰分享服务
-  say "  ${C_DIM}四个代理内核与分享服务未受影响${C_RESET}"
-}
-
-uninstall_agent() {
-  need_root
-  step "清理旧架构遗留的常驻 Agent"
-  local purge=0
-  [[ "${1:-}" == "--purge" ]] && purge=1
-  if [[ ! -d "$AGT_ROOT" && ! -f "/etc/systemd/system/$AGT_UNIT" ]]; then
-    ok "本机没有旧架构 Agent，无需清理"
+  info "初始化管理员账户"
+  if ! ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py init \
+          --admin-user "$ADMIN_USER" --admin-pass "$ADMIN_PASS" --must-change ); then
+    warn "管理员初始化失败（可能已存在）。可用 proxyctl admin reset-password 重置。"
     return 0
   fi
-  say "  将停止并删除: $AGT_UNIT, $AGT_ROOT"
-  (( purge )) && say "  ${C_ERR}--purge: 凭据与本地备份也会删除${C_RESET}"
-  confirm "继续清理旧 Agent？" || { info "已取消"; return 0; }
-  systemctl stop "$AGT_UNIT" 2>/dev/null || true
-  systemctl disable "$AGT_UNIT" 2>/dev/null || true
-  rm -f "/etc/systemd/system/$AGT_UNIT"
-  systemctl daemon-reload
-  rm -rf "$AGT_ROOT"
-  if (( purge )); then
-    rm -rf "${PCC_AGENT_ETC:-/etc/proxy-control-center-agent}" \
-           "${PCC_AGENT_STATE:-/var/lib/proxy-control-center-agent}"
+  if [[ "$created" == 1 ]]; then
+    local proto="http"
+    [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
+    local shown="$BIND"
+    [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && shown="$(hostname -f 2>/dev/null || hostname)"
+    umask 077
+    cat > "$ETC/initial-admin" <<EOF
+username=$ADMIN_USER
+password=$ADMIN_PASS
+created_at=$(date -u +%FT%TZ)
+must_change=1
+url=$proto://${shown}:${PORT}${BASE_PATH}
+EOF
+    chmod 600 "$ETC/initial-admin"
+    chown root:root "$ETC/initial-admin" 2>/dev/null || true
   fi
-  ok "旧 Agent 已清理（管理改用本机脚本执行器 + SSH 远程执行器）"
-  say "  ${C_DIM}本机的四个代理内核完全未受影响${C_RESET}"
+  # 服务端重启让 must_change 生效（init 已直接写库，其实立即生效）
+  systemctl restart "$UNIT" >/dev/null 2>&1 || true
+  sleep 1
 }
 
-# ---------------------------------------------------------------- status / diag
-status_all() {
-  detect_os
+print_summary() {
+  local proto="http"
+  [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
+  local shown="$BIND"
+  [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && shown="$(hostname -f 2>/dev/null || hostname)"
   say ""
-  say "${C_BOLD}Proxy Control Center 状态${C_RESET}"
-  say "  系统      : $OS_NAME ($ARCH)"
-  for pair in "$SRV_UNIT:服务端:$SRV_ROOT" "$AGT_UNIT:遗留Agent:$AGT_ROOT"; do
-    local unit="${pair%%:*}" rest="${pair#*:}" label="${rest%%:*}" root="${rest#*:}"
-    if [[ -f "/etc/systemd/system/$unit" ]]; then
-      local st; st="$(systemctl is-active "$unit" 2>/dev/null || true)"
-      local en; en="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
-      printf '  %-10s: %s（%s，%s）\n' "$label" \
-        "$([[ "$st" == active ]] && printf '%s运行中%s' "$C_OK" "$C_RESET" || printf '%s%s%s' "$C_ERR" "${st:-unknown}" "$C_RESET")" \
-        "$en" "$root"
-    else
-      printf '  %-10s: %s未安装%s\n' "$label" "$C_DIM" "$C_RESET"
+  say "──────────────────────────────────────────────"
+  say "${C_BOLD}$ROLE_LABEL 已就绪${C_RESET}"
+  say "  Web 入口 : ${C_ACC}$proto://${shown}:${PORT}${BASE_PATH}${C_RESET}"
+  say "  管理员   : ${C_BOLD}$ADMIN_USER${C_RESET}"
+  if [[ -n "${GENERATED_PASS:-}" ]]; then
+    say "  初始密码 : ${C_WARN}$GENERATED_PASS${C_RESET}   ${C_DIM}(首次登录必须修改)${C_RESET}"
+    say "  查询命令 : ${C_ACC}sudo proxyctl admin show-initial${C_RESET}"
+  fi
+  say "  数据目录 : $DATA"
+  say "  服务单元 : $UNIT"
+  say "  环境文件 : $ENVFILE"
+  if [[ "$BIND" == "127.0.0.1" ]]; then
+    say "${C_WARN}  仅监听回环。远程访问请用 Nginx 反代或 SSH 隧道：${C_RESET}"
+    say "    ssh -N -L $PORT:127.0.0.1:$PORT root@<本机>"
+  fi
+  say "──────────────────────────────────────────────"
+}
+
+write_tag() {
+  [[ -n "$DEPLOY_TAG" ]] || return 0
+  printf '%s %s %s\n' "$1" "$(date -u +%FT%TZ)" "$DEPLOY_TAG" >> "$ETC/DEPLOY-TAGS"
+}
+
+# ---------------------------------------------------------------- update
+update_role() {
+  need_root; role_paths
+  [[ -f "/etc/systemd/system/$UNIT" ]] || die "$ROLE_LABEL 未安装（找不到 $UNIT）"
+  resolve_src
+  step "更新 $ROLE_LABEL"
+  local bdir="/root/pcc-update-backup-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$bdir"
+  cp -a "$ETC/." "$bdir/etc" 2>/dev/null || true
+  [[ -f "$DATA/pcc.db" ]] && cp -a "$DATA/pcc.db" "$bdir/pcc.db" 2>/dev/null || true
+
+  rm -rf "$ROOT/server" "$ROOT/web"
+  cp -a "$SRC_DIR/server" "$ROOT/server"
+  cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || true
+  [[ -d "$SRC_DIR/web/dist" ]] && { mkdir -p "$ROOT/web"; cp -a "$SRC_DIR/web/dist" "$ROOT/web/dist"; }
+  install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  find "$ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  printf 'version=%s\nrole=%s\nupdated_at=%s\n' "$PCC_VERSION" "$ROLE" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+
+  systemctl restart "$UNIT"
+  sleep 1.5
+  if ! systemctl is-active --quiet "$UNIT"; then
+    journalctl -u "$UNIT" -n 30 --no-pager || true
+    die "更新后启动失败。备份在 $bdir"
+  fi
+  ok "已更新并重启 $UNIT（备份：$bdir）"
+}
+
+# ---------------------------------------------------------------- uninstall
+uninstall_role() {
+  need_root; role_paths
+  [[ -f "/etc/systemd/system/$UNIT" ]] || { warn "$UNIT 不存在"; return 0; }
+  if [[ "$PURGE" != 1 ]]; then
+    say "将停止并移除 $UNIT，但保留数据库与配置（$DATA / $ETC）。"
+  else
+    say "${C_ERR}--purge：将删除 $ROOT、$DATA、$ETC 与 $UNIT。${C_RESET}"
+  fi
+  confirm "确认卸载 $ROLE_LABEL？" || { info "已取消"; return 0; }
+
+  local bdir="/root/pcc-uninstall-backup-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$bdir"
+  cp -a "$ETC/." "$bdir/etc" 2>/dev/null || true
+  [[ -f "$DATA/pcc.db" ]] && cp -a "$DATA/pcc.db" "$bdir/pcc.db" 2>/dev/null || true
+  info "已备份到 $bdir"
+
+  systemctl stop "$UNIT" >/dev/null 2>&1 || true
+  systemctl disable "$UNIT" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$UNIT"
+  systemctl daemon-reload
+  if [[ "$PURGE" == 1 ]]; then
+    rm -rf "$ROOT" "$DATA" "$ETC"
+    ok "已彻底删除（备份仍在 $bdir）"
+  else
+    ok "已移除服务，数据保留：$DATA / $ETC"
+  fi
+}
+
+cleanup_legacy_agent() {
+  need_root
+  step "清理旧架构遗留 Agent"
+  local found=0
+  if [[ -f "/etc/systemd/system/$AGT_UNIT" ]]; then
+    systemctl stop "$AGT_UNIT" >/dev/null 2>&1 || true
+    systemctl disable "$AGT_UNIT" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$AGT_UNIT"; found=1
+  fi
+  for d in "$AGT_ROOT" /etc/proxy-control-center-agent; do
+    if [[ -d "$d" ]]; then
+      [[ "$PURGE" == 1 ]] && rm -rf "$d" || info "保留 $d（--purge 才删除）"
+      found=1
     fi
   done
-  if [[ -f "$ETC_DIR/install-info" ]]; then
-    say ""
-    say "  ${C_DIM}安装信息：${C_RESET}"
-    sed 's/^/    /' "$ETC_DIR/install-info"
-  fi
-  if [[ -f "$ETC_DIR/server.env" ]]; then
-    say "  ${C_DIM}监听：${C_RESET} $(sed -n 's/^PCC_BIND=//p' "$ETC_DIR/server.env"):$(sed -n 's/^PCC_PORT=//p' "$ETC_DIR/server.env")"
-  fi
-  if [[ -f /etc/proxy-control-center/DEPLOY-TAGS ]]; then
-    say "  ${C_WARN}本机带有测试标记：${C_RESET}"
-    sed 's/^/    /' /etc/proxy-control-center/DEPLOY-TAGS
-  fi
-  say ""
+  systemctl daemon-reload
+  [[ "$found" == 1 ]] && ok "已处理遗留项" || ok "没有发现遗留 Agent"
+}
+
+# ---------------------------------------------------------------- status/diag
+status_all() {
+  say "${C_BOLD}Proxy Control Center 状态${C_RESET}"
+  local any=0
+  for r in server client; do
+    ROLE="$r"; role_paths
+    if [[ -f "/etc/systemd/system/$UNIT" ]]; then
+      any=1
+      local st port bind role_v
+      st="$(systemctl is-active "$UNIT" 2>/dev/null || true)"
+      [[ -z "$st" ]] && st="unknown"
+      port="$(sed -n 's/^PCC_PORT=//p' "$ENVFILE" 2>/dev/null)"
+      bind="$(sed -n 's/^PCC_BIND=//p' "$ENVFILE" 2>/dev/null)"
+      role_v="$(sed -n 's/^PCC_ROLE=//p' "$ENVFILE" 2>/dev/null)"
+      say ""
+      say "  ${C_BOLD}$r${C_RESET}  unit=$UNIT  state=$st"
+      say "    listen=$bind:${port:-?}  role=${role_v:-?}"
+      say "    data=$DATA  etc=$ETC"
+      if [[ -f "$ETC/initial-admin" ]]; then
+        say "    ${C_WARN}初始密码尚未修改${C_RESET}（proxyctl admin show-initial）"
+      fi
+    fi
+  done
+  [[ "$any" == 0 ]] && warn "本机没有安装任何角色"
 }
 
 diag_all() {
-  step "系统诊断"
-  detect_os
-  say "  系统        : $OS_NAME"
-  say "  架构        : $ARCH"
-  say "  Python      : $(python3 -V 2>&1 || echo '缺失')"
-  say "  systemd     : $(systemctl --version 2>/dev/null | head -1 || echo '不可用')"
-  say "  磁盘 /      : $(df -h / 2>/dev/null | awk 'NR==2{print $4" 可用 / "$2" 总"}')"
-  say "  内存        : $(free -h 2>/dev/null | awk 'NR==2{print $3" 已用 / "$2" 总"}')"
-  if [[ -d "$SRV_ROOT" ]]; then
+  say "${C_BOLD}系统诊断${C_RESET}"
+  say "  host: $(hostname)  os: $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")"
+  say "  cpu: $(nproc) core(s)  mem: $(free -m | awk '/^Mem:/{print $2}')MB"
+  say "  python: $(python3 --version 2>&1)"
+  local r
+  for r in server client; do
+    ROLE="$r"; role_paths
+    [[ -f "$ENVFILE" ]] || continue
     say ""
-    say "  ${C_BOLD}服务端自检${C_RESET}"
-    ( cd "$SRV_ROOT" && python3 server/main.py diag 2>&1 | sed 's/^/    /' ) || warn "自检失败"
-  fi
-  if [[ -d "$CLIENT_ROOT" || -x /usr/local/bin/pcc-pull ]]; then
-    say ""
-    say "  ${C_BOLD}拉取客户端${C_RESET}"
-    say "    命令: $(command -v pcc-pull || echo 缺失)"
-    [[ -f "$CLIENT_ETC/client.env" ]] && sed 's/^/    /' "$CLIENT_ETC/client.env"
-  fi
-  say ""
-  say "  ${C_DIM}提示：这里只看管理中心自身。四个代理内核的状态在 Web UI 的「内核管理」。${C_RESET}"
+    say "  --- $r ---"
+    say "  env: $ENVFILE"
+    sed -E 's/^(PCC_TLS_KEY)=.*/\1=***/' "$ENVFILE" | sed 's/^/    /'
+    [[ -f "$ROOT/BUILD_INFO" ]] && sed 's/^/    /' "$ROOT/BUILD_INFO"
+    ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py diag 2>&1 | sed 's/^/    /' ) || true
+  done
 }
 
 # ---------------------------------------------------------------- menu
@@ -530,33 +580,38 @@ menu() {
   while true; do
     banner
     say ""
-    say "  ${C_BOLD}管理中心安装与管理${C_RESET}"
+    say "  ${C_BOLD}Proxy Control Center 2.0 管理${C_RESET}"
     say ""
-    say "  1. 安装管理中心服务端（Web UI + API）"
-    say "  2. 安装拉取客户端（内网客户端机，仅 CLI，无常驻）"
-    say "  3. 添加远程主机（SSH 纳管说明）"
-    say "  4. 更新管理中心服务端"
-    say "  5. 更新拉取客户端"
-    say "  6. 卸载管理中心服务端"
-    say "  7. 清理遗留 Agent（旧架构残留）"
-    say "  8. 查看管理中心状态"
-    say "  9. 系统诊断"
+    say "  1. 安装服务端 Web（Server，仅 RN）"
+    say "  2. 安装客户端 Web（Client，仅 CC）"
+    say "  3. 查看系统状态"
+    say "  4. 更新 PCC"
+    say "  5. 管理账户与密码"
+    say "  6. Web 端口管理"
+    say "  7. 查看运行日志"
+    say "  8. 系统诊断"
+    say "  9. 清理旧架构遗留 Agent"
+    say " 10. 卸载"
     say ""
-    say "  0. 退出"
+    say "   0. 退出"
     say ""
     local choice
-    read -r -p "  请选择 [0-9]: " choice || exit 0
+    read -r -p "  请选择 [0-10]: " choice || exit 0
     case "$choice" in
-      1) resolve_src; install_server ;;
-      2) resolve_src; install_pull_client ;;
-      3) ssh_host_hint ;;
-      4) resolve_src; update_server ;;
-      5) resolve_src; update_pull_client ;;
-      6) uninstall_server ;;
-      7) uninstall_agent ;;   # 仅用于清理旧架构留下的常驻 Agent
-      8) status_all ;;
-      9) diag_all ;;
-      p|P) resolve_src; install_pull_client ;;
+      1) ROLE=server; role_paths; install_role ;;
+      2) ROLE=client; role_paths; install_role ;;
+      3) status_all ;;
+      4)
+        read -r -p "  更新哪个角色？[server/client]: " r
+        ROLE="${r:-server}"; role_paths; update_role ;;
+      5) proxyctl admin status || true ;;
+      6) proxyctl port || true ;;
+      7) proxyctl logs || true ;;
+      8) diag_all ;;
+      9) PURGE="${PURGE:-0}"; cleanup_legacy_agent ;;
+      10)
+        read -r -p "  卸载哪个角色？[server/client]: " r
+        ROLE="${r:-server}"; role_paths; uninstall_role ;;
       0|q|Q) exit 0 ;;
       *) warn "无效选项"; sleep 0.6 ;;
     esac
@@ -567,59 +622,66 @@ menu() {
 
 usage() {
   cat <<EOF
-Proxy Control Center 安装管理器 v$PCC_VERSION
+Proxy Control Center 安装管理器 v$PCC_VERSION（双角色）
 
 用法:
-  bash install.sh                       交互式菜单
-  bash install.sh --mode server         只安装服务端
-  bash install.sh --mode pull-client    内网客户端机（仅 CLI，无常驻服务）
-  bash install.sh --mode update-server
-  bash install.sh --mode update-client  更新拉取客户端
-  bash install.sh --mode uninstall-server [--purge]
+  bash install.sh --mode server      安装服务端 Web（RN）
+  bash install.sh --mode client      安装客户端 Web（CC）
+  bash install.sh --mode update      更新已安装的角色
+  bash install.sh --mode uninstall [--purge]
   bash install.sh --mode status | diag
+  bash install.sh --mode cleanup-agent
 
-远程主机（四个代理内核所在的机器）通过 SSH 纳管，目标机不需要安装任何东西：
-  bash install.sh --mode ssh-host       打印 SSH 纳管步骤
+角色选项:
+  --role server|client   角色（--mode 会覆盖它）
 
-服务端选项:
-  --bind ADDR        监听地址（默认 127.0.0.1；远程访问请用反向代理）
-  --port PORT        监听端口（默认 8788）
-  --public-url URL   对外访问地址（展示给浏览器/拉取链接用）
-  --admin-user NAME  管理员用户名（默认 admin）
-  --admin-pass PASS  管理员密码（不填则随机生成并显示一次）
-  --no-tls           不生成自签证书（纯 HTTP，仅建议配合反向代理/隧道）
+网络:
+  --bind ADDR            监听地址（默认 127.0.0.1，仅回环最安全）
+  --port PORT            首选端口（默认 server=8788 client=8789）
+  --port-range A-B       端口自动避让的搜索范围
+  --base-path /pcc       经 Nginx 反代到子路径时设置
+  --public-url URL       对外访问地址（用于展示与订阅链接）
 
-拉取客户端选项:
-  --server URL       控制中心地址（必填）
-  --pin SHA256       固定服务端证书指纹（推荐）
+账户:
+  --admin-user NAME      管理员用户名（默认 admin）
+  --admin-pass PASS      指定密码（不推荐，会进 shell 历史）
+  --admin-pass-stdin     从 stdin 读密码（推荐）
 
-（独立常驻 Agent 架构已取消：被管服务器通过 SSH 纳管，不需要安装任何东西。）
-  --insecure         跳过 TLS 校验（仅实验环境，配合 pcc-pull 使用）
+TLS（默认不生成任何证书）:
+  --tls-existing --cert F --key F    复用已有证书
+  --self-signed                      显式生成自签（仅内网自测）
 
-通用:
-  --tag NAME         给本次部署打标记，便于测试后清理
-  -y, --yes          跳过确认
-  --src DIR          使用本地源码目录（离线安装）
-  -h, --help         显示帮助
+其它:
+  --purge                卸载时连数据一起删
+  --force-role-switch    允许在同一台机器切换角色（默认禁止）
+  --tag NAME             部署标记，便于测试后清理
+  --src DIR              使用本地源码
+  -y, --yes              跳过确认
 EOF
 }
 
-# ---------------------------------------------------------------- arg parsing
+# ---------------------------------------------------------------- args
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
+    --role) ROLE="$2"; shift 2 ;;
     --bind) BIND="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
+    --port-range) PORT_RANGE="$2"; shift 2 ;;
+    --base-path) BASE_PATH="$2"; shift 2 ;;
     --public-url) PUBLIC_URL="$2"; shift 2 ;;
     --admin-user) ADMIN_USER="$2"; shift 2 ;;
     --admin-pass) ADMIN_PASS="$2"; shift 2 ;;
-    --server) SERVER_URL="$2"; shift 2 ;;
-    --pin) TLS_PIN="$2"; shift 2 ;;
+    --admin-pass-stdin) ADMIN_PASS_STDIN=1; shift ;;
+    --tls-existing) WANT_TLS="existing"; shift ;;
+    --cert) TLS_CERT="$2"; shift 2 ;;
+    --key) TLS_KEY="$2"; shift 2 ;;
+    --self-signed) WANT_TLS="self-signed"; shift ;;
+    --no-tls|--tls-off) WANT_TLS="off"; shift ;;
     --tag) DEPLOY_TAG="$2"; shift 2 ;;
-    --src) PCC_SRC="$2"; export PCC_SRC; shift 2 ;;
-    --no-tls) WANT_TLS="off"; shift ;;
-    --insecure) INSECURE=1; shift ;;
+    --src) PCC_SRC="$2"; shift 2 ;;
     --purge) PURGE=1; shift ;;
+    --force-role-switch) FORCE_ROLE_SWITCH=1; shift ;;
     -y|--yes) ASSUME_YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     -V|--version) echo "install.sh $PCC_VERSION"; exit 0 ;;
@@ -627,26 +689,26 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# 规范化 --base-path
+if [[ -n "$BASE_PATH" ]]; then
+  [[ "$BASE_PATH" == /* ]] || BASE_PATH="/$BASE_PATH"
+  BASE_PATH="${BASE_PATH%/}"
+fi
+
 case "$MODE" in
   "") menu ;;
-  server) resolve_src; install_server ;;
-  agent)
-    die "独立常驻 Agent 架构已取消（见 docs/08-execution-architecture.md）。
-  请改用：
-    · 内网客户端机：bash install.sh --mode pull-client（仅 CLI，无常驻）
-    · 被管服务器：  在控制中心里添加 SSH 主机（需要该机的 ssh key 已配置）"
-    ;;
-  pull-client|pull) resolve_src; install_pull_client ;;
-  both)
-    # 同机部署：服务端自己就能在本机执行，不再需要额外的本地 Agent
-    resolve_src; install_server
-    ;;
-  ssh-host) ssh_host_hint ;;
-  update-server) resolve_src; update_server ;;
-  update-client|update-agent) resolve_src; update_pull_client ;;
-  uninstall-server) uninstall_server $([[ "${PURGE:-0}" == 1 ]] && echo --purge) ;;
-  uninstall-agent) uninstall_agent $([[ "${PURGE:-0}" == 1 ]] && echo --purge) ;;
+  server) ROLE=server; role_paths; install_role ;;
+  client) ROLE=client; role_paths; install_role ;;
+  update|update-server|update-client)
+    [[ -z "$ROLE" ]] && die "--mode update 需要 --role server|client"
+    role_paths; update_role ;;
+  uninstall|uninstall-server|uninstall-client)
+    [[ -z "$ROLE" ]] && die "--mode uninstall 需要 --role server|client"
+    role_paths; uninstall_role ;;
+  cleanup-agent) cleanup_legacy_agent ;;
   status) status_all ;;
   diag) diag_all ;;
+  agent|both|ssh-host|pull|pull-client)
+    die "旧架构模式 '$MODE' 已取消。请使用 --mode server 或 --mode client。" ;;
   *) die "未知模式: $MODE（--help 查看用法）" ;;
 esac

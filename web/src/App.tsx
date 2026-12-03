@@ -4,6 +4,7 @@ import Layout from './components/Layout'
 import { useStore } from './lib/store'
 import { Spinner } from './components/ui'
 import Login from './pages/Login'
+import ChangePassword from './pages/ChangePassword'
 import Dashboard from './pages/Dashboard'
 import Hosts from './pages/Hosts'
 import HostDetail from './pages/HostDetail'
@@ -22,7 +23,7 @@ import LanDistribution from './pages/LanDistribution'
 const NodeConsole = React.lazy(() => import('./pages/NodeConsole'))
 
 export default function App() {
-  const { me, loading } = useStore()
+  const { me, loading, role } = useStore()
 
   if (loading) {
     return (
@@ -33,29 +34,41 @@ export default function App() {
   }
   if (!me) return <Login />
 
+  // 首次登录强制改密：在进入应用前拦截，避免用户面对一个处处 403 的界面
+  if (me.must_change_password) return <ChangePassword forced />
+
+  const isServer = role === 'server'
+
   return (
     <Routes>
       <Route element={<Layout />}>
         <Route path="/" element={<Dashboard />} />
-        <Route path="/hosts" element={<Hosts />} />
-        <Route path="/hosts/:id" element={<HostDetail />} />
         <Route path="/cores" element={<Cores />} />
         <Route path="/cores/:projectId" element={<CoreDetail />} />
         <Route path="/nodes" element={<Nodes />} />
-        <Route path="/sharing" element={<Sharing />} />
-        <Route path="/pull" element={<Pull />} />
-        <Route path="/clients" element={<Clients />} />
-        <Route path="/lan" element={<LanDistribution />} />
+        <Route path="/operations" element={<Operations />} />
         <Route path="/console" element={
           <Suspense fallback={<div className="p-6 text-sm text-muted">加载终端组件…</div>}>
             <NodeConsole />
           </Suspense>
         } />
-        <Route path="/studio" element={<Studio />} />
-        <Route path="/create" element={<Create />} />
-        <Route path="/operations" element={<Operations />} />
         <Route path="/security" element={<Security />} />
         <Route path="/settings" element={<Settings />} />
+
+        {/* 服务端专属 */}
+        {isServer && <Route path="/sharing" element={<Sharing />} />}
+
+        {/* 客户端专属 */}
+        {!isServer && <Route path="/clients" element={<Clients />} />}
+        {!isServer && <Route path="/lan" element={<LanDistribution />} />}
+
+        {/* 过渡期保留（P2 内核工作区、P3 订阅页会替换它们） */}
+        <Route path="/hosts" element={<Hosts />} />
+        <Route path="/hosts/:id" element={<HostDetail />} />
+        <Route path="/pull" element={<Pull />} />
+        <Route path="/studio" element={<Studio />} />
+        <Route path="/create" element={<Create />} />
+
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

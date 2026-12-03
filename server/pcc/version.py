@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import os
 
-VERSION = "0.1.0"
-CODENAME = "atlas"
-PROTOCOL_VERSION = 1
+VERSION = "0.2.0"
+CODENAME = "atlas-2"
+PROTOCOL_VERSION = 2
 
 
 def build_info() -> dict:

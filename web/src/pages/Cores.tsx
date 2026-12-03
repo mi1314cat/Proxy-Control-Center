@@ -126,7 +126,7 @@ export default function Cores() {
       {hosts.length === 0 && (
         <Card>
           <EmptyState icon={<Boxes size={18} />} title="还没有主机"
-            hint="先添加主机并安装 Agent，内核状态才会被采集。"
+            hint="先在本机安装四个原项目，再用「扫描」采集内核状态。"
             action={<Link className="btn-primary btn-sm" to="/hosts">去添加主机</Link>} />
         </Card>
       )}
