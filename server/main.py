@@ -17,7 +17,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
-                 api_deploy, api_pull, api_sub, api_sub_admin, api_system, api_tasks,
+                 api_client, api_deploy, api_pull, api_sub, api_sub_admin, api_system,
+                 api_tasks,
                  auth, hub,
                  inventory, role, selfhost, sub_content, util, version)
 from pcc.subscriptions import SubscriptionManager
@@ -80,7 +81,7 @@ def build_app(ctx: Ctx) -> App:
     router = Router()
     for mod in (api_auth, api_hosts, api_tasks, api_system, api_pull,
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
-                api_deploy):
+                api_deploy, api_client):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")
@@ -318,6 +319,44 @@ def cmd_admin(args) -> int:
     return 2
 
 
+def cmd_egress(args) -> int:
+    """SSH 侧出口管理：Web 不可用时的兜底恢复（proxyctl egress off）。"""
+    ctx = build()
+    from pcc import egress as eg
+    action = args.action or "status"
+    if action == "status":
+        st = eg.load_state(ctx.db)
+        info = eg.status()
+        print(f"choice      : {st.choice}")
+        if st.candidate:
+            print(f"candidate   : {st.candidate.get('host')}:{st.candidate.get('port')} "
+                  f"({st.candidate.get('scheme')})")
+        print(f"verified    : {st.verified_ok} ({st.detail})")
+        print("candidates  :")
+        for c in info["candidates"]:
+            print(f"  - {c['kernel']:<9} {c['url']:<28} {c['source']}")
+        if info["excluded"]:
+            print("excluded    :")
+            for c in info["excluded"]:
+                print(f"  - {c['kernel']:<9} {c['host']}:{c['port']}  {c['note'] or c['source']}")
+        return 0
+    if action == "off":
+        st = eg.set_choice(ctx.db, "direct")
+        print(f"[pcc] egress -> direct (verified={st.verified_ok})")
+        return 0
+    if action == "set":
+        choice = (args.value or "").strip().lower()
+        try:
+            st = eg.set_choice(ctx.db, choice)
+        except (ValueError, RuntimeError) as e:
+            print(f"[pcc] {e}", file=sys.stderr)
+            return 1
+        print(f"[pcc] egress -> {st.choice} verified={st.verified_ok} ({st.detail})")
+        return 0 if st.verified_ok else 1
+    print(f"[pcc] unknown egress action: {action}", file=sys.stderr)
+    return 2
+
+
 def cmd_port(args) -> int:
     """端口查询与可用性校验（真正的改端口由 proxyctl 做，带回滚）。"""
     action = args.action or "show"
@@ -471,6 +510,11 @@ def main(argv: list[str]) -> int:
     ad.add_argument("--admin-user")
     ad.add_argument("--admin-pass")
     ad.set_defaults(func=cmd_admin)
+
+    eg = sub.add_parser("egress", help="client egress (outbound proxy) control")
+    eg.add_argument("action", nargs="?", choices=["status", "off", "set"])
+    eg.add_argument("value", nargs="?")
+    eg.set_defaults(func=cmd_egress)
 
     pp = sub.add_parser("port", help="port info / availability check")
     pp.add_argument("action", nargs="?", choices=["show", "check", "pick"])
