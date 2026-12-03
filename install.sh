@@ -141,7 +141,8 @@ else:
 for h, p, af in cands:
     s = socket.socket(af, socket.SOCK_STREAM)
     try:
-        # 不设 SO_REUSEADDR：否则已占用时也会 bind 成功，导致误判可用
+        # 与真实服务一致：允许 TIME_WAIT 端口复用；"被监听"由 ss 检查负责
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((h, p))
     except OSError as e:
         print(f"EADDRINUSE {h}:{p} {e}" if e.errno == 98 else f"ERROR {h}:{p} {e}")
@@ -179,8 +180,8 @@ resolve_port() {
   local chosen
   if chosen="$(port_pick "$want" "$end")"; then
     PORT="$chosen"
-    if [[ "$chosen" != "${PORT_RANGE%%-*}" ]]; then
-      info "端口 ${PORT_RANGE%%-*} 不可用，已自动选用 $chosen"
+    if [[ "$chosen" != "$want" ]]; then
+      info "端口 $want 已被监听，已自动选用 $chosen"
     fi
   else
     die "在 $want..${end} 范围内找不到可用端口（不会无限重试，请用 --port/--port-range 指定）"
@@ -393,6 +394,15 @@ EOF
 
 bootstrap_admin() {
   local created=0
+  # 已有管理员时：默认**保留原密码**，避免升级把用户密码冲掉
+  local existing=0
+  existing="$( ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py admin count 2>/dev/null ) || echo 0 )"
+  existing="${existing//[^0-9]/}"
+  if [[ -n "$existing" && "$existing" -gt 0 && "${RESET_ADMIN_PASSWORD:-0}" != 1 ]]; then
+    info "已存在管理员账户，保留原密码不变"
+    info "如需重置：proxyctl admin reset-password"
+    return 0
+  fi
   read_admin_pass
   if [[ -z "$ADMIN_PASS" ]]; then
     ADMIN_PASS="$(gen_password)"
@@ -673,6 +683,7 @@ while [[ $# -gt 0 ]]; do
     --admin-user) ADMIN_USER="$2"; shift 2 ;;
     --admin-pass) ADMIN_PASS="$2"; shift 2 ;;
     --admin-pass-stdin) ADMIN_PASS_STDIN=1; shift ;;
+    --reset-admin-password) RESET_ADMIN_PASSWORD=1; shift ;;
     --tls-existing) WANT_TLS="existing"; shift ;;
     --cert) TLS_CERT="$2"; shift 2 ;;
     --key) TLS_KEY="$2"; shift 2 ;;

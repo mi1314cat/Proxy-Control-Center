@@ -215,6 +215,10 @@ def cmd_admin(args) -> int:
     ctx = build()
     action = args.action or "status"
 
+    if action == "count":
+        print(int(ctx.auth.user_count()))
+        return 0
+
     if action == "status":
         print(f"role            : {role.current()}")
         print(f"env             : {os.environ.get('PCC_ENV_FILE', CONFIG.etc_dir)}")
@@ -406,11 +410,13 @@ def _port_available(host: str, port: int) -> bool:
         fams = [(_s.AF_INET6, host)]
     else:
         fams = [(_s.AF_INET, host)]
-    # 注意：探测socket**不能**设置 SO_REUSEADDR —— 否则在已有监听占用时
-    # bind(0.0.0.0) 仍会"成功"，得到假阳性的"端口可用"。
+    # 探测 socket 必须与真实服务端的绑定方式一致（都设 SO_REUSEADDR），
+    # 否则处于 TIME_WAIT 的端口会被误判为"被占用"——而服务端其实能绑上。
+    # "确实有人在监听"由上面的 ss//proc 与 connect 探测负责。
     for fam, h in fams:
         s = _s.socket(fam, _s.SOCK_STREAM)
         try:
+            s.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
             s.bind((h, port))
         except OSError:
             return False
@@ -444,7 +450,7 @@ def main(argv: list[str]) -> int:
 
     ad = sub.add_parser("admin", help="account management over SSH")
     ad.add_argument("action", nargs="?",
-                    choices=["status", "show-initial", "reset-password",
+                    choices=["status", "count", "show-initial", "reset-password",
                              "change-password", "kick-all"])
     ad.add_argument("--admin-user")
     ad.add_argument("--admin-pass")
