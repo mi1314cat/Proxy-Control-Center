@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import time
 import urllib.error
@@ -41,6 +42,9 @@ CLIENT_PATHS: dict[str, dict] = {
 @dataclass
 class SubConfig:
     url: str = ""
+    pin_sha256: str = ""        # 信任的证书指纹（TOFU，保存后按指纹校验）
+    insecure: bool = False      # 明确放弃校验（用户显式确认，UI 会警告）
+    via_proxy: str = "auto"     # auto=优先走本地代理端口；off=直连；require=只走代理
     token: str = ""
     label: str = ""
     saved_at: float | None = None
@@ -54,6 +58,8 @@ class SubConfig:
             head = self.url.rsplit("/", 1)[0]
             masked = head + "/" + (self.token[:6] + "…" if self.token else "")
         return {"configured": bool(self.url), "url_masked": masked,
+                "pin_sha256": self.pin_sha256, "insecure": self.insecure,
+                "via_proxy": self.via_proxy,
                 "label": self.label, "saved_at": self.saved_at,
                 "last_sync": self.last_sync, "last_result": self.last_result,
                 "last_kernels": self.last_kernels}
@@ -73,6 +79,9 @@ def load(db) -> SubConfig:
             cfg.last_sync = d.get("last_sync")
             cfg.last_result = d.get("last_result", "")
             cfg.last_kernels = d.get("last_kernels") or []
+            cfg.pin_sha256 = d.get("pin_sha256", "") or ""
+            cfg.insecure = bool(d.get("insecure") or False)
+            cfg.via_proxy = d.get("via_proxy", "auto") or "auto"
         except ValueError:
             pass
     return cfg
@@ -104,23 +113,253 @@ def parse_url(url: str) -> tuple[str, str]:
 
 
 # --------------------------------------------------------------------------- 网络
+class CertUntrusted(Exception):
+    """服务端证书无法用系统 CA 校验（典型：自签、内网 IP）。"""
+
+    def __init__(self, fingerprint: str, subject: str, url: str):
+        self.fingerprint = fingerprint
+        self.subject = subject
+        self.url = url
+        super().__init__(
+            "服务端证书不受信任（通常是自签证书）。"
+            f"证书指纹 SHA-256：{fingerprint}。"
+            "确认这是你的服务器后，保存该指纹即可安全连接。")
+
+
+class NetworkError(Exception):
+    """网络层失败（超时 / 握手失败 / DNS），带可读原因。"""
+
+
 def _ssl_ctx():
     import ssl
     return ssl.create_default_context()
 
 
+def _peer_fingerprint(host: str, port: int, timeout: float,
+                      attempts: int = 4,
+                      proxy: tuple[str, int] | None = None) -> tuple[str, str]:
+    last: Exception | None = None
+    for i in range(max(1, attempts)):
+        try:
+            return _peer_fingerprint_once(host, port, timeout, proxy=proxy)
+        except NetworkError as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(0.6 * (i + 1))
+    assert last is not None
+    raise NetworkError(f"{last}（已重试 {attempts} 次）")
+
+
+def _peer_fingerprint_once(host: str, port: int, timeout: float,
+                           proxy: tuple[str, int] | None = None) -> tuple[str, str]:
+    """用不校验的方式抓一份证书，返回 (sha256 指纹, 主题)。仅用于展示与 TOFU 记录。"""
+    import hashlib
+    import ssl as _ssl
+    ctx = _ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    try:
+        if proxy:
+            phost, pport = proxy
+            raw = socket.create_connection((phost, pport), timeout=timeout)
+            req = (f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").encode()
+            raw.sendall(req)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = raw.recv(256)
+                if not chunk:
+                    raise OSError("代理在 CONNECT 阶段关闭了连接")
+                buf += chunk
+            if b" 200" not in buf.split(b"\r\n", 1)[0]:
+                raise OSError(f"代理拒绝了 CONNECT：{buf.split(chr(13).encode())[0][:80]!r}")
+        else:
+            raw = socket.create_connection((host, port), timeout=timeout)
+        with raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as ss:
+                der = ss.getpeercert(binary_form=True) or b""
+                subject = ""
+                for rdn in (ss.getpeercert() or {}).get("subject", ()):
+                    for k, v in rdn:
+                        if k == "commonName":
+                            subject = v
+    except (OSError, _ssl.SSLError) as e:
+        raise NetworkError(f"无法获取服务端证书：{e}")
+    fp = hashlib.sha256(der).hexdigest() if der else ""
+    if not fp:
+        raise NetworkError("服务端没有返回证书")
+    return fp, subject
+
+
+def _request(url: str, *, headers: dict | None = None, timeout: float = 20.0,
+             pin: str = "", insecure: bool = False,
+             attempts: int = 4,
+             proxy: tuple[str, int] | None = None) -> tuple[int, bytes, dict]:
+    """带重试的请求。
+
+    实测（CC → RN 公网）：TLS 握手成功率约 40%，与 TLS 版本无关，属链路抖动。
+    因此这里对网络类失败做有限重试；证书问题**不重试**（重试也不会变好）。
+    """
+    last: Exception | None = None
+    for i in range(max(1, attempts)):
+        try:
+            return _request_once(url, headers=headers, timeout=timeout,
+                                 pin=pin, insecure=insecure, proxy=proxy)
+        except CertUntrusted:
+            raise
+        except NetworkError as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(0.6 * (i + 1))
+    assert last is not None
+    raise NetworkError(f"{last}（已重试 {attempts} 次；该链路握手不稳定）")
+
+
+def _request_once(url: str, *, headers: dict | None = None, timeout: float = 20.0,
+                  pin: str = "", insecure: bool = False,
+                  proxy: tuple[str, int] | None = None) -> tuple[int, bytes, dict]:
+    """直接建立连接（不走 urllib），以便拿到对端证书做指纹校验。
+
+    - 有 pin：不校验 CA，但**必须**匹配指纹（TOFU，能防中间人）
+    - 无 pin 且 insecure：明确放弃校验（用户显式确认）
+    - 无 pin 且不 insecure：走系统 CA 校验；失败时抛 CertUntrusted 并附指纹
+    """
+    import hashlib
+    import hmac
+    import http.client
+    import ssl as _ssl
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("地址必须以 http:// 或 https:// 开头")
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    hdrs = {"User-Agent": "pcc-client/0.2", **(headers or {})}
+
+    ctx = None
+    if parsed.scheme == "https":
+        ctx = _ssl.create_default_context()
+        if pin or insecure:
+            ctx.check_hostname = False
+            ctx.verify_mode = _ssl.CERT_NONE
+
+    if proxy:
+        phost, pport = proxy
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(phost, pport, timeout=timeout, context=ctx)
+            conn.set_tunnel(host, port)
+        else:
+            conn = http.client.HTTPConnection(phost, pport, timeout=timeout)
+            path = url                                  # 明文走代理用绝对 URI
+    elif parsed.scheme == "http":
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    else:
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+
+    try:
+        conn.connect()
+    except _ssl.SSLCertVerificationError:
+        fp, subject = _peer_fingerprint(host, port, timeout)
+        raise CertUntrusted(fp, subject, url)
+    except _ssl.SSLError as e:
+        raise NetworkError(f"TLS 握手失败：{e}")
+    except (TimeoutError, socket.timeout):
+        raise NetworkError(f"连接 {host}:{port} 超时（{timeout:.0f}s）")
+    except OSError as e:
+        raise NetworkError(f"无法连接 {host}:{port}：{e}")
+
+    try:
+        if parsed.scheme == "https" and conn.sock is not None:
+            der = conn.sock.getpeercert(binary_form=True) or b""
+            fp = hashlib.sha256(der).hexdigest() if der else ""
+            if pin:
+                if not hmac.compare_digest(fp, pin.lower().replace(":", "")):
+                    raise CertUntrusted(fp, "", url)
+        conn.request("GET", path, headers=hdrs)
+        resp = conn.getresponse()
+        body = resp.read()
+        return int(resp.status), body, dict(resp.getheaders())
+    except (TimeoutError, socket.timeout):
+        raise NetworkError("服务器响应超时")
+    except OSError as e:
+        raise NetworkError(f"读取响应失败：{e}")
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def probe_cert_for(db, url: str, timeout: float = 25.0) -> dict:
+    """带代理选择的探测入口。"""
+    proxy = pick_local_proxy(db, load(db))
+    return probe_cert(url, timeout=timeout, proxy=proxy)
+
+
+def probe_cert(url: str, timeout: float = 25.0,
+               proxy: tuple[str, int] | None = None) -> dict:
+    """给 UI 用：探测服务端证书指纹（不改变任何信任状态）。"""
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    fp, subject = _peer_fingerprint(host, port, timeout, proxy=proxy)
+    return {"fingerprint": fp, "subject": subject, "host": host, "port": port}
+
+
+def pick_local_proxy(db, cfg: "SubConfig | None" = None) -> tuple[str, int] | None:
+    """选一个本地代理端口来拉订阅。
+
+    为什么：客户端内核（mihomo / sing-box / xray）本身已经维持着到服务端的稳定连接，
+    直连公网常因链路抖动导致 TLS 握手失败。走本机已跑起来的 HTTP 入站最稳。
+    """
+    mode = (cfg.via_proxy if cfg else "auto") or "auto"
+    if mode == "off":
+        return None
+    st = egress.load_state(db)
+    cand = st.candidate or {}
+    if (st.choice != "direct" and (cand.get("scheme") or "") == "http"
+            and cand.get("host") and cand.get("port")):
+        return str(cand["host"]), int(cand["port"])
+    try:
+        usable, _excluded = egress.discover()
+    except Exception:                        # noqa: BLE001
+        return None
+    https = [c for c in usable if (c.scheme or "") == "http"
+             and c.host in ("127.0.0.1", "localhost", "::1")]
+    if https:
+        return https[0].host, int(https[0].port)
+    return None
+
+
 def _http_get(db, url: str, *, timeout: float = 20.0,
               headers: dict | None = None) -> tuple[int, bytes, dict]:
-    opener, _st = egress.opener_for(db)      # 代理不可用会抛错，绝不静默直连
+    """按订阅配置的信任策略拉取；未配置时走系统 CA。"""
+    cfg = load(db)
+    # 目标是本机地址时绝不走代理（否则会把本地请求绕进代理，既慢又可能不通）
+    _host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    _is_local = _host in ("127.0.0.1", "localhost", "::1") or _host.startswith("127.")
+    proxy = None if _is_local else pick_local_proxy(db, cfg)
+    if proxy is None and (cfg.via_proxy or "auto") == "require":
+        raise NetworkError("设置为「只走本地代理」，但没有发现可用的本地 HTTP 代理端口")
+    try:
+        return _request(url, headers=headers, timeout=max(timeout, 20.0),
+                        pin=cfg.pin_sha256, insecure=cfg.insecure, proxy=proxy)
+    except (CertUntrusted, NetworkError):
+        raise
+    except Exception:                        # noqa: BLE001
+        # 兜底：走 egress opener（支持通过本地代理访问）
+        opener, _st = egress.opener_for(db)  # 代理不可用会抛错，绝不静默直连
     req = urllib.request.Request(url, method="GET",
                                  headers={"User-Agent": "pcc-client/0.2", **(headers or {})})
     try:
-        # 注意：OpenerDirector.open() 不接受 context 参数，
-        # HTTPS context 必须在构造 opener 时通过 HTTPSHandler 挂上（见 egress.opener_for）。
         with opener.open(req, timeout=timeout) as r:
             return int(getattr(r, "status", 200)), r.read(), dict(r.headers)
     except urllib.error.HTTPError as e:
         return int(e.code), e.read() or b"", dict(e.headers or {})
+    except urllib.error.URLError as e:
+        raise NetworkError(f"拉取失败：{e.reason}")
 
 
 def fetch_manifest(db, cfg: SubConfig) -> dict:

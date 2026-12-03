@@ -21,7 +21,9 @@ def register(router, ctx: Ctx) -> None:
     def get_sub(req: Request):
         _require_client(req)
         cfg = client_sub.load(ctx.db)
-        return {"subscription": cfg.to_dict(), "kernels": list(KERNELS)}
+        proxy = client_sub.pick_local_proxy(ctx.db, cfg)
+        return {"subscription": cfg.to_dict(), "kernels": list(KERNELS),
+                "proxy": ({"host": proxy[0], "port": proxy[1]} if proxy else None)}
 
     @router.post("/api/client/subscription")
     def save_sub(req: Request):
@@ -50,9 +52,57 @@ def register(router, ctx: Ctx) -> None:
                      "syncs_used": m.get("syncs_used"), "syncs_max": m.get("syncs_max"),
                      "kernels": [(k.get("id"), k.get("available"), k.get("count"))
                                  for k in (m.get("kernels") or [])]}
+        except client_sub.CertUntrusted as e:
+            probe = {"ok": False, "code": "untrusted_cert",
+                     "message": str(e), "fingerprint": e.fingerprint,
+                     "subject": e.subject}
+        except client_sub.NetworkError as e:
+            probe = {"ok": False, "code": "network_error", "message": str(e)}
         except (ValueError, RuntimeError) as e:
-            probe = {"ok": False, "message": str(e)}
+            probe = {"ok": False, "code": "error", "message": str(e)}
         return {"ok": True, "subscription": cfg.to_dict(), "probe": probe}
+
+    @router.post("/api/client/subscription/probe-cert")
+    def probe_cert(req: Request):
+        """只探测证书指纹，不改变信任状态。"""
+        _require_client(req)
+        body = req.json()
+        url = (body.get("url") or "").strip()
+        if not url:
+            cfg = client_sub.load(ctx.db)
+            url = cfg.url
+        if not url:
+            raise bad_request("请先填写订阅地址")
+        try:
+            return {"ok": True, **client_sub.probe_cert_for(ctx.db, url)}
+        except client_sub.NetworkError as e:
+            raise ApiError(502, "network_error", str(e))
+
+    @router.post("/api/client/subscription/accept-cert")
+    def accept_cert(req: Request):
+        """保存证书指纹（TOFU）：之后只认这个指纹。"""
+        _require_client(req)
+        body = req.json()
+        fp = (body.get("fingerprint") or "").strip().lower().replace(":", "")
+        if len(fp) != 64:
+            raise bad_request("指纹格式不正确（应为 64 位十六进制 SHA-256）")
+        cfg = client_sub.load(ctx.db)
+        if not cfg.url:
+            raise bad_request("尚未保存订阅地址")
+        # 复核：指纹必须与当前服务端真实证书一致，避免记录到过期/错误的指纹
+        try:
+            info = client_sub.probe_cert_for(ctx.db, cfg.url)
+        except client_sub.NetworkError as e:
+            raise ApiError(502, "network_error", str(e))
+        if info["fingerprint"].lower() != fp:
+            raise ApiError(409, "fingerprint_mismatch",
+                           f"服务端当前证书指纹是 {info['fingerprint']}，与提交的不一致（证书可能已更换）")
+        cfg.pin_sha256 = fp
+        cfg.insecure = bool(body.get("insecure") or False)
+        client_sub.save(ctx.db, cfg)
+        ctx.db.audit(req.ctx["user"]["username"], "client.subscription.accept_cert",
+                     ip=req.client_ip, detail={"fingerprint": fp})
+        return {"ok": True, "subscription": cfg.to_dict()}
 
     @router.delete("/api/client/subscription")
     def del_sub(req: Request):
@@ -70,6 +120,11 @@ def register(router, ctx: Ctx) -> None:
         dry = bool(body.get("dry_run"))
         try:
             out = client_sub.sync(ctx.db, kernels, dry_run=dry)
+        except client_sub.CertUntrusted as e:
+            raise ApiError(409, "untrusted_cert", str(e),
+                           {"fingerprint": e.fingerprint, "subject": e.subject})
+        except client_sub.NetworkError as e:
+            raise ApiError(502, "network_error", str(e))
         except (ValueError, RuntimeError) as e:
             raise ApiError(409, "sync_failed", str(e))
         ctx.db.audit(req.ctx["user"]["username"],

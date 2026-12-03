@@ -92,6 +92,21 @@
 > 内核安装本身仍走 `POST /api/actions` 调用各项目的 `core.install.server|client`，
 > 未新增"安装"专属接口（避免与 manifest 白名单重复）。
 
+## 2.2 订阅拉取链路说明（重要）
+
+客户端拉订阅的实际路径：
+
+```
+PCC(client) → 本地 HTTP 入站(mihomo:7890 / sing-box:2080 / xray:10808)
+            → 内核既有隧道 → 服务端 :18788 → /sub/<token>
+```
+
+- 配置项 `client.subscription.via_proxy`：`auto`（默认，优先本地代理）/ `off`（直连）/ `require`
+- 目标是 `127.0.0.1/localhost` 时**强制直连**，不绕代理
+- 证书信任：系统 CA 失败时返回 `untrusted_cert` + SHA-256 指纹；
+  用户确认后只按该指纹校验（TOFU），证书更换会被拒绝
+- 依赖的本地端口来自 `egress.discover()`，与「代理出口」页展示的一致
+
 ## 3. 前端已做但依赖人工确认的点
 
 | 场景 | 说明 |
