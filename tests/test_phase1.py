@@ -14,15 +14,38 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server"))
 
 
-def _fresh_modules():
-    """彻底清掉 pcc 相关模块，让 CONFIG 重新从环境变量构造。
+_ORIG_CONFIG: dict | None = None
 
-    注意必须连父包 ``pcc`` 一起删：只删 ``pcc.config`` 的话，
-    ``from pcc import role`` 会命中父包上残留的旧属性，拿到过期模块。
+
+def _snapshot_config() -> None:
+    global _ORIG_CONFIG
+    from pcc.config import CONFIG
+    if _ORIG_CONFIG is None:
+        _ORIG_CONFIG = {"role": CONFIG.role, "etc_dir": CONFIG.etc_dir,
+                        "data_dir": CONFIG.data_dir, "state_dir": CONFIG.state_dir}
+
+
+def _restore_config() -> None:
+    if not _ORIG_CONFIG:
+        return
+    from pcc.config import CONFIG
+    for k, v in _ORIG_CONFIG.items():
+        setattr(CONFIG, k, v)
+
+
+def _fresh_modules() -> None:
+    """按环境变量重置 CONFIG。
+
+    这里**故意不清空 sys.modules**：清空会让其它测试模块持有旧类引用，
+    出现 "ActionSpec has no attribute raw" 这类跨测试污染（已实际踩到）。
+    CONFIG 是单例，role/mount_path 等都是调用时读取，直接改字段即可。
     """
-    for m in [m for m in list(sys.modules)
-              if m in ("main", "pcc") or m.startswith("pcc.")]:
-        del sys.modules[m]
+    from pcc.config import CONFIG
+    _snapshot_config()
+    CONFIG.role = os.environ.get("PCC_ROLE", "")
+    CONFIG.etc_dir = os.environ.get("PCC_ETC_DIR", "/etc/proxy-control-center")
+    CONFIG.data_dir = os.environ.get("PCC_DATA_DIR", "/var/lib/proxy-control-center")
+    CONFIG.state_dir = os.path.join(CONFIG.data_dir, "state")
 
 
 class RoleTests(unittest.TestCase):
@@ -33,7 +56,7 @@ class RoleTests(unittest.TestCase):
     def tearDown(self):
         for k in ("PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR"):
             os.environ.pop(k, None)
-        _fresh_modules()
+        _restore_config()
 
     def _role(self, value):
         os.environ["PCC_ROLE"] = value
@@ -88,7 +111,7 @@ class DatabaseMigrationTests(unittest.TestCase):
     def tearDown(self):
         for k in ("PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR"):
             os.environ.pop(k, None)
-        _fresh_modules()
+        _restore_config()
 
     def test_schema_version_is_two(self):
         db = self.Database(self.path)
@@ -150,7 +173,7 @@ class MustChangePasswordTests(unittest.TestCase):
     def tearDown(self):
         for k in ("PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR"):
             os.environ.pop(k, None)
-        _fresh_modules()
+        _restore_config()
 
     def test_must_change_flag_roundtrip(self):
         uid = self.auth.create_user("admin", "Init-Pass-2026!x", must_change=True)
@@ -188,7 +211,7 @@ class MountPathTests(unittest.TestCase):
     def tearDown(self):
         for k in ("PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR", "PCC_BASE_PATH"):
             os.environ.pop(k, None)
-        _fresh_modules()
+        _restore_config()
 
     def test_mount_path_normalisation(self):
         from pcc.config import CONFIG
@@ -209,7 +232,7 @@ class PortAvailabilityTests(unittest.TestCase):
     def tearDown(self):
         for k in ("PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR"):
             os.environ.pop(k, None)
-        _fresh_modules()
+        _restore_config()
 
     def test_bind_check_detects_occupied_port(self):
         import socket
@@ -247,7 +270,7 @@ class HostNormalizationTests(unittest.TestCase):
     def tearDown(self):
         for k in ("PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR"):
             os.environ.pop(k, None)
-        _fresh_modules()
+        _restore_config()
 
     def _ctx(self):
         from pcc.context import Ctx
