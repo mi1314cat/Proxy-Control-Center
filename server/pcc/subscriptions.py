@@ -163,6 +163,25 @@ class SubscriptionManager:
             row["revoked_at"] = now
         return self.db.update("subscriptions", "id", sub_id, row)
 
+    def rotate(self, sub_id: str) -> dict | None:
+        """换发新 token：旧 token 立即失效，返回含明文 token 的新记录。"""
+        import hashlib
+        import json
+        import secrets
+        import time as _t
+
+        row = self.get_by_id(sub_id)
+        if row is None:
+            return None
+        token = secrets.token_urlsafe(32)
+        hint = token[-6:]
+        self.db.execute(
+            "UPDATE subscriptions SET token_hash=?, token_hint=?, created_at=? WHERE id=?",
+            (hashlib.sha256(token.encode()).hexdigest(), hint, _t.time(), sub_id))
+        self.db.execute("DELETE FROM subscription_tickets WHERE subscription_id=?", (sub_id,))
+        return {"id": sub_id, "token": token, "token_hint": hint,
+                "kernels": json.loads(row["kernels"]) if isinstance(row["kernels"], str) else row["kernels"]}
+
     def disable(self, sub_id: str) -> int:
         return self.set_state(sub_id, "disabled")
 

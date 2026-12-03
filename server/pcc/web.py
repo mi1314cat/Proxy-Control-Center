@@ -286,6 +286,15 @@ def sse_event(data: Any, event: str | None = None, id: str | None = None) -> byt
 
 # --------------------------------------------------------------------------- server
 class _Handler(BaseHTTPRequestHandler):
+    #: BaseHTTPRequestHandler 用它给连接设置超时；超时后走 handle_timeout → 关闭连接
+    timeout = 30
+
+    def handle_timeout(self):  # noqa: D401
+        try:
+            self.connection.close()
+        except OSError:
+            pass
+
     server_version = "PCC/1.0"
     sys_version = ""
     protocol_version = "HTTP/1.1"
@@ -473,14 +482,44 @@ class _Server(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
 
+    #: 单个连接的读写超时。防止半开连接长期占用工作线程。
+    request_timeout = 30.0
+    #: TLS 握手超时。必须远小于 request_timeout：
+    #: 实测有客户端连上后不做握手就断开，若在 accept 循环里握手会把整个服务卡死。
+    handshake_timeout = 10.0
+
     def __init__(self, addr, app: "App", tls: tuple[str, str] | None = None):
-        super().__init__(addr, _Handler)
         self.app = app
+        self.tls_ctx = None
         if tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(tls[0], tls[1])
-            self.socket = ctx.wrap_socket(self.socket, server_side=True)
+            self.tls_ctx = ctx
+        super().__init__(addr, _Handler)
+
+    def process_request_thread(self, request, client_address):
+        """在**工作线程**里完成 TLS 握手。
+
+        历史问题：把监听 socket 直接 wrap 成 TLS 后，握手发生在 accept 循环中，
+        只要有一个客户端连上不握手（或握手到一半断开），整个服务就会停止响应。
+        改为每连接在工作线程里握手：坏连接只影响它自己那个线程。
+        """
+        if self.tls_ctx is not None:
+            try:
+                request.settimeout(self.handshake_timeout)
+                request = self.tls_ctx.wrap_socket(request, server_side=True)
+            except (ssl.SSLError, OSError, TimeoutError):
+                try:
+                    request.close()
+                except OSError:
+                    pass
+                return
+        try:
+            request.settimeout(self.request_timeout)
+        except OSError:
+            pass
+        super().process_request_thread(request, client_address)
 
     def server_bind(self):
         try:

@@ -192,6 +192,27 @@ def register(router, ctx: Ctx) -> None:
             mgr.enable(sub_id)
         elif action == "revoke":
             mgr.revoke(sub_id)
+        elif action == "rotate":
+            # 重新生成 token：旧链接立即失效，返回新明文链接（只此一次）
+            new = mgr.rotate(sub_id) if hasattr(mgr, "rotate") else None
+            if not new:
+                # 没有内置 rotate 时用「撤销 + 新建」等价实现
+                row = mgr.get_by_id(sub_id)
+                import json as _json
+                kernels = _json.loads(row["kernels"]) if isinstance(row["kernels"], str) else (row["kernels"] or [])
+                ctx.db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
+                ctx.db.execute("DELETE FROM subscription_kernel_stats WHERE subscription_id=?", (sub_id,))
+                ctx.db.execute("DELETE FROM subscription_tickets WHERE subscription_id=?", (sub_id,))
+                new = mgr.create(label=row["label"] or "", kernels=kernels,
+                                 ttl_seconds=int(row["ttl_seconds"] or 0) or None,
+                                 max_syncs=int(row["max_syncs"] or 0) or None,
+                                 created_by="rotate")
+            base = resolve_public_base(ctx)
+            url = f"{base}/sub/{new['token']}" if base.startswith("http") else f"{CONFIG.mount_path}/sub/{new['token']}"
+            ctx.db.audit(f"user:{req.ctx.get('user', {}).get('username', '?')}",
+                         "subscription.rotate", target=sub_id, ip=req.client_ip)
+            return {"ok": True, "rotated": True, "id": new.get("id"),
+                    "url": url, "token_hint": new.get("token_hint")}
         elif action == "delete":
             ctx.db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
             ctx.db.execute("DELETE FROM subscription_kernel_stats WHERE subscription_id=?",

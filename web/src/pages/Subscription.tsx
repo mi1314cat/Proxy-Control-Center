@@ -6,7 +6,7 @@ import {
 import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL, type ChannelStatus, type SubscriptionRow } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, EmptyState, Field, Modal, PageHeader, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Modal, PageHeader, Spinner, useToast } from '../components/ui'
 import ClientSubPanel from './ClientSubPanel'
 
 const STATE_LABEL: Record<string, string> = {
@@ -26,6 +26,7 @@ export default function Subscription() {
   const [channels, setChannels] = useState<Record<string, ChannelStatus>>({})
   const [loading, setLoading] = useState(true)
   const [publicBase, setPublicBase] = useState('')
+  const [rotated, setRotated] = useState<string | null>(null)
   const [err, setErr] = useState('')
   const [creating, setCreating] = useState(false)
   const [justCreated, setJustCreated] = useState<{ url: string; label: string } | null>(null)
@@ -50,9 +51,16 @@ export default function Subscription() {
 
   const act = async (row: SubscriptionRow, action: string) => {
     if (action === 'delete' && !confirm(`确认删除订阅「${row.label || row.id}」？访问记录会一并删除。`)) return
+    if (action === 'rotate' && !confirm(
+      '重新生成后，旧链接会立即失效，需要把新链接重新填到客户端。\n继续？')) return
     try {
-      await api.post(`/api/subscriptions/${row.id}/action`, { action })
-      push('ok', '已执行：' + action)
+      const r = await api.post<{ url?: string }>(`/api/subscriptions/${row.id}/action`, { action })
+      if (r?.url) {
+        setRotated(r.url)
+        push('ok', '已生成新链接（只显示这一次）')
+      } else {
+        push('ok', '已执行：' + action)
+      }
       await load()
     } catch (e) {
       push('err', e instanceof Error ? e.message : String(e))
@@ -69,6 +77,18 @@ export default function Subscription() {
 
   return (
     <div className="space-y-4">
+      <Modal open={!!rotated} onClose={() => setRotated(null)} title="新的订阅链接"
+        footer={<button className="btn-primary btn-sm" onClick={() => setRotated(null)}>我已保存</button>}>
+        <div className="space-y-2">
+          <div className="text-[11.5px] text-muted">
+            这个链接只会显示这一次（服务端只存哈希）。请立刻复制到客户端。
+          </div>
+          <code className="block break-all rounded-lg border border-line bg-elevated px-3 py-2 font-mono text-[11.5px]">
+            {rotated}
+          </code>
+          {rotated && <CopyButton text={rotated} label="复制链接" />}
+        </div>
+      </Modal>
       {publicBase && (
         <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
           当前对外地址：<code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10.5px]">{publicBase}</code>
@@ -166,6 +186,10 @@ export default function Subscription() {
                             <PlayCircle size={13} />
                           </button>
                         ) : null}
+                        <button className="btn-ghost btn-sm" title="重新生成链接（旧链接立即失效）"
+                          onClick={() => void act(r, 'rotate')} disabled={r.state === 'revoked'}>
+                          <RefreshCw size={13} />
+                        </button>
                         {r.state !== 'revoked' && (
                           <button className="btn-ghost btn-sm" title="撤销" onClick={() => void act(r, 'revoke')}>
                             <Trash2 size={13} />

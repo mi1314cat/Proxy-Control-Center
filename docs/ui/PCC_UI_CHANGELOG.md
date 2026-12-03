@@ -153,6 +153,21 @@
 新增后端：`server/pcc/api_share_live.py`；`egress.py` 增加 `SCOPES/apply_system/clear_system/system_status`；
 `api_sub_admin.resolve_public_base`；`api_client` egress 支持 `scope`；CLI `proxyctl egress system on|off`。
 
+## 7.2 追加：订阅拉取失败的三层根因修复
+
+用户反馈「客户端创建订阅 500 / 服务端没有拉取记录」。排查后是**三个独立问题叠加**：
+
+| # | 根因 | 证据 | 修复 |
+|---|---|---|---|
+| 1 | **服务端 TLS 握手阻塞 accept 循环**（最严重） | `_Server` 把监听 socket 直接 `wrap_socket`，握手在主循环里做；一个半开连接就让 `curl localhost/api/health` 返回 000，两个线程卡在 futex | 改为**每连接在工作线程里握手**，加 `handshake_timeout=10s` / `request_timeout=30s`；回归测试：10 个不握手的连接下 health 仍 0.1s 返回 |
+| 2 | **自签证书无法用系统 CA 校验** | `SSLCertVerificationError: self-signed certificate` | 实现 **TOFU 指纹信任**：`CertUntrusted` 携带 SHA-256 指纹，UI 显示指纹并由用户确认后仅按指纹校验（换证书即拒绝）。`load()` 之前漏读 `pin_sha256` 的 bug 一并修掉 |
+| 3 | **CC 直连 RN 公网链路抖动** | 实测握手成功率约 40%（与 TLS 版本无关）；经本地代理 1.3–1.5s 稳定 | 采纳用户建议：**优先走本地内核的 HTTP 入站**（mihomo 7890 / sing-box 2080 / xray 10808）拉订阅；本机地址自动直连；失败有限重试（4 次）；UI 显示「拉取通道」 |
+
+附带修复：
+- 订阅链接显示内网主机名 → 已改为公网 IP（见 7.1）
+- 新增「重新生成链接」（`rotate`）：服务端只存哈希，旧链接一旦丢失无法还原，
+  现在可随时换发并在弹窗里一次性显示新链接
+
 ## 8. 部署边界纠正（重要）
 
 本次验收初期曾在一台**本机临时实例**（127.0.0.1:18800）上取数，违反了
