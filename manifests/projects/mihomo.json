@@ -145,6 +145,52 @@
   },
   "actions": [
     {
+      "id": "panel.open.client",
+      "title": "打开 Mihomo 客户端面板（原生菜单）",
+      "role": "client",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的客户端面板。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/src/client.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "src/client.sh",
+          "client.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "confidence": "verified"
+    },
+    {
+      "id": "panel.open",
+      "title": "打开 Mihomo 服务端面板（原生菜单）",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的服务端面板。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/src/server.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "src/server.sh",
+          "server.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "confidence": "verified"
+    },
+    {
       "id": "service.start",
       "title": "启动服务",
       "role": "server",

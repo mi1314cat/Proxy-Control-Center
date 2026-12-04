@@ -216,8 +216,9 @@ export default function KernelWorkspace() {
               </button>
             ) : null}
             {!readonly && (
-              <Link to="/console" className="btn-ghost btn-sm">
-                <TerminalSquare size={13} /> 原生菜单
+              <Link to={`/console?project=${projectId}&role=${currentRole}&intent=menu`}
+                className="btn-ghost btn-sm">
+                <TerminalSquare size={13} /> 打开内核面板
               </Link>
             )}
           </>
