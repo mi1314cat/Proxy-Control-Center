@@ -9,6 +9,7 @@
     "summary": "Sing-box 服务端/客户端（JSON、-C 配置目录、批量生成）",
     "script_roots": [
       "{_install_dir}",
+      "/usr/local/bin",
       "{_scripts}",
       "{_scripts_base}"
     ],
@@ -151,12 +152,13 @@
       "params": {},
       "exec": {
         "kind": "pty",
-        "path": "{_scripts}/client.sh",
+        "path": "{_install_dir}/client.sh",
         "steps": [],
         "args": [],
         "env": {},
         "initial_wait": 2.0,
         "path_candidates": [
+          "sb-client",
           "client.sh",
           "src/client/client.sh"
         ]
