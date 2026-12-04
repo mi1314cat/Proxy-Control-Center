@@ -81,6 +81,48 @@ def _is_dir_config(path: str) -> bool:
     return "." not in base
 
 
+def _runtime_config_dir(kernel: str, info: dict) -> str:
+    """从 systemd 单元推导内核**真正**使用的配置目录/文件。
+
+    背景（实测）：mihomo-client 实际是 `-d /root/catmi/mihomo-client/conf`，
+    xray 实际是 `-config .../runtime/xray-client.json`；
+    而早期常量里的路径写成了 `.../mihomo-client/config.yaml`、`.../config/`，
+    于是"同步成功"但内核根本没读到 —— 属于假成功，必须拦下来。
+    """
+    import re
+    import subprocess
+    unit = (info.get("unit") or "").strip()
+    if not unit:
+        return ""
+    try:
+        out = subprocess.run(["systemctl", "cat", unit], capture_output=True,
+                             text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if out.returncode != 0:
+        return ""
+    line = next((l for l in out.stdout.splitlines() if l.startswith("ExecStart=")), "")
+    if not line:
+        return ""
+    toks = line.split()
+    for i, tok in enumerate(toks):
+        for flag in ("-d", "-D", "-C", "-config", "-c", "--config", "-confdir"):
+            if tok == flag and i + 1 < len(toks):
+                return toks[i + 1]
+            if tok.startswith(flag + "="):
+                return tok.split("=", 1)[1]
+    return ""
+
+
+def _is_under(path: str, parent: str) -> bool:
+    try:
+        path = os.path.abspath(path)
+        parent = os.path.abspath(parent)
+        return path == parent or path.startswith(parent.rstrip("/") + "/")
+    except (OSError, ValueError):
+        return False
+
+
 def _target_file(kernel: str, info: dict) -> str:
     cfg = info.get("config") or ""
     if _is_dir_config(cfg):
@@ -233,6 +275,20 @@ class ClientApplier:
             return ApplyResult(kernel=kernel, ok=True, stage="validate",
                                message="静态校验通过", validation=validation)
         target = _target_file(kernel, info)
+        # 防呆：目标路径必须落在这个内核**真正**读取的配置目录里，
+        # 否则写入会被内核忽略（假成功），宁可失败也不静默写错地方。
+        real = _runtime_config_dir(kernel, info)
+        if real:
+            real_parent = real if os.path.isdir(real) else os.path.dirname(real)
+            if not _is_under(target, real_parent):
+                return ApplyResult(
+                    kernel=kernel, ok=False, stage="preflight",
+                    message=(f"写入路径与内核实际配置目录不一致，已阻止："
+                             f"目标 {target}，内核实际读取 {real}。"
+                             "该内核的导入需要接入它自己的生成器（xbd / client.sh），"
+                             "PCC 不会绕过它直接写原始配置。"),
+                    validation={"cmd": "preflight", "ok": False,
+                                "detail": f"target={target} runtime={real}"})
         parent = os.path.dirname(os.path.abspath(target))
         os.makedirs(parent, exist_ok=True)
         tmp = os.path.join(parent, f".pcc-tmp-{uuid.uuid4().hex}")
@@ -305,6 +361,20 @@ class ClientApplier:
             validation = None
 
         target = _target_file(kernel, info)
+        # 防呆：目标路径必须落在这个内核**真正**读取的配置目录里，
+        # 否则写入会被内核忽略（假成功），宁可失败也不静默写错地方。
+        real = _runtime_config_dir(kernel, info)
+        if real:
+            real_parent = real if os.path.isdir(real) else os.path.dirname(real)
+            if not _is_under(target, real_parent):
+                return ApplyResult(
+                    kernel=kernel, ok=False, stage="preflight",
+                    message=(f"写入路径与内核实际配置目录不一致，已阻止："
+                             f"目标 {target}，内核实际读取 {real}。"
+                             "该内核的导入需要接入它自己的生成器（xbd / client.sh），"
+                             "PCC 不会绕过它直接写原始配置。"),
+                    validation={"cmd": "preflight", "ok": False,
+                                "detail": f"target={target} runtime={real}"})
         parent = os.path.dirname(os.path.abspath(target))
         os.makedirs(parent, exist_ok=True)
 
