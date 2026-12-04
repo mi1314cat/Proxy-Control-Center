@@ -32,6 +32,7 @@ NO_COLOR="${NO_COLOR:-}"
 ASSUME_YES=0
 PURGE=0
 FORCE_ROLE_SWITCH=0
+WITH_KERNELS=0
 MODE=""
 PCC_SRC="${PCC_SRC:-}"
 
@@ -537,6 +538,125 @@ uninstall_role() {
   else
     ok "已移除服务，数据保留：$DATA / $ETC"
   fi
+
+  if [[ "$WITH_KERNELS" == 1 ]]; then
+    remove_kernels
+  fi
+}
+
+# ---------------------------------------------------------------- 内核清理（可选）
+# 只清理**本项目清单里登记的**内核单元与目录，逐条列出并要求输入确认词。
+# 不做通配匹配，避免误删用户自己的其它服务。
+remove_kernels() {
+  need_root
+  local mdir="$SRC_DIR/manifests/projects"
+  [[ -d "$mdir" ]] || mdir="$ROOT/manifests/projects"
+  if [[ ! -d "$mdir" ]]; then
+    warn "找不到 manifests，无法确定内核清单；已跳过内核清理"
+    return 0
+  fi
+
+  local -a units=() paths=()
+  while IFS=$'\t' read -r k svc idir cfgdir; do
+    [[ -z "$svc" ]] && continue
+    units+=("$svc")
+    [[ -n "$idir" ]] && paths+=("$idir")
+    [[ -n "$cfgdir" && "$cfgdir" != "$idir" ]] && paths+=("$cfgdir")
+  done < <(python3 - "$mdir" "$ROLE" <<'PYEOF'
+import json, glob, sys, os
+mdir, role = sys.argv[1], sys.argv[2]
+for f in sorted(glob.glob(os.path.join(mdir, "*.json"))):
+    try:
+        d = json.load(open(f, encoding="utf-8"))
+    except Exception:
+        continue
+    p = d.get("project") or {}
+    r = (p.get("roles") or {}).get(role) or {}
+    if not r.get("supported"):
+        continue
+    svc = (r.get("service_name") or "").strip()
+    idir = (r.get("install_dir") or "").strip()
+    cfg = (r.get("config_path") or "").strip()
+    if svc or idir:
+        print("\t".join([p.get("id", ""), svc, idir, cfg]))
+PYEOF
+)
+
+  if [[ ${#units[@]} -eq 0 ]]; then
+    info "该角色没有登记需要清理的内核"
+    return 0
+  fi
+
+  say ""
+  say "${C_ERR}以下内核服务与目录将被停止并删除：${C_RESET}"
+  local u
+  for u in "${units[@]}"; do
+    if systemctl list-unit-files "$u" >/dev/null 2>&1 && [[ -n "$(systemctl list-unit-files "$u" 2>/dev/null | head -1)" ]]; then
+      say "  单元  $u  ($(systemctl is-active "$u" 2>/dev/null | head -1))"
+    else
+      say "  单元  $u  ${DIM}(未安装)${C_RESET}"
+    fi
+  done
+  # 去重：配置文件如果已经在某个安装目录里，就不再单列（删除父目录时一并删掉）
+  local -a show=()
+  local pd q in_parent
+  for pd in "${paths[@]}"; do
+    in_parent=0
+    for q in "${paths[@]}"; do
+      [[ "$pd" == "$q" ]] && continue
+      case "$pd" in "$q"/*) in_parent=1 ;; esac
+    done
+    [[ $in_parent -eq 0 ]] && show+=("$pd")
+  done
+  for pd in "${show[@]}"; do
+    [[ -e "$pd" ]] && say "  目录  $pd  ($(du -sh "$pd" 2>/dev/null | cut -f1))" || say "  目录  $pd ${DIM}(不存在)${C_RESET}"
+  done
+  say ""
+  if [[ "${PCC_KERNEL_RM_DRYRUN:-0}" == "1" ]]; then
+    info "PCC_KERNEL_RM_DRYRUN=1：只列出，不删除"
+    return 0
+  fi
+  warn "这会删除这些内核的配置与节点（包含你手工建的内容）。"
+  printf "  如果确认，请输入 ${C_ERR}DELETE-KERNELS${C_RESET} ："
+  local ans=""
+  read -r ans || ans=""
+  [[ "$ans" == "DELETE-KERNELS" ]] || { info "已取消内核清理（PCC 本身已卸载）"; return 0; }
+
+  local kb="/root/pcc-kernel-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+  local -a exist=()
+  for pd in "${paths[@]}"; do [[ -e "$pd" ]] && exist+=("$pd"); done
+  if [[ ${#exist[@]} -gt 0 ]]; then
+    tar czf "$kb" "${exist[@]}" 2>/dev/null && info "已备份到 $kb"
+  fi
+
+  for u in "${units[@]}"; do
+    systemctl stop "$u" >/dev/null 2>&1 || true
+    systemctl disable "$u" >/dev/null 2>&1 || true
+    local f="/etc/systemd/system/$u"
+    [[ -f "$f" ]] && rm -f "$f"
+    # 模板单元（如 hysteria-server@.service）与其实例
+    # 模板单元：hysteria-server.service -> hysteria-server@.service，
+    # 并把它的实例（hysteria-server@xxx.service）一并停用删除
+    local base="${u%.service}"
+    local tpl="${base}@.service"
+    if [[ -f "/etc/systemd/system/$tpl" ]]; then
+      while read -r inst; do
+        [[ -z "$inst" ]] && continue
+        systemctl stop "$inst" >/dev/null 2>&1 || true
+        systemctl disable "$inst" >/dev/null 2>&1 || true
+        say "  已停止并移除实例 $inst"
+      done < <(systemctl list-units --all --plain --no-legend "${base}@*" 2>/dev/null | awk '{print $1}')
+      systemctl disable "$tpl" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/$tpl"
+      say "  已移除模板 $tpl"
+    fi
+    say "  已停止并移除 $u"
+  done
+  systemctl daemon-reload
+  for pd in "${paths[@]}"; do
+    [[ -e "$pd" ]] && rm -rf "$pd" && say "  已删除 $pd"
+  done
+  ok "内核清理完成（备份：${kb}）"
 }
 
 cleanup_legacy_agent() {
@@ -655,7 +775,10 @@ Proxy Control Center 安装管理器 v$PCC_VERSION（双角色）
   bash install.sh --mode server      安装服务端 Web（RN）
   bash install.sh --mode client      安装客户端 Web（CC）
   bash install.sh --mode update      更新已安装的角色
-  bash install.sh --mode uninstall [--purge]
+  bash install.sh --mode uninstall [--purge] [--with-kernels]
+                        --purge         连 PCC 的数据/配置一起删
+                        --with-kernels  同时停止并删除本项目清单里登记的内核
+                                        （会逐条列出并要求输入 DELETE-KERNELS 确认）
   bash install.sh --mode status | diag
   bash install.sh --mode cleanup-agent
 
@@ -709,6 +832,8 @@ while [[ $# -gt 0 ]]; do
     --tag) DEPLOY_TAG="$2"; shift 2 ;;
     --src) PCC_SRC="$2"; shift 2 ;;
     --purge) PURGE=1; shift ;;
+    --with-kernels) WITH_KERNELS=1; shift ;;
+    --kernels-only) WITH_KERNELS=1; PURGE=1; shift ;;   # = --purge --with-kernels
     --force-role-switch) FORCE_ROLE_SWITCH=1; shift ;;
     -y|--yes) ASSUME_YES=1; shift ;;
     -h|--help) usage; exit 0 ;;

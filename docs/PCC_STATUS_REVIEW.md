@@ -162,3 +162,28 @@
 - 不碰 iptables / TUN / Docker 网络
 - 不在任何第三方机器部署 PCC（曾经犯过一次，已纠正并清理）
 - 不写用户的原始内核配置（写入前有 preflight 校验，路径不符直接拒绝）
+
+---
+
+## 七、卸载能力增强（2026-12-04 追加）
+
+原来只有 `--mode uninstall [--purge]`，只删 PCC 自己。现在支持**按需连内核一起删**：
+
+```bash
+# 只卸 PCC（保留数据）
+bash install.sh --mode uninstall --role server
+
+# 卸 PCC 并删数据
+bash install.sh --mode uninstall --role server --purge
+
+# 卸 PCC 并**同时删除内核服务与目录**（会逐条列出并要求输入 DELETE-KERNELS）
+bash install.sh --mode uninstall --role server --with-kernels
+```
+
+安全设计：
+- 内核清单**只来自本项目 manifests**（`project.roles.<role>.service_name/install_dir/config_path`），
+  不做通配匹配，避免误删你其它服务；
+- 先打印将被删除的单元（含状态/大小）与目录，必须手动输入 `DELETE-KERNELS` 才执行；
+- 删除前自动打包备份到 `/root/pcc-kernel-backup-<时间>.tar.gz`；
+- 支持模板单元（如 `hysteria-server@.service`）及其全部实例；
+- `PCC_KERNEL_RM_DRYRUN=1` 可只列出不删除（实测 CC：4 个单元 + 4 个目录 ≈ 573M）。
