@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -63,6 +65,126 @@ class SubConfig:
                 "label": self.label, "saved_at": self.saved_at,
                 "last_sync": self.last_sync, "last_result": self.last_result,
                 "last_kernels": self.last_kernels}
+
+
+# --------------------------------------------------------------------------- 多订阅
+SOURCES_KEY = "client.subscriptions"
+
+
+@dataclass
+class Source:
+    """一台服务端的订阅来源。多个来源各自独立，互不覆盖。"""
+    id: str = ""
+    label: str = ""
+    prefix: str = ""          # 节点名前缀（写入片段时用于去重）
+    url: str = ""
+    token: str = ""
+    pin_sha256: str = ""
+    insecure: bool = False
+    via_proxy: str = "auto"
+    enabled: bool = True
+    saved_at: float | None = None
+    last_sync: float | None = None
+    last_result: str = ""
+    last_kernels: list[str] = field(default_factory=list)
+
+    def cfg(self) -> "SubConfig":
+        return SubConfig(url=self.url, token=self.token, pin_sha256=self.pin_sha256,
+                         insecure=self.insecure, via_proxy=self.via_proxy,
+                         label=self.label, saved_at=self.saved_at,
+                         last_sync=self.last_sync, last_result=self.last_result,
+                         last_kernels=list(self.last_kernels))
+
+    def to_dict(self) -> dict:
+        head = self.url.rsplit("/", 1)[0] if self.url else ""
+        masked = (head + "/" + (self.token[:6] + "…")) if self.url else ""
+        return {"id": self.id, "label": self.label, "prefix": self.prefix,
+                "url_masked": masked, "configured": bool(self.url),
+                "pin_sha256": self.pin_sha256, "insecure": self.insecure,
+                "via_proxy": self.via_proxy, "enabled": self.enabled,
+                "saved_at": self.saved_at, "last_sync": self.last_sync,
+                "last_result": self.last_result, "last_kernels": self.last_kernels}
+
+
+def _new_source_id() -> str:
+    return "src_" + uuid.uuid4().hex[:8]
+
+
+def load_sources(db) -> list[Source]:
+    """读多订阅；老版本的单条配置会自动迁移成第一个来源。"""
+    row = db.q1("SELECT value FROM settings WHERE key=?", (SOURCES_KEY,))
+    out: list[Source] = []
+    if row and row["value"]:
+        try:
+            doc = json.loads(row["value"])
+            for d in (doc.get("sources") or []):
+                out.append(Source(
+                    id=d.get("id") or _new_source_id(),
+                    label=d.get("label", "") or "",
+                    prefix=d.get("prefix", "") or "",
+                    url=d.get("url", "") or "",
+                    token=d.get("token", "") or "",
+                    pin_sha256=d.get("pin_sha256", "") or "",
+                    insecure=bool(d.get("insecure")),
+                    via_proxy=d.get("via_proxy", "auto") or "auto",
+                    enabled=bool(d.get("enabled", True)),
+                    saved_at=d.get("saved_at"),
+                    last_sync=d.get("last_sync"),
+                    last_result=d.get("last_result", "") or "",
+                    last_kernels=d.get("last_kernels") or [],
+                ))
+        except ValueError:
+            pass
+
+    if not out:
+        legacy = load(db)
+        if legacy.url:
+            out.append(Source(id=_new_source_id(), label=legacy.label or "默认来源",
+                              url=legacy.url, token=legacy.token,
+                              pin_sha256=legacy.pin_sha256,
+                              insecure=legacy.insecure, via_proxy=legacy.via_proxy,
+                              saved_at=legacy.saved_at, last_sync=legacy.last_sync,
+                              last_result=legacy.last_result,
+                              last_kernels=list(legacy.last_kernels)))
+            save_sources(db, out)
+    return out
+
+
+def save_sources(db, sources: list[Source]) -> None:
+    payload = json.dumps({"sources": [s.__dict__ for s in sources]},
+                         ensure_ascii=False)
+    if db.q1("SELECT 1 FROM settings WHERE key=?", (SOURCES_KEY,)):
+        db.execute("UPDATE settings SET value=? WHERE key=?", (payload, SOURCES_KEY))
+    else:
+        db.insert("settings", {"key": SOURCES_KEY, "value": payload})
+
+
+def get_source(db, source_id: str) -> Source | None:
+    for s in load_sources(db):
+        if s.id == source_id:
+            return s
+    return None
+
+
+def upsert_source(db, source: Source) -> Source:
+    items = load_sources(db)
+    for i, s in enumerate(items):
+        if s.id == source.id:
+            items[i] = source
+            break
+    else:
+        items.append(source)
+    save_sources(db, items)
+    return source
+
+
+def remove_source(db, source_id: str) -> bool:
+    items = load_sources(db)
+    left = [s for s in items if s.id != source_id]
+    if len(left) == len(items):
+        return False
+    save_sources(db, left)
+    return True
 
 
 # --------------------------------------------------------------------------- 持久化
@@ -333,6 +455,33 @@ def pick_local_proxy(db, cfg: "SubConfig | None" = None) -> tuple[str, int] | No
     return None
 
 
+def pick_local_proxies(db, cfg: "SubConfig | None" = None) -> list[tuple[str, int]]:
+    """按可用性排序的本地代理候选（去重）。
+
+    实测：同一个订阅地址，经 mihomo 7890 可能要 40s，经 sing-box 2080 只要 0.5s。
+    所以不要死磕一个——按顺序切换候选，任一成功就返回。
+    """
+    mode = (cfg.via_proxy if cfg else "auto") or "auto"
+    if mode == "off":
+        return []
+    out: list[tuple[str, int]] = []
+    st = egress.load_state(db)
+    cand = st.candidate or {}
+    if (st.choice != "direct" and (cand.get("scheme") or "") == "http"
+            and cand.get("host") and cand.get("port")):
+        out.append((str(cand["host"]), int(cand["port"])))
+    try:
+        usable, _ex = egress.discover()
+    except Exception:                        # noqa: BLE001
+        usable = []
+    for c in usable:
+        if (c.scheme or "") == "http" and c.host in ("127.0.0.1", "localhost", "::1"):
+            pair = (c.host, int(c.port))
+            if pair not in out:
+                out.append(pair)
+    return out
+
+
 def _http_get(db, url: str, *, timeout: float = 20.0,
               headers: dict | None = None) -> tuple[int, bytes, dict]:
     """按订阅配置的信任策略拉取；未配置时走系统 CA。"""
@@ -340,12 +489,23 @@ def _http_get(db, url: str, *, timeout: float = 20.0,
     # 目标是本机地址时绝不走代理（否则会把本地请求绕进代理，既慢又可能不通）
     _host = (urllib.parse.urlsplit(url).hostname or "").lower()
     _is_local = _host in ("127.0.0.1", "localhost", "::1") or _host.startswith("127.")
-    proxy = None if _is_local else pick_local_proxy(db, cfg)
-    if proxy is None and (cfg.via_proxy or "auto") == "require":
+    proxies = [] if _is_local else pick_local_proxies(db, cfg)
+    if not proxies and not _is_local and (cfg.via_proxy or "auto") == "require":
         raise NetworkError("设置为「只走本地代理」，但没有发现可用的本地 HTTP 代理端口")
+    last: Exception | None = None
+    # 依次尝试每个候选代理，最后再试直连；避免因为某一个代理慢/坏而整体失败
+    for proxy in proxies:
+        try:
+            return _request(url, headers=headers, timeout=max(timeout, 20.0),
+                            pin=cfg.pin_sha256, insecure=cfg.insecure,
+                            proxy=proxy, attempts=2)
+        except CertUntrusted:
+            raise
+        except NetworkError as e:
+            last = e
     try:
         return _request(url, headers=headers, timeout=max(timeout, 20.0),
-                        pin=cfg.pin_sha256, insecure=cfg.insecure, proxy=proxy)
+                        pin=cfg.pin_sha256, insecure=cfg.insecure, proxy=None)
     except (CertUntrusted, NetworkError):
         raise
     except Exception:                        # noqa: BLE001
@@ -447,55 +607,264 @@ def _applier(dry_run: bool = False):
                          dry_run=dry_run, wait_seconds=2.0)
 
 
-def sync(db, kernels: list[str], *, dry_run: bool = False) -> dict:
-    """一次同步：manifest(扣 1 次额度) + 选中通道的内容拉取与应用。"""
-    cfg = load(db)
-    if not cfg.url:
-        raise ValueError("尚未保存订阅地址")
-    base, token = parse_url(cfg.url)
+#: 只有这些内核的客户端能**原生合并**分片目录（实测确认）：
+#:   sing-box: `-C <dir>` 合并 conf/*.json
+#:   mihomo : conf/config.yaml 单文件，没有 merge.py，不认 config.d
+#:   xray   : `-config runtime/xray-client.json` 单文件，节点由 xbd 生成
+FRAGMENT_SUPPORT = {"sing-box": "/opt/sb-client/conf"}
+
+
+def _singbox_existing_tags(conf_dir: str, exclude: str = "") -> set[str]:
+    """收集现有片段里的 tag。
+
+    exclude：**本次要覆盖的那个片段**。必须排除，否则每次同步都会把自己上一次
+    写的 tag 当成"已占用"，导致后缀越加越长（命名漂移、永远不幂等）。
+    """
+    tags: set[str] = set()
+    try:
+        names = sorted(n for n in os.listdir(conf_dir) if n.endswith(".json"))
+    except OSError:
+        return tags
+    for n in names:
+        if exclude and n == exclude:
+            continue
+        try:
+            doc = json.load(open(os.path.join(conf_dir, n), encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for key in ("outbounds", "inbounds"):
+            for item in (doc.get(key) or []):
+                if isinstance(item, dict) and item.get("tag"):
+                    tags.add(str(item["tag"]))
+    return tags
+
+
+def _dedupe_singbox_outbounds(content: str, *, conf_dir: str, prefix: str,
+                              exclude: str = "") -> tuple[str, list[str]]:
+    """把来源 outbounds 的 tag 去重：与现有片段/同名来源冲突时加后缀。
+
+    只改 tag，不动其它字段；也不改 route 规则（新 tag 未被引用，属安全增量）。
+    """
+    try:
+        doc = json.loads(content)
+    except ValueError:
+        return content, []
+    if not isinstance(doc, dict):
+        return content, []
+    out = doc.get("outbounds")
+    if not isinstance(out, list):
+        return content, []
+    used = _singbox_existing_tags(conf_dir, exclude=exclude)
+    renamed: list[str] = []
+    suffix = ("-" + prefix) if prefix else ""
+    for item in out:
+        if not isinstance(item, dict):
+            continue
+        tag = str(item.get("tag") or "")
+        if not tag:
+            continue
+        new_tag = tag
+        if new_tag in used and suffix:
+            new_tag = tag + suffix
+        n = 2
+        while new_tag in used:
+            new_tag = f"{tag}{suffix}-{n}"
+            n += 1
+        if new_tag != tag:
+            renamed.append(f"{tag} → {new_tag}")
+            item["tag"] = new_tag
+        used.add(new_tag)
+    return json.dumps(doc, ensure_ascii=False, indent=2), renamed
+
+
+def _apply_singbox_fragment(source: "Source", content: str) -> dict:
+    """把该来源的 outbounds 写成独立片段文件并让 sing-box 校验。
+
+    为什么要分片：sing-box 客户端用 `-C` 合并目录，多来源各写一个文件天然隔离，
+    不会像整文件替换那样把别人的节点覆盖掉。
+    """
+    import shutil
+    conf_dir = FRAGMENT_SUPPORT["sing-box"]
+    if not os.path.isdir(conf_dir):
+        return {"ok": False, "stage": "preflight",
+                "message": f"找不到 sing-box 客户端配置目录 {conf_dir}"}
+    fname = f"90-pcc-{_safe_token(source)}.json"
+    text, renamed = _dedupe_singbox_outbounds(content, conf_dir=conf_dir,
+                                              prefix=source.prefix or source.id,
+                                              exclude=fname)
+    target = os.path.join(conf_dir, fname)
+    backup = ""
+    try:
+        if os.path.exists(target):
+            backup = target + ".pcc-bak"
+            shutil.copy2(target, backup)
+        tmp = target + ".pcc-tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, target)
+        code, out = _run(["bash", "-lc",
+                          f"cd {conf_dir} && /opt/sb-client/core/sing-box check "
+                          f"-D {conf_dir} -C {conf_dir}"], timeout=30)
+        if code != 0:
+            if backup and os.path.exists(backup):
+                os.replace(backup, target)
+            else:
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+            detail = (out or "").strip()[-400:] or "无输出"
+            return {"ok": False, "stage": "validate",
+                    "message": f"sing-box 校验失败，已回滚：{detail[:160]}",
+                    "validation": {"cmd": "sing-box check", "ok": False,
+                                   "detail": detail}}
+        return {"ok": True, "stage": "done",
+                "message": f"已写入片段 {fname}" + (f"；tag 去重 {len(renamed)} 项" if renamed else ""),
+                "fragment": target, "renamed": renamed,
+                "validation": {"cmd": "sing-box check", "ok": True, "detail": (out or "")[-200:]}}
+    except OSError as e:
+        return {"ok": False, "stage": "write", "message": f"写入片段失败: {e}"}
+
+
+def _safe_token(source: "Source") -> str:
+    raw = (source.prefix or source.label or source.id or "src")
+    return re.sub(r"[^A-Za-z0-9_-]", "_", raw)[:24] or "src"
+
+
+def _run(argv: list[str], timeout: int = 30):
+    import subprocess
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+
+
+def sync(db, kernels: list[str], *, dry_run: bool = False,
+         source_id: str | None = None) -> dict:
+    """同步：可按来源单独同步，也可全部同步。
+
+    每个来源各自拉 manifest（各自扣 1 次额度）+ 各自应用；不同来源互不覆盖：
+    - sing-box 写到独立片段文件（原生合并）
+    - mihomo / xray 目前**不支持**安全写入，会明确拒绝而不是写错地方
+    """
     wanted = [k for k in (kernels or list(KERNELS)) if k in KERNELS]
     if not wanted:
         raise ValueError("至少选择一个内核")
 
+    all_sources = load_sources(db)
+    targets = [s for s in all_sources if s.enabled and s.url]
+    if source_id:
+        one = get_source(db, source_id)
+        if one is None:
+            raise ValueError(f"未知订阅来源: {source_id}")
+        targets = [one]
+    if not targets:
+        raise ValueError("尚未保存任何订阅地址")
+
     started = time.time()
-    manifest = fetch_manifest(db, cfg)          # 唯一扣额度的一次请求
-    ticket = manifest.get("sync_ticket") or ""
-    available = {k.get("id"): k for k in (manifest.get("kernels") or [])}
+    results: list[dict] = []
+    manifests: list[dict] = []
+    name_map: dict[str, dict[str, list[str]]] = {}   # kernel -> name -> [sources]
 
-    results = []
-    applier = None if dry_run else _applier(dry_run=False)
-    for k in wanted:
-        item = available.get(k) or {}
-        if item and item.get("available") is False:
-            results.append({"kernel": k, "ok": False, "stage": "unavailable",
-                            "message": item.get("reason") or "服务端没有该通道内容"})
-            continue
+    for src in targets:
+        cfg = src.cfg()
         try:
-            content, ctype = fetch_channel(db, base, token, ticket, k)
-        except ValueError as e:
-            results.append({"kernel": k, "ok": False, "stage": "fetch", "message": str(e)})
+            manifest = fetch_manifest(db, cfg)
+        except CertUntrusted:
+            raise
+        except (NetworkError, ValueError) as e:
+            results.append({"kernel": "-", "source": src.label or src.id, "ok": False,
+                            "stage": "manifest", "message": str(e)})
             continue
-        if dry_run:
-            results.append({"kernel": k, "ok": True, "stage": "dry-run",
-                            "message": f"将应用 {len(content)} 字节（{ctype or 'unknown'}）"})
-            continue
-        fmt = "yaml" if (ctype or "").endswith("yaml") or k in ("mihomo", "hysteria2") else "json"
-        apply_text, nodes = normalize_content(k, content)
-        if k == "hysteria2":
-            results_extra = {"nodes": len(nodes)} if nodes else {}
-        else:
-            results_extra = {}
-        r = applier.apply(k, apply_text, fmt=fmt)
-        results.append({"kernel": k, "ok": r.ok, "stage": r.stage,
-                        "message": r.message, "rolled_back": getattr(r, "rolled_back", False),
-                        "validation": getattr(r, "validation", {})})
+        manifests.append({"source": src.label or src.id,
+                          "syncs_used": manifest.get("syncs_used"),
+                          "syncs_max": manifest.get("syncs_max")})
+        base, token = parse_url(src.url)
+        ticket = manifest.get("sync_ticket") or ""
+        available = {k.get("id"): k for k in (manifest.get("kernels") or [])}
 
-    cfg.last_sync = started
-    cfg.last_kernels = wanted
-    ok_n = sum(1 for r in results if r["ok"])
-    cfg.last_result = f"{ok_n}/{len(results)} 成功"
-    save(db, cfg)
-    return {"ok": ok_n == len(results), "manifest": {
-        "syncs_used": manifest.get("syncs_used"), "syncs_max": manifest.get("syncs_max"),
-        "expires_at": manifest.get("expires_at"),
-    }, "results": results, "duration": round(time.time() - started, 1)}
+        for k in wanted:
+            item = available.get(k) or {}
+            base_row = {"kernel": k, "source": src.label or src.id}
+            if item and item.get("available") is False:
+                results.append({**base_row, "ok": False, "stage": "unavailable",
+                                "message": item.get("reason") or "服务端没有该通道内容"})
+                continue
+            try:
+                content, ctype = fetch_channel(db, base, token, ticket, k)
+            except ValueError as e:
+                results.append({**base_row, "ok": False, "stage": "fetch", "message": str(e)})
+                continue
+
+            # 名称盘点（用于冲突检测）
+            for nm in _names_in(k, content):
+                name_map.setdefault(k, {}).setdefault(nm, []).append(src.label or src.id)
+
+            if dry_run:
+                results.append({**base_row, "ok": True, "stage": "dry-run",
+                                "message": f"将应用 {len(content)} 字节（{ctype or 'unknown'}）"})
+                continue
+
+            if k not in FRAGMENT_SUPPORT:
+                results.append({**base_row, "ok": False, "stage": "unsupported",
+                                "message": (f"{k} 的客户端不支持分片合并（单文件运行配置），"
+                                            "直接写入会覆盖你现有的节点/规则；"
+                                            "需要接入该项目自己的导入器后再启用")})
+                continue
+
+            if k == "sing-box":
+                r = _apply_singbox_fragment(src, content)
+                results.append({**base_row, **r})
+            else:
+                results.append({**base_row, "ok": False, "stage": "unsupported",
+                                "message": "暂不支持"})
+
+        src.last_sync = started
+        src.last_result = "已同步"
+        upsert_source(db, src)
+
+    # 冲突汇总：同一内核下跨来源重名
+    conflicts = []
+    for k, names in name_map.items():
+        for nm, owners in names.items():
+            if len(set(owners)) > 1:
+                conflicts.append({"kernel": k, "name": nm, "sources": sorted(set(owners))})
+
+    # 兼容旧契约：manifest 仍是单个对象（首个来源），多来源额外给 manifests 列表
+    if not manifests:
+        first_err = next((r["message"] for r in results if r.get("stage") == "manifest"), "")
+        raise ValueError(first_err or "所有订阅来源都拉取失败")
+    ok_n = sum(1 for r in results if r.get("ok"))
+    return {"ok": ok_n == len(results) and not conflicts,
+            "manifest": manifests[0],
+            "manifests": manifests,
+            "results": results,
+            "conflicts": conflicts,
+            "duration": round(time.time() - started, 1)}
+
+
+def _names_in(kernel: str, content: str) -> list[str]:
+    """从通道内容里提取节点名，用于跨来源冲突检测。"""
+    names: list[str] = []
+    try:
+        if kernel == "sing-box":
+            doc = json.loads(content)
+            for o in (doc.get("outbounds") or []):
+                if isinstance(o, dict) and o.get("tag"):
+                    names.append(str(o["tag"]))
+        elif kernel == "xray":
+            for line in content.splitlines():
+                line = line.strip()
+                if "#" in line:
+                    frag = line.rsplit("#", 1)[1].strip()
+                    if frag:
+                        names.append(frag)
+        elif kernel == "mihomo":
+            for line in content.splitlines():
+                m = re.match(r"\s*-?\s*name:\s*[\"']?([^\"'\n]+)", line)
+                if m:
+                    names.append(m.group(1).strip())
+    except (ValueError, AttributeError):
+        pass
+    return names
