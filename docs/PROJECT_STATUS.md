@@ -11,7 +11,7 @@
 |---|---|---|
 | **PCC 2.0** | 可用（服务端 + 客户端双角色已部署运行） | 核心功能可用；内核专用代码正在向"调 CLI"收敛 |
 | **sing-box-core** | 生产运行中，仅新增适配层 | 写入已被 PCC 使用（片段路径）；CLI 通道待上游修复 |
-| **mihomo--core** | 生产运行中，仅新增适配层 | CLI 导入可用且按 provider 隔离；`remove` 有缺陷待修 |
+| **mihomo--core** | 生产运行中，仅新增适配层 | ✅ CLI 导入/删除均已验证，已声明 `isolated`（按 provider 文件隔离） |
 | **xray--core** | 生产运行中，仅新增适配层 | CLI 能力面最宽；来源隔离已验证设计、未做导入验证 |
 | **hysteria2-core** | 生产运行中，仅新增只读适配层 | 只读状态查询可用；无写操作（产品决策） |
 
@@ -24,7 +24,7 @@
 | 项目 | 当前提交 | kctl.sh | 工作区 | 相对原始状态 |
 |---|---|---|---|---|
 | sing-box-core | `b20c374` | 506 行 | 干净 | **+1 文件** |
-| mihomo--core | `e622980` | 659 行 | 干净 | **+1 文件** |
+| mihomo--core | `86e749f` | 690 行 | 干净 | **+1 文件** |
 | xray--core | `c61cadf` | 458 行 | 干净 | **+1 文件** |
 | hysteria2-core | `515dee0` | 345 行 | 干净 | **+1 文件** |
 
@@ -37,7 +37,7 @@
 | `version` / `capabilities` / `status` | ✅ | ✅ | ✅ | ✅（只读） |
 | `client list` | ✅ | ✅ | ✅ | ⛔ 不支持 |
 | `client import` | ✅ 但**不加前缀** | ✅ **按 provider 隔离** | ✅（设计隔离，未验证） | ⛔ |
-| `client remove` | ✅ 按前缀 | ⚠️ **删台账但不删 provider 文件** | ✅ 按 `nodes[]` 精确删（未验证） | ⛔ |
+| `client remove` | ✅ 按前缀 | ✅ 按 prefix/id/name 解析并删 provider（已验证） | ✅ 按 `nodes[]` 精确删（未验证） | ⛔ |
 | `server nodes` | ✅ | ✅ | ✅ | ⛔ |
 | `server node create` | ⛔ 需上游参数化 | ⛔ | ⛔ `mknode.sh` 纯交互 | ⛔ |
 | `service start/stop/restart` | ✅ | ✅ | ✅ | ⛔ 不接管 |
@@ -46,10 +46,10 @@
 
 | # | 项目 | 问题 | 影响 |
 |---|---|---|---|
-| K1 | mihomo | `client remove` 只删 `subscriptions.json` 记录，**不删 provider 文件**（kctl 里虽有补删逻辑，但沙箱实测未生效） | 删除来源后残留空 provider，配置里留下死引用 |
+| K1 | mihomo | ~~`client remove` 不删 provider~~ **已修**：根因是删除只按 prefix 精确匹配，而调用方通常只知道导入时用的 source-id；现按 prefix/id/name 三者解析。已在真实目录副本上验证 | 已解决 |
 | K2 | sing-box | 原生 JSON 导入**不加节点名前缀** | 多服务器导入会同名覆盖（PCC 已用片段路径规避） |
 | K3 | xray | 未做真实客户端多来源导入/删除验证 | 不能声明支持多来源 |
-| K4 | 三家 | `server node create` 都是交互菜单 | 服务端建节点在 PCC 里只能开终端 |
+| K4 | 三家 | `server node create` 是**交互菜单**，无法带参数调用 | **与"覆盖"无关**：服务端单节点创建本身是防重名的（见下节）；这里缺的只是"非交互入口" |
 
 ---
 
@@ -131,12 +131,56 @@
 
 ---
 
+## 四之三、澄清："覆盖问题"发生在哪里（重要）
+
+之前状态报告把两件事混为一谈，这里更正。
+
+### 服务端建节点：**不会**覆盖（你的判断是对的）
+
+`src/conf/lib.sh:2268 get_next_index()` 扫描 `$SB_CONFIG_DIR/<proto>-*.json`，
+返回**第一个空缺编号**（不是最大+1），tag = `${PROTO}${idx}`：
+
+```bash
+idx=$(get_next_index "$PROTO")      # reality.sh:85
+tag="${PROTO}${idx}"                # reality.sh:86
+```
+
+所以一个一个建、批量建，编号都自动避让，不会重名。
+**"参数化"指的是把交互菜单变成可带参数调用，不是修覆盖。**
+
+### 客户端订阅导入：**会**覆盖——但只在"多台服务器"时
+
+前缀逻辑在 `src/client/client.sh` 里被放在这个分支内：
+
+```bash
+if ! sing-box check <tmp>; then        # 内容不是可直接加载的配置
+    ... 走 to_sb.py 转换 + --prefix ...  # 只有这条路才加前缀
+fi
+```
+
+我们服务端下发的是**原生 sing-box JSON**，`sing-box check` 直接通过 →
+**转换分支被跳过 → `SB_SUBS_PREFIX` 从未生效** → tag 原样落地（`SB-*`）。
+
+- 一台服务器：没问题（tag 本来就带 `SB-` 命名空间）
+- 两台服务器：两边都是 `SB-*` → 同名互相覆盖
+
+所以不是"没调用脚本"，而是**脚本这一条分支在设计时只考虑了"外来格式需要转换"的情况**，
+没有预料到"两台自己的服务器都产出 `SB-*`"。这是 K2 的本质。
+
+### 各内核"节点命名防重"能力对比
+
+| 内核 | 服务端建节点 | 客户端导入 | 现状 |
+|---|---|---|---|
+| sing-box | ✅ `get_next_index` 自动避让 | ⚠️ 原生 JSON 不加前缀 | PCC 用片段路径规避 |
+| mihomo | ✅ 按协议+序号 | ✅ 独立 provider 文件 | 已声明 `isolated` |
+| xray | ✅ `node.sh` 管理 | ✅ `subs.json` 记 `nodes[]` | 待导入验证 |
+
 ## 五、下一步（建议顺序）
 
 | 优先 | 事项 | 风险 | 归谁 |
 |---|---|---|---|
-| 1 | 修 mihomo `client remove` 不删 provider 的缺陷（K1） | 低 | 我只改 `kctl.sh` |
-| 2 | mihomo / xray 声明 `isolated:true`（K1 修完 + 验证后） | 低 | 我只改 `kctl.sh` |
+| 1 | ~~修 mihomo `remove`~~ | — | ✅ 已完成（`86e749f`） |
+| 2 | ~~mihomo 声明 `isolated`~~ | — | ✅ 已完成（已在真实目录副本验证） |
 | 3 | xray 客户端多来源导入/删除验证（K3） | 低（沙箱副本） | 我 |
 | 4 | sing-box 原生 JSON 加前缀（K2） | **中**（动生产脚本） | 需你批准 |
 | 5 | 服务端 `node create` 参数化（K4） | 中高 | 需你批准 |
