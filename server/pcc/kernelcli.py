@@ -177,17 +177,37 @@ def supports(project: str, command: str) -> bool:
     return bool(((caps.get("commands") or {}).get(command) or {}).get("supported"))
 
 
-def status_all() -> dict:
-    """给 UI / 诊断用：四个内核的 CLI 可用性与能力概览。"""
+def status_all(*, refresh: bool = False) -> dict:
+    """给 UI / 诊断用：四个内核的 CLI 可用性、能力，以及**PCC 实际会走哪条导入路径**。
+
+    import_path 的取值：
+      * cli        —— 内核声明支持且声明了来源隔离，PCC 会把活交给 kctl.sh
+      * fragment   —— 回退到 PCC 写独立片段（仅 sing-box 支持）
+      * unsupported—— 两条路都不行，导入会被如实拒绝
+    """
+    from . import client_sub          # 延迟导入，避免循环依赖
     out = {}
     for p in PROJECTS:
         kctl = find_kctl(p)
-        caps = capabilities(p) if kctl else None
+        caps = capabilities(p, refresh=refresh) if kctl else None
         cmds = (caps or {}).get("commands") or {}
+        imp = (cmds.get("client.import") or {})
+        isolated = imp.get("isolated") is True
+        if imp.get("supported") and isolated:
+            path = "cli"
+        elif p in getattr(client_sub, "FRAGMENT_SUPPORT", {}):
+            path = "fragment"
+        else:
+            path = "unsupported"
         out[p] = {
             "kctl": kctl,
             "available": bool(kctl),
             "role": (caps or {}).get("role"),
+            "client_import": {
+                "supported": bool(imp.get("supported")),
+                "isolated": isolated,
+                "path": path,
+            },
             "supported": sorted(k for k, v in cmds.items() if (v or {}).get("supported")),
             "unsupported": sorted(k for k, v in cmds.items() if not (v or {}).get("supported")),
         }

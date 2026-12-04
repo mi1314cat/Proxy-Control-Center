@@ -31,6 +31,7 @@ export default function ClientSubPanel() {
   const [sources, setSources] = useState<Source[]>([])
   const [proxy, setProxy] = useState<{ host: string; port: number } | null>(null)
   const [fragSupport, setFragSupport] = useState<string[]>([])
+  const [cliInfo, setCliInfo] = useState<Record<string, any>>({})
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [results, setResults] = useState<SyncResult[] | null>(null)
@@ -49,6 +50,10 @@ export default function ClientSubPanel() {
       setSources(r.sources ?? [])
       setProxy(r.proxy ?? null)
       setFragSupport(r.fragment_support ?? [])
+      try {
+        const c = await api.get<{ kernels: Record<string, any> }>('/api/kernels/cli')
+        setCliInfo(c.kernels ?? {})
+      } catch { /* 老版本后端没有该接口时静默跳过 */ }
     } catch (e) {
       push('err', e instanceof Error ? e.message : String(e))
     } finally { setLoading(false) }
@@ -168,6 +173,40 @@ export default function ClientSubPanel() {
           : <Badge tone="warn">无</Badge>}
         <span className="text-faint">（其余内核需接入其原生导入器，PCC 不会覆盖你的配置）</span>
       </div>
+
+      {Object.keys(cliInfo).length > 0 && (
+        <Card>
+          <CardHeader title="各内核导入路径" icon={<Link2 size={13} />} dense
+            subtitle="PCC 如何把订阅写进该内核：走它的 CLI，还是回退到 PCC 写片段" />
+          <div className="divide-y divide-line">
+            {['xray', 'mihomo', 'sing-box'].map((k) => {
+              const info = cliInfo[k] ?? {}
+              const path = info.client_import?.path ?? 'unsupported'
+              const tone = path === 'cli' ? 'ok' : path === 'fragment' ? 'info' : 'warn'
+              const label = path === 'cli' ? '内核 CLI' : path === 'fragment' ? 'PCC 片段' : '不支持'
+              return (
+                <div key={k} className="flex flex-wrap items-center gap-2 px-4 py-2">
+                  <span className="w-24 text-[12.5px] font-medium">{KERNEL_LABEL[k] ?? k}</span>
+                  <Badge tone={tone as any}>{label}</Badge>
+                  {info.available
+                    ? <span className="text-[10.5px] text-faint">已发现 kctl.sh</span>
+                    : <span className="text-[10.5px] text-faint">未发现 kctl.sh</span>}
+                  {path === 'fragment' && (
+                    <span className="text-[10.5px] text-faint">
+                      · 该内核尚未声明 isolated，PCC 用独立片段 + tag 去重写入
+                    </span>
+                  )}
+                  {path === 'unsupported' && (
+                    <span className="text-[10.5px] text-faint">
+                      · 既无 CLI 也不支持分片，导入会被拒绝（不会写坏配置）
+                    </span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </Card>
+      )}
 
       {cert && (
         <Card className="border-warn/40 bg-warn-soft/40">
