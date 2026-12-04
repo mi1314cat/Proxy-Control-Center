@@ -62,7 +62,7 @@ Executor.probe() -> dict          # 可用性自检
 
 ```
 probe: available=True (2.25s)
-exec : host=server-host | x86_64
+exec : host=server-example | x86_64
 systemctl is-active sing-box → active
 xray conf count → 12                      ← 修复前是 118
 注入串 "a; rm -rf /tmp/never" → 原样输出，未执行

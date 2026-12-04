@@ -31,8 +31,8 @@ def resolve_public_base(ctx: Ctx) -> str:
     """订阅主链接的对外基础地址。
 
     优先级：站点设置 → server.env → 自动探测。
-    **内网主机名（如 server-host）不可对外解析**，遇到这种值会自动换成公网 IP，
-    避免生成 `https://server-host:18788/sub/...` 这种发出去就用不了的链接。
+    **内网主机名（如 server-example）不可对外解析**，遇到这种值会自动换成公网 IP，
+    避免生成 `https://server-example:18788/sub/...` 这种发出去就用不了的链接。
     """
     import re as _re
 

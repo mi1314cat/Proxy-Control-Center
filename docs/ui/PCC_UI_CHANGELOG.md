@@ -145,7 +145,7 @@
 
 | 用户反馈 | 处理 |
 |---|---|
-| 分享链接是 `server-host` 而不是 IP | 新增 `resolve_public_base()`：优先站点设置 → server.env → 自动探测公网 IP；**内网短名（无点）自动判为不可用并换成公网 IP**。实测 RN 解析为 `https://203.0.113.10:18788`。设置页新增「对外地址」，订阅页顶部显示当前对外地址 |
+| 分享链接是 `server-example` 而不是 IP | 新增 `resolve_public_base()`：优先站点设置 → server.env → 自动探测公网 IP；**内网短名（无点）自动判为不可用并换成公网 IP**。实测 RN 解析为 `https://203.0.113.10:18788`。设置页新增「对外地址」，订阅页顶部显示当前对外地址 |
 | 服务端"分享"体验怪 | 改成对齐原面板的**分享管理**：分享服务状态（可达/不可达）+ 列表（Token/类型/已用上限/到期/状态/链接）+ 操作（改次数/改有效期/停用/启用/撤销）+「生成分享」进原生菜单。数据来自 Share-Service 实时接口 `GET /api/shares/live`、`POST /api/shares/live/action`，不再读从未写入的本地 `shares` 表 |
 | 客户端"分享"其实是局域网分享 | 客户端分享 Tab 改为**局域网分发**：读 `/api/hosts/{id}/lan`，显示本机局域网地址、分发服务名/状态/端口/pid、**可直接复制的真实链接**、token 文件位置；只读展示 + 刷新，不接管原项目分发服务 |
 | 出口要"整台机"而不是只 PCC | Egress 新增**作用范围**：`仅 PCC 自身` / `整台机器`。整机模式写入 `/etc/environment.d/90-pcc-proxy.conf` + `/etc/profile.d/90-pcc-proxy.sh` 并同步 systemd manager 环境；关闭即删除并 `unset-environment`。**不碰 iptables/TUN**，已在 UI 与 CLI 明确说明"只对新启动且读环境变量的进程生效，已运行进程需重启" |
