@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from . import client_sub, egress, role, util
 from .context import Ctx
-from .util import ApiError, bad_request
+from .util import ApiError, bad_request, not_found
+
 from .web import Request
 
 KERNELS = client_sub.KERNELS
@@ -112,6 +113,100 @@ def register(router, ctx: Ctx) -> None:
                      ip=req.client_ip)
         return {"ok": True}
 
+    # ---------------------------------------------------------------- 多来源
+    @router.get("/api/client/subscriptions")
+    def list_sources(req: Request):
+        """列出全部订阅来源；老的单条配置会自动迁移成第一条。"""
+        _require_client(req)
+        items = client_sub.load_sources(ctx.db)
+        first = client_sub.get_source(ctx.db, items[0].id) if items else None
+        proxy = client_sub.pick_local_proxy(ctx.db, first.cfg() if first else None)
+        return {"sources": [s.to_dict() for s in items],
+                "proxy": ({"host": proxy[0], "port": proxy[1]} if proxy else None),
+                "fragment_support": list(client_sub.FRAGMENT_SUPPORT)}
+
+    @router.post("/api/client/subscriptions")
+    def add_source(req: Request):
+        _require_client(req)
+        body = req.json()
+        url = (body.get("url") or "").strip()
+        try:
+            base, token = client_sub.parse_url(url)
+        except ValueError as e:
+            raise bad_request(str(e))
+        src = client_sub.Source(
+            id=client_sub._new_source_id(),
+            label=(body.get("label") or "").strip()[:40],
+            prefix=(body.get("prefix") or "").strip()[:24],
+            url=f"{base}/{token}", token=token,
+            via_proxy=(body.get("via_proxy") or "auto"),
+        )
+        import time as _t
+        src.saved_at = _t.time()
+        client_sub.upsert_source(ctx.db, src)
+        ctx.db.audit(req.ctx["user"]["username"], "client.subscription.add",
+                     ip=req.client_ip, detail={"label": src.label, "prefix": src.prefix})
+        # 立刻探一次（不扣额度前先拿证书/连通性结论）
+        probe = {"ok": False, "code": "error", "message": ""}
+        try:
+            m = client_sub.fetch_manifest(ctx.db, src.cfg())
+            probe = {"ok": True, "syncs_used": m.get("syncs_used"),
+                     "syncs_max": m.get("syncs_max")}
+        except client_sub.CertUntrusted as e:
+            probe = {"ok": False, "code": "untrusted_cert",
+                     "message": str(e), "fingerprint": e.fingerprint,
+                     "subject": e.subject, "source_id": src.id}
+        except client_sub.NetworkError as e:
+            probe = {"ok": False, "code": "network_error", "message": str(e)}
+        except (ValueError, RuntimeError) as e:
+            probe = {"ok": False, "code": "error", "message": str(e)}
+        return {"ok": True, "source": src.to_dict(), "probe": probe}
+
+    @router.patch("/api/client/subscriptions/{source_id}")
+    def patch_source(req: Request, source_id: str):
+        _require_client(req)
+        body = req.json()
+        src = client_sub.get_source(ctx.db, source_id)
+        if src is None:
+            raise not_found("订阅来源不存在")
+        if "label" in body:
+            src.label = (body.get("label") or "").strip()[:40]
+        if "prefix" in body:
+            src.prefix = (body.get("prefix") or "").strip()[:24]
+        if "enabled" in body:
+            src.enabled = bool(body.get("enabled"))
+        if "via_proxy" in body:
+            src.via_proxy = (body.get("via_proxy") or "auto")
+        client_sub.upsert_source(ctx.db, src)
+        return {"ok": True, "source": src.to_dict()}
+
+    @router.delete("/api/client/subscriptions/{source_id}")
+    def delete_source(req: Request, source_id: str):
+        _require_client(req)
+        if not client_sub.remove_source(ctx.db, source_id):
+            raise not_found("订阅来源不存在")
+        ctx.db.audit(req.ctx["user"]["username"], "client.subscription.remove",
+                     target=source_id, ip=req.client_ip)
+        return {"ok": True}
+
+    @router.post("/api/client/subscriptions/{source_id}/accept-cert")
+    def accept_cert_for(req: Request, source_id: str):
+        _require_client(req)
+        body = req.json()
+        fp = (body.get("fingerprint") or "").strip().lower().replace(":", "")
+        if len(fp) != 64:
+            raise bad_request("指纹格式不正确（应为 64 位十六进制 SHA-256）")
+        src = client_sub.get_source(ctx.db, source_id)
+        if src is None:
+            raise not_found("订阅来源不存在")
+        info = client_sub.probe_cert_for(ctx.db, src.url)
+        if info["fingerprint"].lower() != fp:
+            raise ApiError(409, "fingerprint_mismatch",
+                           f"服务端当前证书指纹是 {info['fingerprint']}，与提交的不一致")
+        src.pin_sha256 = fp
+        client_sub.upsert_source(ctx.db, src)
+        return {"ok": True, "source": src.to_dict()}
+
     @router.post("/api/client/subscription/sync")
     def sync_sub(req: Request):
         _require_client(req)
@@ -119,7 +214,8 @@ def register(router, ctx: Ctx) -> None:
         kernels = [k for k in (body.get("kernels") or list(KERNELS)) if k in KERNELS]
         dry = bool(body.get("dry_run"))
         try:
-            out = client_sub.sync(ctx.db, kernels, dry_run=dry)
+            out = client_sub.sync(ctx.db, kernels, dry_run=dry,
+                                  source_id=(body.get("source_id") or None))
         except client_sub.CertUntrusted as e:
             raise ApiError(409, "untrusted_cert", str(e),
                            {"fingerprint": e.fingerprint, "subject": e.subject})
@@ -129,7 +225,9 @@ def register(router, ctx: Ctx) -> None:
             raise ApiError(409, "sync_failed", str(e))
         ctx.db.audit(req.ctx["user"]["username"],
                      "client.subscription.sync", ip=req.client_ip,
-                     detail={"kernels": kernels, "dry_run": dry, "ok": out.get("ok")})
+                     detail={"kernels": kernels, "dry_run": dry,
+                             "source_id": body.get("source_id") or "",
+                             "ok": out.get("ok")})
         return out
 
     # ------------------------------------------------------------ Egress

@@ -124,6 +124,73 @@ class ParseUrlTests(Base):
                 client_sub.parse_url(bad)
 
 
+class MultiSourceTests(Base):
+    """多来源（多台服务端）隔离的回归测试。"""
+
+    def test_legacy_single_config_migrates_to_source(self):
+        from pcc import client_sub
+        cfg = client_sub.SubConfig(url="https://a.example/sub/tok1", token="tok1",
+                                   label="旧配置")
+        client_sub.save(self.db, cfg)
+        srcs = client_sub.load_sources(self.db)
+        self.assertEqual(len(srcs), 1)
+        self.assertEqual(srcs[0].url, "https://a.example/sub/tok1")
+        self.assertEqual(srcs[0].label, "旧配置")
+
+    def test_upsert_and_remove_sources(self):
+        from pcc import client_sub
+        a = client_sub.Source(id="s1", label="A", url="https://a/sub/x", token="x")
+        b = client_sub.Source(id="s2", label="B", url="https://b/sub/y", token="y")
+        client_sub.upsert_source(self.db, a)
+        client_sub.upsert_source(self.db, b)
+        self.assertEqual([s.id for s in client_sub.load_sources(self.db)], ["s1", "s2"])
+        client_sub.upsert_source(self.db, client_sub.Source(id="s1", label="A2",
+                                                            url="https://a/sub/x", token="x"))
+        self.assertEqual(client_sub.get_source(self.db, "s1").label, "A2")
+        self.assertTrue(client_sub.remove_source(self.db, "s1"))
+        self.assertEqual([s.id for s in client_sub.load_sources(self.db)], ["s2"])
+        self.assertFalse(client_sub.remove_source(self.db, "nope"))
+
+    def test_dedupe_is_idempotent_excluding_own_fragment(self):
+        """重复同步不能把 tag 越加越长（必须排除自己上一次写的片段）。"""
+        import json
+        from pcc import client_sub
+        d = os.path.join(self.tmp, "sbconf")
+        os.makedirs(d, exist_ok=True)
+        # 另一个来源的片段，占用 SB-a
+        with open(os.path.join(d, "90-pcc-other.json"), "w") as fh:
+            json.dump({"outbounds": [{"type": "direct", "tag": "SB-a"}]}, fh)
+        content = json.dumps({"outbounds": [{"type": "vless", "tag": "SB-a"},
+                                            {"type": "direct", "tag": "SB-b"}]})
+        t1, r1 = client_sub._dedupe_singbox_outbounds(content, conf_dir=d,
+                                                      prefix="hk", exclude="90-pcc-hk.json")
+        self.assertEqual(len(r1), 1)          # 只有 SB-a 与别人的冲突
+        # 把自己上次的结果写成自己的片段后再跑一次，tag 必须不变
+        with open(os.path.join(d, "90-pcc-hk.json"), "w") as fh:
+            fh.write(t1)
+        t2, r2 = client_sub._dedupe_singbox_outbounds(t1, conf_dir=d,
+                                                      prefix="hk", exclude="90-pcc-hk.json")
+        tags1 = [o["tag"] for o in json.loads(t1)["outbounds"]]
+        tags2 = [o["tag"] for o in json.loads(t2)["outbounds"]]
+        self.assertEqual(tags1, tags2, "重复同步不应再改 tag")
+        self.assertEqual(len(r2), 0)
+
+    def test_names_extraction_for_conflict_detection(self):
+        from pcc import client_sub
+        sb = '{"outbounds":[{"tag":"n1"},{"tag":"n2"}]}'
+        self.assertEqual(client_sub._names_in("sing-box", sb), ["n1", "n2"])
+        xr = "vless://x@h:443#aaa\ntrojan://y@h:443#bbb"
+        self.assertEqual(client_sub._names_in("xray", xr), ["aaa", "bbb"])
+        mh = "proxies:\n  - name: m1\n    type: ss\n"
+        self.assertEqual(client_sub._names_in("mihomo", mh), ["m1"])
+
+    def test_fragment_support_only_singbox(self):
+        from pcc import client_sub
+        self.assertIn("sing-box", client_sub.FRAGMENT_SUPPORT)
+        self.assertNotIn("mihomo", client_sub.FRAGMENT_SUPPORT)
+        self.assertNotIn("xray", client_sub.FRAGMENT_SUPPORT)
+
+
 class NormalizeContentTests(Base):
     def test_hy2_json_envelope_is_unwrapped(self):
         """实测 bug：HY2 下发 JSON 信封，直接应用会被判"缺少 server"。"""
