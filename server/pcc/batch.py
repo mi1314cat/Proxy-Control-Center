@@ -292,7 +292,8 @@ def _certs_dir_for(cert: dict) -> tuple[str, list[str]]:
 
 # --------------------------------------------------------------------------- 规划
 def plan(base_port: int, kernels: list[str], cert: dict | None,
-         *, span: int = 400, occupied: set[int] | None = None) -> DeployPlan:
+         *, span: int = 400, occupied: set[int] | None = None,
+         server_name: str = "") -> DeployPlan:
     """生成部署计划（纯计算 + 只读探测，不改变任何状态）。"""
     if not role.is_server():
         raise ApiError(403, "role_mismatch", "一键部署只能在 Server 角色下执行")
@@ -376,6 +377,22 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
         p.warnings.append(f"{k.kernel}: {k.reason}")
     if not cert:
         p.warnings.append("未选择证书：依赖 TLS 的协议形态将不会生成（不会创建自签证书）")
+    # 服务器标识（节点名前缀）：多台服务器用同一套脚本时靠它区分节点名，
+    # 避免两台服务器的节点同名、导入同一客户端后互相覆盖。
+    name = (server_name or "").strip()[:32]
+    if name:
+        for kp in p.kernels:
+            if not kp.available:
+                continue
+            if kp.kernel == "xray":
+                kp.env["X_SERVER_NAME"] = name
+                kp.env["XRAY_SERVER_NAME"] = name
+            elif kp.kernel == "sing-box":
+                kp.env["SB_SERVER_NAME"] = name
+            elif kp.kernel == "mihomo":
+                kp.notes.append(
+                    "mihomo 的全协议脚本当前不接受外部服务器标识，"
+                    "节点名按『旗帜+hostname』生成；需要区分请事后在面板改名")
     p.ok = bool([k for k in p.kernels if k.available])
     if not p.ok:
         p.reason = "没有任何可执行的内核"
