@@ -344,6 +344,16 @@ def register(router, ctx: Ctx) -> None:
         return {"backups": [to_dict(r) for r in ctx.db.q(sql, args)]}
 
     # ================================================================== diag
+    @router.get("/api/kernels/cli")
+    def kernel_cli_status(req: Request):
+        """四个内核统一 CLI（kctl.sh）的可用性与能力概览。
+
+        UI 用它决定哪些按钮能真的用：有 CLI 走 CLI，没有则回退旧路径（manifest/PTY）。
+        """
+        from . import kernelcli
+        return {"kernels": kernelcli.status_all(),
+                "schema_supported": kernelcli.SCHEMA_SUPPORTED}
+
     @router.get("/api/system")
     def system(req: Request):
         import os
