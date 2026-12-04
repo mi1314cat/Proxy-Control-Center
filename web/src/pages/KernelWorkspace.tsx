@@ -30,6 +30,9 @@ interface PanelInfo {
   port: number
   url: string
   secret: string
+  user?: string
+  password?: string
+  credential_source?: string
   reason: string
 }
 
@@ -347,9 +350,38 @@ function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRo
                   <CopyButton text={panel.url} label="复制地址" />
                   {panel.secret && <CopyButton text={panel.secret} label="复制密钥" />}
                 </div>
-                {panel.secret && (
-                  <div className="text-[10.5px] text-faint">
-                    面板需要密钥，已提供「复制密钥」，粘到面板登录框即可。
+                {(panel.user || panel.password || panel.secret) && (
+                  <div className="space-y-1 rounded-lg border border-line px-2.5 py-2">
+                    {panel.user && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] text-muted">用户名</span>
+                        <div className="flex items-center gap-1">
+                          <code className="font-mono text-[10.5px]">{panel.user}</code>
+                          <CopyButton text={panel.user} label="复制" />
+                        </div>
+                      </div>
+                    )}
+                    {panel.password && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] text-muted">密码</span>
+                        <div className="flex items-center gap-1">
+                          <code className="font-mono text-[10.5px]">{panel.password}</code>
+                          <CopyButton text={panel.password} label="复制" />
+                        </div>
+                      </div>
+                    )}
+                    {panel.secret && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] text-muted">密钥 / Token</span>
+                        <div className="flex items-center gap-1">
+                          <code className="max-w-[160px] truncate font-mono text-[10.5px]">{panel.secret}</code>
+                          <CopyButton text={panel.secret} label="复制" />
+                        </div>
+                      </div>
+                    )}
+                    {panel.credential_source && (
+                      <div className="text-[10px] text-faint">来源：{panel.credential_source}</div>
+                    )}
                   </div>
                 )}
               </div>

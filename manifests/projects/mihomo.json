@@ -23,9 +23,13 @@
           "vmess",
           "trojan",
           "shadowsocks",
+          "anytls",
+          "snell",
           "hysteria2",
           "tuic",
-          "anytls"
+          "mieru",
+          "sudoku",
+          "reality"
         ],
         "notes": "config.yaml + config.d/*.yaml 片段，合并由项目自己的 merge.py 完成"
       },
@@ -39,9 +43,13 @@
           "vmess",
           "trojan",
           "shadowsocks",
+          "anytls",
+          "snell",
           "hysteria2",
           "tuic",
-          "anytls"
+          "mieru",
+          "sudoku",
+          "reality"
         ],
         "notes": "client.sh 有 BASH_SOURCE 守卫，可直接 source 调用"
       }
@@ -52,18 +60,26 @@
         "vmess",
         "trojan",
         "shadowsocks",
+        "anytls",
+        "snell",
         "hysteria2",
         "tuic",
-        "anytls"
+        "mieru",
+        "sudoku",
+        "reality"
       ],
       "client": [
         "vless",
         "vmess",
         "trojan",
         "shadowsocks",
+        "anytls",
+        "snell",
         "hysteria2",
         "tuic",
-        "anytls"
+        "mieru",
+        "sudoku",
+        "reality"
       ]
     },
     "capabilities": {

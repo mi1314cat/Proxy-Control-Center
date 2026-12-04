@@ -189,6 +189,48 @@
 
 RN（服务端）三个内核都没有启用原生 Web 面板，接口如实返回 `supported=false` + 原因，不造假链接。
 
+## 7.4 追加：整机出口真正生效、协议清单补全、面板凭据可见
+
+### 用户反馈 1：点了「整机出口」没有任何变化
+
+**不是显示问题，是真的没生效**。三层原因：
+
+| # | 根因 | 证据 | 修复 |
+|---|---|---|---|
+| 1 | 服务单元 `ProtectSystem=full` 让 `/etc` 对进程只读 | 报错 `[Errno 30] Read-only file system: /etc/environment.d/...` | unit 增加 `ReadWritePaths=... -/etc/environment.d -/etc/profile.d` |
+| 2 | **更新流程从不重新渲染 unit** | `update_role()` 只重启服务，不重写 unit → 加固项永远到不了已有安装 | 抽出 `render_unit()`，安装与更新都调用 |
+| 3 | `scope` 字段没有持久化 | `load_state/save_state` 漏了 scope，切了也存不住 | 补齐持久化；另修 `/etc/environment.d` 不应带 `export`、回读解析兼容两种写法 |
+
+实测（走真实 API，在服务沙箱内）：
+```
+scope=system  system.enabled=true  url=http://127.0.0.1:7890
+/etc/environment.d 正常写入 5 个变量；systemctl show-environment 有 http/https_proxy
+curl 经该代理访问 baidu → HTTP 200
+关闭后：文件删除、systemd proxy 变量 = 0
+```
+顺带：出口校验原来只用 gstatic，国内节点访问不了会误判成"代理不可用"→ 改为**多目标探测**（gstatic/baidu/cloudflare）。
+
+### 用户反馈 2：协议识别不全（尤其 Mihomo）
+
+manifest 里的协议清单本身就少于项目实际能力。按各项目 `conf/*.sh` 模块证据补全：
+
+| 内核 | 之前 | 现在 |
+|---|---|---|
+| Xray | 7 | **8**（+ socks5、http） |
+| Mihomo | 7 | **11**（+ anytls、snell、mieru、sudoku、reality） |
+| Sing-box | 9 | **11**（+ snell、reality） |
+
+**顺带发现一个更严重的 bug**：`update_role` 用 `cp -a "$SRC/manifests" "$ROOT/manifests"`，
+当目标已存在时会变成 `manifests/manifests`——**manifest 更新从来没生效过**。
+已改为先 `rm -rf` 再拷贝。
+
+### 用户反馈 3：原面板的账号密码要能在 PCC 里看到并复制
+
+- Xray 面板是自研的，账号密码在 `/opt/xray-browser-dialer/config/panel.env`
+  （`PANEL_USER` / `PANEL_PASSWORD` / `PANEL_TOKEN`）→ 已解析并展示
+- Mihomo / Sing-box 的面板密钥来自各自配置的 `secret`
+- 概览「原生 Web 面板」卡现在显示：地址 / 打开 / 复制地址 / **用户名 / 密码 / 密钥** / 凭据来源
+
 ## 8. 部署边界纠正（重要）
 
 本次验收初期曾在一台**本机临时实例**（127.0.0.1:18800）上取数，违反了
