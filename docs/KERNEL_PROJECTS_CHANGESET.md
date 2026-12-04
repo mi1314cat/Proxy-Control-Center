@@ -117,6 +117,35 @@
 
 **没有改任何 HY2 脚本**：`hy2-panel-b.sh` 末尾是 `main "$@"` 且 `main()` 不读参数、无 `BASH_SOURCE` 守卫，**source 它会直接启动交互菜单**。所以适配层完全不 source 它，只用 systemctl + 读配置文件。
 
+### 3.5 追加变更（2026-12-04 第二批次）
+
+| 项目 | 提交 | 变更 | 性质 |
+|---|---|---|---|
+| mihomo--core | `e622980` | `kctl.sh` 能力判定收紧 + 目录默认值推导 | 修正误判 |
+| xray--core | `c61cadf` | `kctl.sh` 能力判定收紧 | 修正误判 |
+
+**问题**：原先只要"仓库里存在客户端脚本"就判定"客户端能力可用"。在**未安装客户端**的机器上，`capabilities` 仍会报 `client.import supported=true`，调用方据此走 CLI 会运行时失败。
+
+**修复**
+- mihomo：要求 `client.sh` **且** 客户端配置目录存在；并从客户端根推导 `CLI_CONF/CLI_PROVIDERS/CLI_NODES/CLI_SUBS/CLI_BIN` 默认值，保证"探测"与"执行"用的是同一套路径。
+- xray：要求 `xbd` 二进制 **且** 客户端前缀目录含 `nodes/`。
+
+**验证（双向）**
+| 场景 | 结果 |
+|---|---|
+| 无客户端安装 | `supported=false`（两个项目） |
+| 真实客户端布局 | `supported=true`（mihomo 用配置目录副本、xray 用既有客户端前缀） |
+| 四家契约回归 | 全部 PASS（JSON 合法、未知命令=3、参数错误=2） |
+
+**未声明 `isolated`（有意为之）**
+
+多来源隔离虽然设计上成立（mihomo 按 provider 文件、xray 按 `subs.json` 的 `nodes[]`），但**真实客户端上的验证未通过**：
+
+- mihomo：`client.sh sub` 在沙箱副本里返回成功，却**没有落盘任何 provider 文件**（假成功）。在该问题查清前声明 `isolated` 会误导调用方。
+- xray：尚未做真实客户端的多来源导入/删除验证。
+
+因此两个项目的 `capabilities` 里**不声明** `isolated`，PCC 继续走安全回退路径（片段 + 去重，或如实拒绝）。
+
 ---
 
 ## 四、生产安全性分析
