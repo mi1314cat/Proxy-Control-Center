@@ -351,7 +351,8 @@ def register(router, ctx: Ctx) -> None:
         UI 用它决定哪些按钮能真的用：有 CLI 走 CLI，没有则回退旧路径（manifest/PTY）。
         """
         from . import kernelcli
-        return {"kernels": kernelcli.status_all(),
+        refresh = (req.q("refresh") or "") in ("1", "true", "yes")
+        return {"kernels": kernelcli.status_all(refresh=refresh),
                 "schema_supported": kernelcli.SCHEMA_SUPPORTED}
 
     @router.get("/api/system")
