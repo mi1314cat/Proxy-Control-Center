@@ -56,6 +56,7 @@ export default function Deploy() {
   const [status, setStatus] = useState<StatusResp | null>(null)
   const [loading, setLoading] = useState(true)
   const [basePort, setBasePort] = useState('31000')
+  const [serverName, setServerName] = useState('')
   const [certDomain, setCertDomain] = useState('')
   const [kernels, setKernels] = useState<string[]>([...KERNELS])
   const [plan, setPlan] = useState<Plan | null>(null)
@@ -90,6 +91,7 @@ export default function Deploy() {
     try {
       const r = await api.post<{ plan: Plan }>('/api/deploy/plan', {
         base_port: Number(basePort) || 0,
+        server_name: serverName.trim(),
         kernels,
         cert_domain: certDomain || '',
         span: 400,
@@ -116,6 +118,7 @@ export default function Deploy() {
         '/api/deploy/run',
         {
           base_port: Number(basePort) || 0,
+          server_name: serverName.trim(),
           kernels,
           cert_domain: certDomain || '',
           span: 400,
@@ -196,6 +199,11 @@ export default function Deploy() {
         <div className="grid gap-3 p-4 sm:grid-cols-2">
           <Field label="基础端口" hint="其余端口由 PCC 自动规划（TCP/UDP 分别校验）">
             <input className="input" value={basePort} onChange={(e) => setBasePort(e.target.value)} />
+          </Field>
+          <Field label="服务器标识（节点名前缀）"
+            hint="多台服务器用同一套脚本时，靠它区分节点名，避免同名互相覆盖。留空则用脚本默认值">
+            <input className="input" value={serverName} placeholder="例如 hk1 / rn-us"
+              onChange={(e) => setServerName(e.target.value)} maxLength={32} />
           </Field>
           <Field label="证书" hint="只列出扫描到的可用证书；不会申请或生成任何证书">
             <select className="input" value={certDomain} onChange={(e) => setCertDomain(e.target.value)}>

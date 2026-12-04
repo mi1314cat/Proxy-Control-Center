@@ -73,7 +73,9 @@ def register(router, ctx: Ctx) -> None:
         base_port = _int(body, "base_port", 31000)
         kernels = [k for k in (body.get("kernels") or list(KERNELS)) if k in KERNELS]
         cert = _pick_cert((body.get("cert_domain") or "").strip())
-        plan = batch.plan(base_port, kernels, cert, span=_int(body, "span", 400))
+        server_name = (body.get("server_name") or "").strip()[:32]
+        plan = batch.plan(base_port, kernels, cert, span=_int(body, "span", 400),
+                          server_name=server_name)
         return {"plan": plan.to_dict()}
 
     @router.post("/api/deploy/run")
@@ -87,7 +89,9 @@ def register(router, ctx: Ctx) -> None:
         kernels = [k for k in (body.get("kernels") or list(KERNELS)) if k in KERNELS]
         cert = _pick_cert((body.get("cert_domain") or "").strip())
 
-        plan = batch.plan(base_port, kernels, cert, span=_int(body, "span", 400))
+        server_name = (body.get("server_name") or "").strip()[:32]
+        plan = batch.plan(base_port, kernels, cert, span=_int(body, "span", 400),
+                          server_name=server_name)
         if not plan.ok:
             raise ApiError(409, "nothing_to_deploy", plan.reason or "没有可执行的内核")
 
