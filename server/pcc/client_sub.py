@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-from . import egress
+from . import egress, kernelcli
 from .config import CONFIG
 
 SETTINGS_KEY = "client.subscription"
@@ -607,6 +607,139 @@ def _applier(dry_run: bool = False):
                          dry_run=dry_run, wait_seconds=2.0)
 
 
+# --------------------------------------------------------------------------- CLI 通道
+def cli_import_supported(kernel: str) -> bool:
+    """该内核是否**既**支持 client.import、**又**声明了来源隔离。
+
+    ★ 真机教训（2026-12-04，CC）：sing-box 的 `client.sh add` 只在
+      "外部格式走格式转换器"那条支路加前缀；当喂给它的是**原生 sing-box JSON**
+      （正是我们通道的格式）时，tag 原样落地。结果：从第二个服务器导入的节点
+      用了和第一个服务器相同的 tag，静默覆盖 + 新增，且 PCC 自己的片段与它并存
+      导致 `duplicate outbound tag` —— 直接把客户端配置搞坏。
+
+    所以：只有内核在 capabilities 里**显式声明** `isolated: true` 才允许走 CLI。
+    没有这个声明就回退到"PCC 写独立片段 + tag 去重"（那条路已验证过）。
+    """
+    try:
+        caps = kernelcli.capabilities(kernel) or {}
+    except Exception:                        # noqa: BLE001
+        return False
+    cmd = ((caps.get("commands") or {}).get("client.import") or {})
+    if not cmd.get("supported"):
+        return False
+    return bool(cmd.get("isolated") is True)
+
+
+def _drop_pcc_fragment(prefix: str) -> None:
+    """删掉 PCC 为某来源写过的片段文件（sing-box 用）。"""
+    conf_dir = FRAGMENT_SUPPORT.get("sing-box", "")
+    if not conf_dir or not prefix:
+        return
+    for name in (f"90-pcc-{prefix}.json",):
+        p = os.path.join(conf_dir, name)
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _serve_content_local(content: str, ctype: str = "application/json"):
+    """把已取到的内容用一次性回环 HTTP 服务供出去，返回 (url, stop())。
+
+    为什么要这个：kctl.sh 由内核自己用 curl 拉 URL，**不认 PCC 的证书指纹**。
+    服务端用自签证书时直连必然失败。PCC 已经用自己的信任链把内容取到了，
+    这里就在 127.0.0.1 上开一个一次性服务，让 kctl 从本地拉——
+    既绕开证书问题，也避免同一份订阅拉两次。
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    body = content.encode("utf-8")
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, *a):   # 静默
+            return
+        def do_GET(self):            # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    srv.daemon_threads = True
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    port = srv.server_address[1]
+
+    def stop():
+        try:
+            srv.shutdown()
+        except Exception:            # noqa: BLE001
+            pass
+        try:
+            srv.server_close()
+        except Exception:            # noqa: BLE001
+            pass
+
+    return f"http://127.0.0.1:{port}/sub", stop
+
+
+def _apply_via_cli(source: "Source", kernel: str, content: str = "",
+                   ctype: str = "application/json") -> dict:
+    """经内核自己的 kctl.sh 导入（**PCC 不再碰内核配置文件**）。
+
+    prefix 用来源的 prefix（没有就退回 source-id 清洗后的值），保证多来源隔离。
+    """
+    prefix = (source.prefix or "").strip() or _safe_token(source)
+    # 防御：走 CLI 前后都清掉 PCC 自己写过的同名片段，避免和内核产物并存
+    _drop_pcc_fragment(prefix)
+    url = source.url
+    stop = None
+    if content:
+        # 用自己的信任链已取到内容 → 用回环中继喂给内核 CLI（绕开自签证书 + 不重复拉取）
+        try:
+            url, stop = _serve_content_local(content, ctype)
+        except OSError:
+            url = source.url          # 起不来就退回直连
+    try:
+        d = kernelcli.call(kernel, "client", "import",
+                           "--url", url,
+                           "--source-id", prefix,
+                           timeout=240)
+        body = d.get("data") or {}
+        return {
+            "ok": True, "stage": "done", "via": "cli",
+            "message": (f"经 kctl.sh 导入（prefix={prefix}，"
+                        f"节点 {body.get('node_count_before', '?')}→"
+                        f"{body.get('node_count_after', '?')}）"),
+            "detail": body,
+        }
+    except kernelcli.CliError as e:
+        return {"ok": False, "stage": "cli", "via": "cli",
+                "message": f"{e.code}: {e.message}", "detail": e.detail}
+    finally:
+        if stop:
+            stop()
+        _drop_pcc_fragment(prefix)
+
+
+def remove_via_cli(source: "Source", kernel: str) -> dict:
+    """经 kctl.sh 按来源删除（供 API 调用）。"""
+    prefix = (source.prefix or "").strip() or _safe_token(source)
+    try:
+        d = kernelcli.call(kernel, "client", "remove", "--source-id", prefix, timeout=180)
+        return {"ok": True, "stage": "done", "via": "cli",
+                "message": f"经 kctl.sh 删除来源 {prefix}", "detail": d.get("data") or {}}
+    except kernelcli.CliError as e:
+        return {"ok": False, "stage": "cli", "via": "cli",
+                "message": f"{e.code}: {e.message}", "detail": e.detail}
+
+
 #: 只有这些内核的客户端能**原生合并**分片目录（实测确认）：
 #:   sing-box: `-C <dir>` 合并 conf/*.json
 #:   mihomo : conf/config.yaml 单文件，没有 merge.py，不认 config.d
@@ -806,13 +939,18 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
                                 "message": f"将应用 {len(content)} 字节（{ctype or 'unknown'}）"})
                 continue
 
-            if k not in FRAGMENT_SUPPORT:
-                results.append({**base_row, "ok": False, "stage": "unsupported",
-                                "message": (f"{k} 的客户端不支持分片合并（单文件运行配置），"
-                                            "直接写入会覆盖你现有的节点/规则；"
-                                            "需要接入该项目自己的导入器后再启用")})
+            # ① 首选：内核自己的 kctl.sh（PCC 完全不碰它的配置文件）
+            if cli_import_supported(k):
+                r = _apply_via_cli(src, k, content, ctype or "application/json")
+                results.append({**base_row, **r})
                 continue
 
+            # ② 回退：内核支持分片合并时由 PCC 写片段（sing-box）
+            if k not in FRAGMENT_SUPPORT:
+                results.append({**base_row, "ok": False, "stage": "unsupported",
+                                "message": (f"{k} 既没有可用的 kctl.sh，也不支持分片合并；"
+                                            "直接写单文件配置会覆盖现有节点/规则，已拒绝")})
+                continue
             if k == "sing-box":
                 r = _apply_singbox_fragment(src, content)
                 results.append({**base_row, **r})
