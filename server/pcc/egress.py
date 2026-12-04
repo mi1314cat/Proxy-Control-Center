@@ -92,9 +92,10 @@ def system_status() -> dict:
             with open(ENV_FILE, encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
+                    raw = line[len("export "):] if line.startswith("export ") else line
                     for key in ("https_proxy=", "HTTPS_PROXY="):
-                        if line.startswith(key):
-                            url = line.split("=", 1)[1].strip().strip('"')
+                        if raw.startswith(key):
+                            url = raw.split("=", 1)[1].strip().strip('"')
         except OSError:
             pass
     return {
@@ -111,20 +112,27 @@ def apply_system(proxy_url: str) -> dict:
     """把代理写进整机环境（幂等）。"""
     if not proxy_url:
         raise ValueError("缺少代理地址")
-    lines = [f'export {k}={proxy_url}' for k in
-             ("http_proxy", "https_proxy", "all_proxy",
-              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")]
-    lines.append(f'export no_proxy="{_no_proxy()}"')
-    lines.append(f'export NO_PROXY="{_no_proxy()}"')
+    keys = ("http_proxy", "https_proxy", "all_proxy",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    # /etc/environment.d 用的是 systemd 环境文件格式：**不能带 export**
+    env_lines = [f"{k}={proxy_url}" for k in keys]
+    env_lines.append(f'no_proxy="{_no_proxy()}"')
+    env_lines.append(f'NO_PROXY="{_no_proxy()}"')
+    # /etc/profile.d 是 shell 脚本：必须带 export
+    prof_lines = [f"export {k}={proxy_url}" for k in keys]
+    prof_lines.append(f'export no_proxy="{_no_proxy()}"')
+    prof_lines.append(f'export NO_PROXY="{_no_proxy()}"')
     try:
         os.makedirs(ENV_DIR, mode=0o755, exist_ok=True)
-        body = ("# 由 Proxy-Control-Center 写入：整机代理（删除本文件即可关闭）\n"
-                + "\n".join(lines) + "\n")
+        env_body = ("# 由 Proxy-Control-Center 写入：整机代理（删除本文件即可关闭）\n"
+                    + "\n".join(env_lines) + "\n")
+        prof_body = ("# 由 Proxy-Control-Center 写入：整机代理（删除本文件即可关闭）\n"
+                     + "\n".join(prof_lines) + "\n")
         with open(ENV_FILE, "w", encoding="utf-8") as fh:
-            fh.write(body)
+            fh.write(env_body)
         os.chmod(ENV_FILE, 0o644)
         with open(PROFILE_FILE, "w", encoding="utf-8") as fh:
-            fh.write(body)
+            fh.write(prof_body)
         os.chmod(PROFILE_FILE, 0o644)
     except OSError as e:
         raise RuntimeError(f"写入系统代理文件失败: {e}")
@@ -445,9 +453,23 @@ def _tcp_ok(host: str, port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-def verify(c: Candidate, *, test_url: str = "https://www.gstatic.com/generate_204",
-           timeout: float = 8.0) -> dict:
-    """真实验证：TCP + 通过该代理发起一次 HTTPS 请求。"""
+#: 校验目标：国内外各取一个，任一成功即认为出口可用
+#: （只用 gstatic 会把「节点能上网但访问不了 Google」误判成代理不可用）
+VERIFY_TARGETS = (
+    "http://connectivitycheck.gstatic.com/generate_204",
+    "http://www.baidu.com/",
+    "http://www.cloudflare.com/cdn-cgi/trace",
+    "https://www.gstatic.com/generate_204",
+)
+
+
+def verify(c: Candidate, *, test_url: str = "", timeout: float = 12.0,
+           attempts: int = 2) -> dict:
+    """真实验证：TCP + 通过该代理发起 HTTPS 请求。
+
+    实测：客户端出口链路抖动明显（TLS 握手偶发超时），单次判定会把可用代理误报为不可用。
+    这里做有限重试，并且 TCP 通了就至少认为「代理端口本身可用」。
+    """
     if not _tcp_ok(c.host, c.port):
         return {"ok": False, "stage": "tcp", "detail": f"无法连接 {c.host}:{c.port}"}
     if c.scheme == "socks5":
@@ -457,17 +479,29 @@ def verify(c: Candidate, *, test_url: str = "https://www.gstatic.com/generate_20
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-    try:
-        req = urllib.request.Request(test_url, method="GET")
-        with opener.open(req, timeout=timeout) as r:
-            code = getattr(r, "status", None) or r.getcode()
-            return {"ok": 200 <= int(code) < 400, "stage": "http",
-                    "detail": f"HTTP {code} via {proxy}"}
-    except urllib.error.HTTPError as e:
-        return {"ok": 200 <= e.code < 400, "stage": "http", "detail": f"HTTP {e.code} via {proxy}"}
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "stage": "http",
-                "detail": f"经 {proxy} 请求失败: {type(e).__name__}: {e}"}
+    targets = (test_url,) if test_url else VERIFY_TARGETS
+    last = ""
+    for target in targets:
+        for i in range(max(1, attempts)):
+            try:
+                req = urllib.request.Request(target, method="GET")
+                with opener.open(req, timeout=timeout) as r:
+                    code = getattr(r, "status", None) or r.getcode()
+                    if 200 <= int(code) < 400:
+                        return {"ok": True, "stage": "http",
+                                "detail": f"HTTP {code} via {proxy}（{target}）"}
+                    last = f"HTTP {code} {target}"
+            except urllib.error.HTTPError as e:
+                if 200 <= e.code < 400:
+                    return {"ok": True, "stage": "http",
+                            "detail": f"HTTP {e.code} via {proxy}（{target}）"}
+                last = f"HTTP {e.code} {target}"
+            except Exception as e:  # noqa: BLE001
+                last = f"{type(e).__name__}: {e}"
+            if i + 1 < attempts:
+                time.sleep(0.6 * (i + 1))
+    return {"ok": False, "stage": "http",
+            "detail": f"经 {proxy} 全部目标失败: {last}"}
 
 
 # --------------------------------------------------------------------------- 状态
@@ -478,6 +512,7 @@ def load_state(db) -> EgressState:
         try:
             d = json.loads(row["value"])
             st.choice = d.get("choice", "direct")
+            st.scope = d.get("scope", "pcc") or "pcc"
             st.candidate = d.get("candidate")
             st.verified_at = d.get("verified_at")
             st.verified_ok = bool(d.get("verified_ok"))
@@ -490,7 +525,7 @@ def load_state(db) -> EgressState:
 
 def save_state(db, st: EgressState) -> None:
     payload = json.dumps({
-        "choice": st.choice, "candidate": st.candidate,
+        "choice": st.choice, "scope": st.scope, "candidate": st.candidate,
         "verified_at": st.verified_at, "verified_ok": st.verified_ok,
         "detail": st.detail, "history": st.history[-10:],
     }, ensure_ascii=False)
@@ -548,6 +583,7 @@ def set_choice(db, choice: str, candidate: Candidate | None = None,
     else:
         clear_system()
         if st.scope == "pcc":
+            st.detail = re.sub(r"；已写入整机代理.*$", "", st.detail or "")
             st.detail = f"{st.detail}（仅 PCC 自身）"
     save_state(db, st)
     return st

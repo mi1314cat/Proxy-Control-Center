@@ -115,7 +115,8 @@ def _mihomo_panel() -> dict:
     base = f"http://{host}:{c['port']}"
     url = f"{base}/ui/" if c["ui"] else base
     return {"supported": True, "listening": True, "port": c["port"], "url": url,
-            "secret": c["secret"], "source": c["path"], "reason": ""}
+            "secret": c["secret"], "source": c["path"], "reason": "",
+            "credential_source": c["path"] + " (secret)"}
 
 
 def _singbox_panel() -> dict:
@@ -153,9 +154,28 @@ def _singbox_panel() -> dict:
             base = f"http://{ip}:{port}"
             url = f"{base}/ui/" if ui else base
             return {"supported": True, "listening": True, "port": port,
-                    "url": url, "secret": secret, "source": fp, "reason": ""}
+                    "url": url, "secret": secret, "source": fp, "reason": "",
+                    "credential_source": fp + " (secret)"}
     return {"supported": False, "listening": False, "port": 0, "url": "",
             "secret": "", "reason": "sing-box 配置里没有 experimental.clash_api"}
+
+
+def _read_env_file(path: str) -> dict:
+    out: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        return {}
+    return out
+
+
+XRAY_PANEL_ENV = "/opt/xray-browser-dialer/config/panel.env"
 
 
 def _xray_panel() -> dict:
@@ -181,6 +201,17 @@ def _xray_panel() -> dict:
     m = re.search(r"PANEL_TOKEN[=\s\"']+([A-Za-z0-9_-]+)", out.stdout)
     if m:
         token = m.group(1)
+    # xray 面板是自研的，账号密码放在项目自己的 panel.env 里
+    env = _read_env_file(XRAY_PANEL_ENV)
+    if env.get("PANEL_PORT"):
+        try:
+            port = int(env["PANEL_PORT"])
+        except ValueError:
+            pass
+    token = env.get("PANEL_TOKEN") or token
+    user = env.get("PANEL_USER") or ""
+    password = env.get("PANEL_PASSWORD") or ""
+    host = env.get("PANEL_HOST") or ""
     try:
         act = subprocess.run(["systemctl", "is-active", svc], capture_output=True,
                              text=True, timeout=5).stdout.strip()
@@ -193,8 +224,11 @@ def _xray_panel() -> dict:
         return {"supported": True, "listening": False, "port": port, "url": "",
                 "secret": "", "reason": f"面板端口 {port} 未在监听"}
     ip = _lan_ip() or "127.0.0.1"
+    show_host = host if host not in ("", "0.0.0.0", "::", "127.0.0.1") else ip
     return {"supported": True, "listening": True, "port": port,
-            "url": f"http://{ip}:{port}/", "secret": token, "reason": ""}
+            "url": f"http://{show_host}:{port}/", "secret": token,
+            "user": user, "password": password, "credential_source": XRAY_PANEL_ENV,
+            "reason": ""}
 
 
 def detect() -> dict:
@@ -213,6 +247,9 @@ def detect() -> dict:
         d.setdefault("url", "")
         d.setdefault("secret", "")
         d.setdefault("reason", "")
+        d.setdefault("user", "")
+        d.setdefault("password", "")
+        d.setdefault("credential_source", "")
         out.append(d)
     return {"lan_ip": ip, "role": role.current(), "panels": out}
 

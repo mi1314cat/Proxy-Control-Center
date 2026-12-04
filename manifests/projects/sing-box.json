@@ -27,7 +27,9 @@
           "tuic",
           "anytls",
           "shadowtls",
-          "naive"
+          "naive",
+          "snell",
+          "reality"
         ],
         "notes": "配置目录由 -C 合并；协议模块提供 add|list|del|check"
       },
@@ -45,7 +47,9 @@
           "tuic",
           "anytls",
           "shadowtls",
-          "naive"
+          "naive",
+          "snell",
+          "reality"
         ],
         "notes": "client.sh 有 17 个 argv 子命令"
       }
@@ -60,7 +64,9 @@
         "tuic",
         "anytls",
         "shadowtls",
-        "naive"
+        "naive",
+        "snell",
+        "reality"
       ],
       "client": [
         "vless",
@@ -71,7 +77,9 @@
         "tuic",
         "anytls",
         "shadowtls",
-        "naive"
+        "naive",
+        "snell",
+        "reality"
       ]
     },
     "capabilities": {

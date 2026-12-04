@@ -10,6 +10,7 @@ import argparse
 import getpass
 import os
 import signal
+import re
 import sys
 import threading
 import time
@@ -355,6 +356,8 @@ def cmd_egress(args) -> int:
             info = eg.clear_system()
             st = eg.load_state(ctx.db)
             st.scope = "pcc"
+            # 清掉"已写入整机代理"这类过期描述，避免和当前状态矛盾
+            st.detail = re.sub(r"；已写入整机代理.*$", "", st.detail or "")
             eg.save_state(ctx.db, st)
             print(f"整机代理已关闭（已删除 {info['env_file']}）")
             return 0

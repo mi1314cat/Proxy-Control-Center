@@ -333,32 +333,7 @@ install_role() {
 
   write_env
 
-  install -m 0644 /dev/stdin "/etc/systemd/system/$UNIT" <<EOF
-[Unit]
-Description=Proxy Control Center ${ROLE_LABEL}
-Documentation=$REPO_URL
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 $ROOT/server/main.py serve
-EnvironmentFile=-$ENVFILE
-Environment=PYTHONUNBUFFERED=1
-Environment=PCC_ENV_FILE=$ENVFILE
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=65536
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=full
-ReadWritePaths=$DATA $ETC
-RuntimeDirectory=pcc-$ROLE
-StateDirectory=pcc-$ROLE
-
-[Install]
-WantedBy=multi-user.target
-EOF
+  render_unit
 
   systemctl daemon-reload
   systemctl enable "$UNIT" >/dev/null 2>&1 || true
@@ -466,6 +441,40 @@ write_tag() {
 }
 
 # ---------------------------------------------------------------- update
+# 渲染并写入 systemd 单元。
+# ★ 安装和**更新**都必须调用它：否则加固项（如 ReadWritePaths）永远进不到已有安装。
+render_unit() {
+  role_paths
+  install -m 0644 /dev/stdin "/etc/systemd/system/$UNIT" <<EOF
+[Unit]
+Description=Proxy Control Center ${ROLE_LABEL}
+Documentation=$REPO_URL
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 $ROOT/server/main.py serve
+EnvironmentFile=-$ENVFILE
+Environment=PYTHONUNBUFFERED=1
+Environment=PCC_ENV_FILE=$ENVFILE
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# 整机出口要写 systemd/pam 的全局代理环境。不加这条，
+# ProtectSystem=full 会让 /etc 只读，写入报 EROFS（实测踩过）。
+ReadWritePaths=$DATA $ETC -/etc/environment.d -/etc/profile.d
+RuntimeDirectory=pcc-$ROLE
+StateDirectory=pcc-$ROLE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
 update_role() {
   need_root; role_paths
   [[ -f "/etc/systemd/system/$UNIT" ]] || die "$ROLE_LABEL 未安装（找不到 $UNIT）"
@@ -478,11 +487,19 @@ update_role() {
 
   rm -rf "$ROOT/server" "$ROOT/web"
   cp -a "$SRC_DIR/server" "$ROOT/server"
+  # ★ 必须先删再拷：cp -a src dst 在 dst 存在时会变成 dst/src，
+  #   导致 manifest 更新永远不生效（实测：协议清单一直停在旧版本）。
+  rm -rf "$ROOT/manifests"
   cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || true
   [[ -d "$SRC_DIR/web/dist" ]] && { mkdir -p "$ROOT/web"; cp -a "$SRC_DIR/web/dist" "$ROOT/web/dist"; }
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
   find "$ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
   printf 'version=%s\nrole=%s\nupdated_at=%s\n' "$PCC_VERSION" "$ROLE" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+
+  # 重新渲染单元：让加固项/环境变量的变更也能到达已安装的实例
+  cp -a "/etc/systemd/system/$UNIT" "$bdir/unit.before" 2>/dev/null || true
+  render_unit
+  systemctl daemon-reload
 
   systemctl restart "$UNIT"
   sleep 1.5

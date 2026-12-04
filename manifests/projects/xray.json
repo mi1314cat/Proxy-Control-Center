@@ -23,9 +23,10 @@
           "vmess",
           "trojan",
           "shadowsocks",
-          "reality",
           "hysteria2",
-          "wireguard"
+          "reality",
+          "socks5",
+          "http"
         ],
         "notes": "配置是 JSON 片段目录，由 -confdir 合并；服务单元是 xrayls.service"
       },
@@ -40,7 +41,7 @@
           "trojan",
           "shadowsocks",
           "reality",
-          "socks",
+          "socks5",
           "http"
         ],
         "notes": "xbd 提供 27 个 argv 子命令，是四个项目里最适合自动化的客户端"
@@ -52,9 +53,10 @@
         "vmess",
         "trojan",
         "shadowsocks",
-        "reality",
         "hysteria2",
-        "wireguard"
+        "reality",
+        "socks5",
+        "http"
       ],
       "client": [
         "vless",
@@ -62,7 +64,7 @@
         "trojan",
         "shadowsocks",
         "reality",
-        "socks",
+        "socks5",
         "http"
       ]
     },
