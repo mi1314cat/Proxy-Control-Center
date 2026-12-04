@@ -105,6 +105,29 @@
   },
   "actions": [
     {
+      "id": "panel.open",
+      "title": "打开 Hysteria2 面板（原生菜单）",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的管理面板（服务端/客户端菜单都在其中）。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel.sh",
+          "hy2-panel-b.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "confidence": "verified"
+    },
+    {
       "id": "service.start",
       "title": "启动服务",
       "role": "server",

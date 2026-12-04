@@ -206,13 +206,18 @@ export default function NodeConsole() {
       if (initial.action && projectActions.some((a) => a.action_id === initial.action)) {
         return initial.action
       }
+      // 从内核工作区点「打开内核面板」进来：优先选中该内核自己的面板动作
+      if (initial.intent === 'menu') {
+        const panelA = projectActions.find((a) => a.action_id.startsWith('panel.open'))
+        if (panelA) return panelA.action_id
+      }
       if (createAction) return createAction.action_id
       const lowest = [...projectActions].sort(
         (a, b) => (RISK_RANK[a.risk] ?? 9) - (RISK_RANK[b.risk] ?? 9),
       )[0]
       return lowest?.action_id ?? ''
     })
-  }, [projectActions, createAction, initial.action])
+  }, [projectActions, createAction, initial.action, initial.intent])
 
   const action = useMemo(
     () => actions.find((a) => a.project_id === projectId && a.action_id === actionId) ?? null,
@@ -340,6 +345,16 @@ export default function NodeConsole() {
     setExitCode(code)
     setStatus('closed')
   }
+
+  /* 从内核工作区点「打开内核面板」：自动拉起该项目自己的面板，省掉两步点击。 */
+  const menuIntentRef = useRef(false)
+  useEffect(() => {
+    if (initial.intent !== 'menu' || menuIntentRef.current) return
+    if (!host || !action || busy || session) return
+    if (!action.action_id.startsWith('panel.open')) return
+    menuIntentRef.current = true
+    void openTerminal()
+  }, [initial.intent, host, action, busy, session, openTerminal])
 
   const createIntent = initial.intent === 'create'
   const showCreateReady = createIntent && !!createAction && actionId === createAction.action_id

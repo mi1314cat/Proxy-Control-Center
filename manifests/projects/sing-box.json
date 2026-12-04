@@ -142,6 +142,53 @@
   },
   "actions": [
     {
+      "id": "panel.open.client",
+      "title": "打开 Sing-box 客户端面板（原生菜单）",
+      "role": "client",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的客户端面板。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/client.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "client.sh",
+          "src/client/client.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "confidence": "verified"
+    },
+    {
+      "id": "panel.open",
+      "title": "打开 Sing-box 服务端面板（原生菜单）",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的服务端面板。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/sing-box.sh",
+        "steps": [],
+        "args": [
+          "menu"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "sing-box.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "confidence": "verified"
+    },
+    {
       "id": "service.start",
       "title": "启动服务",
       "role": "server",
