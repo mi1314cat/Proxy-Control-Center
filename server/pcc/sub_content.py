@@ -129,21 +129,56 @@ def _collect_xray() -> dict:
 
 # --------------------------------------------------------------------------- mihomo
 def _collect_mihomo() -> dict:
+    """收集 mihomo 的 client 配置片段。
+
+    ★ 实测踩坑：`out/*_subscribe.yaml` 是**分享服务用的模板**——
+      `- name:` 是空值（名字在分享时才填），而且文件里还混着 `anytls://...` 这类
+      URI 行。把它当客户端配置拼进订阅，得到的是**非法 YAML**，mihomo 客户端
+      导入会直接 ScannerError。
+      真正的客户端配置是 `out/*_client-<编号>.yaml`（name/type/server/port 齐全）。
+
+    所以这里的规则：
+      1. 优先 `*_client-*.yaml`；
+      2. 一律跳过 `*_subscribe.yaml` / 含 URI 行的文件；
+      3. 跳过 `- name:` 为空的条目；
+      4. 按 name 去重。
+    """
     d = _root_for("mihomo")
     if not d:
         return _unavailable("mihomo", "未找到 Mihomo 安装目录")
-    files = _glob_sorted(os.path.join(d, "out", "*_subscribe.yaml"))
-    if not files:
-        files = _glob_sorted(os.path.join(d, "out", "*.yaml"))
-    entries: list[str] = []
-    used: list[str] = []
-    for f in files:
-        lines = _read(f).splitlines()
+    out_dir = os.path.join(d, "out")
+
+    def _is_usable(path: str) -> bool:
+        base = os.path.basename(path)
+        if base.endswith("_subscribe.yaml") or "subscribe" in base:
+            return False
+        try:
+            text = _read(path)
+        except OSError:
+            return False
+        lines = text.splitlines()
         first = next((l.strip() for l in lines if l.strip() and not l.strip().startswith("#")), "")
         if not first.startswith("proxies:"):
-            continue
-        used.append(f)
+            return False
+        # 含 URI 行 → 是分享产物，不是客户端配置
+        if any(l.strip().startswith(tuple(f"{s}://" for s in (
+                "vless", "vmess", "trojan", "ss", "anytls", "hysteria2", "tuic",
+                "snell", "mieru", "sudoku", "reality", "socks5", "http")))
+               for l in lines):
+            return False
+        return True
+
+    files = [f for f in _glob_sorted(os.path.join(out_dir, "*_client-*.yaml")) if _is_usable(f)]
+    if not files:
+        files = [f for f in _glob_sorted(os.path.join(out_dir, "*.yaml")) if _is_usable(f)]
+
+    entries: list[str] = []
+    used: list[str] = []
+    seen_names: set[str] = set()
+    for f in files:
+        lines = _read(f).splitlines()
         started = False
+        used_this = False
         for line in lines:
             st = line.strip()
             if st.startswith("proxies:"):
@@ -151,10 +186,25 @@ def _collect_mihomo() -> dict:
                 continue
             if not started or not st or st.startswith("#"):
                 continue
-            entries.append(line.rstrip())
+            if st.startswith("- name:"):
+                nm = st.split(":", 1)[1].strip().strip('"').strip("'")
+                if not nm:           # 空名字的条目一律丢弃（模板残留）
+                    started = False
+                    continue
+                if nm in seen_names:
+                    started = False
+                    continue
+                seen_names.add(nm)
+                started = True
+                used_this = True
+            if started:
+                entries.append(line.rstrip())
+        if used_this:
+            used.append(f)
+
     if not entries:
-        return _unavailable("mihomo", f"{d}/out 下没有找到 proxies 片段")
-    count = sum(1 for e in entries if e.strip().startswith("- "))
+        return _unavailable("mihomo", f"{out_dir} 下没有找到可用的 client 配置片段")
+    count = sum(1 for e in entries if e.strip().startswith("- name:"))
     return _ok("mihomo", "mihomo-proxies-yaml",
                "proxies:\n" + "\n".join(entries) + "\n", count or len(entries), used)
 

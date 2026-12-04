@@ -190,14 +190,46 @@ class SingboxTests(Base):
 
 
 class MihomoTests(Base):
-    def test_proxies_fragment(self):
-        self.write("mihomo/out/x_subscribe.yaml",
+    """真机踩坑回归：`*_subscribe.yaml` 是分享模板（name 为空 + 混 URI 行），
+    直接当客户端配置会生成非法 YAML；必须用 `*_client-*.yaml`。"""
+
+    def test_uses_client_fragment(self):
+        self.write("mihomo/out/x_client-01.yaml",
                    "proxies:\n  - name: a\n    type: vmess\n  - name: b\n    type: ss\n")
         os.environ["PCC_CONTENT_MIHOMO_DIR"] = os.path.join(self.tmp, "mihomo")
         res = sub_content.content_for("mihomo")
         self.assertTrue(res["available"])
         self.assertTrue(res["content"].startswith("proxies:"))
         self.assertEqual(res["count"], 2)
+
+    def test_skips_subscribe_template(self):
+        """分享模板：name 为空 + 混 URI 行 → 必须跳过，否则 YAML 非法。"""
+        self.write("mihomo/out/a_subscribe.yaml",
+                   "proxies:\n  - name: \n    type: anytls\n"
+                   "  anytls://uuid@1.2.3.4:443#X\n")
+        os.environ["PCC_CONTENT_MIHOMO_DIR"] = os.path.join(self.tmp, "mihomo")
+        res = sub_content.content_for("mihomo")
+        self.assertFalse(res["available"], "订阅模板不应被当成客户端配置")
+
+    def test_prefers_client_over_subscribe(self):
+        self.write("mihomo/out/a_subscribe.yaml",
+                   "proxies:\n  - name: \n    type: anytls\n  ss://x@1.2.3.4:1#Y\n")
+        self.write("mihomo/out/a_client-01.yaml",
+                   "proxies:\n  - name: good\n    type: vmess\n")
+        os.environ["PCC_CONTENT_MIHOMO_DIR"] = os.path.join(self.tmp, "mihomo")
+        res = sub_content.content_for("mihomo")
+        self.assertTrue(res["available"])
+        self.assertEqual(res["count"], 1)
+        self.assertIn("good", res["content"])
+        self.assertNotIn("ss://", res["content"], "URI 行不能混进 YAML")
+
+    def test_dedupes_same_name(self):
+        self.write("mihomo/out/a_client-01.yaml", "proxies:\n  - name: dup\n    type: vmess\n")
+        self.write("mihomo/out/b_client-02.yaml", "proxies:\n  - name: dup\n    type: vmess\n")
+        os.environ["PCC_CONTENT_MIHOMO_DIR"] = os.path.join(self.tmp, "mihomo")
+        res = sub_content.content_for("mihomo")
+        self.assertTrue(res["available"])
+        self.assertEqual(res["count"], 1, "同名节点应去重")
 
 
 class UnknownKernelTests(Base):
