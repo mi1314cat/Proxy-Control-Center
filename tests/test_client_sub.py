@@ -383,3 +383,32 @@ class SyncTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SummarizeResultsTests(unittest.TestCase):
+    """同步回执必须真实：不允许"跑过一遍"就写已同步（虚假成功反馈回归）。"""
+
+    def setUp(self):
+        from pcc import client_sub
+        self.s = client_sub.summarize_results
+
+    def test_all_ok(self):
+        self.assertEqual(self.s([{"ok": True}, {"ok": True}]), "已同步（2/2）")
+
+    def test_partial(self):
+        got = self.s([{"ok": True}, {"ok": False, "stage": "unsupported",
+                                     "message": "mihomo 不支持安全写入"}])
+        self.assertTrue(got.startswith("部分成功（1/2"), got)
+
+    def test_all_failed_shows_first_reason(self):
+        got = self.s([{"ok": False, "message": "服务端没有该通道内容"}])
+        self.assertTrue(got.startswith("失败："), got)
+        self.assertIn("通道内容", got)
+
+    def test_empty_is_not_success(self):
+        self.assertNotIn("已同步", self.s([]))
+
+    def test_dry_run_never_claims_synced(self):
+        got = self.s([{"ok": True}], dry_run=True)
+        self.assertIn("预览", got)
+        self.assertNotIn("已同步", got)
