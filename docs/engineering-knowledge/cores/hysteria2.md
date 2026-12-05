@@ -271,6 +271,17 @@
 > **PCC 侧的消费方**：`server/pcc/hy2.py` + `GET /api/client/hysteria2/overview`。
 > 下表是 `515dee0` 时点的核验结果，除"只读能力清单变长"外其余结论不变。
 > 写命令仍是 `UNSUPPORTED`；HY2 的所有写操作继续走面板 PTY 菜单（D-006 修订块）。
+>
+> **增补（2.1 · Web 建节点）**：上句"写操作全部 UNSUPPORTED"对 **`service *` / `client *`**
+> 仍然成立，但 **建节点**早就有一条非交互写入口了 —— `kctl.sh server node create`
+> （`kctl.sh:912-` → 机器入口 `hy2-panel-b.sh __node_create` → `node_add_noninteractive`，
+> 复用面板的 `create_server_config`）。它**要 root**、要 `--name`/`--port` 以及
+> `--domain` 或 `--cert/--key` 二选一，可选 `--obfs` / `--bandwidth up:down`；
+> **不接受**端口跳跃、ECH、congestion（这三项仍只能在面板交互菜单里做）。
+> PCC 现在把这条路接成 `POST /api/client/hysteria2/node`（`server/pcc/api_hy2.py`）：
+> PCC **不生成 yaml、不写 `/etc/hysteria`**，只做参数校验 + 透传 + 把内核的
+> code/message 原样显示；表单默认值取自面板"回车即用"的值（`server/pcc/hy2.py`
+> `CREATE_DEFAULTS`，每项标注 `hy2-panel-b.sh:行号`）。建完**不会自动启动**。
 
 | 项 | 核验结果 | 证据 |
 |---|---|---|

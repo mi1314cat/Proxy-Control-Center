@@ -114,6 +114,8 @@ def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
             "protocols": util.dumps(c.get("protocols") or []),
             "last_check": now,
             "last_error": (c.get("last_error") or "")[:2000] or None,
+            # 中性说明（不是错误）：与 last_error 分开落库，前端按「说明」渲染
+            "status_note": (c.get("status_note") or "")[:600] or None,
         }
         existing = ctx.db.q1(
             "SELECT id FROM cores WHERE host_id=? AND project_id=? AND role=?",

@@ -136,6 +136,10 @@ class CoreReport:
     protocols: list = field(default_factory=list)
     config_valid: bool | None = None
     last_error: str = ""
+    #: 给非专家看的**中性说明**（不是错误）。典型场景：HY2 多节点下默认单元没跑、
+    #: 真正在跑的是 `hysteria-server@<名>` 实例单元——这是正常状态，不该用告警语气
+    #: 甩一句英文。前端把这条渲染成「说明」块，`last_error` 才渲染成告警块。
+    note: str = ""
     nodes: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -150,6 +154,7 @@ class CoreReport:
             "protocols": self.protocols,
             "config_valid": self.config_valid,
             "last_error": self.last_error or None,
+            "status_note": self.note or None,
             "node_count": len(self.nodes),
         }
 
@@ -617,6 +622,44 @@ def _hy2_nodes_dir() -> str:
     return _isdir("/etc/hysteria")
 
 
+#: systemd 的英文状态 → 一句人话（只用于 HY2 多节点说明；不参与状态判定）
+_HY2_STATE_CN = {
+    "active": "正在运行",
+    "reloading": "正在重载",
+    "inactive": "已停止（没有在跑）",
+    "failed": "启动失败",
+    "activating": "正在启动",
+    "deactivating": "正在停止",
+    "absent": "没有安装（这个单元不存在）",
+}
+
+#: 节点名契约，与 hysteria2-core/kctl.sh 的 `^[a-z0-9][a-z0-9_-]{0,23}$` 同源。
+_HY2_NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+
+
+def hy2_fleet_note(default_state: str, active_count: int, first_node: str = "") -> str:
+    """HY2 多节点部署下「默认单元没跑、实例单元在跑」的中文解释。
+
+    为什么单独抽成函数：这句提示以前是拼在 `last_error` 里的一行 systemd 英文状态
+    （"默认单元是 xxx；有 N 个实例单元在跑"），前端把它当告警块原样显示。但它描述的是
+    **正常状态**，用户看不懂也不知道要不要处理。
+    所以：(a) 文案改成中文并解释"这意味着什么、要不要管"；(b) 走 `note` 字段，
+    前端按「说明」渲染，不再按「错误」渲染。
+    """
+    state = (default_state or "absent").strip().lower()
+    state_cn = _HY2_STATE_CN.get(state, f"状态为 {state or '未知'}")
+    example = (f"hysteria-server@{first_node}.service"
+               if first_node and _HY2_NODE_RE.match(first_node)
+               else "hysteria-server@<节点名>.service")
+    return (
+        f"默认单元 hysteria-server.service（对应 default 节点）{state_cn}；"
+        f"这台机器实际在跑的是 {active_count} 个节点实例单元（例如 {example}）。"
+        "HY2 多节点模式下「一个节点 = 一份 <节点名>.yaml + 一个 hysteria-server@<节点名> 实例」，"
+        "所以默认单元闲着是正常状态，不是故障——看下面的节点表里哪个节点是「运行中」就行，"
+        "不需要去启动 hysteria-server.service（它只管 default 节点）。"
+    )
+
+
 def probe_hysteria2(role: str) -> CoreReport:
     rep = CoreReport("hysteria2", role)
     if role == "server":
@@ -679,8 +722,10 @@ def probe_hysteria2(role: str) -> CoreReport:
         if active_nodes and rep.service_status != "active":
             rep.service_status = "active"
             rep.service_name = active_nodes[0]["extra"].get("unit") or rep.service_name
-            rep.last_error = (f"default unit is {systemd_state(unit) or 'absent'}; "
-                              f"{len(active_nodes)} per-node unit(s) are active")
+            # 这不是错误：多节点部署下默认单元闲着是正常的。用中文说明「意味着什么」，
+            # 而不是把 systemd 的英文状态原样甩给用户（用户反馈的就是这一句）。
+            rep.note = hy2_fleet_note(systemd_state(unit), len(active_nodes),
+                                      str(active_nodes[0].get("name") or ""))
         rep.protocols = sorted(protos)
         m = re.search(r"Version:\s*([0-9][0-9A-Za-z.\-]+)", _read(_exists(
             "/root/catmi/hy2/hy2-panel-b.sh") or ""))
