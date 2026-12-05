@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import {
   Activity, AlertTriangle, Boxes, ChevronLeft, Download, FileCode2, Info, Layers,
   ListTree, Play, RefreshCw, ScrollText, ServerCog, Settings2, Trash2, Plus, Search,
-  TerminalSquare, Share2, ExternalLink, Wrench, Network,
+  TerminalSquare, Share2, ExternalLink, Wrench, Network, Route,
   type LucideIcon, Archive,
 } from 'lucide-react'
 import {
@@ -13,11 +13,17 @@ import {
 } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
+  actionTarget, consoleUrl, HY2_NODE_FORM_TAB, isNodeCreateAction, menuTarget,
+  nodeCreateGoesToForm,
+} from '../lib/consoleNav'
+import {
   Badge, Card, CardHeader, EmptyState, Field, KV, PageHeader, ProjectMark,
   RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal,
 } from '../components/ui'
 import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
-import { Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab } from '../components/Hy2Workspace'
+import {
+  Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2ShuntTab,
+} from '../components/Hy2Workspace'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
 interface BackupRow {
@@ -38,7 +44,7 @@ interface ConfigDoc {
  *  这个差别由 `Hy2IntroBar` / 状态卡上的 Badge 如实说明，不靠"只读"来表达。 */
 const READONLY: ReadonlySet<string> = new Set<string>()
 
-type TabId = 'overview' | 'nodes' | 'hy2nodes' | 'structure' | 'protocols' | 'share'
+type TabId = 'overview' | 'nodes' | 'hy2nodes' | 'hy2shunt' | 'structure' | 'protocols' | 'share'
   | 'config' | 'service' | 'logs' | 'native'
 
 interface PanelInfo {
@@ -63,6 +69,12 @@ const STRUCTURE_TAB: { id: TabId; label: string; icon: LucideIcon } =
  *  而且都是只读，混进通用节点表会让人以为能在 Web 里增删。 */
 const HY2_TAB: { id: TabId; label: string; icon: LucideIcon } =
   { id: 'hy2nodes', label: '节点与中继', icon: Network }
+
+/** 只在 hysteria2 出现的 Tab：出站（outbounds）+ ACL 分流规则。
+ *  单独一个 Tab 是因为它是用户真正会问的那件事 —— "我 gpt.com 能不能从指定出口出"：
+ *  这里把「条件 → 出口」摊成一张表，并把"这个内核只支持 socks5 / http 出站"说清楚。 */
+const HY2_SHUNT_TAB: { id: TabId; label: string; icon: LucideIcon } =
+  { id: 'hy2shunt', label: '出站与分流', icon: Route }
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: '概览', icon: Info },
@@ -105,7 +117,7 @@ export default function KernelWorkspace() {
   const isHy2 = projectId === 'hysteria2'
   const tabs = useMemo(() => {
     const extra: { id: TabId; label: string; icon: LucideIcon }[] = []
-    if (isHy2) extra.push(HY2_TAB)
+    if (isHy2) extra.push(HY2_TAB, HY2_SHUNT_TAB)
     if (showStructure) extra.push(STRUCTURE_TAB)
     if (!extra.length) return TABS
     const at = TABS.findIndex((t) => t.id === 'nodes')
@@ -113,7 +125,8 @@ export default function KernelWorkspace() {
   }, [showStructure, isHy2])
   /** 切到别的心核时，只属于上一个内核的 Tab 不存在，回落到概览而不是空白 */
   const activeTab: TabId =
-    (tab === 'structure' && !showStructure) || (tab === 'hy2nodes' && !isHy2) ? 'overview' : tab
+    ((tab === 'structure' && !showStructure)
+      || ((tab === 'hy2nodes' || tab === 'hy2shunt') && !isHy2)) ? 'overview' : tab
   const localHost = useMemo(() => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
   const hostId = localHost?.id ?? 'local'
 
@@ -188,16 +201,47 @@ export default function KernelWorkspace() {
   }, [])
 
   /** 交互式动作 → 网页终端（那里有真 TTY，服务端还会强制 confirm=<action_id>）；
-   *  非交互动作 → 既有的任务弹窗。两条路各自保留确认机制，互不绕过。 */
+   *  非交互动作 → 既有的任务弹窗。两条路各自保留确认机制，互不绕过。
+   *
+   *  两个"不能再错"的地方（都是用户实际踩过的）：
+   *   1. **跳终端必须带 `intent=menu`**：不带的话 NodeConsole 会退回"先选主机 / 项目 /
+   *      角色 / 菜单"的普通模式，用户点一下就以为又回到了原点。URL 一律由
+   *      `consoleUrl()` 拼（`lib/consoleNav.ts`），不在页面里手写字符串。
+   *   2. **HY2 的建节点不在这里**：走 Web 表单（切 `hy2nodes` Tab）。放在 `runAction`
+   *      入口处判断，是为了让**任何**渲染 pty 动作的地方（协议 Tab / 原生功能 Tab /
+   *      概览 Tab）都自动受这条规则约束，不必逐个改。
+   */
   const runAction = (a: ActionDef) => {
     if (readonly) { push('err', '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'); return }
+    if (nodeCreateGoesToForm(projectId, a.id)) { setTab(HY2_NODE_FORM_TAB as TabId); return }
     if (ptyIds.has(`${projectId}/${a.id}`)) {
-      navigate(`/console?host=${encodeURIComponent(hostId)}&project=${projectId}`
-        + `&role=${currentRole}&action=${encodeURIComponent(a.id)}`)
+      navigate(consoleUrl(actionTarget(hostId, projectId, currentRole, a.id)))
       return
     }
     setRunner(a)
   }
+
+  /** 「添加 / 创建节点」的**唯一**入口：`NodesTab` 与 `ProtocolsTab` 共用这一份。
+   *
+   *  为什么抽出来：HY2 的建节点有 Web 表单（走 kctl，带默认值与校验），点「添加节点」
+   *  或协议行的「创建」都该切到 `hy2nodes` Tab；两处各写一份必然漂移 —— 上一轮只修了
+   *  `NodesTab`，用户在「协议」Tab 点「创建」还是掉进终端，就是这个原因。
+   */
+  const openNodeCreate = useCallback((a?: ActionDef | null) => {
+    if (readonly) { push('err', '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'); return }
+    if (nodeCreateGoesToForm(projectId, a?.id ?? null)) {
+      setTab(HY2_NODE_FORM_TAB as TabId)
+      return
+    }
+    let pick = a ?? null
+    if (!pick) {
+      const all = structuredOf(nodeActions.filter((x) => /create|add/.test(x.id)))
+      // 优先批量/非交互动作（真正的 Web 表单），PTY 菜单兜底
+      pick = all.find((x) => /\.batch$|-batch|batch_/.test(x.id)) ?? all[0] ?? null
+    }
+    if (pick) { runAction(pick); return }
+    push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
+  }, [readonly, projectId, structuredOf, nodeActions, runAction, push])
 
   if (loading) {
     return <div className="flex h-56 items-center justify-center gap-2.5 text-[13px] text-muted"><Spinner /> 加载内核工作区…</div>
@@ -260,8 +304,7 @@ export default function KernelWorkspace() {
             ) : null}
             {!readonly && (
               <Link
-                to={`/console?host=${encodeURIComponent(hostId)}&project=${projectId}`
-                  + `&role=${currentRole}&intent=menu`}
+                to={consoleUrl(menuTarget(hostId, projectId, currentRole))}
                 className="btn-primary btn-sm"
                 title={`PCC 已按角色部署：直接进入本机 ${roleLabel} 的原生菜单，`
                   + `不需要在终端里再选服务端 / 客户端`}>
@@ -308,24 +351,16 @@ export default function KernelWorkspace() {
         )}
         {activeTab === 'nodes' && (
           <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
-            onAdd={() => {
-              // HY2 有专门的 Web 建节点表单（走 kctl，带默认值与校验），
-              // 不能再退化成 PTY 菜单——那样用户点「创建」会跳进终端，
-              // 还得自己在一堆菜单里选，正是他反馈的问题。
-              if (isHy2) { setTab('hy2nodes'); return }
-              const all = structuredOf(nodeActions.filter((x) => /create|add/.test(x.id)))
-              // 优先非交互/批量动作（真正的 Web 表单），PTY 菜单位列兜底
-              const a = all.find((x) => /\.batch$|-batch|batch_/.test(x.id)) ?? all[0]
-              if (a) runAction(a)
-              else push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
-            }}
+            onAdd={() => openNodeCreate()}
             onTask={setTaskId} />
         )}
         {activeTab === 'hy2nodes' && isHy2 && <Hy2NodesRelayTab />}
+        {activeTab === 'hy2shunt' && isHy2 && <Hy2ShuntTab />}
         {activeTab === 'structure' && showStructure && <MihomoStructureTab />}
         {activeTab === 'protocols' && (
           <ProtocolsTab project={project} actions={nodeActions} readonly={readonly}
-            onRun={runAction} currentRole={currentRole} structuredOf={structuredOf} />
+            onRun={runAction} onCreate={openNodeCreate} nodeForm={isHy2}
+            currentRole={currentRole} structuredOf={structuredOf} />
         )}
         {activeTab === 'share' && (
           <ShareTab kernel={projectId} role={currentRole} hostId={hostId}
@@ -621,12 +656,29 @@ function NodesTab({ nodes, readonly, onChanged, onAdd, onTask }:
 }
 
 /* ------------------------------------------------------------------ 协议 */
-function ProtocolsTab({ project, actions, readonly, onRun, currentRole, structuredOf }:
+/** 「协议」Tab。
+ *
+ *  用户的操作路径就是这里：内核 → 工作区 → 「协议」→ 点里面的项 → 结果跳进了终端。
+ *  根因是这里拿到的 `nodeActions` 全是 **pty** 动作（manifest 的 `node.create` 等），
+ *  点「创建」等于开终端，既没有直达也没用上 Web 表单。
+ *
+ *  修法（与「节点」Tab **共用同一个函数**，不各写一份）：
+ *   * 创建类的点击一律交给 `onCreate`（= KernelWorkspace.openNodeCreate）；
+ *   * HY2 的建节点由那个函数切到 `hy2nodes` Tab 的 Web 表单；
+ *   * `nodeForm=true` 时这一页不再把 pty 创建菜单摆成一排，而是给一个明确的
+ *     "在 Web 里新建节点"入口 + 一句为什么（导出/删除仍在原生菜单）。
+ */
+function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, currentRole,
+                        structuredOf }:
   { project: ProjectDef | null; actions: ActionDef[]; readonly: boolean
-    onRun: (a: ActionDef) => void; currentRole: 'server' | 'client'
+    onRun: (a: ActionDef) => void; onCreate: (a?: ActionDef | null) => void
+    nodeForm: boolean
+    currentRole: 'server' | 'client'
     structuredOf: (l: ActionDef[]) => ActionDef[] }) {
   const protocols = project?.roles?.[currentRole]?.protocols ?? []
   const creators = structuredOf(actions.filter((a) => /create|add|batch/.test(a.id)))
+  /** 只把真正"建节点"的动作当创建入口（`node.batch_create` 在 HY2 里是导出全部） */
+  const primaryCreate = creators.find((a) => isNodeCreateAction(a.id)) ?? creators[0] ?? null
   return (
     <div className="grid gap-3 lg:grid-cols-3">
       <Card className="lg:col-span-2">
@@ -638,9 +690,10 @@ function ProtocolsTab({ project, actions, readonly, onRun, currentRole, structur
               <span className="text-[12px]">{p}</span>
               {readonly ? <Badge tone="neutral">只读</Badge>
                 : <button className="btn-ghost btn-sm" onClick={() => {
-                  const a = creators.find((x) => (x.params?.protocol?.values ?? []).includes(p)) ?? creators[0]
-                  if (a) onRun(a)
-                }}>创建</button>}
+                  const a = creators.find((x) => (x.params?.protocol?.values ?? []).includes(p))
+                    ?? primaryCreate
+                  onCreate(a)
+                }}>{nodeForm ? '新建' : '创建'}</button>}
             </div>
           )) : <div className="text-[11.5px] text-faint">清单未登记协议列表</div>}
         </div>
@@ -648,10 +701,28 @@ function ProtocolsTab({ project, actions, readonly, onRun, currentRole, structur
 
       <Card>
         <CardHeader title="创建入口" icon={<Plus size={13} />} dense
-          subtitle={`${creators.length} 个`} />
+          subtitle={nodeForm ? 'Web 表单' : `${creators.length} 个`} />
         <div className="space-y-1.5 p-3">
           {readonly ? (
             <div className="text-[11.5px] text-muted">只读内核，无创建入口</div>
+          ) : nodeForm ? (
+            /* HY2：建节点走 kctl 的非交互写命令，Web 里有带默认值/校验的表单，
+               不需要（也不应该）再把人扔进终端。 */
+            <>
+              <button className="btn-primary btn-sm w-full" onClick={() => onCreate(primaryCreate)}>
+                <Plus size={12} /> 在 Web 里新建节点
+              </button>
+              <div className="text-[11px] leading-relaxed text-muted">
+                这个内核只有一种协议，建节点调内核自己的
+                <span className="font-mono"> kctl server node create </span>
+                （PCC 不写 yaml）。点击后切到「节点与中继」的建节点表单，
+                <b className="text-ink">不再打开终端</b>。
+              </div>
+              <div className="text-[10.5px] leading-relaxed text-faint">
+                端口跳跃 / ECH / 拥塞控制 kctl 不接受，这几项仍在内核原生菜单里；
+                删除节点、导出全部节点也在原生菜单。
+              </div>
+            </>
           ) : creators.length ? creators.map((a) => (
             <ActionRow key={a.id} action={a} onRun={onRun} />
           )) : (

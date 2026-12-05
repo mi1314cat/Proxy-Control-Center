@@ -5,6 +5,7 @@ import {
 } from 'lucide-react'
 import { api, fmtTime, KERNEL_LABEL, type ActionDef, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
+import { actionTarget, consoleUrl } from '../lib/consoleNav'
 import { Badge, Card, CardHeader, ProjectMark, Spinner, StatusPill, useToast } from '../components/ui'
 import { ActionRunner, TaskDrawer } from './ActionRunner'
 
@@ -106,10 +107,12 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   const missing = rows.filter((r) => !r.installed && r.action)
 
   /** 交互式安装器（原项目的菜单/向导）→ 直接开网页终端，不再假装能后台批量装。 */
+  /** 交互式安装器 → 网页终端，并且**带 intent=menu**：从安装面板点进去也要直达
+   *  该内核该角色的面板，不能在终端里再选一遍主机 / 项目 / 角色（那是用户抱怨的原点）。 */
   const openInConsole = useCallback((r: Row) => {
     if (!r.action) return
-    navigate(`/console?host=${encodeURIComponent(localHost?.id ?? 'local')}`
-      + `&project=${r.kernel}&role=${currentRole}&action=${encodeURIComponent(r.action.id)}`)
+    navigate(consoleUrl(actionTarget(
+      localHost?.id ?? 'local', r.kernel, currentRole === 'client' ? 'client' : 'server', r.action.id)))
   }, [navigate, localHost, currentRole])
 
   /** 返回 true = 已经跑完（成功或失败）；false = 交给用户（需要填表 / 开终端）。 */
