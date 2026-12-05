@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS cores (
   protocols        TEXT,
   last_check       REAL,
   last_error       TEXT,
+  status_note      TEXT,                   -- 中性说明（不是错误）：如 HY2 多节点状态解释
   UNIQUE(host_id, project_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_cores_host ON cores(host_id);
@@ -333,6 +334,12 @@ class Database:
             self._add_column(c, "users", "must_change_password",
                              "ALTER TABLE users ADD COLUMN must_change_password "
                              "INTEGER NOT NULL DEFAULT 0")
+
+            # --- v4: 内核状态「中性说明」-----------------------------------------
+            # 与 last_error 分开：HY2 多节点下"默认单元没跑"是正常状态，
+            # 塞进 last_error 会被前端当告警、被日志当故障统计。
+            self._add_column(c, "cores", "status_note",
+                             "ALTER TABLE cores ADD COLUMN status_note TEXT")
 
             # 版本号必须随迁移一起推进；只增不减，且写入真实值。
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()

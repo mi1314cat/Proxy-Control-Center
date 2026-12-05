@@ -394,6 +394,14 @@ function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRo
           <KV k="最后检查" v={core?.last_check ? fmtTime(core.last_check) : '—'} />
           <KV k="服务单元" v={core?.service_name || '—'} mono />
         </div>
+        {/* 中性说明（不是错误）：中文、讲清"这意味着什么、要不要管"，
+            例如 HY2 多节点下"默认单元没跑、真正在跑的是实例单元"。 */}
+        {core?.status_note && (
+          <div className="mx-4 mb-2 flex items-start gap-2 rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-[11.5px] leading-relaxed text-muted">
+            <Info size={12} className="mt-0.5 shrink-0 text-accent" />
+            <span className="min-w-0">{core.status_note}</span>
+          </div>
+        )}
         {core?.last_error && (
           <div className="mx-4 mb-4 rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-1.5 text-[11.5px] text-warn">
             {core.last_error}

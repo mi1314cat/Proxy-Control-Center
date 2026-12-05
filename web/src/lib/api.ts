@@ -72,6 +72,9 @@ export interface CoreState {
   node_count: number; config_valid: boolean | null
   protocols: string[] | string | null; last_check: number | null
   last_error: string | null
+  /** 中性说明（不是错误）：例如 HY2 多节点下"默认单元没跑、实例单元在跑"。
+   *  与 last_error 分开渲染：这条按「说明」显示，不按告警显示。 */
+  status_note?: string | null
 }
 export interface Host {
   id: string; name: string; kind: 'local' | 'remote'; enabled: boolean

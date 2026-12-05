@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  AlertTriangle, Copy, Eraser, Lock, Maximize2, Minimize2, Play, RefreshCw, RotateCcw,
-  ShieldAlert, Square, SquareTerminal, Unplug,
+  AlertTriangle, ChevronDown, ChevronRight, Copy, Eraser, Lock, Maximize2, Minimize2,
+  Play, RefreshCw, RotateCcw, ShieldAlert, Square, SquareTerminal, Type, Unplug,
 } from 'lucide-react'
 import { api, type Role } from '../lib/api'
 import { useStore } from '../lib/store'
@@ -370,6 +370,30 @@ export default function NodeConsole() {
     void openTerminal()
   }, [initial.intent, host, action, busy, session, openTerminal])
 
+  /* ---------------------------------------------------------------- 直达模式
+   * 用户反馈："你就直接给我我的那个 SSH 终端面板就好了。你给了一大堆，功能还是进终端里面，
+   * 我自己选。"  所以从内核工作区（intent=menu）进来时：项目/角色由入口确定，**不再让人选**，
+   * 直接附着到该内核该角色的面板动作（manifest 的 panel.open*，argv 全部来自清单）；
+   * 一堆可选动作收进「其它动作」，默认收起，不挡终端。
+   * 直接在 /console 打开（没有 intent）时，保持原来的选择器行为不变。 */
+  const direct = initial.intent === 'menu' && !!initial.project
+  const panelAction = useMemo(
+    () => projectActions.find((a) => a.action_id.startsWith('panel.open')) ?? null,
+    [projectActions])
+  /** 直达成立：入口给了内核 + 本角色确实登记了 panel.open* */
+  const directReady = direct && !!panelAction
+  const [moreActions, setMoreActions] = useState(false)
+
+  /* 终端字号：终端的基础能力，默认 13px，记在 localStorage 里，下次进来还是这个大小。 */
+  const FONT_KEY = 'pcc.terminal.fontSize'
+  const [fontSize, setFontSize] = useState<number>(() => {
+    const raw = Number(window.localStorage.getItem(FONT_KEY))
+    return Number.isFinite(raw) && raw >= 10 && raw <= 24 ? raw : 13
+  })
+  useEffect(() => {
+    try { window.localStorage.setItem(FONT_KEY, String(fontSize)) } catch { /* 隐私模式 */ }
+  }, [fontSize])
+
   const createIntent = initial.intent === 'create'
   const showCreateReady = createIntent && !!createAction && actionId === createAction.action_id
   const statusForUi: PageStatus = session ? status : 'idle'
@@ -416,96 +440,117 @@ export default function NodeConsole() {
           <div className="flex shrink-0 items-center gap-1.5">
             <SquareTerminal size={14} className="text-accent" />
             <span className="text-[12.5px] font-semibold">交互终端</span>
-            <span className="hidden text-[10.5px] text-muted/80 sm:inline">原项目菜单 · 独立工作区</span>
+            <span className="hidden text-[10.5px] text-muted/80 sm:inline">
+              {directReady ? '已直达本角色面板' : '原项目菜单 · 独立工作区'}
+            </span>
           </div>
 
           <span className="hidden h-4 w-px shrink-0 bg-line md:block" />
 
-          <Picker label="主机">
-            <select
-              className={clsx(SELECT_CLS, 'max-w-[11rem]')}
-              value={hostId}
-              onChange={(e) => { setHostId(e.target.value); writeQuery({ host: e.target.value }) }}
-              title={host?.exec?.detail ?? '请选择执行器'}
-              disabled={usableHosts.length === 0}
-            >
-              {usableHosts.length === 0 && <option value="">没有可用主机</option>}
-              {usableHosts.map((h) => (
-                <option key={h.id} value={h.id}>
-                  {h.name}
-                  {h.exec?.transport === 'ssh' ? ' · SSH' : ' · 本机'}
-                  {h.online ? '' : '（离线）'}
-                </option>
-              ))}
-            </select>
-          </Picker>
-
-          <Picker label="项目">
-            <select
-              className={clsx(SELECT_CLS, 'max-w-[9rem]')}
-              value={projectId}
-              onChange={(e) => {
-                setProjectId(e.target.value)
-                setRole((r) => (Boolean(projects.find((p) => p.id === e.target.value)?.roles?.[r]?.supported) ? r : 'server'))
-                writeQuery({ project: e.target.value, role: null, action: null })
-              }}
-              disabled={kernelProjects.length === 0}
-            >
-              {kernelProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          </Picker>
-
-          {rolePinned ? (
-            /* 从内核工作区 / 角色入口进来：本机角色已经确定，不再问"服务端还是客户端"。
-               真要切角色仍然可以点「切换」，但默认不打扰。 */
-            <Picker label="角色">
-              <span
-                className="flex h-7 items-center gap-1.5 rounded-md border border-line bg-elevated px-2 text-[12px]"
-                title="PCC 已按角色部署：这个入口直达本角色菜单"
-              >
-                <Lock size={11} className="text-muted" />
-                {role === 'server' ? '服务端' : '客户端'}
-                <button
-                  type="button"
-                  className="text-[10.5px] text-muted underline-offset-2 hover:text-ink hover:underline"
-                  onClick={() => setRolePinned(false)}
-                >
-                  切换
-                </button>
+          {directReady ? (
+            /* 直达：项目 + 角色由内核工作区入口确定，这里只显示"你在哪"，不再让你选。 */
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px]">
+              <span className="font-medium">{project?.name ?? initial.project}</span>
+              <Badge tone="accent">{role === 'server' ? '服务端' : '客户端'}</Badge>
+              <span className="hidden min-w-0 items-center gap-1 text-[10.5px] text-muted sm:flex">
+                <Lock size={10} />
+                入口已定位到该内核该角色的面板，不需要再选主机 / 项目 / 角色
               </span>
-            </Picker>
+              {host && (
+                <span className="truncate text-[10.5px] text-faint" title={host.exec?.detail ?? ''}>
+                  · {host.name}
+                </span>
+              )}
+            </div>
           ) : (
-            <Picker label="角色">
-              <select
-                className={clsx(SELECT_CLS, 'w-[4.8rem]')}
-                value={role}
-                onChange={(e) => {
-                  setRole(e.target.value as Role)
-                  writeQuery({ role: e.target.value, action: null })
-                }}
-              >
-                <option value="server" disabled={!project?.roles?.server?.supported}>服务端</option>
-                <option value="client" disabled={!project?.roles?.client?.supported}>客户端</option>
-              </select>
-            </Picker>
-          )}
+            <>
+              <Picker label="主机">
+                <select
+                  className={clsx(SELECT_CLS, 'max-w-[11rem]')}
+                  value={hostId}
+                  onChange={(e) => { setHostId(e.target.value); writeQuery({ host: e.target.value }) }}
+                  title={host?.exec?.detail ?? '请选择执行器'}
+                  disabled={usableHosts.length === 0}
+                >
+                  {usableHosts.length === 0 && <option value="">没有可用主机</option>}
+                  {usableHosts.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.name}
+                      {h.exec?.transport === 'ssh' ? ' · SSH' : ' · 本机'}
+                      {h.online ? '' : '（离线）'}
+                    </option>
+                  ))}
+                </select>
+              </Picker>
 
-          <Picker label="菜单">
-            <select
-              className={clsx(SELECT_CLS, 'max-w-[13rem]')}
-              value={actionId}
-              onChange={(e) => { setActionId(e.target.value); writeQuery({ action: e.target.value }) }}
-              disabled={projectActions.length === 0}
-              title={action?.description ?? ''}
-            >
-              {projectActions.length === 0 && <option value="">没有可用的交互动作</option>}
-              {projectActions.map((a) => (
-                <option key={`${a.project_id}/${a.action_id}`} value={a.action_id}>
-                  {a.title}
-                </option>
-              ))}
-            </select>
-          </Picker>
+              <Picker label="项目">
+                <select
+                  className={clsx(SELECT_CLS, 'max-w-[9rem]')}
+                  value={projectId}
+                  onChange={(e) => {
+                    setProjectId(e.target.value)
+                    setRole((r) => (Boolean(projects.find((p) => p.id === e.target.value)?.roles?.[r]?.supported) ? r : 'server'))
+                    writeQuery({ project: e.target.value, role: null, action: null })
+                  }}
+                  disabled={kernelProjects.length === 0}
+                >
+                  {kernelProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </Picker>
+
+              {rolePinned ? (
+                /* 从内核工作区 / 角色入口进来：本机角色已经确定，不再问"服务端还是客户端"。
+                   真要切角色仍然可以点「切换」，但默认不打扰。 */
+                <Picker label="角色">
+                  <span
+                    className="flex h-7 items-center gap-1.5 rounded-md border border-line bg-elevated px-2 text-[12px]"
+                    title="PCC 已按角色部署：这个入口直达本角色菜单"
+                  >
+                    <Lock size={11} className="text-muted" />
+                    {role === 'server' ? '服务端' : '客户端'}
+                    <button
+                      type="button"
+                      className="text-[10.5px] text-muted underline-offset-2 hover:text-ink hover:underline"
+                      onClick={() => setRolePinned(false)}
+                    >
+                      切换
+                    </button>
+                  </span>
+                </Picker>
+              ) : (
+                <Picker label="角色">
+                  <select
+                    className={clsx(SELECT_CLS, 'w-[4.8rem]')}
+                    value={role}
+                    onChange={(e) => {
+                      setRole(e.target.value as Role)
+                      writeQuery({ role: e.target.value, action: null })
+                    }}
+                  >
+                    <option value="server" disabled={!project?.roles?.server?.supported}>服务端</option>
+                    <option value="client" disabled={!project?.roles?.client?.supported}>客户端</option>
+                  </select>
+                </Picker>
+              )}
+
+              <Picker label="菜单">
+                <select
+                  className={clsx(SELECT_CLS, 'max-w-[13rem]')}
+                  value={actionId}
+                  onChange={(e) => { setActionId(e.target.value); writeQuery({ action: e.target.value }) }}
+                  disabled={projectActions.length === 0}
+                  title={action?.description ?? ''}
+                >
+                  {projectActions.length === 0 && <option value="">没有可用的交互动作</option>}
+                  {projectActions.map((a) => (
+                    <option key={`${a.project_id}/${a.action_id}`} value={a.action_id}>
+                      {a.title}
+                    </option>
+                  ))}
+                </select>
+              </Picker>
+            </>
+          )}
 
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             {host && (
@@ -517,6 +562,16 @@ export default function NodeConsole() {
                 {host.online ? '' : ' · 离线'}
               </span>
             )}
+            {/* 字体大小：终端基础能力，只改显示，不重开会话 */}
+            <span className="flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5"
+              title="终端字体大小（只影响本机显示，不影响会话）">
+              <Type size={11} className="text-muted" />
+              <button type="button" className="px-0.5 text-[12px] leading-none text-muted hover:text-ink"
+                onClick={() => setFontSize((v) => Math.max(10, v - 1))} aria-label="减小字号">−</button>
+              <span className="min-w-[1.5rem] text-center font-mono text-[10.5px]">{fontSize}</span>
+              <button type="button" className="px-0.5 text-[12px] leading-none text-muted hover:text-ink"
+                onClick={() => setFontSize((v) => Math.min(24, v + 1))} aria-label="增大字号">+</button>
+            </span>
             <span className={clsx('h-1.5 w-1.5 shrink-0 rounded-full', STATUS_CLS[statusForUi],
               statusForUi === 'connecting' && 'live-dot')} />
             <span className="text-[11px] text-muted">{statusLabel}</span>
@@ -543,6 +598,90 @@ export default function NodeConsole() {
             )}
           </div>
         </div>
+
+        {/* 直达模式下「一堆可选动作」收进这里：默认收起，不挡终端；
+            依然是同一条白名单动作通道（manifest pty 动作），不是任意 shell。 */}
+        {directReady && (
+          <div className="border-t border-line/70 px-3 py-1.5">
+            <button
+              type="button"
+              className="flex items-center gap-1 text-[11px] text-muted hover:text-ink"
+              onClick={() => setMoreActions((v) => !v)}
+              aria-expanded={moreActions}
+            >
+              {moreActions ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              其它动作
+              <span className="ml-1 text-[10.5px] text-faint">
+                （默认收起：这里只是备用的其它菜单，不影响上面的终端）
+              </span>
+            </button>
+            {moreActions && (
+              <div className="mt-1.5 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Picker label="主机">
+                    <select
+                      className={clsx(SELECT_CLS, 'max-w-[11rem]')}
+                      value={hostId}
+                      onChange={(e) => { setHostId(e.target.value); writeQuery({ host: e.target.value }) }}
+                      disabled={usableHosts.length === 0}
+                    >
+                      {usableHosts.length === 0 && <option value="">没有可用主机</option>}
+                      {usableHosts.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.name}{h.online ? '' : '（离线）'}
+                        </option>
+                      ))}
+                    </select>
+                  </Picker>
+                  <Picker label="项目">
+                    <select
+                      className={clsx(SELECT_CLS, 'max-w-[9rem]')}
+                      value={projectId}
+                      onChange={(e) => {
+                        setProjectId(e.target.value)
+                        setRole((r) => (Boolean(projects.find((p) => p.id === e.target.value)?.roles?.[r]?.supported) ? r : 'server'))
+                        writeQuery({ project: e.target.value, role: null, action: null })
+                      }}
+                      disabled={kernelProjects.length === 0}
+                    >
+                      {kernelProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                  </Picker>
+                  <Picker label="角色">
+                    <select
+                      className={clsx(SELECT_CLS, 'w-[4.8rem]')}
+                      value={role}
+                      onChange={(e) => {
+                        setRole(e.target.value as Role)
+                        writeQuery({ role: e.target.value, action: null })
+                      }}
+                    >
+                      <option value="server" disabled={!project?.roles?.server?.supported}>服务端</option>
+                      <option value="client" disabled={!project?.roles?.client?.supported}>客户端</option>
+                    </select>
+                  </Picker>
+                  <Picker label="菜单">
+                    <select
+                      className={clsx(SELECT_CLS, 'max-w-[15rem]')}
+                      value={actionId}
+                      onChange={(e) => { setActionId(e.target.value); writeQuery({ action: e.target.value }) }}
+                      disabled={projectActions.length === 0}
+                      title={action?.description ?? ''}
+                    >
+                      {projectActions.length === 0 && <option value="">没有可用的交互动作</option>}
+                      {projectActions.map((a) => (
+                        <option key={`${a.project_id}/${a.action_id}`} value={a.action_id}>
+                          {a.title}
+                        </option>
+                      ))}
+                    </select>
+                  </Picker>
+                  <span className="text-[10.5px] text-faint">换成别的菜单后点「重开」生效</span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {flash && (
           <div
@@ -632,6 +771,7 @@ export default function NodeConsole() {
             onReconnect={() => void openTerminal()}
             reconnectBusy={busy}
             fullscreenTarget={workspaceRef}
+            fontSize={fontSize}
           />
         ) : (
           <div className="flex h-full min-h-0 flex-col items-center justify-center gap-3 px-6 py-6 text-center">
@@ -639,7 +779,9 @@ export default function NodeConsole() {
               <SquareTerminal size={22} />
             </div>
             <div className="text-sm font-medium">
-              {host && action ? '还没有打开终端' : '先选择主机、项目与角色'}
+              {host && action
+                ? (directReady ? '正在附着到本角色面板…' : '还没有打开终端')
+                : '先选择主机、项目与角色'}
             </div>
             <p className="max-w-xl text-xs leading-relaxed text-muted">
               {host && action

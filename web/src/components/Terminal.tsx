@@ -54,6 +54,8 @@ export interface TerminalProps {
   reconnectBusy?: boolean
   /** 全屏目标：默认是终端自身，页面可传整个工作区以便保留底部操作栏。 */
   fullscreenTarget?: React.RefObject<HTMLElement>
+  /** 字号（px）：页面工具栏的「字体大小」用它，改动只影响显示，不重开会话。 */
+  fontSize?: number
 }
 
 const THEME = {
@@ -98,7 +100,7 @@ function signalHint(code: number): string {
 const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
   {
     wsUrl, onExit, onError, onHello, onStatusChange, onResize,
-    onReconnect, reconnectBusy, fullscreenTarget,
+    onReconnect, reconnectBusy, fullscreenTarget, fontSize = 13,
   },
   ref,
 ) {
@@ -111,6 +113,10 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
   const manualCloseRef = useRef(false)
   const cbRef = useRef({ onExit, onError, onHello, onStatusChange, onResize })
   cbRef.current = { onExit, onError, onHello, onStatusChange, onResize }
+  /* 字号走 ref 读初值：改字号只调 term.options，**不**重建终端/会话。
+     放进创建 effect 的依赖里会让每次调字号都断线重连，那就不是"字体大小"了。 */
+  const fontRef = useRef(fontSize)
+  fontRef.current = fontSize
 
   const [status, setStatus] = useState<TerminalStatus>('connecting')
   const [exitCode, setExitCode] = useState<number | null>(null)
@@ -134,7 +140,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
     const term = new XTerm({
       theme: THEME,
       fontFamily: FONT_STACK,
-      fontSize: 13,
+      fontSize: fontRef.current,
       lineHeight: 1.2,
       letterSpacing: 0,
       cursorBlink: true,
@@ -320,6 +326,15 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
       fitRef.current = null
     }
   }, [wsUrl])
+
+  /* 字号变化：改 xterm 的 options 再重新 fit（会话/WS 完全不动）。 */
+  useEffect(() => {
+    const term = termRef.current
+    if (!term) return
+    if (term.options.fontSize === fontSize) return
+    term.options.fontSize = fontSize
+    fitNowRef.current()
+  }, [fontSize])
 
   /* ---------------------------------------------------------------- handle */
   useImperativeHandle(ref, () => ({
