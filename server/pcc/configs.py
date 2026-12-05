@@ -48,10 +48,27 @@ EXTS = %(exts)s
 MAXN = %(maxn)d
 
 
+def _norm_root(r):
+    """root 归一：realpath 后去掉尾部分隔符；根目录本身仍是 "/"。
+
+    边界退化（审核发现）：root="/" 时 `rr + os.sep` == "//"，根下任何文件
+    startswith("//") 都是 False → 配成根路径的 config_path 反而全被拒。
+    """
+    rr = os.path.realpath(r)
+    if rr == os.sep:
+        return os.sep
+    return rr.rstrip(os.sep) or os.sep
+
+
 def inside(path):
     rp = os.path.realpath(path)
     for r in roots:
-        rr = os.path.realpath(r)
+        rr = _norm_root(r)
+        if rr == os.sep:
+            # 根：一切绝对路径都在里面（唯一允许的退化情形）
+            if rp.startswith(os.sep):
+                return True
+            continue
         if rp == rr or rp.startswith(rr + os.sep):
             return True
     return False
@@ -82,6 +99,12 @@ if mode == "list":
                 if not fn.lower().endswith(EXTS):
                     continue
                 p = os.path.join(dp, fn)
+                # 逐个校验：walk 出来的条目**不代表**它真的在根之内 ——
+                # 指向根外的符号链接会以链接名出现在列表里（泄露存在性与大小），
+                # 直到用户点击读取才被 read 阶段的 inside() 拒绝（审核发现）。
+                # 判定用 realpath，所以"链接到根内"的文件仍然列出（那是合法的）。
+                if not inside(p):
+                    continue
                 try:
                     st = os.stat(p)
                 except OSError:

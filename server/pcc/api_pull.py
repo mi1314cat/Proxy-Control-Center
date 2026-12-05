@@ -14,6 +14,7 @@ import json
 import os
 import time
 
+from . import role as role_mod
 from . import util
 from .config import CONFIG
 from .context import Ctx
@@ -32,6 +33,12 @@ def register(router, ctx: Ctx) -> None:
     # ------------------------------------------------------------------ 生成
     @router.post("/api/pull-keys")
     def create_key(req: Request):
+        # 签发/撤销一次性拉取密钥 = 服务端内核控制面的写操作：它会驱动
+        # `bundle.build` 去读服务端内核产物，并在 pull_keys 台账里写记录。
+        # 能力口径用 cores.server.control（服务器端内核控制），而不是
+        # subscription.issue：后者是四合一订阅 token 的签发（写 subscriptions
+        # 表），与这里"打包服务端内核产物"不是同一件事（审核发现 B4）。
+        role_mod.require_capability("cores.server.control")
         body = req.json()
         label = str(body.get("label") or "").strip()[:120]
         wanted = body.get("kernels") or KERNELS
@@ -95,6 +102,7 @@ def register(router, ctx: Ctx) -> None:
 
     @router.delete("/api/pull-keys/{key_id}")
     def revoke_key(req: Request, key_id: str):
+        role_mod.require_capability("cores.server.control")
         row = ctx.db.q1("SELECT * FROM pull_keys WHERE id=?", (key_id,))
         if row is None:
             raise not_found("unknown key")

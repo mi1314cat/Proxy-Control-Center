@@ -57,11 +57,15 @@ def _backup_dirs() -> list[str]:
         dirs.append(os.path.join(data, "backups"))
     dirs.append("/var/lib/proxy-control-center/backups")
     dirs.append("/var/lib/proxy-control-center-agent/backups")   # legacy
+    # 去重口径必须是 realpath：两个候选目录可能是软链、相对路径或带 `..` 的
+    # 不同写法，实际指向同一个目录（审核发现 D1）。只 normpath 的话，
+    # list_backups 会把同一份归档列出两遍。保留**首次出现**的顺序。
     seen, out = set(), []
     for d in dirs:
         d = os.path.normpath(d)
-        if d not in seen:
-            seen.add(d)
+        key = os.path.realpath(d)
+        if key not in seen:
+            seen.add(key)
             out.append(d)
     return out
 

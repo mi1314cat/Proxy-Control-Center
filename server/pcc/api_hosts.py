@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import secrets
 
+from . import role as role_mod
 from . import util
 from .config import CONFIG
 from .context import Ctx
@@ -43,6 +44,9 @@ def register(router, ctx: Ctx) -> None:
 
     @router.post("/api/hosts")
     def create_host(req: Request):
+        # 主机增删改是服务端管理动作（role.py 的 hosts.manage）：
+        # client 实例不得写主机台账（审核发现 B4：此前无闸门）。
+        role_mod.require_capability("hosts.manage")
         body = req.json()
         name = (body.get("name") or "").strip()
         if not util.is_safe_name(name):
@@ -88,6 +92,7 @@ def register(router, ctx: Ctx) -> None:
 
     @router.patch("/api/hosts/{host_id}")
     def update_host(req: Request, host_id: str):
+        role_mod.require_capability("hosts.manage")
         ctx.host_or_404(host_id)
         body = req.json()
         upd = {}
@@ -133,6 +138,7 @@ def register(router, ctx: Ctx) -> None:
 
     @router.delete("/api/hosts/{host_id}")
     def delete_host(req: Request, host_id: str):
+        role_mod.require_capability("hosts.manage")
         row = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
         if row is None:
             raise not_found("unknown host")

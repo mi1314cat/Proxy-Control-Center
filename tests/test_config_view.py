@@ -159,6 +159,85 @@ class RoleSeparationTest(ConfigViewBase):
         self.assertEqual(getattr(cm.exception, "status", None), 400)
 
 
+class ListEscapeTest(ConfigViewBase):
+    """审核发现 A1：list 阶段不逐个 inside() → 符号链接逃逸会先泄露存在性/大小。"""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = os.path.join(self.tmp, "outside")
+        os.makedirs(self.outside, exist_ok=True)
+        self.secret = os.path.join(self.outside, "secret.json")
+        with open(self.secret, "w", encoding="utf-8") as fh:
+            fh.write('{"password": "leaked-by-size"}' * 20)
+        self.escape = os.path.join(self.conf, "escape.json")
+        os.symlink(self.secret, self.escape)
+        # 指向根内的链接是合法的，必须仍然可见
+        self.inside_target = os.path.join(self.conf, "01-node.json")
+        self.alias = os.path.join(self.conf, "alias.json")
+        os.symlink(self.inside_target, self.alias)
+
+    def test_symlink_escape_is_not_listed(self):
+        from pcc import configs
+        out = configs.list_configs(self._ctx(), self._host(), "xray", "server")
+        names = [f["name"] for f in out["files"]]
+        self.assertNotIn("escape.json", names)
+        # 也不能通过任何别名把根外文件的大小带出来
+        for f in out["files"]:
+            self.assertTrue(os.path.realpath(f["path"]).startswith(
+                os.path.realpath(self.conf) + os.sep), f["path"])
+
+    def test_symlink_escape_still_unreadable(self):
+        from pcc import configs
+        with self.assertRaises(Exception) as cm:
+            configs.read_config(self._ctx(), self._host(), "xray", "server", self.escape)
+        self.assertEqual(getattr(cm.exception, "status", None), 400)
+
+    def test_symlink_inside_root_is_still_listed(self):
+        from pcc import configs
+        names = [f["name"] for f in
+                 configs.list_configs(self._ctx(), self._host(), "xray", "server")["files"]]
+        self.assertIn("alias.json", names)
+
+
+class RootPathBoundaryTest(unittest.TestCase):
+    """审核发现 A2：`inside()` 在 root="/" 时 `root + os.sep` == "//" → 全部不命中。"""
+
+    def setUp(self):
+        self._old = _set_role("server")
+
+    def tearDown(self):
+        _restore_role(self._old)
+
+    def _ctx(self, config_path):
+        return _Ctx(config_path)
+
+    def _host(self):
+        return {"id": "local", "name": "local", "kind": "local",
+                "transport": "local", "address": "127.0.0.1", "enabled": 1}
+
+    def test_root_slash_reads_file_under_it(self):
+        from pcc import configs
+        out = configs.read_config(self._ctx("/"), self._host(), "xray", "server",
+                                  "/etc/hostname", redact=False)
+        self.assertTrue(os.path.basename(out["path"]) == "hostname")
+        self.assertTrue(out["text"])
+
+    def test_sibling_prefix_is_still_rejected(self):
+        """根修复不能退化成"前缀匹配"：/tmp/x 不得放行 /tmp/xX。"""
+        from pcc import configs
+        tmp = tempfile.mkdtemp(prefix="pcc-rootfix-")
+        root = os.path.join(tmp, "conf")
+        sibling = os.path.join(tmp, "confX")
+        os.makedirs(root, exist_ok=True)
+        os.makedirs(sibling, exist_ok=True)
+        target = os.path.join(sibling, "s.json")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write('{"a": 1}')
+        with self.assertRaises(Exception) as cm:
+            configs.read_config(self._ctx(root), self._host(), "xray", "server", target)
+        self.assertEqual(getattr(cm.exception, "status", None), 400)
+
+
 class RedactTextTest(unittest.TestCase):
     def test_json_yaml_uri_forms(self):
         from pcc import configs

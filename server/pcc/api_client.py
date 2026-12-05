@@ -1,7 +1,7 @@
 """Client 角色专属接口：四合一订阅消费 + Agent Egress。"""
 from __future__ import annotations
 
-from . import client_sub, egress, role, util
+from . import client_sub, egress, kernel_sources, role, util
 from .context import Ctx
 from .util import ApiError, bad_request, not_found
 
@@ -116,7 +116,12 @@ def register(router, ctx: Ctx) -> None:
     # ---------------------------------------------------------------- 多来源
     @router.get("/api/client/subscriptions")
     def list_sources(req: Request):
-        """列出全部订阅来源；老的单条配置会自动迁移成第一条。"""
+        """列出全部订阅来源；老的单条配置会自动迁移成第一条。
+
+        除 PCC 台账外，附带 `kernel_sources`：**内核自己**（sing-box）的
+        `subscriptions.json` + `nodes/` 只读实况，按来源分组。向后兼容
+        （老前端忽略该字段即可）；内核侧读不到时 `available=false` + reason。
+        """
         _require_client(req)
         items = client_sub.load_sources(ctx.db)
         first = client_sub.get_source(ctx.db, items[0].id) if items else None
@@ -125,7 +130,8 @@ def register(router, ctx: Ctx) -> None:
                 "proxy": ({"host": proxy[0], "port": proxy[1]} if proxy else None),
                 "fragment_support": list(client_sub.FRAGMENT_SUPPORT),
                 "native_cli": {k: client_sub.native_cli_status(k)
-                               for k in client_sub.NATIVE_CLI_KERNELS}}
+                               for k in client_sub.NATIVE_CLI_KERNELS},
+                "kernel_sources": kernel_sources.collect(ctx.db)}
 
     @router.post("/api/client/subscriptions")
     def add_source(req: Request):

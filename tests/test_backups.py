@@ -99,6 +99,67 @@ class BackupDirTests(unittest.TestCase):
         self.assertEqual(out["backups"], [])
 
 
+class BackupDirDedupTests(unittest.TestCase):
+    """审核发现 D1：软链/相对路径指向同一目录时，归档会被重复列出。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-bakdedup-")
+        self.real = os.path.join(self.tmp, "real", "backups")
+        os.makedirs(self.real, exist_ok=True)
+        self.link = os.path.join(self.tmp, "link-backups")
+        os.symlink(self.real, self.link)
+        self._saved = {k: os.environ.get(k) for k in
+                       ("PCC_BACKUP_DIR", "PCC_AGENT_BACKUP_DIR", "PCC_DATA_DIR")}
+        os.environ["PCC_DATA_DIR"] = os.path.join(self.tmp, "data-none")
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _archive(self, name):
+        path = os.path.join(self.real, name)
+        with open(path, "wb") as fh:
+            fh.write(b"\x1f\x8b\x08\x00fake")
+        with open(path[:-7] + ".json", "w", encoding="utf-8") as fh:
+            json.dump({"paths": ["/etc/x"], "created_at": "2026-12-04T00:00:00Z"}, fh)
+        return path
+
+    def test_symlink_and_relative_paths_dedupe_by_realpath(self):
+        os.environ["PCC_BACKUP_DIR"] = self.real
+        os.environ["PCC_AGENT_BACKUP_DIR"] = os.path.relpath(self.real)
+        try:
+            dirs = builtins._backup_dirs()
+        finally:
+            os.environ.pop("PCC_AGENT_BACKUP_DIR", None)
+        self.assertEqual(len(dirs), len({os.path.realpath(d) for d in dirs}))
+        self.assertEqual(dirs[0], self.real)          # 首次出现的位置与写法保留
+
+    def test_list_backups_does_not_repeat_same_archive(self):
+        self._archive("xray-server-20261204-000000.tar.gz")
+        os.environ["PCC_BACKUP_DIR"] = self.real
+        os.environ["PCC_AGENT_BACKUP_DIR"] = self.link
+        try:
+            names = [b["name"] for b in builtins.list_backups("xray", "server")["backups"]]
+        finally:
+            os.environ.pop("PCC_AGENT_BACKUP_DIR", None)
+        self.assertEqual(names, ["xray-server-20261204-000000.tar.gz"])
+
+    def test_distinct_dirs_are_both_kept(self):
+        other = os.path.join(self.tmp, "other-backups")
+        os.makedirs(other, exist_ok=True)
+        os.environ["PCC_BACKUP_DIR"] = self.real
+        os.environ["PCC_AGENT_BACKUP_DIR"] = other
+        try:
+            dirs = builtins._backup_dirs()
+        finally:
+            os.environ.pop("PCC_AGENT_BACKUP_DIR", None)
+        self.assertIn(os.path.normpath(other), dirs)
+        self.assertIn(os.path.normpath(self.real), dirs)
+
+
 class BackupDirWriteTest(unittest.TestCase):
     def test_new_archive_goes_to_primary_dir(self):
         tmp = tempfile.mkdtemp(prefix="pcc-bakw-")
