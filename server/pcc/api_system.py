@@ -1,7 +1,7 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import readers, role as role_mod, util
+from . import activity, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -145,6 +145,13 @@ def register(router, ctx: Ctx) -> None:
             "recent_errors": recent_errors,
             "collected_at": util.now(),
         }
+
+    @router.get("/api/activity")
+    def recent_activity(req: Request):
+        """首页「最近活动」：任务 + 审计的时间线（只读聚合）。"""
+        limit = req.q_int("limit", 20)
+        items = activity.collect(ctx.db, limit)
+        return {"items": items, "count": len(items)}
 
     # ================================================================== cores
     @router.get("/api/cores")
