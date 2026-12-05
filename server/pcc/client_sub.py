@@ -712,13 +712,25 @@ def _apply_via_cli(source: "Source", kernel: str, content: str = "",
                            "--source-id", prefix,
                            timeout=240)
         body = d.get("data") or {}
-        return {
+        before = body.get("node_count_before")
+        after = body.get("node_count_after")
+        out = {
             "ok": True, "stage": "done", "via": "cli",
             "message": (f"经 kctl.sh 导入（prefix={prefix}，"
-                        f"节点 {body.get('node_count_before', '?')}→"
-                        f"{body.get('node_count_after', '?')}）"),
+                        f"节点 {before if before is not None else '?'}→"
+                        f"{after if after is not None else '?'}）"),
             "detail": body,
         }
+        # 内核报成功但节点数没增长：可能是"全部条目被跳过"，必须让调用方看见，
+        # 否则表现就是"同步成功但没有任何节点"。
+        try:
+            if isinstance(before, int) and isinstance(after, int) and after <= before:
+                out["warning"] = (f"内核报告成功，但节点数未增加（{before}→{after}）；"
+                                  "可能是条目被内核跳过，请检查内核日志")
+                out["message"] += " · 节点数未增加"
+        except Exception:  # noqa: BLE001
+            pass
+        return out
     except kernelcli.CliError as e:
         return {"ok": False, "stage": "cli", "via": "cli",
                 "message": f"{e.code}: {e.message}", "detail": e.detail}
@@ -873,6 +885,26 @@ def _run(argv: list[str], timeout: int = 30):
         return 127, str(e)
 
 
+def summarize_results(src_results: list[dict], *, dry_run: bool = False) -> str:
+    """把一个来源各通道的结果汇总成一句**真实**的回执。
+
+    规则：只有全部通道都成功才叫"已同步"；部分成功/全部失败必须如实写出来。
+    历史实现无条件写"已同步"，是虚假成功反馈（见 issues/verified.md）。
+    """
+    total = len(src_results)
+    ok_n = sum(1 for r in src_results if r.get("ok"))
+    if dry_run:
+        return f"预览（{ok_n}/{total} 个通道可应用，未写入）"
+    if total == 0:
+        return "无可用通道（服务端没有该内核的内容）"
+    if ok_n == total:
+        return f"已同步（{ok_n}/{total}）"
+    if ok_n:
+        return f"部分成功（{ok_n}/{total}，其余被拒绝或失败）"
+    first = next((r.get("message") for r in src_results if r.get("message")), "全部通道失败")
+    return f"失败：{str(first)[:80]}"
+
+
 def sync(db, kernels: list[str], *, dry_run: bool = False,
          source_id: str | None = None) -> dict:
     """同步：可按来源单独同步，也可全部同步。
@@ -902,13 +934,21 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
 
     for src in targets:
         cfg = src.cfg()
+        src_results: list[dict] = []
+
+        def _append(entry: dict) -> None:
+            results.append(entry)
+            src_results.append(entry)
+
         try:
             manifest = fetch_manifest(db, cfg)
         except CertUntrusted:
             raise
         except (NetworkError, ValueError) as e:
-            results.append({"kernel": "-", "source": src.label or src.id, "ok": False,
-                            "stage": "manifest", "message": str(e)})
+            entry = {"kernel": "-", "source": src.label or src.id, "ok": False,
+                     "stage": "manifest", "message": str(e)}
+            results.append(entry)
+            src_results.append(entry)
             continue
         manifests.append({"source": src.label or src.id,
                           "syncs_used": manifest.get("syncs_used"),
@@ -921,13 +961,13 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
             item = available.get(k) or {}
             base_row = {"kernel": k, "source": src.label or src.id}
             if item and item.get("available") is False:
-                results.append({**base_row, "ok": False, "stage": "unavailable",
+                _append({**base_row, "ok": False, "stage": "unavailable",
                                 "message": item.get("reason") or "服务端没有该通道内容"})
                 continue
             try:
                 content, ctype = fetch_channel(db, base, token, ticket, k)
             except ValueError as e:
-                results.append({**base_row, "ok": False, "stage": "fetch", "message": str(e)})
+                _append({**base_row, "ok": False, "stage": "fetch", "message": str(e)})
                 continue
 
             # 名称盘点（用于冲突检测）
@@ -935,31 +975,35 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
                 name_map.setdefault(k, {}).setdefault(nm, []).append(src.label or src.id)
 
             if dry_run:
-                results.append({**base_row, "ok": True, "stage": "dry-run",
+                _append({**base_row, "ok": True, "stage": "dry-run",
                                 "message": f"将应用 {len(content)} 字节（{ctype or 'unknown'}）"})
                 continue
 
             # ① 首选：内核自己的 kctl.sh（PCC 完全不碰它的配置文件）
             if cli_import_supported(k):
                 r = _apply_via_cli(src, k, content, ctype or "application/json")
-                results.append({**base_row, **r})
+                _append({**base_row, **r})
                 continue
 
             # ② 回退：内核支持分片合并时由 PCC 写片段（sing-box）
             if k not in FRAGMENT_SUPPORT:
-                results.append({**base_row, "ok": False, "stage": "unsupported",
+                _append({**base_row, "ok": False, "stage": "unsupported",
                                 "message": (f"{k} 既没有可用的 kctl.sh，也不支持分片合并；"
                                             "直接写单文件配置会覆盖现有节点/规则，已拒绝")})
                 continue
             if k == "sing-box":
                 r = _apply_singbox_fragment(src, content)
-                results.append({**base_row, **r})
+                _append({**base_row, **r})
             else:
-                results.append({**base_row, "ok": False, "stage": "unsupported",
+                _append({**base_row, "ok": False, "stage": "unsupported",
                                 "message": "暂不支持"})
 
         src.last_sync = started
-        src.last_result = "已同步"
+        src.last_kernels = list(wanted)
+        # ★ 真实回执：不能因为"跑过一遍"就写"已同步"。
+        #   历史行为是无条件写"已同步"，导致 mihomo/xray 通道全被拒绝时
+        #   来源列表仍显示成功（虚假成功反馈）。
+        src.last_result = summarize_results(src_results, dry_run=dry_run)
         upsert_source(db, src)
 
     # 冲突汇总：同一内核下跨来源重名
