@@ -52,6 +52,24 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 独立审核（Beam Contributor）结论：**不通过** → 2 严重 + 6 中等已修（见 `PROJECT-BOARD.md` R-1 表）。
 剩余中等项（更多脱敏形态、`root="/"` 边界、更多端点闸门、测试加强）进批次 2。
 
+
+## 二之二、批次 2 与批次 3（进行中 / 已交付）
+
+| 任务 | 仓库 | commit | 内容 | 状态 |
+|---|---|---|---|---|
+| T-B3 | mihomo | `e002f43` | V-32 三重失效（路径/参数/`-o` stdout）+ V-33 source 守卫 | ✅ 已验收 |
+| T-C3 | xray | `b47fbad`+`ac74115` | V-70 CERT_FILE unbound + V-73 fallback 跳 `*-front` | ✅ 已验收 |
+| T-D3 | hysteria2 | `b06f32e`/`798df45`/`603b2fc` | V-64 快捷方式 + V-65 日志撤销/裁剪 + V-62 source 守卫 | ✅ 已验收 |
+| T-A3 | sing-box | `236e03b` | to_sb：httpupgrade / anytls reality+utls / pin / 跳过语义 | ✅ 已验收 |
+| T-E2 | PCC | `d95c2c3` | 审核遗留 5 项 + 队列 2（sing-box 来源展示） | ✅ 524 测试 |
+| T-B4 | mihomo | 执行中 | R-2 审核发现的 P0 绕过 + 死循环残留 + 布局判据 | 待审 |
+| T-F1 | xray | 执行中 | V-00 kctl 纳入安装分发 | 待审 |
+| T-H | sing-box | 执行中 | V-02 原生 JSON 加前缀（含 kctl `isolated` 声明） | 待审 |
+| T-G | sing-box | 排队 | V-10 重生成 VERSION | 依赖 T-H |
+| T-F2 | mihomo | 排队 | V-00 `manifest.txt` 纳入 kctl | 依赖 T-B4 |
+
+诊断总数：524（PCC）＋四核各自 `bash -n`/脚本级验证。
+
 ## 三、进行中
 
 无（批次 2 已收尾并提交）。下一批按下面队列继续。
