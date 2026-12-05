@@ -46,6 +46,13 @@ OBFS_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{1,128}$")
 #: （hy2-panel-b.sh:1536 `[[ "$bup" =~ ^[0-9.]+$ ]] && bup="${bup} mbps"`）
 BANDWIDTH_FIELD_RE = re.compile(r"^[0-9]+(\.[0-9]+)?(\s?(bps|kbps|mbps|gbps))?$")
 
+#: 一条 ACL 规则的写法 `出口(匹配器)`：面板写入前的校验就是这条正则
+#: （`hy2-panel-b.sh:3123`：`re.fullmatch(r"[A-Za-z0-9_-]+\([^)]*\)", rule)`）。
+ACL_RULE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*\(([^)]*)\)$")
+
+#: 匹配器里"裸 IP"的判定（`10.0.0.0/8`、`1.2.3.4`）；IPv6 靠冒号粗判，够用就好
+_IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$")
+
 #: 面板 `sanitize_node_name`（hy2-panel-b.sh:1469 / 1081-1092）明确拒绝的名字。
 #: kctl 的正则**不**拦这四个，所以 PCC 在发请求之前就拦住并说清楚。
 RESERVED_NODE_NAMES = ("config", "default", "hysteria", "server")
@@ -145,6 +152,9 @@ def _empty_view(role: str | None) -> dict:
             "mode": "", "acl_count": 0, "acl_syntax": "", "rules": [],
             "default_outbound": "", "outbounds": [], "note": "",
         },
+        # 「出站与分流」Tab 的展示模型（纯函数 shunt_display 的产物）：
+        # 出站清单 + "条件 → 出口"的规则 + 默认出口 + 协议能力清单。
+        "egress": shunt_display(None),
         # 建节点表单的可用性 + 默认值 + 校验规则（前端据此置灰按钮/预填表单，
         # 不在前端再抄一份 kctl 的契约与面板的默认值）。
         "create": {
@@ -312,6 +322,196 @@ def _norm_shunt(data: dict, node: str) -> tuple[dict, list[str]]:
     if out["mode"] == "direct":
         out["reason"] = "这个节点没有 ACL / outbounds：所有流量直连，没有分流"
     return out, partial
+
+
+# =========================================================================== 出站协议能力（调研结论的唯一代码真源）
+#: 用户问的是"这个内核支持什么协议出口"。答案**不是猜的**，是把内核自己的实现
+#: 逐行核对出来的（证据随每一行标注，测试也按这份清单钉住）：
+#:
+#:   * `hy2-panel-b.sh:2999-3000` 注释原文："出站类型: direct / socks5 / http
+#:     (官方协议; 无 HY2-native 出站, 想链 HY2 时用 socks5 接下游 HY2 client)"
+#:   * `hy2-panel-b.sh:3010-3011` 菜单只有两项写入口：「2. 添加 socks5 出站」「3. 添加 http 出站」
+#:   * `hy2-panel-b.sh:3054 shunt_add_outbound "$nf" socks5|http`：函数体只处理这两类，
+#:     socks5 写 `socks5: {addr, username?, password?}`，http 写 `http: {url}`
+#:     （注释 `3065` 的 http 示例：`http://user:pass@1.2.3.4:8080`）
+#:   * `docs/FEATURES.zh.md` §3.16 原文："内核支持三种：`direct`（直连）、`socks5`、`http`
+#:     （`https` 也行，但不支持 UDP）"，并明确"本项目**没有 HY2 原生出站**"
+#:
+#: 所以 `direct` 是内置出口（不需要写一条 outbounds 也生效），面板能**新增**的只有
+#: socks5 / http 两种；**没有** vmess / vless / trojan / shadowsocks / hysteria2 等出站。
+SHUNT_OUTBOUND_TYPES = ("direct", "socks5", "http")
+#: 面板 `shunt_add_outbound` 能新增的两类（也是 Web 里唯一可能做得成的两类）
+SHUNT_WRITABLE_TYPES = ("socks5", "http")
+#: 内核**不支持**的出站类型（列出来是为了让界面能直说"没有"，而不是让用户去试）
+SHUNT_UNSUPPORTED_TYPES = (
+    "vmess", "vless", "trojan", "shadowsocks", "ss", "ssr", "hysteria", "hysteria2",
+    "hy2", "tuic", "wireguard", "snell", "mieru", "anytls", "juicity",
+)
+
+#: 出站类型 → 中文说明（前端直接显示，不在前端再写一份）
+OUTBOUND_TYPE_LABEL = {
+    "direct": "直连（内置出口，不写也生效）",
+    "socks5": "SOCKS5 代理（可带用户名/密码，支持 TCP+UDP）",
+    "http": "HTTP 代理（URL 里写账号密码，**不支持 UDP**）",
+}
+
+#: 为什么 Web 里先不做「加出站」的写入口 —— 一句话给出内核侧缺什么。
+#: 事实依据：`kctl.sh` 的 `server shunt` 分支只有 `show`（`kctl.sh:1072-1077`，
+#: 其它操作一律 INVALID_ARGUMENT 并提示"增删规则请在面板里做"）。
+EGRESS_WRITE = {
+    "available": False,
+    "reason": (
+        "面板加出站/规则是**纯交互**流程：`hy2-panel-b.sh:3054 shunt_add_outbound` 逐项 "
+        "`read -r`（名称 → 地址/URL → 账号 → 密码），没有 argv 入口；kctl 侧只有 "
+        "`server shunt show` 这一条只读命令（`kctl.sh:1072-1077`，写操作回 "
+        "INVALID_ARGUMENT），PCC 又不自己改 `/etc/hysteria/*.yaml`。"
+        "所以第一期只做只读展示，不在 Web 里造一条会写内核配置的通路。"
+    ),
+    "blocked_by": [
+        "kctl 没有写命令（只有 `server shunt show`）",
+        "面板写入口是逐项 read，无法非交互调用",
+        "写完成必须重启该节点（`shunt_apply`，`hy2-panel-b.sh:3159-3168`），且分流编辑**没有**自动备份",
+    ],
+    "kernel_requirement": (
+        "内核侧补一条非交互写命令即可：`kctl server shunt add-outbound|add-rule|del-rule "
+        "--name N … --json`（自带 ACL 语法校验 + apply/回滚），PCC 就能把上面这张表做成表单。"
+    ),
+}
+
+
+def classify_matcher(matcher: str) -> tuple[str, str]:
+    """ACL 匹配器 → (类别, 中文标签)。
+
+    类别只取固定几个（`domain` / `ip` / `all` / `special` / `other`），前端据此
+    决定"这一条是域名还是 IP"。**不猜语法**：认不出来的归 `other` 并原样显示。
+    """
+    m = _str(matcher).lower()
+    if not m:
+        return "other", "未写匹配器"
+    if m in ("all", "*", "**"):
+        return "all", "全部流量"
+    if m.startswith(("hijack:", "sniff:")):
+        return "special", "特殊动作"
+    if m.startswith(("geoip:", "geosite:")):
+        return ("ip", "GeoIP 数据库") if m.startswith("geoip:") else ("domain", "GeoSite 域名集")
+    if m.startswith(("ip:", "cidr:", "srcip:", "dstip:")):
+        return "ip", "IP / 网段"
+    if m.startswith(("suffix:", "prefix:", "keyword:", "regexp:", "regex:", "domain:", "full:")):
+        return "domain", "域名"
+    if m.startswith(("port:", "network:")):
+        return "other", "端口 / 协议"
+    # 裸值：能当 IP 认就当 IP，带点当域名，其余按其它
+    head = m.split("/", 1)[0]
+    if _IPV4_RE.match(head) or ":" in head:
+        return "ip", "IP / 网段"
+    if "." in m:
+        return "domain", "域名"
+    return "other", "其它匹配器"
+
+
+def parse_rule(raw: str, index: int = 0) -> dict:
+    """把一条 ACL 规则拆成"条件 → 出口"。
+
+    内核的规则写法是 `出口(匹配器)`（`hy2-panel-b.sh:3123` 的校验正则
+    `[A-Za-z0-9_-]+\\([^)]*\\)`），例如 `socks01(suffix:gpt.com)`、`reject(geoip:cn)`。
+    拆不动的**不编**：`malformed=True`、出口留空，原样把 `raw` 显示出来。
+    """
+    text = _str(raw)
+    m = ACL_RULE_RE.match(text)
+    if not m:
+        return {
+            "index": index, "raw": text, "outbound": "", "match": "",
+            "kind": "other", "kind_label": "格式看不懂", "malformed": True,
+        }
+    outbound, matcher = m.group(1), m.group(2).strip()
+    kind, label = classify_matcher(matcher)
+    return {
+        "index": index, "raw": text, "outbound": outbound, "match": matcher,
+        "kind": kind, "kind_label": label, "malformed": False,
+    }
+
+
+def shunt_display(shunt: dict | None) -> dict:
+    """把 `kctl server shunt show --json` 的原始结构收敛成"看得见"的展示模型。
+
+    这一层是**纯函数**（不碰 kctl、不碰文件），前端只负责画：
+      * `outbounds[]`：名称 / 类型 / 地址 / 有没有账号密码 / 是不是默认出口 / 类型是否被内核支持；
+      * `rules[]`：条件（域名或 IP）→ 出口，外加"这个出口在不在出站清单里"；
+      * `default_outbound`：内核语义是 **outbounds 第一项**（`kctl.sh:838-839`），
+        一条规则都不命中时走它 —— 不是"默认直连"。
+
+    没有任何出站/规则时给明确空态文案（`empty=True` + `empty_reason`），
+    而不是一张空表格；读不到时 `available=False` + `unavailable_reason`，不假装没有。
+    """
+    s = shunt if isinstance(shunt, dict) else {}
+    raw_ob = s.get("outbounds") if isinstance(s.get("outbounds"), list) else []
+    raw_rules = s.get("rules") if isinstance(s.get("rules"), list) else []
+
+    outbounds: list[dict] = []
+    for i, o in enumerate(raw_ob):
+        if not isinstance(o, dict):
+            continue
+        typ = _str(o.get("type")).lower()
+        has_user = bool(o.get("has_username"))
+        has_pass = bool(o.get("has_password"))
+        outbounds.append({
+            "name": _str(o.get("name")),
+            "type": typ,
+            "type_label": OUTBOUND_TYPE_LABEL.get(typ, typ or "未写类型"),
+            "addr": _str(o.get("addr")) or _str(o.get("url")),
+            "has_username": has_user,
+            "has_password": has_pass,
+            # 只报"有没有凭据"，永远不回显明文（kctl 自己也是这么做的）
+            "has_credentials": bool(has_user or has_pass),
+            "is_default": i == 0,
+            "supported": typ in SHUNT_OUTBOUND_TYPES,
+            "supported_note": ("" if typ in SHUNT_OUTBOUND_TYPES
+                               else f"内核没有 {typ or '这种'} 出站：只支持 "
+                                    f"{' / '.join(SHUNT_WRITABLE_TYPES)}"),
+        })
+    names = [o["name"] for o in outbounds if o["name"]]
+
+    rules = [parse_rule(r, i + 1) for i, r in enumerate(raw_rules)]
+    for r in rules:
+        # 出口名写错是内核**校验不出来**的问题（重启时才炸），所以这里如实标"清单里没有"
+        r["outbound_in_list"] = (r["outbound"] in names) if r["outbound"] else None
+        # `reject` / `direct` 是内置出口，不需要在 outbounds 里登记
+        r["outbound_builtin"] = r["outbound"] in ("direct", "reject")
+
+    default_outbound = _str(s.get("default_outbound")) or (names[0] if names else "")
+    empty = not outbounds and not rules
+    available = bool(s.get("available"))
+
+    out = {
+        "available": available,
+        "node": _str(s.get("node")),
+        "mode": _str(s.get("mode")) or ("direct" if available else ""),
+        "default_outbound": default_outbound,
+        # 内核语义：默认出口 = outbounds 第一项；没有出站时等于直连
+        "default_kind": ("outbound" if default_outbound else "direct"),
+        "outbounds": outbounds,
+        "rules": rules,
+        "counts": {"outbounds": len(outbounds), "rules": len(rules)},
+        "empty": empty if available else False,
+        "empty_reason": "",
+        "unavailable_reason": "" if available else (_str(s.get("reason"))
+                                                   or "读不到这个节点的出站与分流"),
+        "note": _str(s.get("note")),
+        # 协议能力（调研结论，界面直接显示这份清单）
+        "supported_types": list(SHUNT_OUTBOUND_TYPES),
+        "writable_types": list(SHUNT_WRITABLE_TYPES),
+        "unsupported_types": list(SHUNT_UNSUPPORTED_TYPES),
+        "capability_note": (
+            "这个内核的出站只有两种代理协议：socks5 与 http（加上内置的 direct 直连）；"
+            "没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站——"
+            "想「链下一跳」只能在下游机器上开一个 socks5（比如另跑一个 hysteria 客户端）再指过去。"
+        ),
+        "write": EGRESS_WRITE,
+    }
+    if empty:
+        out["empty_reason"] = ("这个节点还没有任何出站与 ACL 规则：所有流量都走 direct 直连，"
+                              "没有分流。想出站只能加 socks5 / http 两种代理。")
+    return out
 
 
 # =========================================================================== 建节点（写）
@@ -566,6 +766,8 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
         })
         view["relay"]["reason"] = view["reason"]
         view["shunt"]["reason"] = view["reason"]
+        # 出站/分流的展示模型跟着说同一个原因（不是"没有出站"，是"读不到"）
+        view["egress"]["unavailable_reason"] = view["reason"]
         view["create"] = create_availability()      # 这里必然 available=false + 原因
         return view
 
@@ -634,6 +836,9 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
         "nodes_active": sum(1 for n in view["nodes"] if n["active"]),
         "relay_mappings": len(view["relay"]["mappings"]),
     }
+    # 「出站与分流」的展示模型：由上面读到的 shunt 原始结构**纯函数**收敛而来，
+    # 不额外调 kctl、不做第二次解析（前端只画，不在前端再算一遍"条件 → 出口"）。
+    view["egress"] = shunt_display(view["shunt"])
     view["partial"] = bool(partial_fields)
     view["partial_fields"] = partial_fields[:40]
     view["available"] = got_any

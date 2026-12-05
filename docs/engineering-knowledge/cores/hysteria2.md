@@ -358,3 +358,80 @@
 | 「HY2 只读」的架构决策（2026-12-05 已修订） | `../decisions/architecture-decisions.md` D-006 |
 | PCC 的 HY2 只读聚合（节点/中继/分流） | `server/pcc/hy2.py`、`GET /api/client/hysteria2/overview`、`../issues/resolved.md` R-16 |
 | PCC 实际如何调用 HY2 | `../pcc/integration.md` |
+
+---
+
+## 15. 出站（outbounds）：支持什么、不支持什么
+
+> **增补（2026-12-05，PCC 2.1「出站与分流」）**。用户问了两件事：
+> ① "出口那一块我们没有添加出口的东西，这个内核支持什么协议出口？"
+> ② "我 gpt.com 想从指定节点出口出来，有没有方法？"
+> 本节是把内核实现**逐行核对**后的答案（不是猜），PCC 的展示层
+> （`server/pcc/hy2.py` 的 `SHUNT_OUTBOUND_TYPES` / `shunt_display()`、HY2 工作区的
+> 「出站与分流」Tab）只消费这一份结论。
+
+### 15.1 支持什么
+
+**支持（面板能写进节点 yaml 的）：`socks5`、`http`**；另有一个内置的 `direct`（直连）。
+`direct` 不需要写进 `outbounds` 也生效：节点没有 acl/outbounds 时，所有流量就是直连。
+
+| 出站类型 | 面板能新增 | 认证 | UDP | 代码证据 |
+|---|---|---|---|---|
+| `direct` | —（内置，不用写） | — | 支持 | `hy2-panel-b.sh:2999`（注释"出站类型: direct / socks5 / http"） |
+| `socks5` | ✅ 菜单「2 添加 socks5 出站」 | `username` / `password`，均可选 | 支持 | `hy2-panel-b.sh:3054` `shunt_add_outbound "$nf" socks5`，写 `socks5: {addr, username?, password?}` |
+| `http` | ✅ 菜单「3 添加 http 出站」 | 账号密码写在 `url` 里（`http://user:pass@1.2.3.4:8080`） | **不支持**（会被拒绝） | 同一个函数 `$typ=http` 分支，写 `http: {url}`；`FEATURES.zh.md §3.16`「http 出站不支持 UDP」 |
+
+补充两条实测口径：
+
+* **凭据不回显**：面板与人读文本里能看明文，但 `kctl server shunt show --json` 只给
+  `has_username` / `has_password`，`http` 出站的 `url` 里的 `user:pass@` 会脱敏成 `***@`
+  （`kctl.sh` 的 `redact_url`）。PCC 的展示层也只报"有没有账号/密码"。
+* **默认出口 = `outbounds` 第一项**，不是"默认直连"（`kctl.sh:838-839` 的 `note`）；
+  ACL 自上而下**命中第一条就停**（`FEATURES.zh.md §3.16`）。
+
+### 15.2 不支持什么
+
+* **没有** VMess / VLESS / Trojan / Shadowsocks(SS/SSR) / Hysteria(2) / TUIC / WireGuard /
+  Snell / mieru 等出站。判定依据不是"没找到"，而是三处正面证据：
+  1. `shunt_add_outbound` 的 `$typ` 只有 `socks5` 与 `http` 两个分支（`hy2-panel-b.sh:3054-3105`），
+     菜单里也只有这两项写入口（`hy2-panel-b.sh:3010-3011`）；
+  2. 面板源码里 `vmess|vless|trojan|shadowsocks` **一次都没出现**（grep 计数 0），
+     不会写出其它 `type:`；
+  3. `FEATURES.zh.md §3.16` 原文：「本项目**没有 HY2 原生出站**，想链 HY2 时用 socks5 接下游 HY2 client」。
+* **没有"HY2 → HY2"的链式出站**：想让流量从另一台 HY2 节点出去，必须在**下游机器**上跑一个
+  hysteria 客户端（它会开 socks5/http 本地端口），再把这个 socks5 当本节点的出站。
+* **客户端侧没有分流**：`shunt_*` 只改服务端节点 yaml（`/etc/hysteria/*.yaml`），
+  客户端 yaml 里没有 acl/outbounds。
+
+### 15.3 一个域名想走指定出口：gpt.com 的配法
+
+顺序是**先有出站、再加规则**（少一步都不生效）：
+
+1. 在能提供出口的机器上开一个 socks5 —— 本机再跑一个 hysteria 客户端就会开 socks5；
+2. 菜单 `1 服务端 → 5 分流管理 → 2 添加 socks5 出站`：名字 `socks01`，地址 `127.0.0.1:33934`；
+3. 同一个菜单 `4 添加分流规则` → 自由填写 `socks01(suffix:gpt.com)`；
+4. 想"其余流量仍直连"就再加一条兜底 `direct(all)`，**必须放在最后**（命中第一条就停；
+   一条都不命中时走 outbounds 第一项，所以顺不顺序都会影响结果）；
+5. 保存后面板 `shunt_apply` 会重启该节点（断几秒）。**分流编辑没有自动备份**，
+   改之前先 `cp /etc/hysteria/<节点>.yaml /root/<节点>.yaml.bak`。
+
+风险（`FEATURES.zh.md §3.16` 已写明，这里再钉一次）：`validate_node_cfg` **不校验 ACL/出站语义**，
+出站名写错、规则语法错、geoip 库下载失败都只在重启时才炸 —— 节点可能直接起不来。
+
+### 15.4 为什么 Web 里现在还不能"加出站"（写入口）
+
+PCC 2.1 第一期只做**只读展示**，原因全是可核对的硬事实：
+
+| 阻塞点 | 证据 |
+|---|---|
+| 面板写入口是**纯交互**，无法非交互调用 | `hy2-panel-b.sh:3054 shunt_add_outbound` 逐项 `read -r`（名称 → 地址/URL → 用户名 → 密码） |
+| kctl **没有写命令** | `kctl.sh:1072-1077`：`server shunt` 只有 `show`，其它操作直接 `INVALID_ARGUMENT` 并提示"增删规则请在面板『服务端→5.分流管理』里做" |
+| PCC 不自己改内核配置 | 本档案 §7「PCC 不得直改的文件」；`server/pcc/hy2.py` 只调 kctl |
+| 写完成必须重启节点，且无备份 | `shunt_apply`（`hy2-panel-b.sh:3159-3168`）`validate_node_cfg` → `systemctl restart`；分流编辑无自动备份 |
+
+**内核侧要补的（一句话）**：给 kctl 增加一条非交互写命令
+`kctl server shunt add-outbound|add-rule|del-rule --name N … --json`（自带 ACL 语法校验 + apply/回滚），
+PCC 就能把「出站清单 + 条件 → 出口」直接做成表单。
+
+PCC 侧的现状就是这一节的可视化：`GET /api/client/hysteria2/overview` 的 `egress` 块
+（出站清单 / 规则「条件 → 出口」/ 默认出口 / 协议能力清单 / 写入口不可用的原因）。

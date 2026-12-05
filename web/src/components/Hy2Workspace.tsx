@@ -6,6 +6,9 @@ import {
 } from 'lucide-react'
 import { api, ApiError, type Role } from '../lib/api'
 import { Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, Spinner } from './ui'
+import {
+  explainDomainText, type Hy2Egress,
+} from '../lib/hy2Egress'
 
 /** 口径：帮助文案**全部**转写自内核自己的中文说明书
  *  `hysteria2-core/docs/FEATURES.zh.md`（578 行），每项都标章节号。
@@ -380,6 +383,8 @@ export interface Hy2Overview {
       has_username: boolean; has_password: boolean }[]
     outbound_count?: number; note: string
   }
+  /** 「出站与分流」Tab 的展示模型（后端 shunt_display 收敛好的，前端只画） */
+  egress: Hy2Egress
   partial: boolean
   partial_fields: string[]
   notes: string[]
@@ -911,7 +916,6 @@ export function Hy2NodesRelayTab() {
   useEffect(() => { void load() }, [load])  // eslint-disable-line react-hooks/exhaustive-deps
 
   const relay = view?.relay
-  const shunt = view?.shunt
 
   if (loading && !view) {
     return <div className="flex h-40 items-center justify-center gap-2 text-[12px] text-muted">
@@ -989,7 +993,11 @@ export function Hy2NodesRelayTab() {
               </thead>
               <tbody>
                 {view.nodes.map((n) => (
-                  <tr key={n.name} className={clsx(node === n.name && 'bg-accent/5')}>
+                  /* 点一行 = 选中该节点（「出站与分流」Tab 用的是同一个选中口径） */
+                  <tr key={n.name}
+                    className={clsx('cursor-pointer', node === n.name && 'bg-accent/5')}
+                    title="点这一行可切换到该节点查看"
+                    onClick={() => { if (node !== n.name) { setNode(n.name); void load(n.name) } }}>
                     <td className="font-medium">
                       {n.name}
                       {n.name === 'default'
@@ -1013,7 +1021,7 @@ export function Hy2NodesRelayTab() {
         )}
       </Card>
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="space-y-3">
         {/* ---------------- 中继 */}
         <Card>
           <CardHeader title="中继（客户端 tcpForwarding / udpForwarding）"
@@ -1098,105 +1106,19 @@ export function Hy2NodesRelayTab() {
           </div>
         </Card>
 
-        {/* ---------------- 分流 */}
-        <Card>
-          <CardHeader title="分流（acl + outbounds）" icon={<Route size={13} />} dense
-            subtitle="来自 kctl server shunt show --name <节点> --json · 只读"
-            right={<Hy2Help featureKey="shunt" />} />
-          <div className="space-y-2 p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11.5px] text-muted">查看节点</span>
-              <select className="input h-7 w-40 text-[11.5px]" value={node}
-                onChange={(e) => { setNode(e.target.value); void load(e.target.value) }}>
-                {view.nodes.length === 0 && <option value="">（无节点）</option>}
-                {view.nodes.map((n) => <option key={n.name} value={n.name}>{n.name}</option>)}
-              </select>
-              {shunt?.available && (
-                <>
-                  <Badge tone={shunt.mode === 'direct' ? 'neutral' : 'accent'}>{shunt.mode}</Badge>
-                  <span className="text-[11px] text-muted">
-                    ACL 规则 <b className="text-ink">{shunt.acl_count}</b> 条
-                  </span>
-                </>
-              )}
-            </div>
-
-            {shunt?.reason && (
-              <div className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
-                {shunt.reason}
-              </div>
-            )}
-
-            {shunt?.available && (
-              <>
-                <div className="grid gap-0 rounded-lg border border-line px-2.5 py-1.5 sm:grid-cols-2">
-                  <KV k="默认出口" v={shunt.default_outbound
-                    ? <span className="font-mono text-[11px]">{shunt.default_outbound}</span>
-                    : <span className="text-faint">—（没有出站）</span>} />
-                  <KV k="ACL 语法" v={shunt.acl_syntax || '—'} />
-                  <KV k="出站数量" v={String(shunt.outbound_count ?? shunt.outbounds.length)} />
-                  <KV k="分流开关" v={shunt.mode === 'direct' ? '未启用' : '已启用'} />
-                </div>
-
-                {shunt.rules.length > 0 && (
-                  <div className="rounded-lg border border-line">
-                    <div className="border-b border-line px-2.5 py-1.5 text-[10.5px] uppercase tracking-wide text-faint">
-                      ACL 规则（自上而下命中第一条）
-                    </div>
-                    <ol className="divide-y divide-line/60">
-                      {shunt.rules.slice(0, 8).map((r, i) => (
-                        <li key={`${i}-${r}`} className="flex items-start gap-2 px-2.5 py-1.5">
-                          <span className="shrink-0 tabular-nums text-[10.5px] text-faint">{i + 1}</span>
-                          <span className="min-w-0 break-all font-mono text-[11px]">{r}</span>
-                        </li>
-                      ))}
-                    </ol>
-                    {shunt.rules.length > 8 && (
-                      <div className="border-t border-line px-2.5 py-1.5 text-[10.5px] text-faint">
-                        还有 {shunt.rules.length - 8} 条未展开
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {shunt.outbounds.length > 0 && (
-                  <div className="rounded-lg border border-line">
-                    <div className="border-b border-line px-2.5 py-1.5 text-[10.5px] uppercase tracking-wide text-faint">
-                      出站（第一项就是默认出口）
-                    </div>
-                    <div className="divide-y divide-line/60">
-                      {shunt.outbounds.map((o, i) => (
-                        <div key={`${i}-${o.name}`} className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-                          <div className="min-w-0">
-                            <div className="text-[11.5px]">
-                              <span className="font-mono">{o.name}</span>
-                              {i === 0 && <span className="ml-1.5 text-[10px] text-accent-ink">默认</span>}
-                            </div>
-                            <div className="truncate font-mono text-[10px] text-faint">
-                              {o.type}{o.addr ? ` · ${o.addr}` : ''}
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {o.has_username && <Badge tone="neutral">有账号</Badge>}
-                            {o.has_password && <Badge tone="neutral">有密码</Badge>}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <div className="text-[10.5px] leading-relaxed text-faint">
-                  {shunt.note || 'ACL 规则自上而下命中第一条；都不命中时走 outbounds 第一项。'}
-                  规则与出站都只报"有没有账号/密码"，不回显明文。
-                </div>
-              </>
-            )}
-
-            {!shunt?.available && !shunt?.reason && (
-              <div className="text-[11px] text-faint">先选一个节点</div>
-            )}
-          </div>
-        </Card>
+        {/* 「出站与分流」已独立成一个 Tab（规则多、要看"条件 → 出口"的对应关系，
+            塞在中继旁边只会被折叠掉）。这里只留一行指路，不重复渲染两份。 */}
+        <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11px] leading-relaxed text-muted">
+          <Info size={11} className="mr-1 inline align-[-1px] text-accent" />
+          出站（socks5 / http）与 ACL 分流规则在
+          <b className="text-ink">「出站与分流」Tab</b>
+          ：那里把每条规则渲染成「条件 → 出口」的表格，也能查某个域名当前落到哪个出口。
+          {view.egress?.counts && (
+            <span className="ml-1 text-faint">
+              （当前 {view.egress.counts.outbounds} 个出站 · {view.egress.counts.rules} 条规则）
+            </span>
+          )}
+        </div>
       </div>
 
       {view.notes.length > 0 && (
@@ -1205,6 +1127,314 @@ export function Hy2NodesRelayTab() {
         </div>
       )}
 
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 出站与分流 */
+/** 出站（socks5 / http）+ ACL 规则：**只读**，但要让用户"看得见"。
+ *
+ *  用户的原话有两层：
+ *    1. "出口那一块，我们没有添加出口的东西。这个内核支持什么协议出口？"
+ *    2. "我 gpt.com 想从指定节点出口出来，有没有方法？最好能直观看见。"
+ *
+ *  所以这一页做三件事（都不写内核配置）：
+ *    * 把出站清单摊开（名称 / 类型 / 地址 / 有没有账号密码 / 谁是默认出口）；
+ *    * 把 ACL 规则渲染成「条件 → 出口」的表格，并标出"这条出口在不在出站清单里"；
+ *    * 给一个"查一个域名"的小输入框，用 `explainDomainText()`（纯函数）回答
+ *      "它现在从哪个出口出去"——包括"没有规则命中，走默认出口"这种情况。
+ *
+ *  写入口为什么没有：见后端 `hy2.EGRESS_WRITE`（面板是逐项 read 的交互流程，
+ *  kctl 只有 `server shunt show` 一条只读命令）。这里如实显示，不做假按钮。
+ */
+export function Hy2ShuntTab() {
+  const [view, setView] = useState<Hy2Overview | null>(null)
+  const [node, setNode] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  const [probe, setProbe] = useState('gpt.com')
+
+  const load = useCallback(async (nodeName?: string) => {
+    setLoading(true)
+    try {
+      const q = nodeName ? `?node=${encodeURIComponent(nodeName)}` : ''
+      const v = await api.get<Hy2Overview>(`/api/client/hysteria2/overview${q}`)
+      setView(v)
+      setNode(v.egress?.node || v.shunt?.node || v.nodes[0]?.name || '')
+      setErr('')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (loading && !view) {
+    return <div className="flex h-40 items-center justify-center gap-2 text-[12px] text-muted">
+      <Spinner /> 正在通过 kctl 只读读取这个节点的出站与分流…
+    </div>
+  }
+  if (err) {
+    return <Card className="p-4">
+      <div className="text-[12.5px] font-medium text-danger">读取失败</div>
+      <div className="mt-1 text-[11.5px] leading-relaxed text-muted">{err}</div>
+      <button className="btn-outline btn-sm mt-3" onClick={() => void load()}><RefreshCw size={12} /> 重试</button>
+    </Card>
+  }
+  if (!view) return null
+
+  const eg = view.egress
+  // 后端老版本没有 egress 块时不要整页白屏（与 view.create 的处理口径一致）
+  if (!eg) {
+    return (
+      <Card>
+        <EmptyState compact icon={<AlertTriangle size={18} />} title="这个版本的服务端还没有出站数据"
+          hint="「出站与分流」需要服务端提供 overview 的 egress 块；升级控制中心后刷新即可。" />
+      </Card>
+    )
+  }
+  const select = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="text-[11px] text-muted">节点</span>
+      <select className="input h-7 w-40 text-[11.5px]" value={node}
+        onChange={(e) => { setNode(e.target.value); void load(e.target.value) }}>
+        {view.nodes.length === 0 && <option value="">（无节点）</option>}
+        {view.nodes.map((n) => <option key={n.name} value={n.name}>{n.name}</option>)}
+      </select>
+      <button className="btn-ghost btn-sm" onClick={() => void load(node)}>
+        <RefreshCw size={12} /> 刷新
+      </button>
+      <Hy2Help featureKey="shunt" />
+    </div>
+  )
+
+  return (
+    <div className="space-y-3">
+      {/* ------------------------------ 一句话把规则讲清楚 */}
+      <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Route size={13} className="text-accent" />
+          <span className="text-[12.5px] font-semibold">出站与分流怎么看</span>
+          <Badge tone="accent">只读</Badge>
+          <Badge tone="neutral">出站只有 socks5 / http</Badge>
+        </div>
+        <ul className="mt-2 space-y-1 text-[11.5px] leading-relaxed text-muted">
+          <li>
+            每条 <span className="font-mono">acl</span> 规则写成「
+            <b className="text-ink">出口(条件)</b>」，例如
+            <span className="font-mono"> socks01(suffix:gpt.com)</span>
+            ：意思是"凡是 gpt.com 及其子域，都从 socks01 这个出口出去"。
+          </li>
+          <li>
+            规则<b className="text-ink">自上而下，命中第一条就停</b>；一条都不命中时走
+            <b className="text-ink">默认出口</b>——也就是出站列表的
+            <b className="text-ink">第一项</b>，<u>不是"默认直连"</u>。
+            所以想让"只分流一部分、其余直连"，最后要补一条
+            <span className="font-mono"> direct(all)</span>。
+          </li>
+          <li>
+            想加一条 gpt.com 的规则？<b className="text-ink">前提是那个 socks5/http 出站已经在面板里配好</b>，
+            然后在原生菜单「服务端 → 5 分流管理 → 4 添加分流规则」里加。
+            出站本身也只能在「2 添加 socks5 出站 / 3 添加 http 出站」里加——
+            这个内核没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站。
+          </li>
+        </ul>
+      </div>
+
+      <Card>
+        <CardHeader title="出站与分流" icon={<Route size={13} />} dense
+          subtitle={eg.available
+            ? `来自 kctl server shunt show --name ${eg.node || node || '—'} --json · 只读`
+            : '这个节点的出站与分流读不到'}
+          right={select} />
+
+        {!eg.available ? (
+          <EmptyState compact icon={<AlertTriangle size={18} />} title="读不到这个节点的出站与分流"
+            hint={eg.unavailable_reason || 'kctl 没有返回这个节点的 shunt 结构。'} />
+        ) : (
+          <div className="space-y-3 p-3">
+            <div className="grid gap-0 rounded-lg border border-line px-2.5 py-1.5 sm:grid-cols-2">
+              <KV k="默认出口" v={eg.default_outbound
+                ? <span className="font-mono text-[11px]">{eg.default_outbound}</span>
+                : <span className="text-faint">direct（没有出站，全直连）</span>} />
+              <KV k="分流模式" v={<Badge tone={eg.mode === 'direct' ? 'neutral' : 'accent'}>{eg.mode || '—'}</Badge>} />
+              <KV k="出站数量" v={String(eg.counts.outbounds)} />
+              <KV k="ACL 规则" v={String(eg.counts.rules)} />
+            </div>
+
+            {/* 空态：明确说「没有出站」，并给出下一步去哪（不是一张空表格） */}
+            {eg.empty ? (
+              <EmptyState compact icon={<Route size={18} />} title="这个节点还没有出站与规则"
+                hint={eg.empty_reason} />
+            ) : null}
+
+            {/* ---------------- 出站清单 */}
+            {eg.outbounds.length > 0 && (
+              <div className="overflow-x-auto rounded-lg border border-line">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th className="w-10">#</th><th>名称</th><th>类型</th>
+                      <th>地址</th><th>认证</th><th>角色</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {eg.outbounds.map((o, i) => (
+                      <tr key={`${i}-${o.name}`}>
+                        <td className="tabular-nums text-faint">{i + 1}</td>
+                        <td className="font-mono text-[11.5px]">{o.name || '—'}</td>
+                        <td>
+                          <span className="tag">{o.type || '—'}</span>
+                          {!o.supported && <Badge tone="bad">{o.supported_note}</Badge>}
+                        </td>
+                        <td className="max-w-[240px] truncate font-mono text-[11px] text-muted"
+                          title={o.addr}>{o.addr || '—'}</td>
+                        <td>
+                          {o.has_credentials ? (
+                            <div className="flex flex-wrap gap-1">
+                              {o.has_username && <Badge tone="neutral">有账号</Badge>}
+                              {o.has_password && <Badge tone="neutral">有密码</Badge>}
+                            </div>
+                          ) : <span className="text-[11px] text-faint">无认证</span>}
+                        </td>
+                        <td>
+                          {o.is_default
+                            ? <Badge tone="accent">默认出口</Badge>
+                            : <span className="text-[11px] text-faint">—</span>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* ---------------- 规则：条件 → 出口 */}
+            {eg.rules.length > 0 && (
+              <div className="overflow-x-auto rounded-lg border border-line">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th className="w-10">#</th><th>条件（域名 / IP）</th>
+                      <th>类别</th><th>→ 出口</th><th>这条规则的状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {eg.rules.map((r) => (
+                      <tr key={`${r.index}-${r.raw}`}>
+                        <td className="tabular-nums text-faint">{r.index}</td>
+                        <td className="max-w-[280px]">
+                          <div className="break-all font-mono text-[11.5px]">{r.match || r.raw}</div>
+                          {r.malformed && (
+                            <div className="text-[10.5px] text-warn">格式看不懂，原样显示：{r.raw}</div>
+                          )}
+                        </td>
+                        <td><span className="tag">{r.kind_label}</span></td>
+                        <td className="font-mono text-[11.5px]">{r.outbound || '—'}</td>
+                        <td>
+                          {r.outbound_builtin ? <Badge tone="neutral">内置出口</Badge>
+                            : r.outbound_in_list ? <Badge tone="ok">出站清单里有</Badge>
+                              : <Badge tone="warn">出站清单里没有这个名字</Badge>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* ---------------- "我会怎么配"：3-5 行路径说明，不是表单 */}
+            <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5">
+              <div className="mb-1 flex items-center gap-1.5 text-[11.5px] font-medium">
+                <Info size={11} className="text-accent" />
+                我会怎么配（以 gpt.com 走指定出口为例）
+              </div>
+              <ol className="ml-4 list-decimal space-y-0.5 text-[11px] leading-relaxed text-muted">
+                <li>先确认有一个能用的 socks5 / http 代理（例如本机再跑一个 hysteria 客户端，它会开 socks5 端口）。</li>
+                <li>原生菜单「1 服务端 → 5 分流管理」→「2 添加 socks5 出站」（或 3 添加 http 出站），给它起个名字，如 <span className="font-mono">socks01</span>。</li>
+                <li>同一个菜单「4 添加分流规则」→ 自由填写 <span className="font-mono">socks01(suffix:gpt.com)</span>。</li>
+                <li>想让其余流量仍走直连，最后再加一条 <span className="font-mono">direct(all)</span>；顺序不能反（命中第一条就停）。</li>
+                <li>保存后面板会重启该节点（断几秒）——分流编辑没有自动备份，改之前先 <span className="font-mono">cp /etc/hysteria/&lt;节点&gt;.yaml</span> 一份。</li>
+              </ol>
+            </div>
+
+            {/* ---------------- 查一个域名当前走哪 */}
+            <div className="rounded-lg border border-line px-3 py-2.5">
+              <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
+                <Route size={11} className="text-accent" />
+                这个域名现在从哪个出口出去
+                <span className="font-normal text-[10.5px] text-faint">
+                  （按规则自上而下比一遍；只按字面判断域名类条件，不跑用户写的正则）
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input className="input h-7 w-56 font-mono text-[11.5px]" value={probe}
+                  placeholder="例如 gpt.com"
+                  onChange={(e) => setProbe(e.target.value)} />
+                <span className="text-[11.5px] leading-relaxed text-muted">
+                  {explainDomainText(eg, probe)}
+                </span>
+              </div>
+              {!eg.empty && !eg.rules.some((r) => r.kind === 'domain') && (
+                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
+                  当前没有任何域名类规则：gpt.com 这类域名会和其它流量一样走默认出口
+                  「{eg.default_outbound || 'direct'}」。
+                </div>
+              )}
+            </div>
+
+            {/* ---------------- 协议能力（调研结论）+ 为什么没有写入口 */}
+            <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
+                <ShieldQuestion size={11} className="text-accent" />
+                这个内核支持什么出口
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-muted">支持：</span>
+                {eg.supported_types.map((t) => <span key={t} className="tag">{t}</span>)}
+                <span className="ml-1 text-muted">面板能加：</span>
+                {eg.writable_types.map((t) => <span key={t} className="tag">{t}</span>)}
+                <span className="ml-1 text-muted">不支持：</span>
+                {eg.unsupported_types.slice(0, 6).map((t) => (
+                  <span key={t} className="rounded-md border border-line px-1.5 py-0.5 text-[10.5px] text-faint line-through">
+                    {t}
+                  </span>
+                ))}
+                {eg.unsupported_types.length > 6 && (
+                  <span className="text-[10.5px] text-faint">等 {eg.unsupported_types.length} 种</span>
+                )}
+              </div>
+              <div className="mt-1.5 text-[10.5px] leading-relaxed text-muted">
+                {eg.capability_note}
+              </div>
+              {!eg.write.available && (
+                <div className="mt-2 rounded-lg border border-line px-2.5 py-1.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium">
+                    <Lock size={10} className="text-muted" />
+                    为什么 Web 里现在不能加出站
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                    {eg.write.reason}
+                  </div>
+                  <ul className="mt-1 space-y-0.5 text-[10.5px] leading-relaxed text-faint">
+                    {eg.write.blocked_by.map((b, i) => <li key={i}>· {b}</li>)}
+                  </ul>
+                  <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
+                    <b className="text-ink">内核侧要补的：</b>{eg.write.kernel_requirement}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="text-[10.5px] leading-relaxed text-faint">
+              {eg.note || 'ACL 规则自上而下命中第一条；都不命中时走 outbounds 第一项。'}
+              出站只报"有没有账号/密码"，不回显明文（kctl 自己就把 http 出站的 url 脱敏成 ***@）。
+            </div>
+          </div>
+        )}
+      </Card>
     </div>
   )
 }
