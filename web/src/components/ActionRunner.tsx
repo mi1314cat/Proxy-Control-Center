@@ -179,7 +179,7 @@ export function ActionRunner({
     setErr('')
     try {
       const payload: Record<string, unknown> = { ...values }
-      const res = await api.post<{ task_id: string }>('/api/actions', {
+      const res = await api.post<{ task_id: string; backup?: { path: string } | null }>('/api/actions', {
         host_id: hostId,
         project_id: projectId,
         action_id: action.id,
@@ -188,7 +188,9 @@ export function ActionRunner({
         confirm: needsConfirm ? action.id : undefined,
         title: action.title,
       })
-      push('ok', `任务已创建：${res.task_id}`)
+      push('ok', res.backup?.path
+        ? `任务已创建：${res.task_id} · 执行前快照已存到 ${res.backup.path}`
+        : `任务已创建：${res.task_id}`)
       onDispatched?.(res.task_id)
       onClose()
     } catch (e) {
@@ -236,9 +238,12 @@ export function ActionRunner({
           <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[12px] leading-relaxed text-amber-300">
             <AlertTriangle size={14} className="mt-0.5 shrink-0" />
             <div>
-              清单把这条标成「执行前应先备份」。<b className="text-ink">PCC 不会自动快照</b>
-              —— 请先在「配置」页点一次「备份」，或确认内核自己的脚本会打包
-              （多数卸载脚本会备份到 /root 或 /tmp）。恢复入口在「内核 → 配置」。
+              这条动作标了「执行前必须先备份」。<b className="text-ink">PCC 会在派发前自动打一次配置快照</b>
+              （归档本页所属项目本角色的安装目录与配置目录），快照失败就<b className="text-ink">直接拒绝执行</b>，
+              不会带病往下走。归档路径会写进任务日志，恢复入口在「内核 → 配置 → 备份归档」。
+              <span className="mt-1 block text-[11px] text-amber-300/80">
+                注：这是 PCC 自己的退路，不替代内核脚本自带的备份（多数卸载脚本还会另存到 /root 或 /tmp）。
+              </span>
             </div>
           </div>
         )}

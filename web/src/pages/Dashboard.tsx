@@ -31,7 +31,8 @@ interface ActivityItem {
 
 /** 三个完整管理的内核；HY2 只读（产品决策） */
 const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
-const READONLY = 'hysteria2'
+/** HY2：单协议内核（2026-12-05 解除只读后不再是"只读"，但也没有客户端订阅） */
+const SINGLE_PROTOCOL = 'hysteria2'
 
 export default function Dashboard() {
   const { role, can } = useStore()
@@ -76,7 +77,7 @@ export default function Dashboard() {
   const byKernel = new Map<string, DashboardCore>()
   for (const c of data?.cores ?? []) byKernel.set(c.project_id, c)
 
-  const hy2 = byKernel.get(READONLY)
+  const hy2 = byKernel.get(SINGLE_PROTOCOL)
   const alerts = data?.alerts ?? []
   const errors = data?.recent_errors ?? []
 
@@ -169,7 +170,7 @@ export default function Dashboard() {
             <KernelStatusCard key={k} kernel={k} core={byKernel.get(k)} />
           ))}
           {/* HY2 只在**已安装**时显示；未安装直接不出现（产品要求） */}
-          {hy2?.installed ? <ReadonlyKernelCard core={hy2} /> : null}
+          {hy2?.installed ? <SingleProtocolKernelCard core={hy2} /> : null}
         </div>
       </section>
 
@@ -286,8 +287,9 @@ function KernelStatusCard({ kernel, core }: { kernel: string; core?: DashboardCo
   )
 }
 
-/** HY2：只读监控（产品决策：不作为完整管理内核） */
-function ReadonlyKernelCard({ core }: { core?: DashboardCore }) {
+/** HY2：单协议内核。工作区是完整的（D-006 修订），但首页这张卡要如实说明它
+ *  与另外三家最大的区别：只有一种协议、没有客户端订阅/导入。 */
+function SingleProtocolKernelCard({ core }: { core?: DashboardCore }) {
   const status = (core?.service_status ?? '').toLowerCase()
   const known = Boolean(core?.installed) && Boolean(status) && status !== 'n/a'
   const running = ['active', 'running'].includes(status)
@@ -296,9 +298,9 @@ function ReadonlyKernelCard({ core }: { core?: DashboardCore }) {
       <div className="flex items-start gap-2.5">
         <ProjectMark projectId="hysteria2" name="Hysteria2" size="md" />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="truncate text-[13px] font-semibold">Hysteria2</span>
-            <Badge tone="neutral">只读</Badge>
+            <Badge tone="accent" title="只有一个协议，没有客户端订阅/导入">单协议</Badge>
           </div>
           <div className="mt-0.5 truncate text-[10.5px] text-faint">
             {known ? (core?.project_version || '版本未知') : '状态未知'}
@@ -310,7 +312,12 @@ function ReadonlyKernelCard({ core }: { core?: DashboardCore }) {
       </div>
       <div className="mt-3 text-[11px] leading-relaxed text-muted">
         {known ? (running ? '服务正在运行' : '服务未运行') : '状态未知'}
+        <span className="text-faint"> · 只有一种协议，节点需手工导入</span>
       </div>
+      <Link to="/cores/hysteria2"
+        className="mt-2.5 flex items-center gap-1 text-[11px] font-medium text-accent-ink">
+        进入工作区 <ChevronRight size={12} />
+      </Link>
     </div>
   )
 }

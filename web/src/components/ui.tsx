@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { Info } from 'lucide-react'
 import { timeAgo } from '../lib/api'
 import { copyHint, copyText } from '../lib/clipboard'
 import clsx from 'clsx'
@@ -82,10 +83,11 @@ const TONE: Record<Tone, string> = {
   accent: 'bg-accent-soft text-accent-ink border-accent/25',
 }
 
-export function Badge({ tone = 'neutral', children, className, dot }:
-  { tone?: Tone; children: React.ReactNode; className?: string; dot?: boolean }) {
+export function Badge({ tone = 'neutral', children, className, dot, title }:
+  { tone?: Tone; children: React.ReactNode; className?: string; dot?: boolean
+    title?: string }) {
   return (
-    <span className={clsx(
+    <span title={title} className={clsx(
       'inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[11px] font-medium leading-4',
       TONE[tone], className)}>
       {dot && <span className="h-1.5 w-1.5 rounded-full bg-current" />}
@@ -211,6 +213,52 @@ export function Modal({ open, onClose, title, children, footer, width = 'md' }:
         {footer && <div className="flex justify-end gap-2 border-t border-line bg-elevated/40 px-4 py-3">{footer}</div>}
       </div>
     </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 功能说明 */
+/** 「这个功能是干什么的」的最小实现：点一下开弹窗，不引入任何依赖、不做 hover 提示
+ *  （触屏和键盘都能点）。
+ *
+ *  文案口径（这是产品硬指标）：先说**解决什么问题**，再说**什么时候别用**，
+ *  最后一句**风险**。内容由内核自己的功能说明书 `FEATURES.zh.md` 对应章节转写，
+ *  `source` 必须写清章节号 —— 传进来的每一段都不允许是 PCC 自己编的。
+ */
+export function Help({ name, what, when, risk, source }:
+  { name: string; what: string; when: string; risk: string; source: string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <button type="button" aria-haspopup="dialog" aria-expanded={open}
+        onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen(true) }}
+        title={`${name}：点开看中文说明`}
+        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-elevated
+          px-1.5 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-ink">
+        <Info size={10} /> 说明
+      </button>
+      <Modal open={open} onClose={() => setOpen(false)} title={
+        <span className="flex items-center gap-2"><Info size={13} className="text-accent" /> {name}</span>
+      } footer={<button className="btn-primary btn-sm" onClick={() => setOpen(false)}>知道了</button>}>
+        <div className="space-y-3 text-[12px] leading-relaxed">
+          <section>
+            <div className="mb-1 text-[11px] font-semibold text-ok">解决什么问题</div>
+            <p className="text-muted">{what}</p>
+          </section>
+          <section>
+            <div className="mb-1 text-[11px] font-semibold text-warn">什么时候别用</div>
+            <p className="text-muted">{when}</p>
+          </section>
+          <section className="rounded-lg border border-danger/25 bg-danger-soft/40 px-2.5 py-2">
+            <div className="mb-1 text-[11px] font-semibold text-danger">风险（一句话）</div>
+            <p className="text-muted">{risk}</p>
+          </section>
+          <div className="text-[10.5px] text-faint">
+            来源：内核自己的中文功能说明书 <span className="font-mono">{source}</span>
+            （`hysteria2-core/docs/FEATURES.zh.md`）。
+          </div>
+        </div>
+      </Modal>
+    </>
   )
 }
 

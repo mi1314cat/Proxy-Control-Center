@@ -45,6 +45,37 @@
 | 客户端导入 | 内核优先，PCC 兜底 | `isolated=true` 才走内核；否则 PCC 写独立片段 | D-009 |
 | 分享链接 | 内核 + 独立 Share-Service | PCC 直连 Share-Service HTTP API | `../pcc/architecture.md` §4 |
 | 证书 | 内核自己的脚本 | PCC 只读扫描（`certs.py`），不签发不写入 | D-008 |
+| HY2 节点 / 中继 / 分流结构 | 内核的 `kctl.sh`（只读命令） | `hy2.py` 只做聚合与字段收敛，**不解析** `/etc/hysteria` | D-006 修订块 |
+
+### 3.1 HY2 只读聚合的接口契约（2026-12-05）
+
+```text
+GET /api/client/hysteria2/overview[?node=<节点名>]
+  → 200 {
+      kernel: "hysteria2", role: "server"|"client",
+      available: bool,          # 有任一 kctl 只读命令成功才是 true
+      state: "ok"|"partial"|"kctl_missing"|"kctl_error",
+      reason: string|null,      # 不可用/部分失败时的**人话**原因（绝不空列表假装没有）
+      kctl: string,             # 实际用的 kctl.sh 路径（排障用）
+      nodes: [{name,file,listen,sni,state,active,unit,protocol}],
+      counts: {nodes,nodes_active,relay_mappings},
+      relay: {available,reason,ready,count,mappings:[{index,line,proto,listen,remote,malformed}],
+              server:{addr,sni,auth_set,source},
+              files:{relay_conf,server_conf,client_config,unit → {path,present,...}}},
+      shunt: {available,reason,node,mode,acl_count,acl_syntax,rules[],
+              default_outbound,outbounds:[{name,type,addr,has_username,has_password}],note},
+      partial: bool, partial_fields: [string],
+      notes: [string], collected_at: int, requested_node: string
+    }
+```
+
+- 数据来源**只有** `kctl server nodes` / `kctl server relay list` /
+  `kctl server shunt show --name N`，参数经 `kernelcli.py`（argv，无 shell）。
+- 凭据永不回显：`auth_set` / `has_username` / `has_password` 是布尔；
+  `http` 出站的 `url` 由 kctl 侧脱敏成 `***@`。
+- `role=client` 时 `shunt.available=false` + reason（分流只存在于服务端节点配置）。
+- 路径挂在 `/api/client/...` 是**命名习惯**（与 `/api/client/mihomo/structure` 对齐），
+  该端点**两种角色都可读**：它只是本机只读聚合，不含订阅/出口/导入能力。
 
 ## 4. 数据归属（谁是真源）
 
@@ -63,7 +94,7 @@
 | `kctl.sh` CLI 通道（mihomo/xray/hy2） | **生产机上没有 kctl.sh**（V-00）。只有 sing-box 因整仓 clone 而有，而它又未声明 `isolated` |
 | sing-box CLI 客户端导入 | 未声明 `isolated`；且原生 JSON 路径前缀机制有缺陷（V-02） |
 | PCC 直接写任何内核配置 | 明令禁止（D-004）；历史事故 R-01 |
-| hysteria2 写操作 | 产品决策只读（D-006） |
+| hysteria2 写操作 | ~~产品决策只读（D-006）~~ → 2026-12-05 已修订：写操作**可以**做，但只能走内核自己的 PTY 菜单（PCC 不生成配置）；kctl 仍无写命令 |
 
 ## 6. 若将来要启用 CLI 通道，按这个顺序（不建议现在做）
 

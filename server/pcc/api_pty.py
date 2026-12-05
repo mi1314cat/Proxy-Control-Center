@@ -17,7 +17,7 @@ import json
 import secrets
 import threading
 
-from . import scripts, transport, util
+from . import backup, scripts, transport, util
 from .context import Ctx
 from .db import to_dict
 from .exec.base import ExecError
@@ -129,6 +129,24 @@ def register(router, ctx: Ctx) -> None:
                 raise ApiError(409, "script_not_found", str(e))
 
                 # 解析成功后用真实路径重建 act.exec，argv 仍走原来的插值实现
+        # ★ 真备份（D2）：清单标了 requires_backup 的动作，打开终端**之前**由 PCC
+        #   自己打一次配置快照；快照失败就不开终端（菜单里的删除/卸载一律不执行）。
+        #   位置刻意放在脚本解析之后：连内核脚本都找不到时，不该先做一次无用备份。
+        backup_info = None
+        if act.requires_backup:
+            try:
+                backup_info = backup.guard(
+                    action=act, project_id=project_id, role=act.role, host=host)
+            except backup.BackupFailed as e:
+                ctx.db.audit(req.ctx["user"]["username"], "pty.backup_failed",
+                             target=f"{host_id}/{project_id}/{action_id}",
+                             ip=req.client_ip, result="failed",
+                             detail={"reason": str(e)[:1000], **(e.detail or {})})
+                raise ApiError(409, "backup_failed",
+                               f"「{act.title}」要求执行前先备份，但这次快照失败，"
+                               f"已拒绝打开终端：{e}",
+                               e.detail)
+
         # 终端类型：前端是 xterm.js；不设 TERM 时很多原项目脚本会打印
         # "TERM environment variable not set." 并退化掉颜色/清屏
         exec_desc = {**exec_desc, "TERM": exec_desc.get("TERM") or "xterm-256color"}
@@ -161,13 +179,16 @@ def register(router, ctx: Ctx) -> None:
         ctx.db.audit(req.ctx["user"]["username"], "pty.create",
                      target=f"{host_id}/{project_id}/{action_id}", ip=req.client_ip,
                      detail={"session": sid, "argv": argv, "where": who[1],
-                             "script": resolved_note or "as-declared"})
+                             "script": resolved_note or "as-declared",
+                             "pre_dispatch_backup": (backup_info or {}).get("path", "")})
         return {"session_id": sid, "ticket": ticket,
                 "ws": f"/api/pty/sessions/{sid}/ws?ticket={ticket}",
                 "cols": cols, "rows": rows,
                 "action": {"project_id": project_id, "action_id": action_id,
                            "title": act.title},
                 "host": {"id": host_id, "name": host["name"]},
+                "backup": ({"path": backup_info.get("path"),
+                            "size": backup_info.get("size")} if backup_info else None),
                 "where": {"supported": who[0], "detail": who[1]}}
 
     @router.get("/api/pty/sessions")

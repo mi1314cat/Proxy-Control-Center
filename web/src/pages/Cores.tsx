@@ -8,9 +8,11 @@ import {
   Badge, Card, EmptyState, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
 } from '../components/ui'
 
-/** 三个完整管理的内核；HY2 只读 */
+/** 四个内核都开完整工作区（2026-12-05 解除 Hysteria2 只读，见 D-006 修订）。
+ *  HY2 仍然单独一张卡：不是因为它只读，而是因为它**单协议 + 没有客户端订阅**，
+ *  卡片上必须把这一点说出来，不能让它看起来跟另外三家一模一样。 */
 const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
-const READONLY = 'hysteria2'
+const SINGLE_PROTOCOL = 'hysteria2'
 
 export default function Cores() {
   const { role, projects } = useStore()
@@ -140,35 +142,62 @@ export default function Cores() {
         })}
       </div>
 
-      {/* HY2 只读：未安装则不显示 */}
-      {byKernel.get(READONLY)?.installed ? <Card className="p-4">
-        <div className="flex flex-wrap items-start gap-3">
-          <ProjectMark projectId={READONLY} name="Hysteria2" size="lg" />
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[14px] font-semibold">Hysteria2</span>
-              <Badge tone="neutral"><Lock size={10} /> 只读</Badge>
-              {(() => {
-                const c = byKernel.get(READONLY)
-                const s = (c?.service_status ?? '').toLowerCase()
-                const known = Boolean(c?.installed) && Boolean(s) && s !== 'n/a'
-                if (!known) return <Badge tone="neutral" dot>状态未知</Badge>
-                return <Badge tone={['active', 'running'].includes(s) ? 'ok' : 'warn'} dot>
-                  {['active', 'running'].includes(s) ? '运行中' : (STATE_LABEL[s] ?? s)}
-                </Badge>
-              })()}
+      {/* HY2：单协议，但同样是完整工作区（未安装则不显示） */}
+      {byKernel.get(SINGLE_PROTOCOL)?.installed ? (() => {
+        const k = SINGLE_PROTOCOL
+        const core = byKernel.get(k)
+        const info = kernelInfo(k)
+        const status = (core?.service_status ?? '').toLowerCase()
+        const running = ['active', 'running', 'enabled'].includes(status)
+        return (
+          <Link to={`/cores/${k}`} className="card card-hover group flex flex-col p-4">
+            <div className="flex items-start gap-3">
+              <ProjectMark projectId={k} name="Hysteria2" size="lg" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="truncate text-[14px] font-semibold">Hysteria2</span>
+                  <StatusPill state={core?.installed ? status : 'n/a'} />
+                  <Badge tone="accent" title="Hysteria2 只有一种协议，也没有客户端订阅/导入">
+                    <Lock size={10} /> 单协议 · 无客户端订阅
+                  </Badge>
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[10px] text-faint">
+                  {info?.repository ?? k}
+                </div>
+              </div>
             </div>
-            <div className="mt-1 text-[11.5px] leading-relaxed text-muted">
-              Hysteria2 只有单一协议，PCC 不把它纳入 Web 管理：只展示服务是否运行。
-              节点、配置、端口跳跃请通过 SSH 使用 <span className="kbd">hy2-panel</span> 管理。
+
+            <div className="mt-3 grid grid-cols-3 gap-2 text-[11px]">
+              <div>
+                <div className="text-faint">版本</div>
+                <div className="truncate tabular-nums" title={core?.project_version ?? ''}>
+                  {core?.project_version || '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-faint">节点</div>
+                <div className="tabular-nums">{core?.node_count ?? 0}</div>
+              </div>
+              <div>
+                <div className="text-faint">协议</div>
+                <div className="tabular-nums">1 种</div>
+              </div>
             </div>
-            <div className="mt-2 flex items-center gap-1.5 text-[10.5px] text-faint">
-              <TerminalSquare size={11} />
-              {byKernel.get(READONLY)?.service_name || 'hysteria-server.service'}
+
+            <div className="mt-2 text-[11px] leading-relaxed text-muted">
+              只有一个协议，节点只能一条条导入；{running ? '服务正在运行' : '服务未运行'}。
             </div>
-          </div>
-        </div>
-      </Card> : null}
+            <div className="mt-2 flex items-center justify-between border-t border-line pt-2.5 text-[11px]">
+              <span className="flex items-center gap-1.5 text-faint">
+                <TerminalSquare size={11} />{core?.service_name || 'hysteria-server.service'}
+              </span>
+              <span className="flex items-center gap-1 font-medium text-accent-ink">
+                进入工作区 <ChevronRight size={12} className="transition-transform group-hover:translate-x-0.5" />
+              </span>
+            </div>
+          </Link>
+        )
+      })() : null}
 
       {MANAGED.every((k) => !byKernel.get(k)?.installed) && (
         <Card>

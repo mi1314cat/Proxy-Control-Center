@@ -5,7 +5,7 @@
 
 ```yaml
 最后更新: 2026-12-05
-阶段: 阶段二 · PCC 2.1 审计与优化（进行中，已完成前 5 批）
+阶段: 阶段二 · PCC 2.1 审计与优化（进行中，已完成前 6 批）
 PCC 分支: pcc/2.1-optimization
 PCC HEAD: （见下方「七、提交记录」最后一行）
 知识库对应四核 commit:
@@ -36,10 +36,14 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 | 2026-12-04 | P1 客户端同步「内核原生 CLI 直调」路径（T-E1） | `fc0a793` | `tests/test_client_sub.py` +12 项（native-cli 预检/成功/失败/假成功/顺序） |
 | 2026-12-05 | 批次 2：R-1 剩余项 A1/A2/D1/B4/E + 队列 2 Sing-box 来源展示 | 见提交记录 | 测试 **472 → 524**（+52）；`tsc` / `vite build` 通过 |
 | 2026-12-05 | 队列 3：Mihomo Provider / 策略组结构化展示（只读） | 见提交记录 | 测试 **530 → 571**（+41）；`tsc` / `vite build` 通过 |
+| 2026-12-05 | 队列 4：**HY2 解除只读 + 只读聚合 + 中文说明 + 三个安全收尾**（用户授权） | 见提交记录 | 测试 **583 → 621**（+38）；`tsc` / `vite build` 通过 |
 
-测试总数：409 → 449 → 461 → 472 → 524 → **571 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
-路由 86 → 90（批次 2）→ +1（队列 3，`GET /api/client/mihomo/structure`）；
-新增模块 `configs.py` / `api_configs.py` / `activity.py` / `kernel_sources.py` / `providers.py`。
+测试总数：409 → 449 → 461 → 472 → 524 → 571 → 583 → **621 项全绿**。
+前端 `tsc` 零错误、`vite build` 通过。
+路由 86 → 90（批次 2）→ +1（队列 3，`GET /api/client/mihomo/structure`）
+→ +1（队列 4，`GET /api/client/hysteria2/overview`）= **92**；
+新增模块 `configs.py` / `api_configs.py` / `activity.py` / `kernel_sources.py` /
+`providers.py` / `hy2.py` / `api_hy2.py` / `backup.py`。
 
 ## 二之一、批次 1（多代理）结果
 
@@ -72,9 +76,22 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 
 诊断总数：524（PCC）＋四核各自 `bash -n`/脚本级验证。
 
+## 二之四、队列 4（HY2 解除只读 + 看得懂 + 安全收尾）
+
+| 需求 | 改了什么 | 证据 |
+|---|---|---|
+| A 解除 HY2 只读，但保留"单协议"的诚实表达 | `KernelWorkspace` 的 `READONLY` 集合清空（通路保留给未来真正只读的内核）；HY2 顶部 `Hy2IntroBar`（4 行：只有一种协议 / 服务端与客户端各干什么 / 适合什么 / 与另外三家最大区别）+ 状态卡 Badge「单协议内核」；`Cores`/`Dashboard` 的"只读"字样改成"单协议 · 无客户端订阅" | `web/src/components/Hy2Workspace.tsx`、`tests/test_manifests.py` |
+| B HY2 管理页（后端 + 前端） | `server/pcc/hy2.py`（只调 `kctl server nodes / relay list / shunt show`，不解析 `/etc/hysteria`）+ `api_hy2.py` 的 `GET /api/client/hysteria2/overview?node=` + 工作区新 Tab「节点与中继」（节点表 / 中继卡 / 分流卡） | `tests/test_hy2.py` 21 项 |
+| C "看得懂" | `components/ui.tsx` 新增无依赖的 `<Help>`（点击开弹窗：解决什么问题 / 什么时候别用 / 风险 / 来源章节）；9 项文案全部转写自 `hysteria2-core/docs/FEATURES.zh.md`（§3.2 端口跳跃、§3.3 obfs、§3.4 ECH、§3.7 带宽/Brutal、§3.8 congestion、§3.13 masquerade、§3.14 中转、§3.15 relay、§3.16 分流 ACL） | `web/src/components/Hy2Workspace.tsx::HY2_FEATURES` |
+| D1「客户端卸载」改为明确不适用 | 删除 `core.uninstall.client`；`capabilities.uninstall_client = {status:"absent", note, invoke, defect}`；一致性测试接受 `absent` 并额外断言"不许再登记会连带删服务端的入口" | `tests/test_manifests.py`（+2 项，1 项收紧） |
+| D2 `requires_backup` 变成真的 | `server/pcc/backup.py`：派发前（`/api/actions` 与 `/api/pty/sessions` 两处）复用 `config.backup` builtin 真打快照；失败 → 409 `backup_failed` 且不派发；成功 → 路径进任务日志/审计/响应 | `tests/test_backup_guard.py` 15 项 |
+| D3 ActionRunner 文案 | "PCC 不会自动快照" → "PCC 会在派发前自动打一次配置快照，快照失败就拒绝执行"，成功后 toast 带归档路径 | `web/src/components/ActionRunner.tsx` |
+
+未验证项见「九、队列 4 未验证项」。
+
 ## 三、进行中
 
-无（批次 2 与队列 3 已收尾并提交）。下一批按下面队列继续。
+无（批次 2 / 队列 3 / 队列 4 已收尾并提交）。下一批按下面队列继续。
 
 队列 3 未验证项：真实 CC 上 mihomo 客户端 `conf/config.yaml` + `providers/*.yaml`
 的**实际**落盘形态（本机没有 CC 产物）。测试覆盖了 `client.sh` 用
@@ -153,11 +170,26 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 | `fc0a793` | 客户端同步「内核原生 CLI 直调」路径（T-E1） |
 | 见 `git log` | 批次 2：符号链接逃逸/根路径边界/备份去重/端点闸门/dispatch 集成测试 + Sing-box 来源展示 |
 | 见 `git log` | 队列 3：mihomo Provider / 策略组只读结构（`providers.py`，自带最小 YAML 解析器，无第三方依赖） |
+| 见 `git log` | 队列 4：HY2 解除只读 + `hy2.py` 只读聚合 + `<Help>` 中文说明 + `uninstall_client: absent` + `backup.py` 真快照 |
 
 ## 八、新会话接手检查清单
 
 1. `git -C <PCC> status --porcelain` 是否干净；HEAD 是否仍是上表最后一个提交
 2. 四个内核 `rev-parse --short HEAD` 是否仍为 b20c374 / 86e749f / 38ac5fe / 515dee0
-3. `python3 -m unittest discover -s tests` 是否 **571** 项全绿
+3. `python3 -m unittest discover -s tests` 是否 **621** 项全绿
 4. `cd web && npx tsc --noEmit && npm run build` 是否通过
 5. 从「四、下一项任务」第 1 项继续
+
+## 九、队列 4 未验证项（本机没有真实 CC/RN 产物）
+
+| 项 | 为什么没验 | 怎么验（只读） |
+|---|---|---|
+| `kctl server relay list` / `shunt show` 的真实输出形态 | 本机没有装 hysteria2 的 `kctl.sh`；测试用的是假 kctl（按 `kctl.sh:483-860` 的输出结构写死） | 目标机 `bash /root/catmi/hy2/kctl.sh server relay list --json`、`... shunt show --name default --json` |
+| 前端「节点与中继」Tab 在真实数据下的排版 | 同上（没有真机数据），只做了 `tsc` + `vite build` + 假数据下的字段级对照 | 真机打开 `/cores/hysteria2` → 「节点与中继」 |
+| 派发前快照在**远端（SSH）主机**上的耗时 | 只在单测里验证"拿不到执行通道 → 拒绝"；真实 SSH 主机的 tar 时间未知 | 真机触发一次 `config.restore`，看任务日志里的「派发前自动快照」行 |
+| `<Help>` 弹窗的可读性（"非专家看得懂"） | 只能由用户本人判断 | 需要用户点一遍 9 项说明并反馈 |
+
+**回滚**：本次不涉及内核仓库、不涉及生产机，全部改动在 PCC 一个提交里。
+`git revert <本次提交>` 即可整体回退（清单、后端、前端、文档同进同出）；
+只想退 UI 的话，把 `hysteria2` 加回 `KernelWorkspace.READONLY` 集合即可恢复旧行为
+（后端 `hy2.py` / `backup.py` 独立存在，不依赖 UI）。

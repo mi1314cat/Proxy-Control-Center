@@ -65,15 +65,49 @@
 
 ## D-006 Hysteria2 退出完整管理，只保留状态展示
 
-- **决策日期**：2026-12-04
+> ### ⚠ 2026-12-05 用户授权修订（本决策不再是"只读"）
+>
+> **授权来源**：用户直接指示（2026-12-05）："我都可以，只要最后可以用就行。
+> 你只要最后让我用得舒适，让我能知道自己在干什么，这是最重要的。"
+> 需求原话还点名"解除 HY2 只读"。
+>
+> **修订后的范围**：
+> 1. HY2 **解除只读**：`KernelWorkspace` 不再把 `hysteria2` 放进只读集合，
+>    四个内核都开完整工作区（面板 / 安装 / 卸载 / 节点 / 配置 / 服务 / 日志 / 原生菜单）。
+> 2. **仍然不做客户端订阅、不做多协议**：HY2 只有一种协议（`hysteria2`），
+>    上游没有订阅/多来源概念（`client-capabilities.md` §1 判为 A 不存在），
+>    客户端侧只有"一条条导入链接或 yaml"。所以 UI 保留一句明确说明
+>    （状态卡 Badge + 顶部说明条），**不允许**把 HY2 画得跟另外三家一样。
+> 3. **仍不做 kctl 写能力**：PCC 侧所有 HY2 写操作继续走内核自己的 PTY 菜单
+>    （清单里的 `core.install.*` / `node.*` / `service.*` 动作），PCC 不生成配置。
+> 4. **新增只读聚合**：`server/pcc/hy2.py` + `GET /api/client/hysteria2/overview`，
+>    数据只来自内核自己的 `kctl server nodes / relay list / shunt show`
+>    （原决策里"kctl 只读命令不够用"的事实已被上游 `3d6f6a1` 补齐）。
+> 5. **客户端卸载改为"明确不适用"**：删除 `manifests/projects/hysteria2.json` 里的
+>    `core.uninstall.client`（它唯一能触达的是「4→4 卸载全部」，会连服务端一起清），
+>    改为 `capabilities.uninstall_client = {status: "absent", ...}`。
+>    停用请用 `service.stop.client`，整机卸载请用服务端入口。
+>
+> 仍然成立的部分：**PCC 不 source 面板脚本、不直改内核配置、不自己解析 `/etc/hysteria`**
+> （原决策的证据 V-61/V-62 未变）。被推翻的只有"因此 HY2 在 UI 上只能只读"这一步推论。
+>
+> 证据：`web/src/pages/KernelWorkspace.tsx`（`READONLY` 集合已清空）、
+> `server/pcc/hy2.py`、`tests/test_hy2.py`、`tests/test_manifests.py::test_absent_uninstall_hides_the_entry`
+
+- **决策日期**：2026-12-04（原始）/ 2026-12-05（修订）
 - **背景**：`hy2-panel-b.sh` 的 `main()` 不读参数、无 `BASH_SOURCE` 守卫，无法安全 source；
   写操作只能靠 pty 敲键盘，脆弱且危险。
-- **最终选择**：HY2 在 PCC 中**只读**：状态、版本、listen/SNI 展示。不做导入、不做节点增删。
+- **最终选择（原始）**：HY2 在 PCC 中**只读**：状态、版本、listen/SNI 展示。不做导入、不做节点增删。
+- **最终选择（修订后）**：解除只读，全部写操作仍走内核自己的 PTY 菜单；
+  **仍不做客户端订阅 / 导入 / 多协议**；只读聚合数据只来自 kctl。
 - **其他方案**：pty 驱动菜单（技术上可行，见 `pty` 执行器）。
-- **不选原因**：菜单顺序一变就失败，且失败点在「正在改生产配置」的步骤上。
-- **证据**：`hysteria2-core/kctl.sh` 除 version/status/capabilities/service status 外全部 `UNSUPPORTED`；
+- **不选原因（原始）**：菜单顺序一变就失败，且失败点在「正在改生产配置」的步骤上。
+  —— 修订理由：用户明确要求"能用、看得懂"；pty 菜单本身已经由
+  `pty/manager.py` 的路径策略与动作白名单约束，风险已被工程手段压低，
+  真正缺的是"用户看得懂"，而不是"不给入口"。
+- **证据**：`hysteria2-core/kctl.sh`（`3d6f6a1` 起新增 `server relay list` / `server shunt show` 两条只读命令）；
   `hy2-panel-b.sh` 末尾 `main "$@"`
-- **状态**：**有效**
+- **状态**：**已由用户 2026-12-05 授权修订**（新范围见上方修订块；原"仅只读"表述作废）
 
 ## D-007 统一的是 CLI 调用契约，不是内部配置结构
 

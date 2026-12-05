@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import {
   Activity, AlertTriangle, Boxes, ChevronLeft, Download, FileCode2, Info, Layers,
   ListTree, Play, RefreshCw, ScrollText, ServerCog, Settings2, Trash2, Plus, Search,
-  TerminalSquare, Share2, ExternalLink, Wrench,
+  TerminalSquare, Share2, ExternalLink, Wrench, Network,
   type LucideIcon, Archive,
 } from 'lucide-react'
 import {
@@ -17,6 +17,7 @@ import {
   RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal,
 } from '../components/ui'
 import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
+import { Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab } from '../components/Hy2Workspace'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
 interface BackupRow {
@@ -28,11 +29,17 @@ interface ConfigDoc {
   mtime: number | null; truncated: boolean; redacted: boolean
 }
 
-/** 只读内核：不提供任何写操作入口 */
-const READONLY = new Set(['hysteria2'])
+/** 只读内核集合。**当前为空**：2026-12-05 用户授权解除 Hysteria2 只读
+ *  （见 decisions/architecture-decisions.md D-006 修订），四个内核都开完整工作区。
+ *  这条通路保留而不是删掉，是因为"上游确实没有写能力"的内核将来还会出现，
+ *  届时只需要把它加进这个集合，不必再把 `readonly` 一路补回每个 Tab。
+ *
+ *  注意：HY2 虽然解除了只读，但它仍然是**单协议、没有客户端订阅**的内核，
+ *  这个差别由 `Hy2IntroBar` / 状态卡上的 Badge 如实说明，不靠"只读"来表达。 */
+const READONLY: ReadonlySet<string> = new Set<string>()
 
-type TabId = 'overview' | 'nodes' | 'structure' | 'protocols' | 'share' | 'config'
-  | 'service' | 'logs' | 'native'
+type TabId = 'overview' | 'nodes' | 'hy2nodes' | 'structure' | 'protocols' | 'share'
+  | 'config' | 'service' | 'logs' | 'native'
 
 interface PanelInfo {
   kernel: string
@@ -50,6 +57,12 @@ interface PanelInfo {
 /** 只在 mihomo **客户端**出现的 Tab：内核真实的 provider / 策略组结构 */
 const STRUCTURE_TAB: { id: TabId; label: string; icon: LucideIcon } =
   { id: 'structure', label: '来源与分组', icon: Layers }
+
+/** 只在 hysteria2 出现的 Tab：节点 / 中继 / 分流的只读聚合（kctl 三条只读命令）。
+ *  为什么单独一个 Tab 而不是塞进「节点」：HY2 的节点、中继、分流是三份不同的产物，
+ *  而且都是只读，混进通用节点表会让人以为能在 Web 里增删。 */
+const HY2_TAB: { id: TabId; label: string; icon: LucideIcon } =
+  { id: 'hy2nodes', label: '节点与中继', icon: Network }
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: '概览', icon: Info },
@@ -88,13 +101,19 @@ export default function KernelWorkspace() {
   const readonly = READONLY.has(projectId)
   /** provider / 策略组结构只对 mihomo 客户端有意义（服务端是 listeners 那套） */
   const showStructure = projectId === 'mihomo' && currentRole === 'client'
+  /** HY2 的节点 / 中继 / 分流只读聚合：两种角色都给（client 侧的中继就是本机那个） */
+  const isHy2 = projectId === 'hysteria2'
   const tabs = useMemo(() => {
-    if (!showStructure) return TABS
+    const extra: { id: TabId; label: string; icon: LucideIcon }[] = []
+    if (isHy2) extra.push(HY2_TAB)
+    if (showStructure) extra.push(STRUCTURE_TAB)
+    if (!extra.length) return TABS
     const at = TABS.findIndex((t) => t.id === 'nodes')
-    return [...TABS.slice(0, at + 1), STRUCTURE_TAB, ...TABS.slice(at + 1)]
-  }, [showStructure])
-  /** 从 mihomo 切到别的心核时「来源与分组」不存在，回落到概览而不是空白 */
-  const activeTab: TabId = tab === 'structure' && !showStructure ? 'overview' : tab
+    return [...TABS.slice(0, at + 1), ...extra, ...TABS.slice(at + 1)]
+  }, [showStructure, isHy2])
+  /** 切到别的心核时，只属于上一个内核的 Tab 不存在，回落到概览而不是空白 */
+  const activeTab: TabId =
+    (tab === 'structure' && !showStructure) || (tab === 'hy2nodes' && !isHy2) ? 'overview' : tab
   const localHost = useMemo(() => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
   const hostId = localHost?.id ?? 'local'
 
@@ -171,7 +190,7 @@ export default function KernelWorkspace() {
   /** 交互式动作 → 网页终端（那里有真 TTY，服务端还会强制 confirm=<action_id>）；
    *  非交互动作 → 既有的任务弹窗。两条路各自保留确认机制，互不绕过。 */
   const runAction = (a: ActionDef) => {
-    if (readonly) { push('err', 'Hysteria2 在 PCC 中为只读，请通过 SSH 管理'); return }
+    if (readonly) { push('err', '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'); return }
     if (ptyIds.has(`${projectId}/${a.id}`)) {
       navigate(`/console?host=${encodeURIComponent(hostId)}&project=${projectId}`
         + `&role=${currentRole}&action=${encodeURIComponent(a.id)}`)
@@ -196,44 +215,6 @@ export default function KernelWorkspace() {
   const installed = Boolean(core?.installed)
   const version = core?.project_version || ''
 
-  /** HY2：不属于 Web 管理内核，只给一个只读状态页（无 Tab、无写操作） */
-  if (readonly) {
-    const st = (core?.service_status ?? '').toLowerCase()
-    const known = Boolean(core?.installed) && Boolean(st) && st !== 'n/a'
-    const running = ['active', 'running'].includes(st)
-    return (
-      <div className="space-y-4">
-        <div className="flex items-center gap-2 text-[12px] text-muted">
-          <Link to="/cores" className="btn-ghost btn-sm -ml-2"><ChevronLeft size={14} /> 内核管理</Link>
-        </div>
-        <PageHeader
-          title={<span className="flex items-center gap-2.5">
-            <ProjectMark projectId={projectId} name="Hysteria2" size="md" /> Hysteria2
-          </span>}
-          subtitle="只读状态 · 不提供节点/配置/协议编辑"
-          badge={known
-            ? <Badge tone={running ? 'ok' : 'warn'} dot>{running ? '运行中' : (STATE_LABEL[st] ?? st)}</Badge>
-            : <Badge tone="neutral" dot>状态未知</Badge>}
-        />
-        <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
-          Hysteria2 只有单一协议，产品上不作为 PCC 的完整管理内核。
-          节点、配置、端口跳跃请通过 SSH 使用 <span className="kbd mx-1">hy2-panel</span> 管理。
-        </div>
-        <Card>
-          <CardHeader title="状态" icon={<Info size={13} />} dense />
-          <div className="grid gap-x-6 gap-y-0 p-4 sm:grid-cols-2">
-            <KV k="服务单元" v={core?.service_name || '—'} mono />
-            <KV k="状态" v={known ? (STATE_LABEL[st] ?? st) : '未知'} />
-            <KV k="安装目录" v={core?.install_dir || '—'} mono />
-            <KV k="配置路径" v={core?.config_path || '—'} mono />
-            <KV k="最后检查" v={core?.last_check ? fmtTime(core.last_check) : '—'} />
-            <KV k="节点数量" v={String(core?.node_count ?? 0)} />
-          </div>
-        </Card>
-      </div>
-    )
-  }
-
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2 text-[12px] text-muted">
@@ -252,6 +233,12 @@ export default function KernelWorkspace() {
             <span>{currentRole === 'server' ? '服务端' : '客户端'}工作区</span>
             {version && <span className="text-faint">· {version}</span>}
             {readonly && <Badge tone="neutral">只读</Badge>}
+            {isHy2 && (
+              <Badge tone="accent" className="cursor-help"
+                title="Hysteria2 只有一种协议，且没有客户端订阅/导入 —— 与另外三家最大的区别">
+                单协议内核 · {currentRole === 'server' ? '服务端可管理' : '无客户端订阅'}
+              </Badge>
+            )}
           </span>
         }
         badge={<StatusPill state={installed ? (core?.service_status ?? '') : 'n/a'} />}
@@ -285,10 +272,13 @@ export default function KernelWorkspace() {
         }
       />
 
+      {/* HY2：解除只读（D-006 修订）后仍然要让用户知道它跟另外三家不一样：
+          单协议、没有客户端订阅。这段说明是"我看得懂我在干什么"的入口。 */}
+      {isHy2 && <Hy2IntroBar role={currentRole} />}
+
       {readonly && (
         <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
-          Hysteria2 在 PCC 中仅作**只读状态展示**。节点、配置与协议请通过 SSH 使用
-          <span className="kbd mx-1">hy2-panel</span> 管理。
+          这个内核在 PCC 中仅作只读展示。节点、配置与协议请通过 SSH 使用内核自己的菜单管理。
         </div>
       )}
 
@@ -296,7 +286,7 @@ export default function KernelWorkspace() {
         tabs={tabs.map((t) => ({
           id: t.id,
           label: <span className="flex items-center gap-1.5"><t.icon size={13} />{t.label}</span>,
-          badge: t.id === 'nodes' && nodes.length
+          badge: t.id === 'nodes' && nodes.length && projectId !== 'hysteria2'
             ? <span className="rounded bg-elevated px-1 text-[10px] text-muted">{nodes.length}</span>
             : undefined,
         }))}
@@ -306,9 +296,15 @@ export default function KernelWorkspace() {
 
       <div className="pt-1">
         {activeTab === 'overview' && (
-          <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
-            actions={serviceActions} onRun={runAction} currentRole={currentRole}
-            panel={panel} lifecycle={lifecycle} />
+          <div className="space-y-3">
+            <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
+              actions={serviceActions} onRun={runAction} currentRole={currentRole}
+              panel={panel} lifecycle={lifecycle} />
+            {/* HY2：9 项功能的逐条中文说明（端口跳跃 / obfs / ECH / 带宽 / congestion /
+                中转 / relay / 分流 / masquerade）。文案转写自内核自己的 FEATURES.zh.md，
+                每一项都标章节号 —— 概览页就是"我知道我在点什么"的入口。 */}
+            {isHy2 && <Hy2FeaturesCard />}
+          </div>
         )}
         {activeTab === 'nodes' && (
           <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
@@ -321,6 +317,7 @@ export default function KernelWorkspace() {
             }}
             onTask={setTaskId} />
         )}
+        {activeTab === 'hy2nodes' && isHy2 && <Hy2NodesRelayTab />}
         {activeTab === 'structure' && showStructure && <MihomoStructureTab />}
         {activeTab === 'protocols' && (
           <ProtocolsTab project={project} actions={nodeActions} readonly={readonly}
@@ -542,7 +539,7 @@ function NodesTab({ nodes, readonly, onChanged, onAdd, onTask }:
     return (
       <Card>
         <EmptyState compact icon={<ListTree size={18} />} title="只读内核"
-          hint="Hysteria2 的节点请通过 SSH 管理；PCC 不提供增删改入口。" />
+          hint="这个内核在 PCC 中为只读；请通过 SSH 用内核自己的菜单增删节点。" />
       </Card>
     )
   }
@@ -914,7 +911,7 @@ function ShareTab({ kernel, role, hostId, actions, readonly, onRun }:
     return (
       <Card>
         <EmptyState compact icon={<Share2 size={18} />} title="只读内核"
-          hint="Hysteria2 的分享请通过 SSH 管理。" />
+          hint="这个内核在 PCC 中为只读；分享请通过 SSH 用内核自己的菜单处理。" />
       </Card>
     )
   }
