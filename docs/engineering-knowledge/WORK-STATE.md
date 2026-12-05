@@ -89,11 +89,16 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 | T-F1 | xray | `9ae8e8f` | V-00 kctl 纳入安装分发（首装/升级/失败/权限 63 断言） | ✅ 已验收 |
 | T-F2 | mihomo | 执行中 | V-00 manifest 分发 | 待交付 |
 | T-D4 | hysteria2 | `594b834` | R-3 审核 7 条中等项（选项泄漏/`_json_fail`/cron 误删/卸载守卫等） | ✅ 已验收 |
-| T-I | sing-box | 执行中 | V-77/V-78/V-79 安装链硬化（防 V-10 首次真更新踩坑） | 待交付 |
+| T-I | sing-box | `75fa6a5`+`3c0b7fb` | V-77 回滚带 VERSION、V-78 逐 cp 校验+VERSION 最后写、V-79 `src/client/*` 纳入落地（方案 a） | ✅ 已验收（10 场景修前 7 失败→修后全过） |
 
 ### 待办（下一批，按优先级）
-1. **T-I 交付后复核**（V-77/78/79 是 P0/P1，必须真验）
-2. **R-4 四核第二轮独立复核**（sing-box `236e03b`/`a2afccf`/`d7d18e3` + xray `9ae8e8f` + mihomo `425b95a`/T-F2 + hy2 `594b834`）
+1. ~~T-I 交付后复核~~ ✅ 已完成（`install.sh` 692 行、`bash -n` OK、VERSION 未动、两提交可独立 revert）
+2. **R-4 四核第二轮独立复核**（下一步立即执行）：
+   - sing-box：`236e03b` `a2afccf` `d7d18e3` `75fa6a5` `3c0b7fb`
+   - mihomo：`425b95a` `b17a14c`（注意 `src/VERSION` 已变 1a4e2600e06b）
+   - xray：`9ae8e8f`
+   - hysteria2：`594b834`
+   用 `copen/beam-contributor`，要求**只读真实 git diff**、逐条给成立/不成立、重点验 V-77/78/79 是否真解决（尤其"回滚是否真恢复 VERSION""cp 失败是否真的不写 VERSION"）与 V-02 前缀改名的引用面是否漏（`endpoints[]`、`route.rules[].outbound` 之外的引用形态）
 3. V-75 `hy2-panel-b.sh` 的 `create_shortcut`/卸载路径复核
 4. A4 更多脱敏形态；`PATCH /api/nodes`、`clients/refresh` 闸门
 5. node_count 口径（产品裁定，需你决定）
