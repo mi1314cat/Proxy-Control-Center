@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Activity, Boxes, ChevronLeft, FileCode2, Info, ListTree, Play, RefreshCw,
-  ScrollText, ServerCog, Settings2, Trash2, Plus, Search, TerminalSquare, Share2,
-  ExternalLink, Wrench,
+  Activity, AlertTriangle, Boxes, ChevronLeft, FileCode2, Info, Layers, ListTree,
+  Play, RefreshCw, ScrollText, ServerCog, Settings2, Trash2, Plus, Search,
+  TerminalSquare, Share2, ExternalLink, Wrench,
   type LucideIcon, Archive,
 } from 'lucide-react'
 import {
@@ -31,7 +31,8 @@ interface ConfigDoc {
 /** 只读内核：不提供任何写操作入口 */
 const READONLY = new Set(['hysteria2'])
 
-type TabId = 'overview' | 'nodes' | 'protocols' | 'share' | 'config' | 'service' | 'logs' | 'native'
+type TabId = 'overview' | 'nodes' | 'structure' | 'protocols' | 'share' | 'config'
+  | 'service' | 'logs' | 'native'
 
 interface PanelInfo {
   kernel: string
@@ -45,6 +46,10 @@ interface PanelInfo {
   credential_source?: string
   reason: string
 }
+
+/** 只在 mihomo **客户端**出现的 Tab：内核真实的 provider / 策略组结构 */
+const STRUCTURE_TAB: { id: TabId; label: string; icon: LucideIcon } =
+  { id: 'structure', label: '来源与分组', icon: Layers }
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: '概览', icon: Info },
@@ -75,6 +80,15 @@ export default function KernelWorkspace() {
 
   const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   const readonly = READONLY.has(projectId)
+  /** provider / 策略组结构只对 mihomo 客户端有意义（服务端是 listeners 那套） */
+  const showStructure = projectId === 'mihomo' && currentRole === 'client'
+  const tabs = useMemo(() => {
+    if (!showStructure) return TABS
+    const at = TABS.findIndex((t) => t.id === 'nodes')
+    return [...TABS.slice(0, at + 1), STRUCTURE_TAB, ...TABS.slice(at + 1)]
+  }, [showStructure])
+  /** 从 mihomo 切到别的心核时「来源与分组」不存在，回落到概览而不是空白 */
+  const activeTab: TabId = tab === 'structure' && !showStructure ? 'overview' : tab
   const localHost = useMemo(() => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
   const hostId = localHost?.id ?? 'local'
 
@@ -243,24 +257,24 @@ export default function KernelWorkspace() {
       )}
 
       <Tabs
-        tabs={TABS.map((t) => ({
+        tabs={tabs.map((t) => ({
           id: t.id,
           label: <span className="flex items-center gap-1.5"><t.icon size={13} />{t.label}</span>,
           badge: t.id === 'nodes' && nodes.length
             ? <span className="rounded bg-elevated px-1 text-[10px] text-muted">{nodes.length}</span>
             : undefined,
         }))}
-        value={tab}
+        value={activeTab}
         onChange={setTab}
       />
 
       <div className="pt-1">
-        {tab === 'overview' && (
+        {activeTab === 'overview' && (
           <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
             actions={serviceActions} onRun={runAction} currentRole={currentRole}
             panel={panel} />
         )}
-        {tab === 'nodes' && (
+        {activeTab === 'nodes' && (
           <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
             onAdd={() => {
               const all = structuredOf(nodeActions.filter((x) => /create|add/.test(x.id)))
@@ -271,29 +285,30 @@ export default function KernelWorkspace() {
             }}
             onTask={setTaskId} />
         )}
-        {tab === 'protocols' && (
+        {activeTab === 'structure' && showStructure && <MihomoStructureTab />}
+        {activeTab === 'protocols' && (
           <ProtocolsTab project={project} actions={nodeActions} readonly={readonly}
             onRun={runAction} currentRole={currentRole} structuredOf={structuredOf} />
         )}
-        {tab === 'share' && (
+        {activeTab === 'share' && (
           <ShareTab kernel={projectId} role={currentRole} hostId={hostId}
             actions={shareActions} readonly={readonly} onRun={runAction} />
         )}
-        {tab === 'config' && (
+        {activeTab === 'config' && (
           <ConfigTab project={project} actions={byGroup('config', 'lifecycle')} readonly={readonly}
             onRun={runAction} core={core} hostId={hostId} currentRole={currentRole}
             projectId={projectId} />
         )}
-        {tab === 'service' && (
+        {activeTab === 'service' && (
           <ServiceTab project={project} core={core} actions={serviceActions}
             logs={logActions} readonly={readonly} onRun={runAction} />
         )}
-        {tab === 'logs' && (
+        {activeTab === 'logs' && (
           <LogsTab project={project} actions={logActions} readonly={readonly} onRun={runAction} />
         )}
       </div>
 
-        {tab === 'native' && (
+        {activeTab === 'native' && (
           <NativeTab actions={actions} readonly={readonly} onRun={runAction} />
         )}
 
@@ -1227,6 +1242,341 @@ function ActionRow({ action, onRun }: { action: ActionDef; onRun: (a: ActionDef)
         onClick={() => onRun(action)}>
         执行
       </button>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ mihomo 来源与分组 */
+/** 内核侧 Provider / 策略组的**只读**结构（GET /api/client/mihomo/structure）。
+ *
+ *  数据全部来自 mihomo 自己落盘的产物（conf/config.yaml + conf/providers/*.yaml
+ *  + subscriptions.json）。PCC 不生成配置、不写文件，也不提供"在 Web 里选节点"
+ *  的入口 —— 选中项在内核 API 里，这里只给 null 并说明原因。 */
+interface MihomoProviderRow {
+  name: string; type: string; path: string; path_abs: string
+  file_present: boolean; file_expected: boolean; path_readable: boolean
+  node_count: number; node_count_known: boolean; node_format: string
+  node_names_sample: string[]
+  health_check: { enable: boolean; url: string; interval: number | null; timeout: number | null } | null
+  interval: number | null
+  url_host: string
+  source_name: string; source_kind: string; imported_at: string | null
+  matched_by_group: string[]
+  declared: boolean
+  [k: string]: unknown
+}
+interface MihomoGroupRow {
+  name: string; type: string; use: string[]; proxies: string[]
+  selected: string | null; selected_known: boolean
+  node_count: number; member_count: number
+  use_count: number; proxies_count: number
+  resolved: { nodes: string[]; groups: string[]; builtins: string[] }
+  missing: { providers: string[]; proxies: string[]; provider_files: string[] }
+  health_url: string
+  interval: number | null
+  [k: string]: unknown
+}
+interface MihomoStructure {
+  available: boolean
+  installed: boolean
+  state: string
+  reason: string | null
+  source: string
+  root: string
+  conf_dir: string
+  providers: MihomoProviderRow[]
+  groups: MihomoGroupRow[]
+  orphans: {
+    providers_not_used: string[]
+    groups_with_missing_provider: {
+      group: string; missing_providers: string[]; missing_proxies: string[]
+      missing_provider_files: string[]
+    }[]
+    provider_files_not_declared: { name: string; path: string; node_count: number; node_count_known: boolean }[]
+  }
+  counts: { node_total: number; providers: number; groups: number; provider_files: number }
+  ledger: { path: string; present: boolean; error: string; entries: number }
+  partial: boolean
+  partial_fields: string[]
+  extra: { selected_available: boolean; selected_note: string; notes: string[]; partial_total?: number }
+}
+
+const STATE_HINT: Record<string, { title: string; tone: 'neutral' | 'warn' | 'bad' }> = {
+  not_installed: { title: '未找到 mihomo 客户端', tone: 'neutral' },
+  config_missing: { title: '读不到 conf/config.yaml', tone: 'warn' },
+  config_unparsed: { title: '配置解析不了', tone: 'warn' },
+  role_not_client: { title: '仅客户端实例可看', tone: 'neutral' },
+  empty: { title: '内核里还没有声明来源', tone: 'neutral' },
+}
+
+function MihomoStructureTab() {
+  const [view, setView] = useState<MihomoStructure | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+
+  const load = useCallback(async () => {
+    setLoading(true); setErr('')
+    try {
+      setView(await api.get<MihomoStructure>('/api/client/mihomo/structure'))
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally { setLoading(false) }
+  }, [])
+  useEffect(() => { void load() }, [load])
+
+  if (loading && !view) {
+    return <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
+      <Spinner /> 读取内核的 provider / 策略组结构…
+    </div>
+  }
+  if (err) {
+    return (
+      <Card>
+        <EmptyState compact icon={<Layers size={18} />} title="读取失败"
+          hint={err} />
+      </Card>
+    )
+  }
+  if (!view) return null
+
+  const c = view.counts
+  const head = (
+    <CardHeader title="Provider" icon={<Layers size={13} />} dense
+      subtitle={view.available
+        ? `${c.providers} 个来源 · ${c.node_total} 个节点 · ${view.source}`
+        : '内核结构读取不到'}
+      right={<button className="btn-ghost btn-sm" onClick={() => void load()} disabled={loading}>
+        <RefreshCw size={12} /> 刷新
+      </button>} />
+  )
+
+  if (!view.available) {
+    const hint = STATE_HINT[view.state] ?? { title: '内核结构不可用', tone: 'warn' as const }
+    return (
+      <Card>
+        {head}
+        <EmptyState compact icon={<Layers size={18} />} title={hint.title}
+          hint={view.reason || '原因未知（内核侧没有返回说明）'} />
+      </Card>
+    )
+  }
+
+  return (
+    <div className="space-y-3">
+      {view.partial && (
+        <div className="rounded-lg border border-warn/40 bg-warn-soft/40 px-3 py-2 text-[11.5px] leading-relaxed text-warn">
+          <AlertTriangle size={12} className="mr-1 inline align-[-1px]" />
+          部分解析失败：mihomo 的 YAML 里有 PCC 最小解析器不覆盖的写法，内容已跳过（不猜）。
+          {view.partial_fields.length > 0 && (
+            <span className="ml-1 font-mono text-[10.5px]">
+              {view.partial_fields.slice(0, 4).join('；')}
+              {(view.extra.partial_total ?? view.partial_fields.length) > 4 ? ' …' : ''}
+            </span>
+          )}
+        </div>
+      )}
+
+      <Card>
+        {head}
+        {view.providers.length === 0 ? (
+          <EmptyState compact icon={<Layers size={18} />} title="config.yaml 里没有 proxy-providers"
+            hint="客户端还没有导入任何订阅；用「原生面板」或「订阅来源」导入后这里会出现来源。" />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>来源</th><th>类型</th>
+                  <th className="text-right">节点数</th><th>被哪些组引用</th>
+                </tr>
+              </thead>
+              <tbody>
+                {view.providers.map((p) => {
+                  const broken = p.file_expected && !p.file_present
+                  return (
+                    <tr key={p.name}>
+                      <td>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium">{p.source_name || p.name}</span>
+                          {p.source_name && p.source_name !== p.name && (
+                            <span className="tag font-mono">{p.name}</span>
+                          )}
+                          {broken && <Badge tone="bad">provider 文件缺失</Badge>}
+                          {!p.file_expected && !p.file_present && <Badge tone="neutral">由内核拉取</Badge>}
+                          {p.node_format === 'uri-list' && <Badge tone="info">URI 列表</Badge>}
+                        </div>
+                        <div className="mt-0.5 max-w-[320px] truncate font-mono text-[10.5px] text-faint"
+                          title={p.path_abs || p.path}>
+                          {p.path || '（未声明 path）'}
+                        </div>
+                      </td>
+                      <td>
+                        <span className="tag">{p.type || '—'}</span>
+                        {p.url_host && (
+                          <div className="mt-0.5 text-[10px] text-faint">{p.url_host}</div>
+                        )}
+                      </td>
+                      <td className="text-right tabular-nums">
+                        {p.node_count_known
+                          ? p.node_count
+                          : <span className="text-faint" title="文件缺失或解析不了，节点数未知">—</span>}
+                      </td>
+                      <td>
+                        {p.matched_by_group.length ? (
+                          <div className="flex flex-wrap gap-1">
+                            {p.matched_by_group.map((g) => <span key={g} className="tag">{g}</span>)}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-warn">未被任何组引用</span>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Card>
+        <CardHeader title="策略组" icon={<ListTree size={13} />} dense
+          subtitle={`${c.groups} 个组 · 成员数来自 provider 的真实节点数`}
+          right={<span className="text-[10.5px] text-faint">选中项需要内核 API</span>} />
+        {view.groups.length === 0 ? (
+          <EmptyState compact icon={<ListTree size={18} />} title="config.yaml 里没有 proxy-groups"
+            hint="没有策略组的客户端无法分流；先在原生面板里应用一次配置。" />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>组名</th><th>类型</th>
+                  <th className="text-right">节点 / 成员</th>
+                  <th>引用</th><th>当前选中</th>
+                </tr>
+              </thead>
+              <tbody>
+                {view.groups.map((g) => {
+                  const miss = [
+                    ...g.missing.providers.map((x) => ({ x, kind: 'provider' })),
+                    ...g.missing.provider_files.map((x) => ({ x, kind: 'file' })),
+                    ...g.missing.proxies.map((x) => ({ x, kind: 'proxy' })),
+                  ]
+                  return (
+                    <tr key={g.name}>
+                      <td className="font-medium">{g.name}</td>
+                      <td><span className="tag">{g.type || '—'}</span></td>
+                      <td className="text-right tabular-nums">
+                        {g.node_count}
+                        <span className="text-faint"> / {g.member_count}</span>
+                      </td>
+                      <td>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {g.use.map((u) => <span key={'u' + u} className="tag">use: {u}</span>)}
+                          {g.resolved.groups.map((u) => <span key={'g' + u} className="tag">{u}</span>)}
+                          {g.resolved.builtins.map((u) => (
+                            <span key={'b' + u} className="tag text-faint">{u}</span>
+                          ))}
+                          {g.resolved.nodes.map((u) => (
+                            <span key={'n' + u} className="tag font-mono text-[10px]">{u}</span>
+                          ))}
+                          {miss.map((m) => (
+                            <span key={m.kind + m.x}
+                              className="rounded-md border border-danger/30 bg-danger-soft px-1.5 py-0.5 text-[10.5px] font-medium text-danger"
+                              title={m.kind === 'proxy' ? '组里引用了不存在的节点名'
+                                : m.kind === 'file' ? '声明了 provider 但文件不存在（内核会加载 0 个节点）'
+                                  : '组里引用了不存在的 provider'}>
+                              {m.kind === 'proxy' ? '缺失节点: ' : m.kind === 'file' ? '缺文件: ' : '缺失来源: '}
+                              {m.x}
+                            </span>
+                          ))}
+                          {!g.use.length && !g.proxies.length && (
+                            <span className="text-[11px] text-warn">空组</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="text-[11px] text-faint">
+                        {g.selected ?? '—'}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      {(view.orphans.providers_not_used.length > 0
+        || view.orphans.provider_files_not_declared.length > 0
+        || view.orphans.groups_with_missing_provider.length > 0) && (
+        <Card className="border-warn/40">
+          <CardHeader title="对不上的地方" icon={<AlertTriangle size={13} />} dense
+            subtitle="这些是真实排障线索：内核加载的不是你以为的那份结构" />
+          <div className="divide-y divide-line">
+            {view.orphans.groups_with_missing_provider.length > 0 && (
+              <div className="px-4 py-2 text-[11.5px]">
+                <span className="label">组引用了不存在的对象</span>
+                {view.orphans.groups_with_missing_provider.map((m) => (
+                  <div key={m.group} className="mt-1 flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">{m.group}</span>
+                    {m.missing_providers.map((x) => (
+                      <Badge key={'p' + x} tone="bad">不存在的 provider：{x}</Badge>
+                    ))}
+                    {m.missing_provider_files.map((x) => (
+                      <Badge key={'f' + x} tone="bad">provider 文件缺失：{x}</Badge>
+                    ))}
+                    {m.missing_proxies.map((x) => (
+                      <Badge key={'x' + x} tone="bad">不存在的节点：{x}</Badge>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+            {view.orphans.providers_not_used.length > 0 && (
+              <div className="px-4 py-2 text-[11.5px]">
+                <span className="label">provider 没被任何组引用</span>
+                <div className="mt-1 flex flex-wrap gap-1.5">
+                  {view.orphans.providers_not_used.map((x) => (
+                    <span key={x} className="tag">{x}</span>
+                  ))}
+                </div>
+                <div className="mt-1 text-[10.5px] text-faint">
+                  内核会加载它们，但界面上选不到 —— 通常是组被删了或改名了。
+                </div>
+              </div>
+            )}
+            {view.orphans.provider_files_not_declared.length > 0 && (
+              <div className="px-4 py-2 text-[11.5px]">
+                <span className="label">文件在但 config.yaml 没声明</span>
+                <div className="mt-1 flex flex-wrap gap-1.5">
+                  {view.orphans.provider_files_not_declared.map((x) => (
+                    <span key={x.name} className="tag">
+                      {x.name}{x.node_count_known ? ` · ${x.node_count} 节点` : ''}
+                    </span>
+                  ))}
+                </div>
+                <div className="mt-1 text-[10.5px] text-faint">
+                  这些节点现在不生效；在原生面板里应用一次配置才会被写进 proxy-providers。
+                </div>
+              </div>
+            )}
+          </div>
+        </Card>
+      )}
+
+      <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[10.5px] leading-relaxed text-faint">
+        只读：数据直接来自内核的 <code className="font-mono">{view.source || 'conf/config.yaml'}</code>
+        {' + '}<code className="font-mono">conf/providers/*.yaml</code>
+        {' + '}<code className="font-mono">subscriptions.json</code>
+        {view.root ? <>，根目录 <code className="font-mono">{view.root}</code></> : null}。
+        PCC 不写任何内核文件，也不代你在 Web 里选节点（请用原生面板）。
+        {view.extra.notes.length > 0 && <> {view.extra.notes.join('；')}</>}
+        {!view.extra.selected_available && view.groups.length > 0 && (
+          <div className="mt-1">「当前选中」暂不可见：{view.extra.selected_note}</div>
+        )}
+      </div>
     </div>
   )
 }

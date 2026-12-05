@@ -35,9 +35,11 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 | 2026-12-04 | P2 首页最近活动聚合（缺口 #6） | `3e8b5f7` | `tests/test_activity.py` 6 项 |
 | 2026-12-04 | P1 客户端同步「内核原生 CLI 直调」路径（T-E1） | `fc0a793` | `tests/test_client_sub.py` +12 项（native-cli 预检/成功/失败/假成功/顺序） |
 | 2026-12-05 | 批次 2：R-1 剩余项 A1/A2/D1/B4/E + 队列 2 Sing-box 来源展示 | 见提交记录 | 测试 **472 → 524**（+52）；`tsc` / `vite build` 通过 |
+| 2026-12-05 | 队列 3：Mihomo Provider / 策略组结构化展示（只读） | 见提交记录 | 测试 **530 → 571**（+41）；`tsc` / `vite build` 通过 |
 
-测试总数：409 → 449 → 461 → 472 → **524 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
-路由 86 → 90；新增模块 `configs.py` / `api_configs.py` / `activity.py` / `kernel_sources.py`。
+测试总数：409 → 449 → 461 → 472 → 524 → **571 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
+路由 86 → 90（批次 2）→ +1（队列 3，`GET /api/client/mihomo/structure`）；
+新增模块 `configs.py` / `api_configs.py` / `activity.py` / `kernel_sources.py` / `providers.py`。
 
 ## 二之一、批次 1（多代理）结果
 
@@ -72,7 +74,13 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 
 ## 三、进行中
 
-无（批次 2 已收尾并提交）。下一批按下面队列继续。
+无（批次 2 与队列 3 已收尾并提交）。下一批按下面队列继续。
+
+队列 3 未验证项：真实 CC 上 mihomo 客户端 `conf/config.yaml` + `providers/*.yaml`
+的**实际**落盘形态（本机没有 CC 产物）。测试覆盖了 `client.sh` 用
+`yaml.safe_dump(default_flow_style=False)` 生成的那套形态（含无缩进序列、
+嵌套序列、序列内映射），并用本机 PyYAML 做了逐字段 round-trip 对照；
+`groups[].selected` 恒为 `null`（需要内核 API，本阶段不调用）。
 
 批次 2 明细（编号 → 修法 → 测试名）见 `PROJECT-BOARD.md`「批次 2 交付」表。
 未验证项：Sing-box 来源展示的真实 CC 布局（本机 `/opt/sb-client` 存在但
@@ -109,7 +117,7 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 | 顺序 | 优先 | 事项 | 说明 |
 |---|---|---|---|
 | ~~1~~ | ~~P1~~ | ~~Sing-box 订阅来源展示~~ | ✅ 已完成（批次 2，`kernel_sources.py` + `kernel_sources` API 字段 + 分组视图） |
-| 2 | P2 | Mihomo Provider / 策略组结构化展示 | 读 `providers/*.yaml` + `config.yaml` 的 `proxy-groups`，只读树形展示 |
+| ~~2~~ | ~~P2~~ | ~~Mihomo Provider / 策略组结构化展示~~ | ✅ 已完成（`providers.py` + `GET /api/client/mihomo/structure` + 工作区「来源与分组」Tab） |
 | 3 | P2 | 常驻日志视图 | 用 `journalctl -u <unit> -n N` 的只读采集 + SSE 追加，不做无限滚动全量 |
 | 4 | P2 | 内核维度历史指标 | metrics 表按 project_id 采样（PCC 自己的采样器，不碰内核） |
 | 5 | P2 | 三个内核工作区交互统一 | Workspace 的 Tab 顺序/空态/动作分组对齐 |
@@ -144,11 +152,12 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 | `3e8b5f7` | 首页最近活动聚合（任务 + 审计） |
 | `fc0a793` | 客户端同步「内核原生 CLI 直调」路径（T-E1） |
 | 见 `git log` | 批次 2：符号链接逃逸/根路径边界/备份去重/端点闸门/dispatch 集成测试 + Sing-box 来源展示 |
+| 见 `git log` | 队列 3：mihomo Provider / 策略组只读结构（`providers.py`，自带最小 YAML 解析器，无第三方依赖） |
 
 ## 八、新会话接手检查清单
 
 1. `git -C <PCC> status --porcelain` 是否干净；HEAD 是否仍是上表最后一个提交
 2. 四个内核 `rev-parse --short HEAD` 是否仍为 b20c374 / 86e749f / 38ac5fe / 515dee0
-3. `python3 -m unittest discover -s tests` 是否 **524** 项全绿
+3. `python3 -m unittest discover -s tests` 是否 **571** 项全绿
 4. `cd web && npx tsc --noEmit && npm run build` 是否通过
 5. 从「四、下一项任务」第 1 项继续
