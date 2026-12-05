@@ -31,6 +31,16 @@ def register(router, ctx: Ctx) -> None:
 
         if not host_id or not action_id:
             raise bad_request("host_id and action_id are required")
+        # 能力闸门第一道（早于任何查库/枚举）：只按**动作族 + 请求声明的角色**推导，
+        # 不依赖 manifest。这样 client 实例派发 server 专属动作族（batch.* 等）时
+        # 直接 403 role_denied，而不是因为"本 manifest 里没有这个动作"退化成 404
+        # 或泄露主机/动作是否存在。精确判定仍在下面（按 manifest 的 action.role）。
+        _early_cap = role_mod.capability_for_action(action_id, role)
+        if _early_cap and not role_mod.allowed(_early_cap):
+            raise ApiError(403, "role_denied",
+                           f"action '{action_id}' requires capability '{_early_cap}', "
+                           f"which role '{role_mod.current()}' does not have",
+                           {"capability": _early_cap, "role": role_mod.current()})
         host = ctx.host_or_404(host_id)
         if not host["enabled"]:
             raise forbidden("host is disabled")

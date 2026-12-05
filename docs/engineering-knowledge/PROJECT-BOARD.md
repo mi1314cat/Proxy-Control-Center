@@ -48,7 +48,7 @@
 - mihomo V-32 修复（订阅重建 no-op）
 - xray V-42 能力声明修正 / V-43 分发策略
 - hysteria2 V-64 快捷方式指向
-- PCC 队列：Sing-box 来源展示 → Mihomo Provider 树 → 常驻日志 → 历史指标 → 工作区统一 → UI 收敛
+- PCC 队列：~~Sing-box 来源展示~~（已完成，见 R-1 处置下的「批次 2 交付」）→ Mihomo Provider 树 → 常驻日志 → 历史指标 → 工作区统一 → UI 收敛
 
 ### 批次 3（需用户决策，暂停）
 - V-02 sing-box 原生 JSON 加前缀（改 `src/client/client.sh`）
@@ -68,7 +68,8 @@
 | T-D1 hy2 V-63 | ✅ 通过 | `pcc/2.1-min-fixes` | `3e3a6c4` | 1 行 `import re`；主 Agent 复核 diff；反向对照复现 NameError |
 | T-D2 hy2 核验 | ✅ 通过 | — | — | V-64/65/62 成立；**修正 V-65 表述**（find 对单文件会求值） |
 | T-E1 PCC native-cli | ✅ 通过（有条件） | `pcc/2.1-optimization` | `fc0a793` | 预检四条件齐全、假成功有复核、测试 +12；**未在真实内核上验证**（本机无客户端布局）→ 需 CC 真机验收 |
-| R-1 独立审核（Beam） | ❌ **不通过 → 已修复** | — | — | 2 严重 + 8 中等，见下 |
+| R-1 独立审核（Beam） | ❌ **不通过 → 严重项与 6 中等已修** | — | — | 2 严重 + 8 中等，见下 |
+| R-1 剩余 4 项（A1/A2/D1/B4/E）+ 队列 2 | ✅ 通过（自测） | `pcc/2.1-optimization` | 见 `git log` | 测试 472 → 524；tsc/build 通过；未推送 |
 
 ### R-1 审核结果与本轮处置
 
@@ -80,7 +81,23 @@
 | C3 中 | `after<=before` 把正常同名更新报成异常 | ✅ 已修（`after<before`） |
 | C2 中 | dry_run 空列表返回「预览 0/0」 | ✅ 已修 |
 | F 中 | 切换「显示敏感值」后不重读文件 | ✅ 已修（`openWith(path, raw)`） |
-| A2/A1/A4/D1/B4/E 中/轻 | 更多脱敏形态、`root="/"` 边界、更多端点无闸门、测试偏弱 | ⏳ 记入下一批（见下） |
+| A2/A1/A4/D1/B4/E 中/轻 | 更多脱敏形态、`root="/"` 边界、更多端点无闸门、测试偏弱 | ⏳ A1/D1/B4/E 已修（见下表「批次 2 交付」）；**A4（更多脱敏形态）未下发**，仍留在队列 |
+
+### 批次 2 交付（PCC · 2026-12-05）
+
+| 编号 | 处置 | 测试 |
+|---|---|---|
+| A1 `_VIEW_PY` 列表阶段不校验 | `list` 逐个 `realpath` 校验（跳出不合法项，"链接到根内"仍列出） | `tests/test_config_view.py::ListEscapeTest` ×3 |
+| A2 `inside()` root="/" 退化 | 新增 `_norm_root()`：根单独处理，其余按 `realpath + os.sep` 前缀 | `tests/test_config_view.py::RootPathBoundaryTest` ×2 |
+| D1 `_backup_dirs()` 只 normpath | 去重键改 `os.path.realpath`（保留首次出现顺序与写法） | `tests/test_backups.py::BackupDirDedupTests` ×3 |
+| B4 更多端点无闸门 | 新增 `role.require_capability()` 唯一实现；`api_system._require_capability` 改为委派；补 `hosts.manage`×3 / `cores.server.control`×2 / `share.manage`×1 | `tests/test_capability_gates.py` ×14 |
+| E dispatch 集成测试缺失 | dispatch 增加**查库前**的动作族闸门（`batch.deploy` 不再退化成 404），保留按 manifest 角色推导的精确闸门 | `tests/test_dispatch_guard.py` ×12 |
+| 队列 2 Sing-box 来源展示 | 新增 `server/pcc/kernel_sources.py`（只读聚合）+ `GET /api/client/subscriptions` 的 `kernel_sources` 字段 + 客户端面板分组视图 | `tests/test_kernel_sources.py` ×18 |
+
+> 未验证：本机缺少"真 CC + 已导入订阅"的客户端布局（`/opt/sb-client` 存在但
+> `nodes/` 为空、无 `subscriptions.json`）→ 正常两组/0 节点等场景用测试桩覆盖，
+> 真机形态只验证到 `ledger_missing`。
+
 
 ## 四、审核要求（主 Agent 逐条检查）
 

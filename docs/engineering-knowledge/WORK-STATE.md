@@ -4,10 +4,10 @@
 > 项目进度不允许只存在于聊天记录里。
 
 ```yaml
-最后更新: 2026-12-04
-阶段: 阶段二 · PCC 2.1 审计与优化（进行中，已完成前 4 批）
+最后更新: 2026-12-05
+阶段: 阶段二 · PCC 2.1 审计与优化（进行中，已完成前 5 批）
 PCC 分支: pcc/2.1-optimization
-PCC HEAD: fc0a793
+PCC HEAD: （见下方「七、提交记录」最后一行）
 知识库对应四核 commit:
   sing-box:  b20c374
   mihomo:    86e749f
@@ -34,9 +34,10 @@ PCC HEAD: fc0a793
 | 2026-12-04 | P0 消除订阅同步虚假成功 | `56059c5` | `tests/test_client_sub.py` +5 项 |
 | 2026-12-04 | P2 首页最近活动聚合（缺口 #6） | `3e8b5f7` | `tests/test_activity.py` 6 项 |
 | 2026-12-04 | P1 客户端同步「内核原生 CLI 直调」路径（T-E1） | `fc0a793` | `tests/test_client_sub.py` +12 项（native-cli 预检/成功/失败/假成功/顺序） |
+| 2026-12-05 | 批次 2：R-1 剩余项 A1/A2/D1/B4/E + 队列 2 Sing-box 来源展示 | 见提交记录 | 测试 **472 → 524**（+52）；`tsc` / `vite build` 通过 |
 
-测试总数：409 → 449 → **461 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
-路由 86 → 90；新增模块 `configs.py` / `api_configs.py` / `activity.py`。
+测试总数：409 → 449 → 461 → 472 → **524 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
+路由 86 → 90；新增模块 `configs.py` / `api_configs.py` / `activity.py` / `kernel_sources.py`。
 
 ## 二之一、批次 1（多代理）结果
 
@@ -53,13 +54,18 @@ PCC HEAD: fc0a793
 
 ## 三、进行中
 
-无（本批已收尾并提交）。下一批按下面队列继续。
+无（批次 2 已收尾并提交）。下一批按下面队列继续。
+
+批次 2 明细（编号 → 修法 → 测试名）见 `PROJECT-BOARD.md`「批次 2 交付」表。
+未验证项：Sing-box 来源展示的真实 CC 布局（本机 `/opt/sb-client` 存在但
+`nodes/` 空、无 `subscriptions.json`）→ 正常两组/0 节点用测试桩，真机只验到
+`ledger_missing`。
 
 ## 四、下一项任务（明确，按序执行）
 
 | 顺序 | 优先 | 事项 | 说明 |
 |---|---|---|---|
-| 1 | P1 | Sing-box 订阅来源展示 | 客户端订阅面板按来源分组展示 prefix/节点数/最近同步结果（数据已有，纯前端 + 一个聚合字段） |
+| ~~1~~ | ~~P1~~ | ~~Sing-box 订阅来源展示~~ | ✅ 已完成（批次 2，`kernel_sources.py` + `kernel_sources` API 字段 + 分组视图） |
 | 2 | P2 | Mihomo Provider / 策略组结构化展示 | 读 `providers/*.yaml` + `config.yaml` 的 `proxy-groups`，只读树形展示 |
 | 3 | P2 | 常驻日志视图 | 用 `journalctl -u <unit> -n N` 的只读采集 + SSE 追加，不做无限滚动全量 |
 | 4 | P2 | 内核维度历史指标 | metrics 表按 project_id 采样（PCC 自己的采样器，不碰内核） |
@@ -94,11 +100,12 @@ PCC HEAD: fc0a793
 | `56059c5` | 订阅同步回执不再虚假成功 |
 | `3e8b5f7` | 首页最近活动聚合（任务 + 审计） |
 | `fc0a793` | 客户端同步「内核原生 CLI 直调」路径（T-E1） |
+| 见 `git log` | 批次 2：符号链接逃逸/根路径边界/备份去重/端点闸门/dispatch 集成测试 + Sing-box 来源展示 |
 
 ## 八、新会话接手检查清单
 
 1. `git -C <PCC> status --porcelain` 是否干净；HEAD 是否仍是上表最后一个提交
 2. 四个内核 `rev-parse --short HEAD` 是否仍为 b20c374 / 86e749f / 38ac5fe / 515dee0
-3. `python3 -m unittest discover -s tests` 是否 461 项全绿
+3. `python3 -m unittest discover -s tests` 是否 **524** 项全绿
 4. `cd web && npx tsc --noEmit && npm run build` 是否通过
 5. 从「四、下一项任务」第 1 项继续

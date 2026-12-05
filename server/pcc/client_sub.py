@@ -1192,7 +1192,7 @@ def _apply_singbox_fragment(source: "Source", content: str) -> dict:
     if not os.path.isdir(conf_dir):
         return {"ok": False, "stage": "preflight",
                 "message": f"找不到 sing-box 客户端配置目录 {conf_dir}"}
-    fname = f"90-pcc-{_safe_token(source)}.json"
+    fname = fragment_filename(source.prefix or source.label or source.id)
     text, renamed = _dedupe_singbox_outbounds(content, conf_dir=conf_dir,
                                               prefix=source.prefix or source.id,
                                               exclude=fname)
@@ -1230,9 +1230,23 @@ def _apply_singbox_fragment(source: "Source", content: str) -> dict:
         return {"ok": False, "stage": "write", "message": f"写入片段失败: {e}"}
 
 
+def _safe_token_text(raw: str) -> str:
+    """把任意标签清洗成可做文件名的一段（唯一实现）。"""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(raw or ""))[:24] or "src"
+
+
 def _safe_token(source: "Source") -> str:
     raw = (source.prefix or source.label or source.id or "src")
-    return re.sub(r"[^A-Za-z0-9_-]", "_", raw)[:24] or "src"
+    return _safe_token_text(raw)
+
+
+def fragment_filename(prefix: str) -> str:
+    """PCC 给某个来源写的 sing-box 片段文件名（`90-pcc-<token>.json`）。
+
+    只读视图（kernel_sources）要判断「PCC 片段是否存在」，必须和写入端用同一个
+    命名规则；两处各算一次一定会漂。写入端 `_apply_singbox_fragment` 也走这里。
+    """
+    return f"90-pcc-{_safe_token_text(prefix)}.json"
 
 
 def _run(argv: list[str], timeout: int = 30, env: dict | None = None):

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { Link2, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, Save, AlertTriangle, CheckCircle2, XCircle } from 'lucide-react'
+import { Link2, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, Save, AlertTriangle, CheckCircle2, XCircle, Database, Layers } from 'lucide-react'
 import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL } from '../lib/api'
-import { Badge, Card, CardHeader, Field, PageHeader, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, EmptyState, Field, PageHeader, Spinner, useToast } from '../components/ui'
+import { useStore } from '../lib/store'
 
 interface Source {
   id: string
@@ -17,6 +18,37 @@ interface Source {
   last_result: string
 }
 
+/** 内核台账里的一条来源（只读；来自 sing-box 自己的 subscriptions.json + nodes/） */
+interface KernelSource {
+  prefix: string
+  name: string
+  source_id: string
+  kind: string
+  url_host: string
+  added_at: string | null
+  nodes: number
+  nodes_declared: number | null
+  fragment: { name: string; exists: boolean; path: string; size: number; mtime: number | null }
+  last_result: { at: string | number | null; ok: boolean | null; message: string; from?: string } | null
+  pcc: { source_id: string; label: string; prefix: string; enabled: boolean; last_sync: number | null; last_result: string } | null
+}
+
+/** 内核侧只读实况（GET /api/client/subscriptions 的 kernel_sources 字段） */
+interface KernelView {
+  kernel: string
+  available: boolean
+  installed: boolean
+  state: string
+  reason: string
+  root: string
+  conf_dir: string
+  ledger: { path: string; present: boolean; error: string }
+  sources: KernelSource[]
+  pcc_only: { source_id: string; label: string; prefix: string; enabled: boolean }[]
+  totals: { sources: number; nodes: number; nodes_declared: number; fragments: number }
+}
+
+
 interface SyncResult {
   kernel: string
   source?: string
@@ -26,12 +58,31 @@ interface SyncResult {
   renamed?: string[]
 }
 
+/** 最近一次同步的人话（内核台账优先；内核没记就用 PCC 自己的记录，并标注来源） */
+function kernelLast(k: KernelSource): string {
+  const at = k.last_result?.at
+  if (typeof at === 'number') return fmtTime(at)
+  if (typeof at === 'string' && at) return at
+  if (k.pcc?.last_sync) return `PCC ${fmtTime(k.pcc.last_sync)}`
+  return '—'
+}
+
+function kernelNodes(k: KernelSource): { label: string; tone: 'ok' | 'warn' | 'neutral' } {
+  const declared = k.nodes_declared
+  if (declared == null) return { label: `${k.nodes} 个节点`, tone: 'neutral' }
+  if (declared === k.nodes) return { label: `${k.nodes} 个节点`, tone: 'ok' }
+  return { label: `${k.nodes} / 台账 ${declared}`, tone: 'warn' }
+}
+
 export default function ClientSubPanel() {
   const { push } = useToast()
+  const { role } = useStore()
+  const isServer = role === 'server'
   const [sources, setSources] = useState<Source[]>([])
   const [proxy, setProxy] = useState<{ host: string; port: number } | null>(null)
   const [fragSupport, setFragSupport] = useState<string[]>([])
   const [cliInfo, setCliInfo] = useState<Record<string, any>>({})
+  const [kernelView, setKernelView] = useState<KernelView | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [results, setResults] = useState<SyncResult[] | null>(null)
@@ -45,11 +96,12 @@ export default function ClientSubPanel() {
 
   const load = useCallback(async () => {
     try {
-      const r = await api.get<{ sources: Source[]; proxy: any; fragment_support: string[] }>(
+      const r = await api.get<{ sources: Source[]; proxy: any; fragment_support: string[]; kernel_sources?: KernelView }>(
         '/api/client/subscriptions')
       setSources(r.sources ?? [])
       setProxy(r.proxy ?? null)
       setFragSupport(r.fragment_support ?? [])
+      setKernelView(r.kernel_sources ?? null)
       try {
         const c = await api.get<{ kernels: Record<string, any> }>('/api/kernels/cli')
         setCliInfo(c.kernels ?? {})
@@ -293,6 +345,74 @@ export default function ClientSubPanel() {
           </div>
         )}
       </Card>
+
+      {!isServer && kernelView && kernelView.state !== 'role_not_client' && (
+        <Card>
+          <CardHeader title="内核侧实况（Sing-box）" icon={<Database size={13} />} dense
+            subtitle={kernelView.available
+              ? `${kernelView.totals.sources} 个来源 · ${kernelView.totals.nodes} 个节点 · ${kernelView.totals.fragments} 个 PCC 片段`
+              : '读取不到内核台账'} />
+          {!kernelView.available ? (
+            <EmptyState
+              icon={<Database size={16} />}
+              title={kernelView.installed ? '内核台账读取不到' : '未找到 sing-box 客户端'}
+              hint={kernelView.reason || '原因未知（内核侧没有返回说明）'}
+              compact />
+          ) : kernelView.sources.length === 0 ? (
+            <EmptyState
+              icon={<Layers size={16} />}
+              title="内核里还没有登记任何订阅"
+              hint={kernelView.reason || '用 sing-box 面板导入订阅后，这里会按来源分组显示。'}
+              compact />
+          ) : (
+            <div className="divide-y divide-line">
+              {kernelView.sources.map((k) => {
+                const nk = kernelNodes(k)
+                return (
+                  <div key={k.prefix || k.source_id} className="flex flex-wrap items-center gap-3 px-4 py-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[12.5px] font-medium">{k.name || k.prefix || k.source_id}</span>
+                        {k.prefix && <span className="tag">前缀 {k.prefix}</span>}
+                        {k.kind && <Badge tone="neutral">{k.kind}</Badge>}
+                        {k.pcc
+                          ? <Badge tone="ok">PCC 已登记{k.pcc.label ? ` · ${k.pcc.label}` : ''}</Badge>
+                          : <Badge tone="warn">PCC 台账里没有</Badge>}
+                      </div>
+                      <div className="mt-0.5 truncate text-[10.5px] text-faint">
+                        {k.url_host || '（台账无来源地址）'}
+                        {k.added_at ? ` · 登记于 ${String(k.added_at)}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone={nk.tone as any}>{nk.label}</Badge>
+                      <span className="text-[10.5px] text-faint">最近同步 {kernelLast(k)}</span>
+                      {k.fragment.exists
+                        ? <Badge tone="ok" dot>片段 {k.fragment.name}</Badge>
+                        : <Badge tone="neutral">无 PCC 片段</Badge>}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          <div className="border-t border-line px-4 py-2 text-[10.5px] leading-relaxed text-faint">
+            只读：节点数与片段状态直接来自内核的 <code className="font-mono">subscriptions.json</code> +
+            <code className="ml-1 font-mono">nodes/</code>
+            {kernelView.root ? <>，根目录 <code className="font-mono">{kernelView.root}</code></> : null}
+          </div>
+          {kernelView.pcc_only.length > 0 && (
+            <div className="border-t border-warn/30 bg-warn-soft/30 px-4 py-2 text-[11px] text-muted">
+              <AlertTriangle size={12} className="mr-1 inline align-[-1px] text-warn" />
+              PCC 台账里有、内核台账里没有的来源：
+              {kernelView.pcc_only.map((s) => (
+                <span key={s.source_id} className="tag ml-1.5">{s.label || s.source_id}</span>
+              ))}
+              <span className="ml-1.5 text-faint">（同步一次通常会补上）</span>
+            </div>
+          )}
+        </Card>
+      )}
 
       {conflicts.length > 0 && (
         <Card className="border-warn/40">

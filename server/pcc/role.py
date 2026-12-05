@@ -139,6 +139,21 @@ def capabilities() -> list[str]:
     return sorted(SHARED | CAPABILITIES.get(role, frozenset()))
 
 
+def require_capability(cap: str) -> None:
+    """破坏性/角色专属操作的统一闸门（与 dispatch 用同一张能力表）。
+
+    为什么放在 role.py 而不是某个 api_* 模块里：需要它的端点分布在
+    api_system / api_hosts / api_pull / api_share_live 等多个模块，闸门语义
+    必须只有一份，否则很容易出现"某个端点忘了加"（审核发现 B4）。
+    """
+    from .util import ApiError          # 延迟 import：util 不依赖 role，避免环
+    if not allowed(cap):
+        raise ApiError(403, "role_denied",
+                       f"this operation requires capability '{cap}', "
+                       f"which role '{current()}' does not have",
+                       {"capability": cap, "role": current()})
+
+
 def describe() -> dict:
     role = current()
     return {

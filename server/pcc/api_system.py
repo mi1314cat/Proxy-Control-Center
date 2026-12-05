@@ -394,12 +394,11 @@ def register(router, ctx: Ctx) -> None:
 
 # --------------------------------------------------------------------------- helpers
 def _require_capability(cap: str) -> None:
-    """破坏性/角色专属操作的能力闸门（与 dispatch 用同一张表）。"""
-    if not role_mod.allowed(cap):
-        raise ApiError(403, "role_denied",
-                       f"this operation requires capability '{cap}', "
-                       f"which role '{role_mod.current()}' does not have",
-                       {"capability": cap, "role": role_mod.current()})
+    """破坏性/角色专属操作的能力闸门（与 dispatch 用同一张表）。
+
+    实现在 role.require_capability —— 多个 api 模块共用同一份闸门语义。
+    """
+    role_mod.require_capability(cap)
 
 
 def _core_public(row) -> dict:

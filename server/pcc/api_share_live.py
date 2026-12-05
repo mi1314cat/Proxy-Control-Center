@@ -64,6 +64,11 @@ def register(router, ctx: Ctx) -> None:
 
     @router.post("/api/shares/live/action")
     def act(req: Request):
+        # 写操作先落到能力表（share.manage），再核对角色：
+        # 此前只有 `role.is_server()` 的相等判断，没有走 role 的能力矩阵，
+        # 于是"端点是否受管"和"能力表怎么定义"是两套口径（审核发现 B4）。
+        # 顺序很重要：能力闸门在前，拒绝原因才与其他写端点一致（403 role_denied）。
+        role.require_capability("share.manage")
         _require_server(req)
         body = req.json()
         op = (body.get("op") or "").strip()

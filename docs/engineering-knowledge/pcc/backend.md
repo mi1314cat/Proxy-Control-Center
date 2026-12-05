@@ -32,7 +32,7 @@
 | `api_hosts.py` | 184 | `/api/hosts*`、`/api/hosts/{id}/metrics`、`/certs`、`/check` |
 | `api_pty.py` | 391 | `/api/pty/sessions*`（网页终端） |
 | `api_clients.py` | 320 | `/api/hosts/{id}/clients*`、`/lan` |
-| `api_client.py` | 280 | `/api/client/subscription*`（Client 角色订阅消费）、`/api/client/egress*` |
+| `api_client.py` | 280 | `/api/client/subscription*`（Client 角色订阅消费）、`/api/client/egress*`；`GET /api/client/subscriptions` 另带 `kernel_sources`（内核侧来源实况） |
 | `api_deploy.py` | 153 | `/api/deploy/{status,plan,run,verify}`（Server 角色一键部署） |
 | `api_sub.py` | 91 | `GET /sub/{token}`、`GET /sub/{token}/{kernel}`（public） |
 | `api_sub_admin.py` | 238 | `/api/subscriptions*`（签发/撤销/日志） |
@@ -72,6 +72,7 @@
 | `ports.py` | 301 | 统一端口规划（每内核连续块，块间 GAP=8，TCP/UDP 分开核查） |
 | `configs.py` | 210 | **2.1 新增**：只读配置查看引擎（白名单 + realpath 越界防护 + 默认脱敏 + 执行器读取） |
 | `activity.py` | 105 | **2.1 新增**：首页最近活动聚合（tasks + audit 时间线） |
+| `kernel_sources.py` | 285 | **2.1 新增**：sing-box 内核侧订阅来源**只读**聚合（`subscriptions.json` + `nodes/` + `90-pcc-*.json`），角色非 client / 目录缺失 / 台账损坏一律 `available=false + reason` |
 | `prefs.py` / `role.py` / `selfhost.py` / `version.py` | 90/98/121/22 | 偏好、角色与能力矩阵、本机身份、版本 |
 | `config.py` / `db.py` / `util.py` / `proc.py` | 158/513/217/97 | 配置、SQLite、工具、子进程流式读取 |
 
@@ -111,6 +112,6 @@
 
 ## 5. 测试
 
-`python3 -m unittest discover -s tests` → **461 项 / 29s 全绿**（2026-12-04 实测）。
-21 个测试文件，覆盖 batch/certs/client_apply/client_sub/clients/exec/kernelcli/manifests/
+`python3 -m unittest discover -s tests` → **524 项 / 27s 全绿**（2026-12-05 实测）。
+26 个测试文件，覆盖 batch/certs/client_apply/client_sub/clients/exec/kernelcli/manifests/
 ports/pty/readers/remote/scripts/security/sub_content/subscriptions/ws 等。
