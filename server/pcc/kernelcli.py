@@ -183,7 +183,8 @@ def status_all(*, refresh: bool = False) -> dict:
     import_path 的取值：
       * cli        —— 内核声明支持且声明了来源隔离，PCC 会把活交给 kctl.sh
       * fragment   —— 回退到 PCC 写独立片段（仅 sing-box 支持）
-      * unsupported—— 两条路都不行，导入会被如实拒绝
+      * native-cli —— kctl 不可用时直调内核自带非交互入口（mihomo / xray）
+      * unsupported—— 三条路都不行，导入会被如实拒绝
     """
     from . import client_sub          # 延迟导入，避免循环依赖
     out = {}
@@ -193,10 +194,13 @@ def status_all(*, refresh: bool = False) -> dict:
         cmds = (caps or {}).get("commands") or {}
         imp = (cmds.get("client.import") or {})
         isolated = imp.get("isolated") is True
+        native = client_sub.native_cli_status(p)
         if imp.get("supported") and isolated:
             path = "cli"
         elif p in getattr(client_sub, "FRAGMENT_SUPPORT", {}):
             path = "fragment"
+        elif native.get("available"):
+            path = "native-cli"
         else:
             path = "unsupported"
         out[p] = {
@@ -207,6 +211,7 @@ def status_all(*, refresh: bool = False) -> dict:
                 "supported": bool(imp.get("supported")),
                 "isolated": isolated,
                 "path": path,
+                "native_cli": native,
             },
             "supported": sorted(k for k, v in cmds.items() if (v or {}).get("supported")),
             "unsupported": sorted(k for k, v in cmds.items() if not (v or {}).get("supported")),

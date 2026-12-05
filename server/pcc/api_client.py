@@ -123,7 +123,9 @@ def register(router, ctx: Ctx) -> None:
         proxy = client_sub.pick_local_proxy(ctx.db, first.cfg() if first else None)
         return {"sources": [s.to_dict() for s in items],
                 "proxy": ({"host": proxy[0], "port": proxy[1]} if proxy else None),
-                "fragment_support": list(client_sub.FRAGMENT_SUPPORT)}
+                "fragment_support": list(client_sub.FRAGMENT_SUPPORT),
+                "native_cli": {k: client_sub.native_cli_status(k)
+                               for k in client_sub.NATIVE_CLI_KERNELS}}
 
     @router.post("/api/client/subscriptions")
     def add_source(req: Request):
