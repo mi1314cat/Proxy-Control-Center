@@ -309,6 +309,10 @@ export default function KernelWorkspace() {
         {activeTab === 'nodes' && (
           <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
             onAdd={() => {
+              // HY2 有专门的 Web 建节点表单（走 kctl，带默认值与校验），
+              // 不能再退化成 PTY 菜单——那样用户点「创建」会跳进终端，
+              // 还得自己在一堆菜单里选，正是他反馈的问题。
+              if (isHy2) { setTab('hy2nodes'); return }
               const all = structuredOf(nodeActions.filter((x) => /create|add/.test(x.id)))
               // 优先非交互/批量动作（真正的 Web 表单），PTY 菜单位列兜底
               const a = all.find((x) => /\.batch$|-batch|batch_/.test(x.id)) ?? all[0]
