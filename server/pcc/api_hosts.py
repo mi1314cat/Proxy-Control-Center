@@ -184,7 +184,35 @@ def register(router, ctx: Ctx) -> None:
         reachable, why = util.host_reachable(host)
         if not reachable:
             return {"ok": False, "online": False, "message": why}
-        tid = ctx.hub.create_task("system.ping", host_id, None, None, {},
-                                  title="Connectivity check",
-                                  created_by=req.ctx["user"]["username"])
-        return {"ok": True, "online": True, "task_id": tid}
+        # ★ 不能走任务队列：system.ping 是**主机级**动作，不归属任何内核项目，
+        #   而 runner 要求任务必须能解析出项目（`unknown project None` → 任务直接失败）。
+        #   所以这里就地执行：一次 argv 往返 + 一次清点（清点失败不影响连通性结论）。
+        import time as _t
+
+        from . import inventory as _inventory
+        from . import transport as _transport
+
+        started = _t.time()
+        detail = ""
+        try:
+            ex = _transport.executor_for_host(host)
+            res = ex.run(["true"], timeout=20) if hasattr(ex, "run") else None
+            rc = getattr(res, "exit_code", 0) if res is not None else 0
+            if rc != 0:
+                detail = (getattr(res, "stderr", "") or "")[:200]
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "online": False,
+                    "message": f"executor unreachable: {e}"[:300]}
+        latency_ms = int((_t.time() - started) * 1000)
+
+        scan = {}
+        try:
+            scan = _inventory.scan_host(ctx, host)
+        except Exception as e:  # noqa: BLE001
+            scan = {"ok": False, "error": str(e)[:200]}
+
+        ctx.db.audit(req.ctx["user"]["username"], "host.check", target=host_id,
+                     ip=req.client_ip, detail={"latency_ms": latency_ms,
+                                               "scan_ok": scan.get("ok")})
+        return {"ok": True, "online": True, "latency_ms": latency_ms,
+                "detail": detail, "scan": scan}
