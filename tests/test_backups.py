@@ -110,3 +110,52 @@ class BackupDirWriteTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RestorePathGuardTests(unittest.TestCase):
+    """restore 只接受 PCC 自己归档目录里的 tar.gz（审核发现的任意覆盖风险）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-restore-")
+        self.bak = os.path.join(self.tmp, "backups")
+        os.makedirs(self.bak, exist_ok=True)
+        self._saved = {k: os.environ.get(k) for k in ("PCC_BACKUP_DIR", "PCC_DATA_DIR")}
+        os.environ["PCC_BACKUP_DIR"] = self.bak
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _fake_tar(self, path):
+        with open(path, "wb") as fh:
+            fh.write(b"\x1f\x8b\x08\x00fake")
+        return path
+
+    def test_outside_archive_is_refused(self):
+        evil = self._fake_tar(os.path.join(self.tmp, "evil.tar.gz"))
+        fn = builtins.BUILTINS["config.restore"]
+        with self.assertRaises(RuntimeError) as cm:
+            fn({"path": evil, "project_id": "xray", "role": "server"},
+               lambda *a: None, lambda *a: None)
+        self.assertIn("only accepts archives created by PCC", str(cm.exception))
+
+    def test_traversal_is_refused(self):
+        inside = self._fake_tar(os.path.join(self.bak, "xray-server-a.tar.gz"))
+        evil = os.path.join(self.bak, "..", "evil.tar.gz")
+        self._fake_tar(os.path.join(self.tmp, "evil.tar.gz"))
+        fn = builtins.BUILTINS["config.restore"]
+        with self.assertRaises(RuntimeError):
+            fn({"path": evil, "project_id": "xray", "role": "server"},
+               lambda *a: None, lambda *a: None)
+        self.assertTrue(os.path.exists(inside))   # 正常归档仍在
+
+    def test_inside_without_meta_is_refused(self):
+        inside = self._fake_tar(os.path.join(self.bak, "xray-server-b.tar.gz"))
+        fn = builtins.BUILTINS["config.restore"]
+        with self.assertRaises(RuntimeError) as cm:
+            fn({"path": inside, "project_id": "xray", "role": "server"},
+               lambda *a: None, lambda *a: None)
+        self.assertIn("metadata", str(cm.exception))

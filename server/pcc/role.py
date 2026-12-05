@@ -69,16 +69,31 @@ def capability_for_action(action_id: str, action_role: str | None = None) -> str
         return None
     family = aid.split(".", 1)[0]
     side = (action_role or "").strip().lower()
+    if side not in VALID:
+        side = ""
+
+    def effective_side() -> str:
+        """动作声明了角色就用它；声明 role="any"（或非法值）时按**当前角色**推导。
+
+        历史 bug：role="any" 的动作一律按 server 推导，导致客户端实例连
+        `core.update_project`（任何内核都可能跑）都被判成越权。
+        """
+        if side:
+            return side
+        try:
+            return current()
+        except Exception:                        # noqa: BLE001
+            return SERVER
 
     def core_control() -> str:
-        return "cores.client.control" if side == CLIENT else "cores.server.control"
+        return "cores.client.control" if effective_side() == CLIENT else "cores.server.control"
 
     if family in ("system", "logs", "panel", "bundle", "pty"):
         return None                      # 共享：两种角色都允许
     if family == "batch":
         return "batch.deploy"
     if family == "node":
-        return "cores.client.edit" if side == CLIENT else "nodes.manage"
+        return "cores.client.edit" if effective_side() == CLIENT else "nodes.manage"
     if family == "share":
         return "share.manage"
     if family in ("cert", "certs"):

@@ -633,18 +633,21 @@ function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRol
 
   useEffect(() => { void load() }, [hostId, projectId, currentRole])  // eslint-disable-line
 
-  const open = useCallback(async (path: string) => {
+  const openWith = useCallback(async (path: string, raw: boolean) => {
     setPicked(path); setBusy(true); setErr(''); setDoc(null)
     try {
       const res = await api.get<ConfigDoc>(
         `/api/hosts/${hostId}/config?project_id=${encodeURIComponent(projectId)}` +
-        `&role=${encodeURIComponent(currentRole)}&redact=${showSecret ? 0 : 1}` +
+        `&role=${encodeURIComponent(currentRole)}&redact=${raw ? 0 : 1}` +
         `&path=${encodeURIComponent(path)}`)
       setDoc(res)
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally { setBusy(false) }
-  }, [hostId, projectId, currentRole, showSecret])
+  }, [hostId, projectId, currentRole])
+
+  const open = useCallback((path: string) => openWith(path, showSecret),
+                           [openWith, showSecret])
 
   const restore = useCallback(async (b: BackupRow) => {
     const actionId = currentRole === 'client' ? 'config.restore.client' : 'config.restore'
@@ -695,7 +698,12 @@ function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRol
               <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
                 <input type="checkbox" className="h-3 w-3 accent-[var(--accent)]"
                   checked={showSecret}
-                  onChange={(e) => { setShowSecret(e.target.checked); setDoc(null) }} />
+                  onChange={(e) => {
+                    const next = e.target.checked
+                    setShowSecret(next)
+                    // 切换后必须**重新读取**当前文件，否则用户看到空白/旧内容
+                    if (picked) void openWith(picked, next)
+                  }} />
                 显示敏感值
               </label>
               <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>

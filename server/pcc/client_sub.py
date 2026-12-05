@@ -737,10 +737,10 @@ def _apply_via_cli(source: "Source", kernel: str, content: str = "",
         # 内核报成功但节点数没增长：可能是"全部条目被跳过"，必须让调用方看见，
         # 否则表现就是"同步成功但没有任何节点"。
         try:
-            if isinstance(before, int) and isinstance(after, int) and after <= before:
-                out["warning"] = (f"内核报告成功，但节点数未增加（{before}→{after}）；"
-                                  "可能是条目被内核跳过，请检查内核日志")
-                out["message"] += " · 节点数未增加"
+            if isinstance(before, int) and isinstance(after, int) and after < before:
+                out["warning"] = (f"内核报告成功，但节点数**减少**了（{before}→{after}）；"
+                                  "可能覆盖了同名节点，请检查内核日志")
+                out["message"] += " · 节点数减少"
         except Exception:  # noqa: BLE001
             pass
         return out
@@ -1256,10 +1256,10 @@ def summarize_results(src_results: list[dict], *, dry_run: bool = False) -> str:
     """
     total = len(src_results)
     ok_n = sum(1 for r in src_results if r.get("ok"))
-    if dry_run:
-        return f"预览（{ok_n}/{total} 个通道可应用，未写入）"
     if total == 0:
         return "无可用通道（服务端没有该内核的内容）"
+    if dry_run:
+        return f"预览（{ok_n}/{total} 个通道可应用，未写入）"
     if ok_n == total:
         return f"已同步（{ok_n}/{total}）"
     if ok_n:

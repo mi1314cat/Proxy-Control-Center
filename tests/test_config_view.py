@@ -175,3 +175,37 @@ class RedactTextTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RedactHardeningTests(unittest.TestCase):
+    """审核发现的脱敏缺陷：转义引号会破坏 JSON、若干密钥形态漏遮。"""
+
+    def test_escaped_quote_does_not_break_json(self):
+        from pcc import configs
+        src = '{"password": "a\\"b", "keep": "ok", "port": 443}'
+        out = configs.redact_text(src)
+        doc = json.loads(out)                    # 必须仍是合法 JSON
+        self.assertEqual(doc["keep"], "ok")
+        self.assertEqual(doc["port"], 443)
+        self.assertNotIn('a\\"b', out)
+
+    def test_underscore_and_hash_keys(self):
+        from pcc import configs
+        src = '{"api_key":"k1","password_hash":"h1","pwd":"p1","keep":2}'
+        out = configs.redact_text(src)
+        self.assertNotIn("k1", out)
+        self.assertNotIn("h1", out)
+        self.assertNotIn("p1", out)
+        self.assertEqual(json.loads(out)["keep"], 2)
+
+    def test_url_userinfo_password(self):
+        from pcc import configs
+        out = configs.redact_text("https://user:S3cret@example.com/path")
+        self.assertNotIn("S3cret", out)
+        self.assertIn("user:", out)              # 用户名保留
+
+    def test_yaml_list_item(self):
+        from pcc import configs
+        out = configs.redact_text("- password: topsecret\n- port: 443\n")
+        self.assertNotIn("topsecret", out)
+        self.assertIn("443", out)
