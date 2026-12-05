@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from . import role as role_mod
 from . import util
 from .config import CONFIG
 from .context import Ctx
@@ -48,6 +49,16 @@ def register(router, ctx: Ctx) -> None:
             role = action.role
         if role and not proj.role_supported(role):
             raise bad_request(f"project '{project_id}' does not support role '{role}'")
+
+        # 角色能力边界：UI 裁剪只是第一道，这里才是真正的拒绝点。
+        # 例：client 实例不得派发 core.install.server / batch.deploy / node.delete。
+        _cap = role_mod.capability_for_action(
+            action_id, action.role if action.role != "any" else None)
+        if _cap and not role_mod.allowed(_cap):
+            raise ApiError(403, "role_denied",
+                           f"action '{action_id}' requires capability '{_cap}', "
+                           f"which role '{role_mod.current()}' does not have",
+                           {"capability": _cap, "role": role_mod.current()})
 
         # 交互式动作不允许走任务队列：在派发阶段就拒绝，而不是入队后执行时才失败。
         from .pty.manager import ensure_runner_action

@@ -1,7 +1,7 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import readers, util
+from . import readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -252,6 +252,7 @@ def register(router, ctx: Ctx) -> None:
 
     @router.post("/api/nodes/{node_id}/delete")
     def delete_node(req: Request, node_id: str):
+        _require_capability("nodes.manage")
         row = ctx.db.q1("SELECT * FROM nodes WHERE id=?", (node_id,))
         if row is None:
             raise not_found("unknown node")
@@ -260,6 +261,7 @@ def register(router, ctx: Ctx) -> None:
 
     @router.post("/api/nodes/bulk-delete")
     def bulk_delete_nodes(req: Request):
+        _require_capability("nodes.manage")
         body = req.json()
         ids = body.get("ids") or []
         if not isinstance(ids, list) or not ids:
@@ -309,6 +311,7 @@ def register(router, ctx: Ctx) -> None:
     @router.post("/api/shares/{share_id}/action")
     def share_action(req: Request, share_id: str):
         """Share mutations are delegated to the Share-Service adapter, never local DB edits."""
+        _require_capability("share.manage")
         body = req.json()
         op = (body.get("op") or "").strip()
         if op not in ("disable", "enable", "revoke", "regenerate", "delete"):
@@ -383,6 +386,15 @@ def register(router, ctx: Ctx) -> None:
 
 
 # --------------------------------------------------------------------------- helpers
+def _require_capability(cap: str) -> None:
+    """破坏性/角色专属操作的能力闸门（与 dispatch 用同一张表）。"""
+    if not role_mod.allowed(cap):
+        raise ApiError(403, "role_denied",
+                       f"this operation requires capability '{cap}', "
+                       f"which role '{role_mod.current()}' does not have",
+                       {"capability": cap, "role": role_mod.current()})
+
+
 def _core_public(row) -> dict:
     d = to_dict(row)
     d["installed"] = bool(d.get("installed"))

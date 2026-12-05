@@ -57,6 +57,42 @@ SHARED = frozenset({
 })
 
 
+#: 动作族 → 所需能力。用于在 API 层强制角色边界，而不是只靠 UI 裁剪。
+#:
+#: 设计口径：
+#:   * 只读类（日志/面板/系统信息/打包）两种角色都可以 → 返回 None
+#:   * 破坏性或角色专属的动作必须落到 CAPABILITIES 里真实存在的能力名上
+#:   * role="any" 的动作按**当前角色**推导，避免越界
+def capability_for_action(action_id: str, action_role: str | None = None) -> str | None:
+    aid = (action_id or "").strip()
+    if not aid:
+        return None
+    family = aid.split(".", 1)[0]
+    side = (action_role or "").strip().lower()
+
+    def core_control() -> str:
+        return "cores.client.control" if side == CLIENT else "cores.server.control"
+
+    if family in ("system", "logs", "panel", "bundle", "pty"):
+        return None                      # 共享：两种角色都允许
+    if family == "batch":
+        return "batch.deploy"
+    if family == "node":
+        return "cores.client.edit" if side == CLIENT else "nodes.manage"
+    if family == "share":
+        return "share.manage"
+    if family in ("cert", "certs"):
+        return "certs.scan"
+    if family == "nginx":
+        return "nginx.integrate"
+    if family in ("core", "service", "config"):
+        return core_control()
+    if family == "client":
+        tail = aid.split(".", 1)[1] if "." in aid else "import"
+        return f"client.{tail}"
+    return None
+
+
 def current() -> str:
     """当前进程的角色。非法值一律拒绝启动，而不是悄悄降级。"""
     role = (CONFIG.role or "").strip().lower()
