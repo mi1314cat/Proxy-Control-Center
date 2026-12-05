@@ -65,7 +65,7 @@
 | `buildins.py`→`builtins.py` | 1018 | 组合操作（读状态、调原生入口；**不生成配置**） |
 | `subscriptions.py` | 540 | 四合一订阅：额度计数、ticket、通道分发 |
 | `sub_content.py` | 386 | 订阅内容源：读内核产物，标注 `format`，找不到就 `available=false + reason` |
-| `client_sub.py` | 1008 | 客户端消费：拉取 → 格式校验 → 原项目校验器 → 备份 → 原子替换 → 重启 → 失败回滚 |
+| `client_sub.py` | 1429 | 客户端消费：拉取 → 格式校验 → 原项目校验器 → 备份 → 原子替换 → 重启 → 失败回滚；导入三通道 kctl / 片段 / native-cli |
 | `client_apply.py` | 499 | 四内核客户端配置应用引擎（导入/校验/原子替换/回滚） |
 | `egress.py` | 626 | PCC 自身出站（进程内 ProxyHandler，不污染子进程、不改系统代理） |
 | `certs.py` | 501 | 证书只读扫描（SAN、指纹比对、自签/可信/Reality 判定），不写证书 |
@@ -93,7 +93,11 @@
 1. `sub_content.py` —— **PCC 不生成任何代理配置，只读原生产物**；找不到就如实报不可用
 2. `batch.py` —— **PCC 不重写内核的批量脚本**，只编排与校验
 3. `kernelcli.py` + `client_sub.cli_import_supported()` —— **内核必须显式声明
-   `client.import.isolated=true`** 才允许把导入交给它，否则回退 PCC 自己的片段路径
+   `client.import.isolated=true`** 才允许把导入交给 kctl.sh，否则回退 PCC 自己的片段路径
+4. `client_sub._apply_via_native_cli()` —— kctl 不可用时的第三优先路径：只有
+   **显式客户端根 + 真实客户端布局 + client 角色**三者同时成立才直调内核自带的
+   非交互入口（mihomo `client.sh sub` / xray `xbd node sub`），且成功后必须在内核
+   自己的 provider / `subs.json` 台账里复核到本次结果；服务端布局（V-30）一律拒绝
 
 ## 4. 已知的遗留与命名滞后
 
@@ -107,6 +111,6 @@
 
 ## 5. 测试
 
-`python3 -m unittest discover -s tests` → **409 项 / 26s 全绿**（2026-12-04 实测）。
+`python3 -m unittest discover -s tests` → **461 项 / 29s 全绿**（2026-12-04 实测）。
 21 个测试文件，覆盖 batch/certs/client_apply/client_sub/clients/exec/kernelcli/manifests/
 ports/pty/readers/remote/scripts/security/sub_content/subscriptions/ws 等。
