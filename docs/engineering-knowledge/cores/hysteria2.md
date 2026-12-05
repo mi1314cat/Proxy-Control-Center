@@ -262,6 +262,16 @@
 
 ## 10. kctl.sh 状态
 
+> **2026-12-05 增补**：内核侧 `kctl.sh` 在 `3d6f6a1`（分支 `pcc/2.1-min-fixes`）新增了两条
+> **只读**命令 —— `server relay list --json`（`relay.conf` / `relay-server.conf` /
+> `client-relay.yaml` / `hysteria-relayclient.service` 的结构化状态 + `ready`）与
+> `server shunt show --name N --json`（某节点 `acl` + `outbounds`，含 `mode` 与 `default`）。
+> 两者都不回显凭据（只给 `auth_set` / `has_username` / `has_password`，`http` 出站的
+> `url` 里 `user:pass@` 会脱敏成 `***@`）。
+> **PCC 侧的消费方**：`server/pcc/hy2.py` + `GET /api/client/hysteria2/overview`。
+> 下表是 `515dee0` 时点的核验结果，除"只读能力清单变长"外其余结论不变。
+> 写命令仍是 `UNSUPPORTED`；HY2 的所有写操作继续走面板 PTY 菜单（D-006 修订块）。
+
 | 项 | 核验结果 | 证据 |
 |---|---|---|
 | 实际行数 | **345**（与任务描述一致） | `wc -l` |
@@ -320,7 +330,7 @@
 | 节点 yaml 读写原语 `node_file`/`node_get` | @1091-1110 | 全项目所有读写都依赖这套 awk 固定结构契约，改一处即波及导出/列表/校验/状态 |
 | `validate_node_cfg` | @1576-1646 | 唯一启动前闸门（YAML+端口+权限+冲突），是防"起了但连不上"的关键 |
 | systemd 单元生成 `client_ensure_unit`/`relay_service_unit` | @2010-2027, @2631-2646 | 幂等覆盖写，字段最少且与 `ExecStart` 参数强耦合；重构收益低风险高 |
-| `kctl.sh` 只读契约（capabilities/status/退出码） | @143-162, @165-250, @316-324 | 已对外承诺 `schema:1` + `role:server`，被 PCC 消费；任何写能力加入都会破坏"HY2 仅只读"的产品决策 |
+| `kctl.sh` 只读契约（capabilities/status/退出码） | @143-162, @165-250, @316-324 | 已对外承诺 `schema:1` + `role:server`，被 PCC 消费。~~任何写能力加入都会破坏"HY2 仅只读"的产品决策~~ → **修订（2026-12-05，D-006）**：产品侧已解除"UI 只读"，但 kctl 仍然**只有只读命令**，写操作继续由面板 PTY 菜单承担；因此本契约本身不需要放宽 |
 | `log.sh` override 写入段 | log.sh @29-33 | 三行、systemd 原生机制，撤销问题应改 `unlog.sh` 而非本段 |
 | 证书扫描/复制 `scan_certs`+`ask_cert` | @281-499 | 8 路径+去重+在用标旗+权限复制（/root 对 hysteria 不可读）已是踩坑产物；`node_export_client` 的 SNI 派生依赖 `extract_cert_domain` |
 
@@ -334,5 +344,6 @@
 | 服务端/客户端能力总表 | `../capabilities/server-capabilities.md` / `client-capabilities.md` |
 | CLI 契约与 kctl 状态 | `../capabilities/cli-interface.md` |
 | 「HK2 客户端未安装」等部署事实 | `../issues/unverified.md` |
-| 「HY2 只读」的架构决策 | `../decisions/architecture-decisions.md` D-006 |
+| 「HY2 只读」的架构决策（2026-12-05 已修订） | `../decisions/architecture-decisions.md` D-006 |
+| PCC 的 HY2 只读聚合（节点/中继/分流） | `server/pcc/hy2.py`、`GET /api/client/hysteria2/overview`、`../issues/resolved.md` R-16 |
 | PCC 实际如何调用 HY2 | `../pcc/integration.md` |

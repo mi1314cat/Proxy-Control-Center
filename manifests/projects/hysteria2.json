@@ -56,8 +56,11 @@
         "note": "rm -rf /etc/hysteria including copied certs"
       },
       "uninstall_client": {
-        "status": "partial",
-        "note": "上游没有只卸客户端的入口；能删的只有主菜单 4→4 卸载全部（会连服务端一起清掉），/root/catmi/hy2_client 会保留"
+        "status": "absent",
+        "reason": "HY2 无客户端专属卸载；停用请用 service.stop.client，整机卸载请用服务端入口",
+        "note": "HY2 无客户端专属卸载；停用请用 service.stop.client，整机卸载请用服务端入口（上游只有「4) 系统与内核 → 4) 卸载全部」这一条路，会连服务端一起清掉，所以不再登记那条入口）",
+        "invoke": "service.stop.client（停用）/ core.uninstall.server（整机卸载，含服务端）",
+        "defect": "上游 hy2-panel-b.sh 只提供「4) 系统与内核 → 4) 卸载全部」这一条卸载路径，它会连 /etc/hysteria 与服务端单元一起清掉；原先登记的 core.uninstall.client 正是这条会连带删服务端的入口，已按 2026-12-05 的决定删除（见 decisions D-006 修订）。"
       },
       "update_project_scripts": {
         "status": "supported",
@@ -728,48 +731,6 @@
           "/tmp/hysteria-uninstall-bak/hysteria-<时间戳>.tar.gz（卸载前自动打包）",
           "/root/catmi/hy2_client（客户端当前配置与节点，本流程不碰）",
           "外部 nginx / Cloudflare Origin CA 证书（只被引用过路径）"
-        ]
-      }
-    },
-    {
-      "id": "core.uninstall.client",
-      "title": "卸载 Hysteria2 客户端（原生面板，无专属入口）",
-      "role": "client",
-      "group": "lifecycle",
-      "risk": "critical",
-      "description": "⚠ 上游（hysteria2-core@485977b，hy2-panel-b.sh）没有客户端专属的卸载/删除入口：client_dashboard 的 4) 客户端服务 只有启动/停止/重启/状态，机器入口也只提供 __node_create / __node_delete / __config_validate。本动作刻意不传 client（客户端面板里没有卸载项），打开主菜单后能用的是 4) 系统与内核 → 4) 卸载全部 —— 它会**连服务端一起**清掉。只想停用客户端请改用 service.stop.client；整机卸载不会删 /root/catmi/hy2_client（客户端配置会保留，但内核二进制会没）。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "hy2-panel-b.sh",
-          "hy2-panel.sh"
-        ],
-        "search_globs": [
-          "hy2-panel*.sh"
-        ]
-      },
-      "requires_confirm": true,
-      "requires_backup": true,
-      "confidence": "unverified",
-      "timeout": 900,
-      "scope": "core",
-      "supports_progress": true,
-      "impact": {
-        "deletes": [
-          "hysteria-client.service（停止并禁用）—— 这是本角色会被影响的单元",
-          "⚠ 若在面板里选 4→4 卸载全部：/etc/hysteria 与所有 hysteria-server@* 单元会一起消失（服务端也一起没）",
-          "Hysteria2 内核二进制（/usr/local/bin/hysteria）"
-        ],
-        "keeps": [
-          "/root/catmi/hy2_client（客户端 current.yaml 与节点目录）",
-          "/tmp/hysteria-uninstall-bak/hysteria-<时间戳>.tar.gz（自动备份）",
-          "面板脚本自身、外部证书、nginx 站点"
         ]
       }
     },

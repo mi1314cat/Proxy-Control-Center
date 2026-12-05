@@ -326,13 +326,20 @@ class PanelDirectEntryTests(unittest.TestCase):
     def test_hy2_uninstall_does_not_pass_role_argv(self):
         """卸载入口只在主菜单 4) 系统与内核 里：传了角色子命令会进一个没有卸载项的菜单，
         而 server_menu / client_dashboard 的 0) 返回是退出面板（不回主菜单）。
+
+        ⚠ 2026-12-05 收紧（D-006 修订 / D1）：HY2 **客户端**那条卸载已删除 ——
+        它唯一能触达的是「4→4 卸载全部」，会连服务端一起清掉。所以这里只对 server
+        断言"不传角色子命令"，并额外断言 client 侧**没有**这条动作（比原来只断言
+        "存在且不传参"更严：原来那种形态反而是个会连带删服务端的坑）。
         """
-        for role in ("server", "client"):
-            act = self.reg.project("hysteria2").action(f"core.uninstall.{role}")
-            self.assertIsNotNone(act)
-            self.assertEqual(list(act.exec.get("args") or []), [],
-                             f"hysteria2/core.uninstall.{role} 不能传角色子命令")
-            self.assertIn("4) 系统与内核", act.description)
+        proj = self.reg.project("hysteria2")
+        act = proj.action("core.uninstall.server")
+        self.assertIsNotNone(act)
+        self.assertEqual(list(act.exec.get("args") or []), [],
+                         "hysteria2/core.uninstall.server 不能传角色子命令")
+        self.assertIn("4) 系统与内核", act.description)
+        self.assertIsNone(proj.action("core.uninstall.client"),
+                          "HY2 没有客户端专属卸载，不许再登记一条会连带删服务端的入口")
 
 
 class SingleKernelLifecycleTests(unittest.TestCase):
@@ -419,6 +426,39 @@ class SingleKernelLifecycleTests(unittest.TestCase):
         pub["impact"]["deletes"].append("mutated")
         self.assertNotIn("mutated", act.impact["deletes"],
                          "to_public 不能把内部清单的引用交出去")
+
+    def test_absent_uninstall_hides_the_entry(self):
+        """capabilities.uninstall_client=absent ⇒ 前端不渲染卸载入口。
+
+        前端 `lifecycle.uninstall` 取的是 `project.actions` 里同 id 的动作；
+        动作不存在 → 这一项是 null → `LifecycleCard` 直接不渲染"卸载"按钮。
+        所以这条契约必须在清单层锁死（JS 侧没有测试运行器，数据面就是唯一真源）。
+        """
+        proj = self.reg.project("hysteria2")
+        cap = proj.capabilities.get("uninstall_client") or {}
+        self.assertEqual(cap.get("status"), "absent")
+        self.assertTrue(cap.get("note"))
+        # 需求明确要求写清"那该怎么办"：停用走 service.stop.client，整机卸载走服务端入口
+        self.assertIn("service.stop.client", cap.get("reason") or "")
+        self.assertIn("core.uninstall.server", cap.get("invoke") or "")
+        self.assertIsNone(proj.action("core.uninstall.client"))
+        # 公开给 Web 的 payload 里也不能出现这条动作
+        pub = proj.to_public()
+        ids = {a["id"] for a in pub["actions"]}
+        self.assertNotIn("core.uninstall.client", ids)
+        self.assertIn("core.uninstall.server", ids)
+        # 而"停用"仍然有正经入口（用户想停掉客户端时不能无路可走）
+        self.assertIsNotNone(proj.action("service.stop.client"))
+
+    def test_every_absent_capability_has_a_stop_path(self):
+        """标记 absent 的能力必须给出"那该怎么办"，不能只留一个空状态。"""
+        for pid in self.KERNELS:
+            proj = self.reg.project(pid)
+            for key, cap in (proj.capabilities or {}).items():
+                if not isinstance(cap, dict) or cap.get("status") != "absent":
+                    continue
+                text = str(cap.get("note") or "") + str(cap.get("invoke") or "")
+                self.assertTrue(text.strip(), f"{pid}.{key} 标了 absent 却没说怎么办")
 
     def test_install_client_args_are_documented(self):
         """core.install.client 的 argv 要么为空、要么是脚本文档化的旗标。"""

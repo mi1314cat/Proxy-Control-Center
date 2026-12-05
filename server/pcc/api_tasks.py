@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from . import backup as backup_mod
 from . import role as role_mod
 from . import util
 from .config import CONFIG
@@ -99,14 +100,47 @@ def register(router, ctx: Ctx) -> None:
                 raise conflict("another task is already running on this host",
                                {"active": [r["id"] for r in active]})
 
+        # ★ 真备份（D2）：清单标了 requires_backup 的动作，PCC 在**派发前**自己打一次
+        #   配置快照；快照失败就不派发，而不是"提示一句然后照删"。
+        #   dry_run 不执行任何东西，因此也不做快照（与上面被跳过的确认同一口径）。
+        backup_info = None
+        if action.requires_backup and not is_dry:
+            try:
+                backup_info = backup_mod.guard(
+                    action=action, project_id=project_id, role=role, host=host)
+            except backup_mod.BackupFailed as e:
+                ctx.db.audit(req.ctx["user"]["username"],
+                             f"action.backup_failed:{action.id}",
+                             target=f"{host['name']}/{project_id}/{role or '-'}",
+                             ip=req.client_ip, result="failed",
+                             detail={"reason": str(e)[:1000], **(e.detail or {})})
+                raise ApiError(409, "backup_failed",
+                               f"「{action.title}」要求执行前先备份，但这次快照失败，"
+                               f"已拒绝派发：{e}",
+                               e.detail)
+
         tid = ctx.hub.create_task(action.id, host_id, project_id, role, clean,
                                   title=title or action.title,
                                   created_by=req.ctx["user"]["username"])
+        if backup_info:
+            # 快照路径写进任务日志：点开任务就能看到"本次执行前的退路在哪"
+            try:
+                ctx.hub.append_logs(tid, [{
+                    "stream": "meta",
+                    "line": f"派发前自动快照: {backup_info.get('path')} "
+                            f"({backup_info.get('size') or 0} bytes, "
+                            f"{backup_info.get('project_id')}/{backup_info.get('role')})",
+                }])
+            except Exception:                       # noqa: BLE001 - 日志失败不影响执行
+                pass
         ctx.db.audit(req.ctx["user"]["username"], f"action.dispatch:{action.id}",
                      target=f"{host['name']}/{project_id}/{role or '-'}",
                      ip=req.client_ip,
-                     detail={"task_id": tid, "params": util.redact(clean)})
-        return {"ok": True, "task_id": tid}
+                     detail={"task_id": tid, "params": util.redact(clean),
+                             "pre_dispatch_backup": (backup_info or {}).get("path", "")})
+        return {"ok": True, "task_id": tid,
+                "backup": ({"path": backup_info.get("path"),
+                            "size": backup_info.get("size")} if backup_info else None)}
 
     # ------------------------------------------------------------------ list
     @router.get("/api/tasks")

@@ -157,3 +157,29 @@
   另一份 `pcc` 对象，`test_kernelcli` / `test_manifests` 由绿转红。
 - **修复**：改为直接改 `CONFIG.role` 再恢复，不再重载模块。
 - **教训**：**不要为了让本测试隔离而重载共享模块**；隔离测试状态用配置注入，不动模块表。
+
+## R-16 · Hysteria2「只读」解除 + `requires_backup` 从"愿望"变成真行为
+
+- **发生**：2026-12-05（用户授权）
+- **背景（两件事，同一次收尾）**
+  1. D-006 让 HY2 在 UI 上只读，于是用户"点得动"的只有另外三家；用户明确说
+     "只要最后可以用就行……让我能知道自己在干什么"。
+  2. 清单里 16 条 `requires_backup: true` 的动作（4 内核 × `config.restore` +
+     `core.uninstall.*`）**实际没有任何备份**：前端只有一句"请先自己备份"的提示。
+     标记是愿望，不是行为。
+- **修法**
+  1. 解除只读：`KernelWorkspace` 的 `READONLY` 集合清空；HY2 保留一句诚实说明
+     （`Hy2IntroBar` + Badge「单协议内核」）——**仍不做客户端订阅/导入**。
+  2. 新增只读聚合 `server/pcc/hy2.py` + `GET /api/client/hysteria2/overview`，
+     数据只来自 kctl 三条只读命令，kctl 不可用/版本旧/字段缺失一律
+     `available=false` 或 `partial=true` + reason。
+  3. `core.uninstall.client` 删除，改 `uninstall_client: absent`
+     （它唯一能触达的「4→4 卸载全部」会连服务端一起清）。
+  4. `requires_backup` 真正落地：`server/pcc/backup.py` 在**派发前**复用既有
+     `config.backup` builtin 打快照；失败 → `409 backup_failed` 且**不创建任务 /
+     不开终端**；成功 → 路径写进任务日志与审计（`/api/actions` 响应也带 `backup`）。
+- **提交**：见 `WORK-STATE.md`「七、提交记录」本次提交
+- **验证**：`tests/test_hy2.py` 21 项（kctl 可用 / 不可用 / 部分字段缺失 三态）、
+  `tests/test_backup_guard.py` 15 项（快照成功 / 失败不派发 / PTY 同款闸门）、
+  `tests/test_manifests.py` +2 项（absent 不渲染卸载入口）；总数 583 → 621 全绿
+- **状态**：已完成（决策记录 D-006 修订块）
