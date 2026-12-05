@@ -1,7 +1,7 @@
 """Client 角色专属接口：四合一订阅消费 + Agent Egress。"""
 from __future__ import annotations
 
-from . import client_sub, egress, kernel_sources, role, util
+from . import client_sub, egress, kernel_sources, providers, role, util
 from .context import Ctx
 from .util import ApiError, bad_request, not_found
 
@@ -237,6 +237,23 @@ def register(router, ctx: Ctx) -> None:
                              "source_id": body.get("source_id") or "",
                              "ok": out.get("ok")})
         return out
+
+    # ------------------------------------------------------------ 内核结构
+    @router.get("/api/client/mihomo/structure")
+    def mihomo_structure(req: Request):
+        """Mihomo 客户端的 Provider / 策略组结构（**只读**）。
+
+        数据源是内核自己的产物：`conf/config.yaml`（proxy-providers /
+        proxy-groups / 顶层 proxies）、`conf/providers/*.yaml`、
+        `subscriptions.json`（仅用于可读来源名）。PCC 不生成配置、不写任何
+        文件，也不提供"在 Web 里选节点"的入口（D-004 / D-010）。
+
+        读不到内核产物时 `available=false` + `reason`；部分解析时
+        `partial=true` + `partial_fields`。`groups[].selected` 恒为 `null`：
+        当前选中项只在内核运行期 API 里，本阶段不调用，也不按名字猜。
+        """
+        _require_client(req)
+        return providers.collect()
 
     # ------------------------------------------------------------ Egress
     @router.get("/api/client/egress")
