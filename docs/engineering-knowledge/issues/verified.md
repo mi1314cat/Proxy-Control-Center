@@ -26,6 +26,11 @@
 | V-73 | P1 | xray `kctl` 的 `server nodes` fallback 不跳过 `*-front` 前置入站（`nodes.py:264-296` 会跳过），字段也比 `nodes.py` 薄 → 生产上 node_count 偏大 | 子代理 C 发现 | 计数不准（fallback 是生产常态） |
 | V-74 | P1 | sing-box AnyTLS+Reality **必须**带 `utls`：实测仅补 `tls.reality` 会 `FATAL "uTLS is required by reality client"`，补 `utls{chrome}` 才 PASS | 子代理 A 实测 | 修复 V-11 时若漏 utls 仍然不可用 |
 
+## 0.2 批次 3 新发现（2026-12-05）
+
+| V-77 | **P0** | sing-box `install.sh` 脚本热更新回滚不含 `VERSION`：`backup_scripts`/`restore_scripts` 只处理 `conf/`+`sing-box.sh`，而 `rsync_files:168` 已写入新 VERSION → 语法自检失败回滚后 = 旧脚本 + 新版本号 → **永久"已是最新"、永不重试** | T-G 分析（`/tmp/kb-g1/IMPACT.md`） | V-10 修好后首次真更新就会踩到 |
+| V-78 | **P0** | sing-box `rsync_files` 每个 `cp` 都 `2>/dev/null` 且不查退出码，VERSION **最后写** → conf 复制失败但 VERSION 成功 = 记住新哈希、脚本仍旧 = 永久"最新" | 同上 | 半更新不可见 |
+| V-79 | **P1** | `VERSION` 覆盖 37 个文件含 `src/client/*`，但 `rsync_files` 只发 `conf/`+`sing-box.sh`+`VERSION`；`src/client/*` 只在 `do_client()` 落地 → V-02 的客户端修复**热更新送不到**，版本号却说最新 | 同上 | 客户端侧永远旧版 |
 ## 1. sing-box（`b20c374`）
 
 | # | 等级 | 问题 | 证据 | 影响 |

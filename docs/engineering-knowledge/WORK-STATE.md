@@ -79,6 +79,26 @@ PCC HEAD: （见下方「七、提交记录」最后一行）
 `nodes/` 空、无 `subscriptions.json`）→ 正常两组/0 节点用测试桩，真机只验到
 `ledger_missing`。
 
+
+## 二之三、批次 3（V-00/V-10/V-02 授权事项）
+
+| 任务 | 仓库 | commit | 内容 | 状态 |
+|---|---|---|---|---|
+| T-H | sing-box | `a2afccf` | V-02 原生 JSON 同前缀+台账同源+引用改名；kctl 声明 `isolated:true`；82 断言 0 FAIL | ✅ 已验收 |
+| T-G | sing-box | `d7d18e3` | V-10 用项目脚本重生成 VERSION（`f6753684bc9a`），独立复算一致、幂等 | ✅ 已验收 |
+| T-F1 | xray | `9ae8e8f` | V-00 kctl 纳入安装分发（首装/升级/失败/权限 63 断言） | ✅ 已验收 |
+| T-F2 | mihomo | 执行中 | V-00 manifest 分发 | 待交付 |
+| T-D4 | hysteria2 | `594b834` | R-3 审核 7 条中等项（选项泄漏/`_json_fail`/cron 误删/卸载守卫等） | ✅ 已验收 |
+| T-I | sing-box | 执行中 | V-77/V-78/V-79 安装链硬化（防 V-10 首次真更新踩坑） | 待交付 |
+
+### 待办（下一批，按优先级）
+1. **T-I 交付后复核**（V-77/78/79 是 P0/P1，必须真验）
+2. **R-4 四核第二轮独立复核**（sing-box `236e03b`/`a2afccf`/`d7d18e3` + xray `9ae8e8f` + mihomo `425b95a`/T-F2 + hy2 `594b834`）
+3. V-75 `hy2-panel-b.sh` 的 `create_shortcut`/卸载路径复核
+4. A4 更多脱敏形态；`PATCH /api/nodes`、`clients/refresh` 闸门
+5. node_count 口径（产品裁定，需你决定）
+6. **V-10 上 main 的时机**（未 push；上 main 才会真正触发全网更新，建议 T-I 交付后再决定）
+
 ## 四、下一项任务（明确，按序执行）
 
 | 顺序 | 优先 | 事项 | 说明 |
