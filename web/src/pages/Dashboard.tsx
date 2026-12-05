@@ -14,6 +14,21 @@ import {
   Badge, Card, CardHeader, PageHeader, ProjectMark, Spinner, StatCard, StatusPill,
 } from '../components/ui'
 
+interface ActivityItem {
+  kind: 'task' | 'audit'
+  id: string
+  ts: number
+  tone: 'ok' | 'err' | 'warn' | 'info'
+  title: string
+  subtitle: string
+  detail: string
+  actor: string
+  action: string
+  state: string
+  project_id: string
+  role: string
+}
+
 /** 三个完整管理的内核；HY2 只读（产品决策） */
 const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
 const READONLY = 'hysteria2'
@@ -21,6 +36,7 @@ const READONLY = 'hysteria2'
 export default function Dashboard() {
   const { role, can } = useStore()
   const [data, setData] = useState<DashboardData | null>(null)
+  const [feed, setFeed] = useState<ActivityItem[]>([])
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -30,6 +46,10 @@ export default function Dashboard() {
       const d = await api.get<DashboardData>('/api/dashboard')
       setData(d)
       setErr('')
+      try {
+        const a = await api.get<{ items: ActivityItem[] }>('/api/activity?limit=12')
+        setFeed(a.items ?? [])
+      } catch { /* 活动流失败不影响总览 */ }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -198,17 +218,30 @@ export default function Dashboard() {
           )}
         </Card>
         <Card>
-          <CardHeader title="最近异常" icon={<Activity size={13} />} dense
-            subtitle="失败的任务" right={<Link to="/operations" className="btn-ghost btn-sm">全部</Link>} />
-          {errors.length === 0 ? (
-            <div className="px-4 py-6 text-center text-[12px] text-faint">没有失败记录</div>
+          <CardHeader title="最近活动" icon={<Activity size={13} />} dense
+            subtitle={feed.length ? `${feed.length} 条` : '暂无记录'}
+            right={<Link to="/operations" className="btn-ghost btn-sm">全部</Link>} />
+          {feed.length === 0 ? (
+            <div className="px-4 py-6 text-center text-[12px] text-faint">
+              {errors.length ? '暂无活动记录' : '还没有操作记录'}
+            </div>
           ) : (
-            <div className="divide-y divide-line">
-              {errors.slice(0, 5).map((t) => (
-                <div key={t.id} className="px-4 py-2">
-                  <div className="truncate text-[12px] font-medium">{t.title || t.action}</div>
-                  <div className="mt-0.5 truncate text-[10.5px] text-faint">
-                    {fmtTime(t.ended_at ?? t.created_at)} · {t.error || '无详情'}
+            <div className="max-h-[300px] divide-y divide-line overflow-auto">
+              {feed.slice(0, 8).map((it) => (
+                <div key={it.id} className="flex items-start gap-2 px-4 py-2">
+                  <span className={clsx('mt-1 h-1.5 w-1.5 shrink-0 rounded-full',
+                    it.tone === 'err' ? 'bg-danger'
+                      : it.tone === 'warn' ? 'bg-warn'
+                        : it.tone === 'ok' ? 'bg-ok' : 'bg-faint')} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[12px] font-medium">{it.title}</span>
+                      {it.kind === 'audit' && <Badge tone="neutral">审计</Badge>}
+                    </div>
+                    <div className="mt-0.5 truncate text-[10.5px] text-faint">
+                      {fmtTime(it.ts)}{it.subtitle ? ` · ${it.subtitle}` : ''}
+                      {it.detail ? ` · ${it.detail}` : ''}
+                    </div>
                   </div>
                 </div>
               ))}
