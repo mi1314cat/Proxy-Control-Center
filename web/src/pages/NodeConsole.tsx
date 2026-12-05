@@ -780,7 +780,9 @@ export default function NodeConsole() {
             </div>
             <div className="text-sm font-medium">
               {host && action
-                ? (directReady ? '正在附着到本角色面板…' : '还没有打开终端')
+                ? (directReady
+                  ? (busy || !openErr ? '正在附着到本角色面板…' : '终端没有打开（原因见下）')
+                  : '还没有打开终端')
                 : '先选择主机、项目与角色'}
             </div>
             <p className="max-w-xl text-xs leading-relaxed text-muted">
