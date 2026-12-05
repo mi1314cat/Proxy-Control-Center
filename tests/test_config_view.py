@@ -1,0 +1,177 @@
+"""配置原文只读查看（configs.py）的回归测试。
+
+锁定三件事：
+1. 白名单：只读 manifest 声明目录下的文件，越界（`..`、绝对路径跳出）必须拒绝。
+2. 默认脱敏：口令类字段被替换成 ***，显式 redact=0 才给原值。
+3. 角色严格分离：server 实例不得读 client 配置。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+
+
+def _set_role(value: str) -> str:
+    from pcc.config import CONFIG
+    old = CONFIG.role
+    CONFIG.role = value
+    return old
+
+
+def _restore_role(old: str) -> None:
+    from pcc.config import CONFIG
+    CONFIG.role = old
+
+
+class _Proj:
+    def __init__(self, config_path):
+        self.roles = {"server": {"config_path": config_path},
+                      "client": {"config_path": config_path}}
+
+
+class _Reg:
+    def __init__(self, config_path):
+        self._p = _Proj(config_path)
+
+    def project(self, pid):
+        return self._p
+
+
+class _Ctx:
+    def __init__(self, config_path):
+        self.reg = _Reg(config_path)
+        self.cfg = None
+
+
+class ConfigViewBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-cfgview-")
+        self.conf = os.path.join(self.tmp, "conf")
+        os.makedirs(os.path.join(self.conf, "sub"), exist_ok=True)
+        with open(os.path.join(self.conf, "01-node.json"), "w", encoding="utf-8") as fh:
+            json.dump({"type": "vless", "password": "s3cr3t-value",
+                       "uuid": "11111111-2222-3333-4444-555555555555"}, fh)
+        with open(os.path.join(self.conf, "sub", "02-extra.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("password: topsecret\nlisten: 443\n")
+        with open(os.path.join(self.conf, "server.key"), "w", encoding="utf-8") as fh:
+            fh.write("private material")
+        with open(os.path.join(self.conf, "notes.md"), "w", encoding="utf-8") as fh:
+            fh.write("not a config")
+        self._old = _set_role("server")
+
+    def tearDown(self):
+        _restore_role(self._old)
+
+    def _ctx(self):
+        return _Ctx(self.conf)
+
+    def _host(self):
+        return {"id": "local", "name": "local", "kind": "local",
+                "transport": "local", "address": "127.0.0.1", "enabled": 1}
+
+
+class ListTest(ConfigViewBase):
+    def test_lists_only_config_extensions_and_depth(self):
+        from pcc import configs
+        out = configs.list_configs(self._ctx(), self._host(), "xray", "server")
+        names = sorted(f["name"] for f in out["files"])
+        self.assertIn("01-node.json", names)
+        self.assertIn("02-extra.yaml", names)          # 子目录（深度 2）可见
+        self.assertNotIn("server.key", names)          # 扩展名不在白名单
+        self.assertNotIn("notes.md", names)
+        self.assertEqual(out["roots"], [self.conf])
+
+    def test_missing_config_path_is_reported_not_faked(self):
+        from pcc import configs
+        ctx = _Ctx("")
+        out = configs.list_configs(ctx, self._host(), "xray", "server")
+        self.assertEqual(out["files"], [])
+        self.assertIn("reason", out)
+
+
+class ReadTest(ConfigViewBase):
+    def test_read_redacts_by_default(self):
+        from pcc import configs
+        path = os.path.join(self.conf, "01-node.json")
+        out = configs.read_config(self._ctx(), self._host(), "xray", "server", path)
+        self.assertTrue(out["redacted"])
+        self.assertNotIn("s3cr3t-value", out["text"])
+        self.assertNotIn("11111111-2222-3333-4444-555555555555", out["text"])
+        self.assertIn("vless", out["text"])            # 非敏感字段保留
+
+    def test_read_can_return_raw_when_asked(self):
+        from pcc import configs
+        path = os.path.join(self.conf, "01-node.json")
+        out = configs.read_config(self._ctx(), self._host(), "xray", "server",
+                                  path, redact=False)
+        self.assertFalse(out["redacted"])
+        self.assertIn("s3cr3t-value", out["text"])
+
+    def test_yaml_password_is_redacted(self):
+        from pcc import configs
+        path = os.path.join(self.conf, "sub", "02-extra.yaml")
+        out = configs.read_config(self._ctx(), self._host(), "xray", "server", path)
+        self.assertNotIn("topsecret", out["text"])
+        self.assertIn("listen: 443", out["text"])
+
+    def test_traversal_is_rejected(self):
+        from pcc import configs
+        with self.assertRaises(Exception) as cm:
+            configs.read_config(self._ctx(), self._host(), "xray", "server",
+                                os.path.join(self.conf, "..", "outside.json"))
+        self.assertEqual(getattr(cm.exception, "status", None), 400)
+
+    def test_absolute_escape_is_rejected(self):
+        from pcc import configs
+        with self.assertRaises(Exception) as cm:
+            configs.read_config(self._ctx(), self._host(), "xray", "server", "/etc/passwd")
+        self.assertEqual(getattr(cm.exception, "status", None), 400)
+
+    def test_missing_file_404(self):
+        from pcc import configs
+        with self.assertRaises(Exception) as cm:
+            configs.read_config(self._ctx(), self._host(), "xray", "server",
+                                os.path.join(self.conf, "nope.json"))
+        self.assertEqual(getattr(cm.exception, "status", None), 404)
+
+
+class RoleSeparationTest(ConfigViewBase):
+    def test_server_instance_cannot_read_client_configs(self):
+        from pcc import configs
+        with self.assertRaises(Exception) as cm:
+            configs.ensure_role_matches("client")
+        self.assertEqual(getattr(cm.exception, "status", None), 403)
+
+    def test_default_role_is_current(self):
+        from pcc import configs
+        self.assertEqual(configs.ensure_role_matches(None), "server")
+
+    def test_invalid_role_400(self):
+        from pcc import configs
+        with self.assertRaises(Exception) as cm:
+            configs.ensure_role_matches("router")
+        self.assertEqual(getattr(cm.exception, "status", None), 400)
+
+
+class RedactTextTest(unittest.TestCase):
+    def test_json_yaml_uri_forms(self):
+        from pcc import configs
+        src = ('{"password":"a","nested":{"secret":"b"},"keep":"c"}\n'
+               'password: d\n'
+               'vless://uuid@host:443?password=e&security=tls\n'
+               'PASSWORD=f\n')
+        out = configs.redact_text(src)
+        for leaked in ("a", "b", "d", "e", "f"):
+            self.assertNotIn(f'"{leaked}"', out)
+        self.assertIn("keep", out)
+        self.assertIn("security=tls", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

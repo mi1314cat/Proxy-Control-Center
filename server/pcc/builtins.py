@@ -40,7 +40,84 @@ def _project(params: dict) -> str:
     return str(params.get("project_id") or params.get("_project") or "")
 
 
-BACKUP_DIR = os.environ.get("PCC_AGENT_BACKUP_DIR", "/var/lib/proxy-control-center-agent/backups")
+def _backup_dirs() -> list[str]:
+    """备份归档目录候选，按优先级排列。
+
+    历史遗留：早期默认落在 `/var/lib/proxy-control-center-agent/backups`
+    （常驻 Agent 时代的路径，已与 PCC 数据目录脱钩）。现在优先用 PCC 自己的
+    数据目录，但**保留旧目录**，否则已存在的归档会读不到、恢复不了。
+    """
+    dirs: list[str] = []
+    for env in ("PCC_BACKUP_DIR", "PCC_AGENT_BACKUP_DIR"):
+        v = (os.environ.get(env) or "").strip()
+        if v:
+            dirs.append(v)
+    data = (os.environ.get("PCC_DATA_DIR") or "").strip()
+    if data:
+        dirs.append(os.path.join(data, "backups"))
+    dirs.append("/var/lib/proxy-control-center/backups")
+    dirs.append("/var/lib/proxy-control-center-agent/backups")   # legacy
+    seen, out = set(), []
+    for d in dirs:
+        d = os.path.normpath(d)
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _backup_dir() -> str:
+    """新归档写到第一个候选目录。"""
+    return _backup_dirs()[0]
+
+
+BACKUP_DIR = _backup_dir()
+
+
+def list_backups(project_id: str = "", role: str = "") -> dict:
+    """列出本机归档（只读）。路径不跨出候选目录。"""
+    prefix = f"{project_id}-{role}-" if project_id and role else ""
+    items = []
+    for d in _backup_dirs():
+        if not os.path.isdir(d):
+            continue
+        try:
+            names = sorted(os.listdir(d), reverse=True)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith((".tar.gz", ".tgz")):
+                continue
+            if prefix and not name.startswith(prefix):
+                continue
+            full = os.path.join(d, name)
+            if not os.path.isfile(full):
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            meta = {}
+            for meta_path in (full[:-7] + ".json", full.replace(".tgz", ".json")):
+                if os.path.isfile(meta_path):
+                    try:
+                        with open(meta_path, "r", encoding="utf-8") as fh:
+                            meta = json.load(fh) or {}
+                    except Exception:
+                        meta = {}
+                    break
+            items.append({
+                "path": full,
+                "name": name,
+                "dir": d,
+                "size": st.st_size,
+                "mtime": int(st.st_mtime),
+                "created_at": (meta or {}).get("created_at") or (meta or {}).get("ts") or "",
+                "paths": (meta or {}).get("paths") or [],
+                "restorable": bool(meta),
+            })
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return {"backups": items, "dirs": _backup_dirs()}
 
 
 # --------------------------------------------------------------------------- helpers
@@ -221,9 +298,9 @@ def _config_backup(params, log_cb, progress_cb):
             keep.append(t)
     if not keep:
         raise RuntimeError(f"nothing to back up for {pid} {role} (not installed?)")
-    os.makedirs(BACKUP_DIR, exist_ok=True)
+    os.makedirs(_backup_dir(), exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    out = os.path.join(BACKUP_DIR, f"{pid}-{role}-{stamp}.tar.gz")
+    out = os.path.join(_backup_dir(), f"{pid}-{role}-{stamp}.tar.gz")
     log_cb("meta", f"archiving {', '.join(keep)}")
     progress_cb(20, "creating archive")
     size = 0
@@ -300,7 +377,7 @@ def _system_diag(params, log_cb, progress_cb):
     out["services"] = units
     progress_cb(70, "agent environment")
     out["python"] = proc.capture(["python3", "-V"])[1]
-    out["agent_backup_dir"] = BACKUP_DIR
+    out["backup_dir"] = _backup_dir()
     out["disk_free"] = shutil.disk_usage("/").free
     progress_cb(100, "done")
     return out

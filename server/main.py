@@ -22,7 +22,8 @@ from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
                  api_sub, api_sub_admin,
                  api_system, api_tasks,
                  auth, hub,
-                 inventory, role, selfhost, sub_content, util, version)
+                 inventory, role, selfhost, sub_content, util, version, api_configs
+)
 from pcc.subscriptions import SubscriptionManager
 from pcc.pty.manager import PtyManager
 from pcc.runner import Runner  # noqa: E402
@@ -83,7 +84,8 @@ def build_app(ctx: Ctx) -> App:
     router = Router()
     for mod in (api_auth, api_hosts, api_tasks, api_system, api_pull,
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
-                api_deploy, api_client, api_panels, api_prefs, api_share_live):
+                api_deploy, api_client, api_panels, api_prefs, api_share_live,
+                api_configs):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")

@@ -5,7 +5,7 @@ import {
   Activity, Boxes, ChevronLeft, FileCode2, Info, ListTree, Play, RefreshCw,
   ScrollText, ServerCog, Settings2, Trash2, Plus, Search, TerminalSquare, Share2,
   ExternalLink, Wrench,
-  type LucideIcon,
+  type LucideIcon, Archive,
 } from 'lucide-react'
 import {
   api, fmtTime, KERNEL_LABEL, STATE_LABEL,
@@ -17,6 +17,16 @@ import {
   RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal,
 } from '../components/ui'
 import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
+
+interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
+interface BackupRow {
+  path: string; name: string; dir: string; size: number; size_h?: string
+  mtime: number; created_at?: string; paths?: string[]; restorable: boolean
+}
+interface ConfigDoc {
+  path: string; name: string; text: string; size: number; size_h: string
+  mtime: number | null; truncated: boolean; redacted: boolean
+}
 
 /** 只读内核：不提供任何写操作入口 */
 const READONLY = new Set(['hysteria2'])
@@ -271,7 +281,8 @@ export default function KernelWorkspace() {
         )}
         {tab === 'config' && (
           <ConfigTab project={project} actions={byGroup('config', 'lifecycle')} readonly={readonly}
-            onRun={runAction} core={core} />
+            onRun={runAction} core={core} hostId={hostId} currentRole={currentRole}
+            projectId={projectId} />
         )}
         {tab === 'service' && (
           <ServiceTab project={project} core={core} actions={serviceActions}
@@ -582,30 +593,208 @@ function ProtocolsTab({ project, actions, readonly, onRun, currentRole, structur
 }
 
 /* ------------------------------------------------------------------ 配置 */
-function ConfigTab({ project, actions, readonly, onRun, core }:
+function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRole, projectId }:
   { project: ProjectDef | null; actions: ActionDef[]; readonly: boolean
-    onRun: (a: ActionDef) => void; core: CoreState | null }) {
+    onRun: (a: ActionDef) => void; core: CoreState | null
+    hostId: string; currentRole: string; projectId: string }) {
+  const [files, setFiles] = useState<ConfigFileRow[]>([])
+  const [reason, setReason] = useState('')
+  const [picked, setPicked] = useState<string>('')
+  const [doc, setDoc] = useState<ConfigDoc | null>(null)
+  const [showSecret, setShowSecret] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [backups, setBackups] = useState<BackupRow[]>([])
+  const [backupReason, setBackupReason] = useState('')
+  const [restoring, setRestoring] = useState('')
+  const [err, setErr] = useState('')
+  const toast = useToast()
+
+  const load = useCallback(async () => {
+    if (!hostId || !projectId) return
+    setBusy(true); setErr('')
+    try {
+      const res = await api.get<{ files: ConfigFileRow[]; reason?: string }>(
+        `/api/hosts/${hostId}/configs?project_id=${encodeURIComponent(projectId)}` +
+        `&role=${encodeURIComponent(currentRole)}`)
+      setFiles(res.files ?? [])
+      setReason(res.reason ?? '')
+      if (!picked && (res.files ?? []).length) setPicked(res.files[0].path)
+      try {
+        const bk = await api.get<{ backups: BackupRow[]; reason?: string }>(
+          `/api/hosts/${hostId}/backups?project_id=${encodeURIComponent(projectId)}` +
+          `&role=${encodeURIComponent(currentRole)}`)
+        setBackups(bk.backups ?? [])
+        setBackupReason(bk.reason ?? '')
+      } catch { setBackups([]) }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally { setBusy(false) }
+  }, [hostId, projectId, currentRole, picked])
+
+  useEffect(() => { void load() }, [hostId, projectId, currentRole])  // eslint-disable-line
+
+  const open = useCallback(async (path: string) => {
+    setPicked(path); setBusy(true); setErr(''); setDoc(null)
+    try {
+      const res = await api.get<ConfigDoc>(
+        `/api/hosts/${hostId}/config?project_id=${encodeURIComponent(projectId)}` +
+        `&role=${encodeURIComponent(currentRole)}&redact=${showSecret ? 0 : 1}` +
+        `&path=${encodeURIComponent(path)}`)
+      setDoc(res)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally { setBusy(false) }
+  }, [hostId, projectId, currentRole, showSecret])
+
+  const restore = useCallback(async (b: BackupRow) => {
+    const actionId = currentRole === 'client' ? 'config.restore.client' : 'config.restore'
+    if (!confirm(`从归档恢复 ${projectId}/${currentRole}？\n\n${b.name}\n\n恢复前会自动做一次安全快照。`)) return
+    setRestoring(b.path)
+    try {
+      await api.post('/api/actions', {
+        host_id: hostId, project_id: projectId, action_id: actionId,
+        role: currentRole, params: { path: b.path }, confirm: actionId,
+      })
+      toast.push('ok', `已发起恢复：${b.name}（见任务日志）`)
+    } catch (e) {
+      toast.push('err', e instanceof Error ? e.message : '恢复失败')
+    } finally { setRestoring('') }
+  }, [hostId, projectId, currentRole, toast])
+
   return (
-    <div className="grid gap-3 lg:grid-cols-2">
+    <div className="space-y-3">
+      <div className="grid gap-3 lg:grid-cols-2">
+        <Card>
+          <CardHeader title="配置操作" icon={<Settings2 size={13} />} dense
+            subtitle="调用原项目自己的校验 / 备份 / 恢复" />
+          <div className="space-y-1.5 p-3">
+            {readonly ? <div className="text-[11.5px] text-muted">只读内核，无配置操作</div>
+              : actions.length ? actions.map((a) => <ActionRow key={a.id} action={a} onRun={onRun} />)
+                : <div className="text-[11.5px] text-faint">该项目没有登记配置类动作</div>}
+          </div>
+        </Card>
+        <Card>
+          <CardHeader title="配置位置" icon={<FileCode2 size={13} />} dense />
+          <div className="p-4">
+            <KV k="配置路径" v={core?.config_path || '—'} mono />
+            <KV k="安装目录" v={core?.install_dir || '—'} mono />
+            <KV k="协议数量" v={String((project?.roles?.server?.protocols ?? []).length)} />
+            <div className="mt-3 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+              下方「配置文件」是内核真实落盘的原文，<b>只读</b>。修改请走原生菜单或上方动作，
+              PCC 不写回任何配置。
+            </div>
+          </div>
+        </Card>
+      </div>
+
       <Card>
-        <CardHeader title="配置操作" icon={<Settings2 size={13} />} dense
-          subtitle="调用原项目自己的校验 / 备份 / 恢复" />
-        <div className="space-y-1.5 p-3">
-          {readonly ? <div className="text-[11.5px] text-muted">只读内核，无配置操作</div>
-            : actions.length ? actions.map((a) => <ActionRow key={a.id} action={a} onRun={onRun} />)
-              : <div className="text-[11.5px] text-faint">该项目没有登记配置类动作</div>}
+        <CardHeader title="配置文件" icon={<FileCode2 size={13} />} dense
+          subtitle={`只读 · ${files.length} 个文件`}
+          right={
+            <div className="flex items-center gap-2">
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
+                <input type="checkbox" className="h-3 w-3 accent-[var(--accent)]"
+                  checked={showSecret}
+                  onChange={(e) => { setShowSecret(e.target.checked); setDoc(null) }} />
+                显示敏感值
+              </label>
+              <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>
+                刷新
+              </button>
+            </div>
+          } />
+        <div className="grid gap-0 border-t border-line md:grid-cols-[260px_1fr]">
+          <div className="border-line p-2 md:border-r md:max-h-[460px] md:overflow-auto">
+            {busy && !files.length ? <div className="flex items-center gap-2 p-2 text-[11.5px] text-muted">
+              <Spinner /> 读取中…</div> : null}
+            {!files.length && !busy ? (
+              <div className="p-2 text-[11.5px] text-faint">
+                {reason || err || '没有找到配置文件'}
+              </div>
+            ) : null}
+            {files.map((f) => (
+              <button key={f.path}
+                onClick={() => void open(f.path)}
+                className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] transition
+                  ${picked === f.path ? 'bg-accent/10 text-fg' : 'text-muted hover:bg-elevated'}`}>
+                <span className="truncate font-mono">{f.name}</span>
+                <span className="shrink-0 text-[10.5px] text-faint">{f.size_h}</span>
+              </button>
+            ))}
+          </div>
+          <div className="min-w-0 p-3">
+            {err ? <div className="text-[11.5px] text-danger">{err}</div> : null}
+            {!doc && !err ? (
+              <div className="text-[11.5px] text-faint">选择左侧文件查看原文</div>
+            ) : null}
+            {doc && (
+              <>
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-faint">
+                  <span className="font-mono text-muted">{doc.path}</span>
+                  <Badge>{doc.size_h}</Badge>
+                  {doc.truncated && <Badge tone="warn">已截断</Badge>}
+                  {doc.redacted ? <Badge tone="info">敏感值已脱敏</Badge>
+                    : <Badge tone="warn">含原始敏感值</Badge>}
+                  <CopyButton text={doc.text} label="复制" />
+                </div>
+                <pre className="max-h-[420px] overflow-auto rounded-lg border border-line bg-elevated p-3
+                  font-mono text-[11.5px] leading-relaxed text-fg whitespace-pre-wrap break-all">
+{doc.text}
+                </pre>
+                {showSecret && (
+                  <div className="mt-2 text-[11px] text-warn">
+                    当前显示的是原始值（包含口令/密钥）。切换回来请取消勾选。
+                  </div>
+                )}
+              </>
+            )}
+            {busy && doc === null && files.length > 0 && (
+              <div className="flex items-center gap-2 text-[11.5px] text-muted">
+                <Spinner /> 读取中…</div>
+            )}
+          </div>
         </div>
       </Card>
+
       <Card>
-        <CardHeader title="配置位置" icon={<FileCode2 size={13} />} dense />
-        <div className="p-4">
-          <KV k="配置路径" v={core?.config_path || '—'} mono />
-          <KV k="安装目录" v={core?.install_dir || '—'} mono />
-          <KV k="协议数量" v={String((project?.roles?.server?.protocols ?? []).length)} />
-          <div className="mt-3 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed text-muted">
-            原始配置文件不在 Web 中直接编辑：请用「原生菜单 / 终端」进入原项目菜单，
-            或使用上方校验/备份动作。这样避免 PCC 变成第二个配置生成器。
-          </div>
+        <CardHeader title="备份归档" icon={<Archive size={13} />} dense
+          subtitle="PCC 自己做的一致性备份 · 可从这里恢复" />
+        <div className="border-t border-line">
+          {!backups.length ? (
+            <div className="p-3 text-[11.5px] text-faint">
+              {backupReason || '还没有归档。用上方「配置操作 → 备份」创建一个。'}
+            </div>
+          ) : (
+            <div className="max-h-[260px] overflow-auto">
+              <table className="w-full text-[11.5px]">
+                <thead className="sticky top-0 bg-card text-[10.5px] uppercase tracking-wide text-faint">
+                  <tr>
+                    <th className="px-3 py-1.5 text-left font-medium">归档</th>
+                    <th className="px-2 py-1.5 text-left font-medium">大小</th>
+                    <th className="px-2 py-1.5 text-left font-medium">时间</th>
+                    <th className="px-3 py-1.5 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {backups.map((b) => (
+                    <tr key={b.path} className="border-t border-line/60">
+                      <td className="px-3 py-1.5 font-mono text-[11px] text-muted">{b.name}</td>
+                      <td className="px-2 py-1.5 text-faint">{b.size_h || '—'}</td>
+                      <td className="px-2 py-1.5 text-faint">{fmtTime(b.mtime)}</td>
+                      <td className="px-3 py-1.5 text-right">
+                        <button className="btn-ghost btn-sm"
+                          disabled={!b.restorable || restoring === b.path}
+                          title={b.restorable ? '恢复这个归档' : '缺少 .json 元数据，拒绝恢复'}
+                          onClick={() => void restore(b)}>
+                          {restoring === b.path ? '恢复中…' : '恢复'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </Card>
     </div>
