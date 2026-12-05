@@ -5,9 +5,9 @@
 
 ```yaml
 最后更新: 2026-12-04
-阶段: 阶段二 · PCC 2.1 审计与优化（进行中，已完成前 3 批）
+阶段: 阶段二 · PCC 2.1 审计与优化（进行中，已完成前 4 批）
 PCC 分支: pcc/2.1-optimization
-PCC HEAD: 3e8b5f7
+PCC HEAD: fc0a793
 知识库对应四核 commit:
   sing-box:  b20c374
   mihomo:    86e749f
@@ -33,8 +33,9 @@ PCC HEAD: 3e8b5f7
 | 2026-12-04 | P0 备份归档列表 + 恢复界面 | `80b9683` | `tests/test_backups.py` 8 项 |
 | 2026-12-04 | P0 消除订阅同步虚假成功 | `56059c5` | `tests/test_client_sub.py` +5 项 |
 | 2026-12-04 | P2 首页最近活动聚合（缺口 #6） | `3e8b5f7` | `tests/test_activity.py` 6 项 |
+| 2026-12-04 | P1 客户端同步「内核原生 CLI 直调」路径（T-E1） | `fc0a793` | `tests/test_client_sub.py` +12 项（native-cli 预检/成功/失败/假成功/顺序） |
 
-测试总数：409 → **449 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
+测试总数：409 → 449 → **461 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
 路由 86 → 90；新增模块 `configs.py` / `api_configs.py` / `activity.py`。
 
 ## 三、进行中
@@ -45,13 +46,12 @@ PCC HEAD: 3e8b5f7
 
 | 顺序 | 优先 | 事项 | 说明 |
 |---|---|---|---|
-| 1 | P1 | ~~Mihomo/Xray 客户端多来源导入~~ → **改为**：客户端同步的"内核原生 CLI 直调"路径 | `kctl.sh` 生产不存在（V-00），但 `client.sh sub` / `xbd node sub` 是内核已有的非交互入口（C 类）。PCC 可在**严格预检**下直接调用：客户端安装目录必须存在、CLIENT_ROOT 必须指向客户端根（防 V-30 的 `ROOT` 回落）、prefix 必须由 PCC 指定、失败必须回滚 |
-| 2 | P1 | Sing-box 订阅来源展示 | 客户端订阅面板按来源分组展示 prefix/节点数/最近同步结果（数据已有，纯前端 + 一个聚合字段） |
-| 3 | P2 | Mihomo Provider / 策略组结构化展示 | 读 `providers/*.yaml` + `config.yaml` 的 `proxy-groups`，只读树形展示 |
-| 4 | P2 | 常驻日志视图 | 用 `journalctl -u <unit> -n N` 的只读采集 + SSE 追加，不做无限滚动全量 |
-| 5 | P2 | 内核维度历史指标 | metrics 表按 project_id 采样（PCC 自己的采样器，不碰内核） |
-| 6 | P2 | 三个内核工作区交互统一 | Workspace 的 Tab 顺序/空态/动作分组对齐 |
-| 7 | P3 | UI 组件统一 | 按钮/卡片/状态/空态/错误提示收敛到 `components/ui.tsx` |
+| 1 | P1 | Sing-box 订阅来源展示 | 客户端订阅面板按来源分组展示 prefix/节点数/最近同步结果（数据已有，纯前端 + 一个聚合字段） |
+| 2 | P2 | Mihomo Provider / 策略组结构化展示 | 读 `providers/*.yaml` + `config.yaml` 的 `proxy-groups`，只读树形展示 |
+| 3 | P2 | 常驻日志视图 | 用 `journalctl -u <unit> -n N` 的只读采集 + SSE 追加，不做无限滚动全量 |
+| 4 | P2 | 内核维度历史指标 | metrics 表按 project_id 采样（PCC 自己的采样器，不碰内核） |
+| 5 | P2 | 三个内核工作区交互统一 | Workspace 的 Tab 顺序/空态/动作分组对齐 |
+| 6 | P3 | UI 组件统一 | 按钮/卡片/状态/空态/错误提示收敛到 `components/ui.tsx` |
 
 > 出站与规则集可视化继续搁置（产品决策 D-010）。
 
@@ -80,11 +80,12 @@ PCC HEAD: 3e8b5f7
 | `80b9683` | 角色能力闸门 + 配置原文只读查看 + 备份归档列表 |
 | `56059c5` | 订阅同步回执不再虚假成功 |
 | `3e8b5f7` | 首页最近活动聚合（任务 + 审计） |
+| `fc0a793` | 客户端同步「内核原生 CLI 直调」路径（T-E1） |
 
 ## 八、新会话接手检查清单
 
 1. `git -C <PCC> status --porcelain` 是否干净；HEAD 是否仍是上表最后一个提交
 2. 四个内核 `rev-parse --short HEAD` 是否仍为 b20c374 / 86e749f / 38ac5fe / 515dee0
-3. `python3 -m unittest discover -s tests` 是否 449 项全绿
+3. `python3 -m unittest discover -s tests` 是否 461 项全绿
 4. `cd web && npx tsc --noEmit && npm run build` 是否通过
 5. 从「四、下一项任务」第 1 项继续

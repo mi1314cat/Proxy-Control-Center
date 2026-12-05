@@ -28,7 +28,9 @@
    拉取 → 格式校验 → 调用原项目校验器 → 备份 → 原子替换 → 重启 → 失败回滚
         │
         ├── 若内核声明 isolated=true → 交给内核原生导入（kctl.sh）
-        └── 否则 → PCC 写独立片段（仅 sing-box）+ tag 去重
+        ├── 否则若可写分片 → PCC 写独立片段（仅 sing-box）+ tag 去重
+        └── 否则若客户端布局齐全 → native-cli 直调内核非交互入口（mihomo / xray）
+            再不行 → 明确拒绝
 ```
 
 ## 2. 额度与 ticket（`subscriptions.py`）
@@ -73,13 +75,21 @@ def cli_import_supported(kernel):
 背景：2026-12-04 在 CC 上，PCC 片段路径与 sing-box CLI 路径对**同一来源**重复写入
 → `duplicate outbound tag` → 客户端配置损坏（见 `../issues/resolved.md` R-01）。
 
-### 4.2 回退路径（当前实际生效的那条）
+### 4.2 回退路径与第三优先路径
 
 因为四家里只有 mihomo / xray 声明了 `isolated`，而这两家的 `kctl.sh` **生产机上根本不存在**
-（见 `../capabilities/cli-interface.md` §3），所以**实际上所有内核都走回退路径**：
+（见 `../capabilities/cli-interface.md` §3），所以实际生效的路径是：
 
 - sing-box：PCC 写 `90-pcc-<prefix>.json` 独立片段 + tag 去重
-- 其他内核：调用内核自己的导入入口（`client.sh add` / `xbd`），由 PCC 负责备份与回滚
+- mihomo / xray：优先走 **native-cli**（T-E1，`client_sub._apply_via_native_cli`）——
+  直调内核自带的非交互入口 `client.sh sub <url>` / `xbd node sub <url> <组名>`；
+  只有「explicit 客户端根 + 客户端布局 + client 角色」三者齐全才执行，
+  服务端布局（V-30）或布局缺失一律拒绝
+- 其余情况：明确拒绝，绝不手工拼配置或写单文件覆盖
+
+native-cli 的成功必须能在内核自己的落盘物里复核：mihomo 检查
+`conf/providers/<name>.yaml` 真的新增/更新，xray 检查 `runtime/subs.json` 的对应组
+有 `nodes[]` 且台账被更新；内核返回 0 但落盘物没变 → 判失败（防假成功）。
 
 ## 5. 各内核的客户端导入差异（决定失败模式）
 
