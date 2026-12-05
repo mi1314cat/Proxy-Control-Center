@@ -38,6 +38,19 @@ PCC HEAD: fc0a793
 测试总数：409 → 449 → **461 项全绿**。前端 `tsc` 零错误、`vite build` 通过。
 路由 86 → 90；新增模块 `configs.py` / `api_configs.py` / `activity.py`。
 
+## 二之一、批次 1（多代理）结果
+
+| 仓库 | 分支 | commit | 内容 | 状态 |
+|---|---|---|---|---|
+| sing-box-core | `pcc/2.1-min-fixes` | `f9267e0` | kctl：V-15 apply / V-18 缺值死循环 / V-19 计数口径 | 已审核通过，未推送 |
+| mihomo--core | `pcc/2.1-min-fixes` | `c5e6283` | kctl：**V-30 P0** 客户端根禁回落 + V-35 `--json` 生效 | 已审核通过，未推送 |
+| xray--core | `pcc/2.1-min-fixes` | `87a14fc` | `xbd` V-41 台账清理 / V-40 status --json | 已审核通过，未推送 |
+| hysteria2-core | `pcc/2.1-min-fixes` | `3e3a6c4` | V-63 `import re`（1 行） | 已审核通过，未推送 |
+| PCC | `pcc/2.1-optimization` | `fc0a793` + `4a36932` | native-cli 通道 + 审核修复 | 测试 472 全绿，未推送 |
+
+独立审核（Beam Contributor）结论：**不通过** → 2 严重 + 6 中等已修（见 `PROJECT-BOARD.md` R-1 表）。
+剩余中等项（更多脱敏形态、`root="/"` 边界、更多端点闸门、测试加强）进批次 2。
+
 ## 三、进行中
 
 无（本批已收尾并提交）。下一批按下面队列继续。

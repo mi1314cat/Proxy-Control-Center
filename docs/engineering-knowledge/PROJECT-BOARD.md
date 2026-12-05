@@ -42,7 +42,7 @@
 | T-D2 | hysteria2 | D | 核验(只读) | V-64 快捷方式指向旧面板、V-65 `unlog.sh` 不移除 override、V-62 kctl source 不安全 | 结论 + 最小修复设计 |
 | T-E1 | PCC | E | 功能 | 客户端同步的**内核原生 CLI 直调**（kctl 不可用时的 C 类入口），含严格预检与回滚 | 单测覆盖预检/拒绝/回滚；449+ 全绿；tsc/build 通过 |
 
-### 批次 2（待批次 1 审核后）
+### 批次 2（已排定，未下发）
 - sing-box V-22 `install.sh` 未定义 `$ARROW` / `close_port`（安装器半失败）→ 需产品确认是否动安装器
 - sing-box V-21 `batch.sh` 永远 exit 0；V-24 `ExecReload` 残留
 - mihomo V-32 修复（订阅重建 no-op）
@@ -55,17 +55,32 @@
 - V-10 VERSION 机制（影响所有已装机器的更新链）
 - V-00 kctl.sh 分发（改三家安装器）
 
-## 三、状态
+## 三、状态（批次 1 已全部交付并审核）
 
-| 任务 | 状态 | 分支 | commit | 备注 |
+| 任务 | 状态 | 分支 | commit | 主 Agent 审核结论 |
 |---|---|---|---|---|
-| T-D1 | ✅ 已交付并通过审核 | `pcc/2.1-min-fixes` | `3e3a6c4` | 1 行修复 `import re`；主 Agent 已复核 diff |
-| T-D2 | ✅ 已交付（核验） | — | — | V-64/V-65/V-62 全部成立；**修正了 V-65 的表述**（find 对单文件会求值，真实缺陷是 append 使 mtime 恒新 + 无法裁剪行） |
-| T-A1/A2 | 执行中 | `pcc/2.1-min-fixes` | — | — |
-| T-B1/B2 | 执行中 | `pcc/2.1-min-fixes` | — | — |
-| T-C1/C2 | 执行中 | `pcc/2.1-min-fixes` | — | — |
-| T-E1 | 已下发，执行中 | `pcc/2.1-optimization` | — | — |
-| R-1 独立审核 | 待批次 1 交付后启动 | — | — | Beam Contributor |
+| T-A1 sing-box kctl 修复 | ✅ 通过 | `pcc/2.1-min-fixes` | `f9267e0` | 仅动 `kctl.sh`(+106/−16)；只读 `_need_value`/`server_node_files` 后接受；新增 `cmd_client_apply` 只编排既有 check+restart，未自造逻辑 |
+| T-A2 sing-box 核验 | ✅ 通过 | — | — | V-10/11/12/13/14 全部成立，且**修正了我们此前的表述**（V-19 的 01-dns 不在 server nodes 里，真正样本是 portforward） |
+| T-B1 mihomo V-30/V-35 | ✅ 通过 | `pcc/2.1-min-fixes` | `c5e6283` | 比任务书更彻底：额外拆掉 `$ROOT/src/client.sh` 借道（第二条写入通路）；修前哨兵被改写、修后逐位不变 |
+| T-B2 mihomo 核验 | ✅ 通过 | — | — | V-32 **双重缺陷**（路径恒假 + `--out-dir` 必填）；V-33 成立；V-34 事实成立但**无消费者** |
+| T-C1 xray V-41/V-40 | ✅ 通过 | `pcc/2.1-min-fixes` | `87a14fc` | 仅动 `Client/lib/actions.sh`(+56/−5)；`bash -n` OK；含降权写失败时不再静默 |
+| T-C2 xray 核验 | ✅ 通过 | — | — | V-42 理由不成立（`preset_batch.sh` 实测可非交互建节点）；V-43 成立；**附带发现上游缺陷** V-70 |
+| T-D1 hy2 V-63 | ✅ 通过 | `pcc/2.1-min-fixes` | `3e3a6c4` | 1 行 `import re`；主 Agent 复核 diff；反向对照复现 NameError |
+| T-D2 hy2 核验 | ✅ 通过 | — | — | V-64/65/62 成立；**修正 V-65 表述**（find 对单文件会求值） |
+| T-E1 PCC native-cli | ✅ 通过（有条件） | `pcc/2.1-optimization` | `fc0a793` | 预检四条件齐全、假成功有复核、测试 +12；**未在真实内核上验证**（本机无客户端布局）→ 需 CC 真机验收 |
+| R-1 独立审核（Beam） | ❌ **不通过 → 已修复** | — | — | 2 严重 + 8 中等，见下 |
+
+### R-1 审核结果与本轮处置
+
+| 编号 | 审核结论 | 处置 |
+|---|---|---|
+| A2a 严重 | `redact_text` 遇转义引号截断，产出非法内容 | ✅ 已修（支持 `\"` 转义 + 补 pwd/api_key/password_hash + URL userinfo） |
+| D3 严重 | `config.restore` 未校验归档来源，任意 tar.gz 解到 `/` | ✅ 已修（realpath 必须落在 `_backup_dirs()`） |
+| B1 中 | `role=any` 全按 server 推导，客户端被误拒 | ✅ 已修（按 `current()` 推导） |
+| C3 中 | `after<=before` 把正常同名更新报成异常 | ✅ 已修（`after<before`） |
+| C2 中 | dry_run 空列表返回「预览 0/0」 | ✅ 已修 |
+| F 中 | 切换「显示敏感值」后不重读文件 | ✅ 已修（`openWith(path, raw)`） |
+| A2/A1/A4/D1/B4/E 中/轻 | 更多脱敏形态、`root="/"` 边界、更多端点无闸门、测试偏弱 | ⏳ 记入下一批（见下） |
 
 ## 四、审核要求（主 Agent 逐条检查）
 

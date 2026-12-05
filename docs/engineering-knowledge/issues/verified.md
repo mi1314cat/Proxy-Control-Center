@@ -18,6 +18,14 @@
 | V-02 | P1 | sing-box 原生 JSON 导入**不加前缀**；台账前缀靠"从 tag 首段猜"，多服务器得到同一前缀 | `client.sh:1157-1210`（转换分支才有 prefix）+ `:1316-1336`（猜前缀）+ `kctl.sh:378-390`（`node-<prefix>-*` glob 删除） | 两台服务器同名覆盖；按来源删除会**连带删另一台节点** |
 | V-03 | P2 | 历史文档互相矛盾的行数：mihomo 646/690 vs 实测 675；xray 453 vs 实测 465 | `docs/KERNEL_PROJECTS_CHANGESET.md:16-19`、`docs/PROJECT_STATUS.md:27-28` | 交接失真 |
 
+## 0.1 批次 1 子代理新发现（2026-12-04）
+
+| V-70 | P1 | `tools/preset_batch.sh:389` 只在 tls/nginx/reality 分支初始化 `CERT_FILE/KEY_FILE`，`:457` 无条件引用 → `security=none` 的预置（如 `vless:3`）在 `set -u` 下报 `CERT_FILE: unbound variable`，节点建不出来 | xray 子代理 C 实测 | xray 非 TLS 预置批量建节点失败 |
+| V-71 | P2 | mihomo `kctl client list` 读 `added_at`，而写入侧 `client.sh:1087` 写的是 `imported_at` → 时间字段恒为空 | 子代理 B 发现 | 列表信息缺失（不影响功能） |
+| V-72 | P3 | mihomo `capabilities.server_root` 实际输出 `$ROOT/conf` 而非 `$ROOT` | 子代理 B 发现 | 调用方按声明拼路径会错一层 |
+| V-73 | P1 | xray `kctl` 的 `server nodes` fallback 不跳过 `*-front` 前置入站（`nodes.py:264-296` 会跳过），字段也比 `nodes.py` 薄 → 生产上 node_count 偏大 | 子代理 C 发现 | 计数不准（fallback 是生产常态） |
+| V-74 | P1 | sing-box AnyTLS+Reality **必须**带 `utls`：实测仅补 `tls.reality` 会 `FATAL "uTLS is required by reality client"`，补 `utls{chrome}` 才 PASS | 子代理 A 实测 | 修复 V-11 时若漏 utls 仍然不可用 |
+
 ## 1. sing-box（`b20c374`）
 
 | # | 等级 | 问题 | 证据 | 影响 |
