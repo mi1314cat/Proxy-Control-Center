@@ -97,6 +97,10 @@
         "status": "experimental",
         "note": "src/conf/uninstall.sh menu"
       },
+      "uninstall_client": {
+        "status": "experimental",
+        "invoke": "bash client.sh uninstall（两级原生确认）"
+      },
       "update_project_scripts": {
         "status": "supported",
         "invoke": "git fetch in source cache"
@@ -142,54 +146,6 @@
     "notes": "审计发现: install.sh update 子命令不存在；batch.sh 永远 exit 0，成功与否必须看 sing-box.sh check；share.sh create 会撤销同 tag 的旧 token。"
   },
   "actions": [
-    {
-      "id": "panel.open.client",
-      "title": "打开 Sing-box 客户端面板（原生菜单）",
-      "role": "client",
-      "group": "system",
-      "risk": "low",
-      "description": "直接进入本项目自己的客户端面板。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_install_dir}/client.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "sb-client",
-          "client.sh",
-          "src/client/client.sh"
-        ]
-      },
-      "requires_confirm": false,
-      "confidence": "verified"
-    },
-    {
-      "id": "panel.open",
-      "title": "打开 Sing-box 服务端面板（原生菜单）",
-      "role": "server",
-      "group": "system",
-      "risk": "low",
-      "description": "直接进入本项目自己的服务端面板。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/sing-box.sh",
-        "steps": [],
-        "args": [
-          "menu"
-        ],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "sing-box.sh"
-        ]
-      },
-      "requires_confirm": false,
-      "confidence": "verified"
-    },
     {
       "id": "service.start",
       "title": "启动服务",
@@ -618,6 +574,62 @@
       "supports_progress": true
     },
     {
+      "id": "panel.open.client",
+      "title": "进入 Sing-box 客户端面板（本角色菜单）",
+      "role": "client",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的客户端面板：不带子命令时 client.sh 打开交互菜单（节点 / 服务 / 设置 / Web UI），装完 install.sh client 进的也是同一个菜单。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/client.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "sb-client",
+          "client.sh",
+          "src/client/client.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "panel.open",
+      "title": "进入 Sing-box 服务端面板（本角色菜单）",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的服务端面板（menu 子命令 = show_menu），节点 / 协议 / 内核 / 分享全在终端里操作。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/sing-box.sh",
+        "steps": [],
+        "args": [
+          "menu"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "sing-box.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "core.install.server",
       "title": "安装 Sing-box 服务端（交互）",
       "role": "server",
@@ -761,11 +773,11 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Sing-box 服务端（交互菜单）",
+      "title": "卸载 Sing-box 服务端（原生卸载器）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "src/conf/uninstall.sh menu",
+      "description": "src/conf/uninstall.sh 先列「将被影响」清单、再列「绝不触碰」清单，要人输入 yes 才动（脚本头 4 行文档化 --force / --wipe；这两个旗标会跳过原生确认，所以这里**不传**，让确认留在终端里）。它会停单元、删 /etc/systemd/system/sing-box.service 与 sing-box-share.service、删 $SB_ROOT，公共基础服务 proxy-share-service 不会被带走。",
       "params": {},
       "exec": {
         "kind": "pty",
@@ -787,7 +799,64 @@
       "confidence": "experimental",
       "timeout": 900,
       "scope": "core",
-      "supports_progress": true
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "sing-box.service、sing-box-share.service（停止并删除单元文件）",
+          "$SB_ROOT 整目录：面板脚本 / config（全部节点配置）/ out（分享链接）/ 备份",
+          "分享链接会一起失效（要另行在面板里吊销）"
+        ],
+        "keeps": [
+          "公共基础服务 proxy-share-service 及其数据（M/SB/X 共用）",
+          "证书文件（/etc/letsencrypt、/root/catmi/cloudflare/cert 等）",
+          "systemd 上的其它服务（xray / caddy / nginx / docker 等）",
+          "/usr/local/bin/sb-client 若与本机无关则不动"
+        ]
+      }
+    },
+    {
+      "id": "core.uninstall.client",
+      "title": "卸载 Sing-box 客户端（原生卸载器）",
+      "role": "client",
+      "group": "lifecycle",
+      "risk": "critical",
+      "description": "client.sh 的 uninstall 子命令（src/client/client.sh:544 do_uninstall，菜单 18 与 CLI 分派都指向它）：它是原项目自己的卸载入口。两级原生确认——先输入 yes 停服务删单元，再问一次 [y/N] 是否删$CLIENT_ROOT；全部交互都留在终端里，PCC 不代替你回答。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/client.sh",
+        "steps": [],
+        "args": [
+          "uninstall"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "client.sh",
+          "src/client/client.sh",
+          "src/client.sh"
+        ],
+        "search_globs": [
+          "client*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": true,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "sb-client.service / sb-client-adhoc（停止、禁用、删单元文件）",
+          "第二问答 y 时：/opt/sb-client 整目录（内核 / 节点 / 配置 / Web UI）",
+          "第二问答 y 时：/usr/local/bin/sb-client 与 /etc/sb-client.env"
+        ],
+        "keeps": [
+          "本机其它服务（xray / mihomo / docker 等）与其它代理目录",
+          "第二问答 n 时保留 /opt/sb-client（可手动恢复）"
+        ]
+      }
     },
     {
       "id": "node.create",
@@ -809,7 +878,9 @@
             "tuic",
             "anytls",
             "shadowtls",
-            "naive"
+            "naive",
+            "snell",
+            "reality"
           ],
           "hint": "只用于选菜单脚本；具体参数以终端里面板的提问为准",
           "presets": {
@@ -925,7 +996,9 @@
             "tuic",
             "anytls",
             "shadowtls",
-            "naive"
+            "naive",
+            "snell",
+            "reality"
           ]
         },
         "port": {

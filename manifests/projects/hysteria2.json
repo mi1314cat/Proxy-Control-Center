@@ -49,15 +49,15 @@
       },
       "install_client": {
         "status": "experimental",
-        "note": "kernel install + URI import"
+        "note": "kernel install + URI import（面板 2 客户端 → 7 内核管理 → 1 安装/更新内核，再 1 节点管理 导入）"
       },
       "uninstall_server": {
         "status": "experimental",
         "note": "rm -rf /etc/hysteria including copied certs"
       },
       "uninstall_client": {
-        "status": "absent",
-        "note": "no client-only teardown in the project"
+        "status": "partial",
+        "note": "上游没有只卸客户端的入口；能删的只有主菜单 4→4 卸载全部（会连服务端一起清掉），/root/catmi/hy2_client 会保留"
       },
       "update_project_scripts": {
         "status": "supported",
@@ -104,29 +104,6 @@
     "notes": "上游 hy2-panel.sh 是发行入口，功能完整的是 hy2-panel-b.sh v2.1.6；部分机器上安装的 hy2-panel.sh 只是 curl|bash 下载壳，解析器会把它排到最后并提示先 core.update_project。"
   },
   "actions": [
-    {
-      "id": "panel.open",
-      "title": "打开 Hysteria2 面板（原生菜单）",
-      "role": "server",
-      "group": "system",
-      "risk": "low",
-      "description": "直接进入本项目自己的管理面板（服务端/客户端菜单都在其中）。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/hy2-panel.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "hy2-panel.sh",
-          "hy2-panel-b.sh"
-        ]
-      },
-      "requires_confirm": false,
-      "confidence": "verified"
-    },
     {
       "id": "service.start",
       "title": "启动服务",
@@ -555,12 +532,76 @@
       "supports_progress": true
     },
     {
+      "id": "panel.open.client",
+      "title": "进入 Hysteria2 客户端面板（本角色菜单）",
+      "role": "client",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进本角色菜单：upstream 已支持 argv，`hy2-panel-b.sh client` → 客户端面板（节点 / 当前节点 / 代理设置 / 客户端服务 / 诊断 / 日志 / 内核管理 / 中继），不会再问服务端还是客户端。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [],
+        "args": [
+          "client"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "panel.open",
+      "title": "进入 Hysteria2 服务端面板（本角色菜单）",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进本角色菜单：upstream 已支持 argv，`hy2-panel-b.sh server` → 服务端菜单（多节点 / 日志 / 服务 / 客户端配置 / 分流），不会再问服务端还是客户端。内核安装与「卸载全部」在主菜单 4) 系统与内核 下（本菜单没有），要用那里请从「更新内核 / 卸载」动作进，它们刻意不传子命令。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [],
+        "args": [
+          "server"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "core.install.server",
       "title": "安装 Hysteria2 服务端（交互菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "原项目没有非交互入口，只能驱动面板菜单：1) 服务端 → 1) 安装。若是下载壳（curl|bash），先执行 core.update_project 固定源码。",
+      "description": "原项目没有非交互入口，只能驱动面板菜单：主菜单 4) 系统与内核 → 3) 整机初始化 / 重装（装内核 + 默认节点，**覆盖式**）或 1) 内核安装 / 升级。若是下载壳（curl|bash），先执行 core.update_project 固定源码。",
       "params": {},
       "exec": {
         "kind": "pty",
@@ -585,12 +626,44 @@
       "supports_progress": true
     },
     {
+      "id": "core.install.client",
+      "title": "安装 Hysteria2 客户端（交互菜单）",
+      "role": "client",
+      "group": "lifecycle",
+      "risk": "high",
+      "description": "客户端路径全部在面板里（没有独立的客户端安装脚本）：直接进客户端面板后 7) 内核管理 → 1) 安装 / 更新内核，再 1) 节点管理 导入订阅 URI / 节点 yaml（写 /root/catmi/hy2_client/current.yaml）。本动作只负责把面板打开到本角色菜单，装什么、导哪个节点由你在终端里选。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [],
+        "args": [
+          "client"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "experimental",
+      "timeout": 1800,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "core.update_kernel",
       "title": "更新 Hysteria2 内核（交互菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "high",
-      "description": "面板 4) 安装/更新内核 → 1. 安装/更新内核（hy2-panel-b.sh:2292）。",
+      "description": "主菜单 4) 系统与内核 → 1) 内核安装 / 升级（sys_kernel_menu 的 1 → update_hysteria，会重启全部节点）。客户端内核在 2) 客户端 → 7) 内核管理。",
       "params": {},
       "exec": {
         "kind": "pty",
@@ -616,11 +689,11 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Hysteria2 服务端（交互菜单）",
+      "title": "卸载 Hysteria2 服务端（原生卸载，含整机）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "菜单 4 → 4 卸载；会删除 /etc/hysteria 含已复制的真实证书 —— 先看影响预览。原项目要求输入字面量 DEL/yes 二次确认。",
+      "description": "面板 4) 系统与内核 → 4) 卸载全部（hy2-panel-b.sh:3243 sys_kernel_menu 的 4 号）→ uninstall_hysteria：上游唯一的卸载入口，按 y/yes 确认。先列影响预览再动手；想保留节点配置请先自行导出。",
       "params": {},
       "exec": {
         "kind": "pty",
@@ -642,7 +715,63 @@
       "confidence": "experimental",
       "timeout": 900,
       "scope": "core",
-      "supports_progress": true
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "/etc/hysteria（所有节点 yaml 与已复制的真实证书）",
+          "/root/catmi/hy2/nodes 与 /root/catmi/hy2/out（导出的客户端产物）",
+          "hysteria-server@* / hysteria-server / hysteria-client / relay 单元（停止并禁用，relay 单元文件删除）",
+          "Hysteria2 内核二进制本身（面板不会删，卸载流程也不删它）"
+        ],
+        "keeps": [
+          "面板脚本自身（hy2-panel*.sh 留在原处，避免卸载时把 SSH 会话带断）",
+          "/tmp/hysteria-uninstall-bak/hysteria-<时间戳>.tar.gz（卸载前自动打包）",
+          "/root/catmi/hy2_client（客户端当前配置与节点，本流程不碰）",
+          "外部 nginx / Cloudflare Origin CA 证书（只被引用过路径）"
+        ]
+      }
+    },
+    {
+      "id": "core.uninstall.client",
+      "title": "卸载 Hysteria2 客户端（原生面板，无专属入口）",
+      "role": "client",
+      "group": "lifecycle",
+      "risk": "critical",
+      "description": "⚠ 上游（hysteria2-core@485977b，hy2-panel-b.sh）没有客户端专属的卸载/删除入口：client_dashboard 的 4) 客户端服务 只有启动/停止/重启/状态，机器入口也只提供 __node_create / __node_delete / __config_validate。本动作刻意不传 client（客户端面板里没有卸载项），打开主菜单后能用的是 4) 系统与内核 → 4) 卸载全部 —— 它会**连服务端一起**清掉。只想停用客户端请改用 service.stop.client；整机卸载不会删 /root/catmi/hy2_client（客户端配置会保留，但内核二进制会没）。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/hy2-panel-b.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "hy2-panel-b.sh",
+          "hy2-panel.sh"
+        ],
+        "search_globs": [
+          "hy2-panel*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": true,
+      "confidence": "unverified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "hysteria-client.service（停止并禁用）—— 这是本角色会被影响的单元",
+          "⚠ 若在面板里选 4→4 卸载全部：/etc/hysteria 与所有 hysteria-server@* 单元会一起消失（服务端也一起没）",
+          "Hysteria2 内核二进制（/usr/local/bin/hysteria）"
+        ],
+        "keeps": [
+          "/root/catmi/hy2_client（客户端 current.yaml 与节点目录）",
+          "/tmp/hysteria-uninstall-bak/hysteria-<时间戳>.tar.gz（自动备份）",
+          "面板脚本自身、外部证书、nginx 站点"
+        ]
+      }
     },
     {
       "id": "node.create",
@@ -650,7 +779,7 @@
       "role": "server",
       "group": "nodes",
       "risk": "medium",
-      "description": "面板路径 1 服务端 → 1 安装/管理 → 2 新增节点（hy2-panel-b.sh:1434 的提示文案），后续问题在终端里逐项回答；伪装域名 / 端口跳跃 / obfs 都可留空走默认。",
+      "description": "主菜单 1) 服务端 → 1) 多节点管理 → 2) 新增节点（node_menu 的 2），后续问题在终端里逐项回答；伪装域名 / 端口跳跃 / obfs 都可留空走默认。",
       "params": {
         "name": {
           "kind": "name",
@@ -716,7 +845,7 @@
       "role": "server",
       "group": "nodes",
       "risk": "high",
-      "description": "打开面板的多节点管理菜单，选删除；原项目要求输入字面量 DEL 作为二次确认，终端里会原样提示。",
+      "description": "打开面板的多节点管理菜单（1) 服务端 → 1) 多节点管理），选 4) 删除节点；原项目要求输入大小写字面量 DEL 二次确认，删前会先备份到 /tmp/hy2-node-del-bak。",
       "params": {},
       "exec": {
         "kind": "pty",

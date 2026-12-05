@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Activity, AlertTriangle, Boxes, ChevronLeft, FileCode2, Info, Layers, ListTree,
-  Play, RefreshCw, ScrollText, ServerCog, Settings2, Trash2, Plus, Search,
+  Activity, AlertTriangle, Boxes, ChevronLeft, Download, FileCode2, Info, Layers,
+  ListTree, Play, RefreshCw, ScrollText, ServerCog, Settings2, Trash2, Plus, Search,
   TerminalSquare, Share2, ExternalLink, Wrench,
   type LucideIcon, Archive,
 } from 'lucide-react'
@@ -16,7 +16,7 @@ import {
   Badge, Card, CardHeader, EmptyState, Field, KV, PageHeader, ProjectMark,
   RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal,
 } from '../components/ui'
-import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
+import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
 interface BackupRow {
@@ -77,8 +77,14 @@ export default function KernelWorkspace() {
   const [runner, setRunner] = useState<ActionDef | null>(null)
   const [panel, setPanel] = useState<PanelInfo | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
+  /** 交互式（PTY）动作的 id 集合：这些动作不能进任务队列，只能开网页终端。
+   *  清单的 to_public() 不暴露 exec，所以用既有的 /api/pty/actions 取这份名单。 */
+  const [ptyIds, setPtyIds] = useState<Set<string>>(new Set())
 
   const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
+  /** 入口文案用角色名，而不是"服务端 / 客户端"二选一 —— 这台机器是什么角色，
+   *  点进去就是那个菜单（用户反馈：不该再问选哪个）。 */
+  const roleLabel = currentRole === 'server' ? '服务端' : '客户端'
   const readonly = READONLY.has(projectId)
   /** provider / 策略组结构只对 mihomo 客户端有意义（服务端是 listeners 那套） */
   const showStructure = projectId === 'mihomo' && currentRole === 'client'
@@ -117,6 +123,13 @@ export default function KernelWorkspace() {
 
   useEffect(() => { void load() }, [load])
 
+  /** 交互式动作名单（GET /api/pty/actions 只列 kind=pty 的动作）。 */
+  useEffect(() => {
+    api.get<{ actions: { project_id: string; action_id: string }[] }>('/api/pty/actions')
+      .then((r) => setPtyIds(new Set((r.actions ?? []).map((a) => `${a.project_id}/${a.action_id}`))))
+      .catch(() => setPtyIds(new Set()))
+  }, [])
+
   /** 当前角色可用的动作（只读内核一律为空） */
   const actions = useMemo(() => {
     if (readonly || !project) return []
@@ -139,14 +152,31 @@ export default function KernelWorkspace() {
   /** 分享动作（group = sharing） */
   const shareActions = useMemo(() => byGroup('sharing'), [byGroup])
 
+  /** 单内核生命周期：安装 / 重装 / 卸载（只取本角色的那一条） */
+  const lifecycle = useMemo(() => {
+    const find = (id: string) => actions.find((a) => a.id === id) ?? null
+    return {
+      install: find(`core.install.${currentRole}`),
+      installBatch: find(`core.install.${currentRole}.batch`),
+      uninstall: find(`core.uninstall.${currentRole}`),
+    }
+  }, [actions, currentRole])
+
   /** 优先选「带参数的结构化动作」做 Web 表单；纯 PTY 只作兜底 */
   const structuredOf = useCallback((list: ActionDef[]) => {
     const withParams = list.filter((a) => a.params && Object.keys(a.params).length > 0)
     return withParams.length ? withParams : list
   }, [])
 
+  /** 交互式动作 → 网页终端（那里有真 TTY，服务端还会强制 confirm=<action_id>）；
+   *  非交互动作 → 既有的任务弹窗。两条路各自保留确认机制，互不绕过。 */
   const runAction = (a: ActionDef) => {
     if (readonly) { push('err', 'Hysteria2 在 PCC 中为只读，请通过 SSH 管理'); return }
+    if (ptyIds.has(`${projectId}/${a.id}`)) {
+      navigate(`/console?host=${encodeURIComponent(hostId)}&project=${projectId}`
+        + `&role=${currentRole}&action=${encodeURIComponent(a.id)}`)
+      return
+    }
     setRunner(a)
   }
 
@@ -231,18 +261,24 @@ export default function KernelWorkspace() {
               <RefreshCw size={13} /> 刷新
             </button>
             {panel?.url ? (
-              <a className="btn-outline btn-sm" href={panel.url} target="_blank" rel="noreferrer">
-                <ExternalLink size={13} /> 打开原生面板
+              <a className="btn-outline btn-sm" href={panel.url} target="_blank" rel="noreferrer"
+                title="该内核自带的 Web 管理界面（浏览器里打开，与 PCC 的角色无关）">
+                <ExternalLink size={13} /> Web 面板
               </a>
             ) : panel ? (
-              <button className="btn-outline btn-sm opacity-60" disabled title={panel.reason || '该内核未启用原生 Web 面板'}>
-                <ExternalLink size={13} /> 无原生面板
+              <button className="btn-outline btn-sm opacity-60" disabled
+                title={panel.reason || '该内核未启用原生 Web 面板'}>
+                <ExternalLink size={13} /> 无 Web 面板
               </button>
             ) : null}
             {!readonly && (
-              <Link to={`/console?project=${projectId}&role=${currentRole}&intent=menu`}
-                className="btn-ghost btn-sm">
-                <TerminalSquare size={13} /> 打开内核面板
+              <Link
+                to={`/console?host=${encodeURIComponent(hostId)}&project=${projectId}`
+                  + `&role=${currentRole}&intent=menu`}
+                className="btn-primary btn-sm"
+                title={`PCC 已按角色部署：直接进入本机 ${roleLabel} 的原生菜单，`
+                  + `不需要在终端里再选服务端 / 客户端`}>
+                <TerminalSquare size={13} /> 进入{roleLabel}原生菜单
               </Link>
             )}
           </>
@@ -272,7 +308,7 @@ export default function KernelWorkspace() {
         {activeTab === 'overview' && (
           <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
             actions={serviceActions} onRun={runAction} currentRole={currentRole}
-            panel={panel} />
+            panel={panel} lifecycle={lifecycle} />
         )}
         {activeTab === 'nodes' && (
           <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
@@ -330,10 +366,18 @@ export default function KernelWorkspace() {
 }
 
 /* ------------------------------------------------------------------ 概览 */
-function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRole, panel }:
+interface LifecycleActions {
+  install: ActionDef | null
+  installBatch: ActionDef | null
+  uninstall: ActionDef | null
+}
+
+function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRole, panel,
+                       lifecycle }:
   { project: ProjectDef | null; core: CoreState | null; nodes: NodeRow[]
     readonly: boolean; actions: ActionDef[]; onRun: (a: ActionDef) => void
-    currentRole: 'server' | 'client'; panel?: PanelInfo | null }) {
+    currentRole: 'server' | 'client'; panel?: PanelInfo | null
+    lifecycle: LifecycleActions }) {
   const protocols = project?.roles?.[currentRole]?.protocols ?? []
   return (
     <div className="grid gap-3 lg:grid-cols-3">
@@ -429,6 +473,11 @@ function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRo
             )) : <span className="text-[11.5px] text-faint">清单未登记协议</span>}
           </div>
         </Card>
+
+        {!readonly && (
+          <LifecycleCard name={project?.name ?? ''} role={currentRole}
+            installed={Boolean(core?.installed)} lifecycle={lifecycle} onRun={onRun} />
+        )}
 
         <Card>
           <CardHeader title="常用操作" icon={<Play size={13} />} dense />
@@ -1226,6 +1275,106 @@ function NativeTab({ actions, readonly, onRun }:
   )
 }
 
+/* ------------------------------------------------------------------ 单内核安装 / 卸载 */
+/** 只影响当前内核 + 当前角色的一张卡。
+ *
+ *  设计口径（与用户要求一致）：
+ *    * 安装 / 重装 → 直接调用内核自己的安装入口（交互式的会进网页终端）；
+ *    * 卸载 → 先在 Web 里做一次**影响预览 + 显式确认**，再跳去原生终端，
+ *      由内核自己的卸载脚本执行删除（PCC 从不自己 rm）。
+ *    * 一键部署页仍然保留，这里只是"为了一个内核不用跑全套"。
+ */
+function LifecycleCard({ name, role, installed, lifecycle, onRun }:
+  { name: string; role: 'server' | 'client'; installed: boolean
+    lifecycle: LifecycleActions; onRun: (a: ActionDef) => void }) {
+  const [confirming, setConfirming] = useState(false)
+  const { install, installBatch, uninstall } = lifecycle
+  if (!install && !uninstall) return null
+  const roleLabel = role === 'server' ? '服务端' : '客户端'
+  return (
+    <>
+      <Card>
+        <CardHeader title="安装 / 卸载" icon={<Download size={13} />} dense
+          subtitle={`只动 ${name || '本内核'} 的${roleLabel}这一个，不连带其它内核`} />
+        <div className="space-y-2 p-3">
+          {install && (
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium">{installed ? '重新安装' : '安装'}</div>
+                <div className="truncate text-[10.5px] text-faint" title={install.title}>
+                  {install.title}
+                </div>
+              </div>
+              <button className="btn-outline btn-sm shrink-0" onClick={() => onRun(install)}>
+                <Download size={12} /> {installed ? '重装' : '安装'}
+              </button>
+            </div>
+          )}
+          {installBatch && installBatch.id !== install?.id && (
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium">非交互安装</div>
+                <div className="truncate text-[10.5px] text-faint" title={installBatch.title}>
+                  {installBatch.title}
+                </div>
+              </div>
+              <button className="btn-ghost btn-sm shrink-0" onClick={() => onRun(installBatch)}>
+                <Play size={12} /> 执行
+              </button>
+            </div>
+          )}
+          {uninstall && (
+            <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium text-danger">卸载</div>
+                <div className="truncate text-[10.5px] text-faint" title={uninstall.title}>
+                  {uninstall.title}
+                </div>
+              </div>
+              <button className="btn-danger btn-sm shrink-0" onClick={() => setConfirming(true)}>
+                <Trash2 size={12} /> 卸载…
+              </button>
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {uninstall && (
+        <Modal open={confirming} onClose={() => setConfirming(false)} width="lg"
+          title={<span className="flex items-center gap-2">
+            <Trash2 size={14} className="text-danger" /> 卸载 {name}（{roleLabel}）
+          </span>}
+          footer={<>
+            <button className="btn-outline" onClick={() => setConfirming(false)}>取消</button>
+            <button className="btn-danger" onClick={() => { setConfirming(false); onRun(uninstall) }}>
+              去原生终端卸载
+            </button>
+          </>}>
+          <div className="space-y-3">
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[11.5px] leading-relaxed text-amber-300">
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+              <div>
+                这次卸载由<b className="text-ink">内核自己的卸载脚本</b>执行：下一步会打开网页终端，
+                脚本会再列一遍清单并要求你输入 <span className="kbd">yes</span>（部分内核要输 DELETE / DEL 等字面量）。
+                PCC 不做任何删除，也不会替你回答确认。
+              </div>
+            </div>
+            <ImpactPreview action={uninstall} />
+            {uninstall.description && (
+              <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5 text-[11.5px] leading-relaxed text-muted">
+                {uninstall.description}
+              </div>
+            )}
+            <div className="text-[11px] text-faint">
+              只想停止服务、不想删文件？用「服务」页的「停止服务」（{roleLabel}）。
+            </div>
+          </div>
+        </Modal>
+      )}
+    </>
+  )
+}
+
 /* ------------------------------------------------------------------ 动作行 */
 function ActionRow({ action, onRun }: { action: ActionDef; onRun: (a: ActionDef) => void }) {
   const risky = ['high', 'critical'].includes(action.risk)
@@ -1380,7 +1529,7 @@ function MihomoStructureTab() {
         {head}
         {view.providers.length === 0 ? (
           <EmptyState compact icon={<Layers size={18} />} title="config.yaml 里没有 proxy-providers"
-            hint="客户端还没有导入任何订阅；用「原生面板」或「订阅来源」导入后这里会出现来源。" />
+            hint="客户端还没有导入任何订阅；用「Web 面板」或「订阅来源」导入后这里会出现来源。" />
         ) : (
           <div className="overflow-x-auto">
             <table className="table">
@@ -1445,7 +1594,7 @@ function MihomoStructureTab() {
           right={<span className="text-[10.5px] text-faint">选中项需要内核 API</span>} />
         {view.groups.length === 0 ? (
           <EmptyState compact icon={<ListTree size={18} />} title="config.yaml 里没有 proxy-groups"
-            hint="没有策略组的客户端无法分流；先在原生面板里应用一次配置。" />
+            hint="没有策略组的客户端无法分流；先在 Web 面板里应用一次配置。" />
         ) : (
           <div className="overflow-x-auto">
             <table className="table">
@@ -1558,7 +1707,7 @@ function MihomoStructureTab() {
                   ))}
                 </div>
                 <div className="mt-1 text-[10.5px] text-faint">
-                  这些节点现在不生效；在原生面板里应用一次配置才会被写进 proxy-providers。
+                  这些节点现在不生效；在 Web 面板里应用一次配置才会被写进 proxy-providers。
                 </div>
               </div>
             )}
@@ -1571,7 +1720,7 @@ function MihomoStructureTab() {
         {' + '}<code className="font-mono">conf/providers/*.yaml</code>
         {' + '}<code className="font-mono">subscriptions.json</code>
         {view.root ? <>，根目录 <code className="font-mono">{view.root}</code></> : null}。
-        PCC 不写任何内核文件，也不代你在 Web 里选节点（请用原生面板）。
+        PCC 不写任何内核文件，也不代你在 Web 里选节点（请用内核自己的 Web 面板）。
         {view.extra.notes.length > 0 && <> {view.extra.notes.join('；')}</>}
         {!view.extra.selected_available && view.groups.length > 0 && (
           <div className="mt-1">「当前选中」暂不可见：{view.extra.selected_note}</div>

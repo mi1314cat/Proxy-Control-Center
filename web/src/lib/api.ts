@@ -107,12 +107,19 @@ export interface TaskRow {
   created_by?: string | null; created_at: number
   started_at: number | null; ended_at: number | null
 }
+/** 影响预览：卸载/高危动作在确认前展示"会删什么 / 保留什么"。
+ *  内容逐条来自内核自己的卸载脚本，PCC 只做展示，不做推断。 */
+export interface ActionImpact {
+  deletes?: string[]
+  keeps?: string[]
+}
 export interface ActionDef {
   id: string; project_id: string; role: Role | 'any'; title: string
   description: string; risk: 'low' | 'medium' | 'high' | 'critical'
   group: string; scope: string; requires_backup: boolean
   requires_confirm: boolean; confidence: string; timeout: number
   params: Record<string, ParamDef>
+  impact?: ActionImpact
 }
 export interface ParamDef {
   kind: string; required?: boolean; values?: string[]

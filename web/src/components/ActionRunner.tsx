@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
-import { AlertTriangle, Play, Terminal, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Play, Terminal, Trash2, X } from 'lucide-react'
 import {
   api, fmtTime, type ActionDef, type Host, type ParamDef, type TaskRow,
 } from '../lib/api'
@@ -230,10 +230,16 @@ export function ActionRunner({
           </div>
         )}
 
+        <ImpactPreview action={action} />
+
         {action.requires_backup && (
           <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[12px] leading-relaxed text-amber-300">
             <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-            <div>此操作会先创建配置快照；恢复入口在「内核 → 配置」中。建议先手动执行一次备份。</div>
+            <div>
+              清单把这条标成「执行前应先备份」。<b className="text-ink">PCC 不会自动快照</b>
+              —— 请先在「配置」页点一次「备份」，或确认内核自己的脚本会打包
+              （多数卸载脚本会备份到 /root 或 /tmp）。恢复入口在「内核 → 配置」。
+            </div>
           </div>
         )}
 
@@ -276,6 +282,64 @@ export function ActionRunner({
         )}
       </div>
     </Modal>
+  )
+}
+
+/* ------------------------------------------------------------------ 影响预览 */
+/** 确认弹窗里的"会删什么 / 保留什么"。
+ *
+ *  数据来自 manifest 的 action.impact（逐条摘自上内核自己的卸载脚本的清单），
+ *  这里只负责显示 —— 不在前端推断任何删除范围，也不允许"全部删掉"这种吓人
+ *  的默认。没有 impact 的动作（普通动作）什么都不渲染。 */
+export function ImpactPreview({ action }: { action: ActionDef }) {
+  const deletes = action.impact?.deletes ?? []
+  const keeps = action.impact?.keeps ?? []
+  if (!deletes.length && !keeps.length) return null
+  return (
+    <div className="rounded-lg border border-red-500/30 bg-red-500/5">
+      <div className="flex items-center gap-1.5 border-b border-red-500/20 px-3 py-2 text-[12px] font-medium text-red-300">
+        <AlertTriangle size={13} className="shrink-0" /> 影响预览
+        <span className="ml-1 font-normal text-[11px] opacity-75">
+          （逐条来自内核自己的卸载入口）
+        </span>
+      </div>
+      <div className="grid gap-3 p-3 sm:grid-cols-2">
+        <div>
+          <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-red-300">
+            <Trash2 size={11} /> 会删除
+          </div>
+          {deletes.length ? (
+            <ul className="space-y-1">
+              {deletes.map((d, i) => (
+                <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-red-400/70" />
+                  <span className="min-w-0 break-words">{d}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="text-[11.5px] text-faint">清单未登记</div>
+          )}
+        </div>
+        <div>
+          <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-emerald-300">
+            <CheckCircle2 size={11} /> 会保留
+          </div>
+          {keeps.length ? (
+            <ul className="space-y-1">
+              {keeps.map((k, i) => (
+                <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-emerald-400/70" />
+                  <span className="min-w-0 break-words">{k}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="text-[11.5px] text-faint">清单未登记</div>
+          )}
+        </div>
+      </div>
+    </div>
   )
 }
 

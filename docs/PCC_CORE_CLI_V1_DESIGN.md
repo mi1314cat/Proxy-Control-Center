@@ -96,7 +96,7 @@
 | 输出处理 | `Popen` + `communicate(timeout)`；超时 `exit_code=124` + `timed_out`；`killpg` 终止进程组 | `exec/local.py:33-57`、`base.py:56-110` | 已核实 |
 | 任务与日志 | `POST /api/actions` → hub 建任务；`GET /api/tasks/{id}`、`/logs?after=`、SSE `/api/events` | `api_tasks.py:24-80`、`runner.py:196-230` | 已核实 |
 | PTY 判定 | `pty/manager.py route_for()`：`kind=pty` → PTY；未知 kind **抛错拒绝**（保守） | `pty/manager.py:26-83` | 已核实 |
-| PTY 依赖面 | 140 个动作中 **28 个 pty**：各内核 `core.install.server/client`、`core.update_kernel`、`core.uninstall.server`、`node.create`、`node.delete`、`node.batch_create`（hy2 无 install.client） | manifests 统计 | 已核实 |
+| PTY 依赖面 | 152 个动作中 **40 个 pty**：各内核 `panel.open(.client)`、`core.install.server/client`、`core.update_kernel`、`core.uninstall.server/client`、`node.create`、`node.delete`、`node.batch_create`；无 `.sh` 后缀的入口只有 Xray 客户端的 `bin/xbd`（显式 `interpreter=bash`） | manifests 统计（`python3 scripts/build_manifests.py`） | 已核实 |
 | 内核专用代码 | `detect()`、`_fill_command()`、`CLIENT_PATHS`、`_runtime_config_dir()`、`_target_file()`、`sub_content` 四个采集器、`egress` 四个发现器、`api_panels` 三个探测器、`readers` 四个 probe | 见第二部分表 | 已核实 |
 | 正在变成"第二个配置生成器" | `client_apply.py:336-420` 直接把订阅内容写进内核配置文件（`os.replace`），仅对 sing-box 有效，其余已被 preflight 拦下 | `client_apply.py` | 已核实 |
 

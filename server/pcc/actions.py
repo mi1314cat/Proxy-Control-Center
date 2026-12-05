@@ -34,7 +34,8 @@ class ManifestError(Exception):
 class Action:
     __slots__ = ("id", "project_id", "role", "title", "description", "risk", "params",
                  "exec", "requires_backup", "requires_confirm", "supports_progress",
-                 "scope", "group", "raw", "confidence", "timeout", "group_order")
+                 "scope", "group", "raw", "confidence", "timeout", "group_order",
+                 "impact")
 
     def __init__(self, project_id: str, raw: dict):
         self.raw = raw
@@ -54,6 +55,14 @@ class Action:
         self.group = raw.get("group", "general")
         self.confidence = raw.get("confidence", "verified")  # verified|experimental|unverified
         self.timeout = int(raw.get("timeout") or 900)
+        # 影响预览（可选）：{"deletes": [...], "keeps": [...]}。
+        # 内容全部来自原项目脚本自己打印的清单，PCC 不做推断；UI 在确认弹窗里
+        # 逐条展示，好在按"执行"之前就能看清会删什么、保留什么。
+        imp = raw.get("impact") or {}
+        self.impact = {
+            "deletes": [str(x) for x in (imp.get("deletes") or [])],
+            "keeps": [str(x) for x in (imp.get("keeps") or [])],
+        } if isinstance(imp, dict) and imp else {}
 
     def to_public(self) -> dict:
         """What the web UI is allowed to see (exec details stripped)."""
@@ -67,6 +76,7 @@ class Action:
             "supports_progress": self.supports_progress,
             "confidence": self.confidence,
             "timeout": self.timeout,
+            "impact": {k: list(v) for k, v in self.impact.items()} if self.impact else {},
             "supported": True,
         }
 
