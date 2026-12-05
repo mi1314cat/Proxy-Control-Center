@@ -31,9 +31,9 @@ MAX_FILES = 400
 
 #: 默认脱敏的键（JSON/YAML 的 key、URI 的 query 参数都适用）
 _SECRET_KEYS = (
-    "password", "passwd", "pass", "secret", "private-key", "private_key",
+    "password", "passwd", "pass", "pwd", "secret", "private-key", "private_key",
     "privatekey", "psk", "token", "auth", "uuid", "api-key", "apikey",
-    "short-id", "shortid", "session",
+    "api_key", "password_hash", "passwd_hash", "short-id", "shortid", "session",
 )
 
 
@@ -137,15 +137,33 @@ def roots_for(reg, project_id: str, want_role: str) -> list[str]:
 
 
 def redact_text(text: str) -> str:
-    """把口令类字段的值替换成 ***。只做文本替换，不解析配置结构。"""
+    """把口令类字段的值替换成 ***。只做文本替换，不解析配置结构。
+
+    三个必须同时成立的约束：
+      1. **不能破坏内容**：JSON 里带转义引号的值（`"a\"b"`）必须整体替换，
+         否则会把后面的字符留在原地，产生非法 JSON/半截内容（审核发现过）。
+      2. **覆盖主要形态**：JSON/YAML 的 key、URI 的 query、URI 的 userinfo。
+      3. 宁可多遮：配置文件是给人看的，遮错了只是少看一眼，漏了就是泄漏。
+    """
     import re
 
     keys = "|".join(re.escape(k) for k in _SECRET_KEYS)
-    # JSON / YAML:  "password": "x"   或   password: x
-    text = re.sub(r'(?i)(["\']?(?:%s)["\']?\s*[:=]\s*)("[^"]*"|\'[^\']*\'|[^\s,#}\]&]+)'
-                  % keys, lambda m: m.group(1) + '"***"', text)
-    # URI query / env:  password=x& 或 PASSWORD=x
+
+    # ① JSON / YAML:  "password": "x"  /  password: x  /  - pwd: 'x'
+    #    值的引号形式要支持转义："(?:\.|[^"\])*"
+    quoted = r'"(?:\\.|[^"\\])*"'
+    simple = r"'[^']*'"
+    bare = r"[^\s,#}\]&]+"
+    text = re.sub(
+        r'(?i)(["\']?(?:%s)["\']?\s*[:=]\s*)(%s|%s|%s)' % (keys, quoted, simple, bare),
+        lambda m: m.group(1) + '"***"', text)
+
+    # ② URI query / env:  password=x&   PASSWORD=y
     text = re.sub(r"(?i)\b(%s)=([^&\s\"']+)" % keys, lambda m: m.group(1) + "=***", text)
+
+    # ③ URI userinfo:  scheme://user:Secret@host  （user 保留，密码遮掉）
+    text = re.sub(r"(?i)(\b[a-z][a-z0-9+.\-]*://[^/\s:@]+:)([^@\s/]+)(@)",
+                  lambda m: m.group(1) + "***" + m.group(3), text)
     return text
 
 

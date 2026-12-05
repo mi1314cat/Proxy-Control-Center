@@ -169,3 +169,26 @@ class ServerCanDoServerWorkTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoleAnyDerivationTests(unittest.TestCase):
+    """role="any" 的动作必须按当前角色推导（审核发现客户端被误拒）。"""
+
+    def setUp(self):
+        self._old = _set_role("client")
+
+    def tearDown(self):
+        _restore_role(self._old)
+
+    def test_client_can_run_role_any_core_actions(self):
+        from pcc import role
+        for aid in ("core.update_project", "service.restart", "config.validate"):
+            cap = role.capability_for_action(aid, "any")
+            self.assertEqual(cap, "cores.client.control", aid)
+            self.assertTrue(role.allowed(cap), aid)
+
+    def test_client_still_cannot_run_server_node_delete(self):
+        from pcc import role
+        cap = role.capability_for_action("node.delete", "server")
+        self.assertEqual(cap, "nodes.manage")
+        self.assertFalse(role.allowed(cap))

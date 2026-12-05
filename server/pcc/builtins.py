@@ -326,9 +326,17 @@ def _config_backup(params, log_cb, progress_cb):
 
 @builtin("config.restore")
 def _config_restore(params, log_cb, progress_cb):
-    archive = params.get("path") or ""
+    raw = params.get("path") or ""
+    archive = os.path.realpath(raw) if raw else ""
     if not archive or not os.path.isfile(archive):
         raise RuntimeError("restore needs an existing archive path")
+    # ★ 只允许恢复 PCC 自己产出的归档：解包目标是 `/` 且以 root 运行，
+    #   放任任意 tar.gz 等于把"恢复"变成任意文件覆盖（审核发现的严重问题）。
+    allowed = [os.path.realpath(d) for d in _backup_dirs()]
+    if not any(archive == d or archive.startswith(d + os.sep) for d in allowed):
+        raise RuntimeError(
+            "restore only accepts archives created by PCC (under "
+            + " / ".join(allowed) + "); refusing " + archive)
     if not archive.endswith((".tar.gz", ".tgz")):
         raise RuntimeError("only .tar.gz archives can be restored")
     meta_path = archive.replace(".tar.gz", ".json")

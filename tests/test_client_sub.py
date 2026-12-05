@@ -680,3 +680,20 @@ class NativeCliRoutingTests(Base):
         self.assertEqual(row["via"], "native-cli")
         self.assertIn("客户端布局", row["message"])
 
+
+
+class SummaryEdgeCaseTests(unittest.TestCase):
+    """审核发现的两个边界：dry-run 空列表、节点数不变被误报。"""
+
+    def test_dry_run_with_no_channels_is_not_preview(self):
+        from pcc.client_sub import summarize_results
+        got = summarize_results([], dry_run=True)
+        self.assertIn("无可用通道", got)
+        self.assertNotIn("预览", got)
+
+    def test_cli_warning_only_when_nodes_drop(self):
+        """节点数不变 = 正常更新（同名覆盖），不该告警；减少才告警。"""
+        from pcc import client_sub
+        src = __import__("inspect").getsource(client_sub._apply_via_cli)
+        self.assertIn("after < before", src)
+        self.assertNotIn("after <= before", src)
