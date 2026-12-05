@@ -2,12 +2,12 @@
 
 ```text
 项目：Proxy-Control-Center
-核验 commit：4f40a2d（分支 pcc/2.0-implementation）
+核验 commit：3e8b5f7（分支 pcc/2.1-optimization；阶段二前三批已完成）
 最后核验：2026-12-04
 档案状态：已核验（静态代码；未做运行时验证）
 ```
 
-后端 = `server/`，Python 3.10+ **纯标准库**。共 61 个 `.py` / ~15.8k 行。
+后端 = `server/`，Python 3.10+ **纯标准库**。共 64 个 `.py`（`server/pcc/` 50 + 子包）/ ~16.5k 行。
 
 ## 1. 模块清单（`server/pcc/`，47 个）
 
@@ -22,7 +22,7 @@
 | `security.py` | 177 | 口令/会话/签名原语（scrypt、HMAC 密钥流） |
 | `context.py` | 43 | 传给每个 API 模块的共享上下文 |
 
-### 1.2 API 模块（17 个，共 86 条路由）
+### 1.2 API 模块（18 个，共 90 条路由）
 
 | 模块 | 行 | 路由前缀 |
 |---|---|---|
@@ -40,6 +40,7 @@
 | `api_panels.py` | 269 | `/api/panels`（原生 Web 面板探测） |
 | `api_prefs.py` | 108 | `/api/site`、`/api/me/profile`、`/api/me/avatar` |
 | `api_pull.py` | 214 | `/api/pull-keys*`、`/api/pull/{key}`（一次性拉取，1.x 遗留路径） |
+| `api_configs.py` | 78 | **2.1 新增**：配置原文只读查看（`/api/hosts/{id}/configs`、`/config`）+ 备份归档列表（`/backups`） |
 | `api_clients/`(`clients/`) | 2444 | 四客户端抽象：`base.py` / `xray.py` / `others.py` / `probe.py` / `redact.py` |
 
 ### 1.3 内核探测与调用（PCC 的"手"）
@@ -69,6 +70,8 @@
 | `egress.py` | 626 | PCC 自身出站（进程内 ProxyHandler，不污染子进程、不改系统代理） |
 | `certs.py` | 501 | 证书只读扫描（SAN、指纹比对、自签/可信/Reality 判定），不写证书 |
 | `ports.py` | 301 | 统一端口规划（每内核连续块，块间 GAP=8，TCP/UDP 分开核查） |
+| `configs.py` | 210 | **2.1 新增**：只读配置查看引擎（白名单 + realpath 越界防护 + 默认脱敏 + 执行器读取） |
+| `activity.py` | 105 | **2.1 新增**：首页最近活动聚合（tasks + audit 时间线） |
 | `prefs.py` / `role.py` / `selfhost.py` / `version.py` | 90/98/121/22 | 偏好、角色与能力矩阵、本机身份、版本 |
 | `config.py` / `db.py` / `util.py` / `proc.py` | 158/513/217/97 | 配置、SQLite、工具、子进程流式读取 |
 

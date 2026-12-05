@@ -100,3 +100,60 @@
 |---|---|
 | 「xray `node.sh` 用 `command -v xray` 判断，生产机只有 `xrayls` 会失败」 | 现代码有 `/usr/local/bin/xray` 兜底；真正的历史 bug 是 `-c` 与 `-confdir` 口径不一致，已修（`unverified.md` U-08） |
 | 「sing-box 根目录判定同时要求 `conf/`+`bin/`」 | 从未如此；历史是 `config.json`，现已放宽（`unverified.md` U-06） |
+
+---
+
+## 阶段二（PCC 2.1）本批解决
+
+## R-10 · 角色能力只在 UI 生效，服务端不拦
+
+- **问题**：`role.py` 的能力矩阵只被 UI 裁剪与少数 API 使用；`POST /api/actions`、
+  `node.delete`、`share.manage` 等破坏性端点没有服务端校验，client 实例可派发 server 专属动作。
+- **修复**：`role.capability_for_action()`（动作→能力，`role=any` 按当前角色推导）+
+  `POST /api/actions` 派发前校验 + 三个破坏性端点 `_require_capability()`；越权返回 `403 role_denied`。
+- **提交**：`80b9683`
+- **验证**：`tests/test_role_guard.py` 9 项（含"闸门必须先于查库"的断言，用 `ctx.db=None` 证明）
+
+## R-11 · 「配置原文只读查看」缺口关闭
+
+- **问题**：`05-known-issues`/状态文档里长期挂着的缺口 #1，Web 看不到内核真实配置。
+- **修复**：`configs.py` + `api_configs.py` + ConfigTab 查看器。**只读**、只允许 manifest
+  `config_path` 之下、realpath 防越界、256KB 截断、默认脱敏（`redact=0` 才给原值）、
+  仅允许查看本实例角色、读取记审计。
+- **提交**：`80b9683`
+- **验证**：`tests/test_config_view.py` 12 项（含 `../` 与 `/etc/passwd` 越界必须 400）
+
+## R-12 · 订阅同步的虚假成功回执
+
+- **问题**：`client_sub.sync()` 对一个来源处理完就无条件写 `last_result="已同步"`，
+  即使 mihomo/xray 通道全部因"不支持安全写入"被拒绝，来源列表仍显示成功。
+- **修复**：`summarize_results()` —— 全部成功才「已同步」；部分成功/全部失败如实写；
+  dry-run 写「预览」；空通道写「无可用通道」。CLI 导入增加"节点数未增长"警告。
+- **提交**：`56059c5`
+- **验证**：`tests/test_client_sub.py` 新增 5 项
+
+## R-13 · 备份归档目录仍指向已废弃的 Agent 路径
+
+- **问题**：`builtins.BACKUP_DIR` 默认 `/var/lib/proxy-control-center-agent/backups`（常驻 Agent 时代）。
+- **修复**：`_backup_dirs()` 候选链（`PCC_BACKUP_DIR` → 旧 `PCC_AGENT_BACKUP_DIR` →
+  `PCC_DATA_DIR/backups` → 新默认 → **旧目录只读兼容**），新归档写第一个候选；
+  新增 `list_backups()` 与 `GET /api/hosts/{id}/backups` + 「备份归档」表格与恢复按钮。
+- **提交**：`80b9683`
+- **验证**：`tests/test_backups.py` 8 项（含"旧目录归档仍可列出"）
+
+## R-14 · 首页「最近活动」缺失 + 聚合时踩到 `to_dict` 的 JSON 解析
+
+- **问题**：首页只有失败任务，看不到刚发生的操作。
+- **修复**：`activity.collect()` 合并 tasks + audit；`GET /api/activity`；Dashboard 时间线卡片。
+- **过程中发现的真 bug**：`db.to_dict()` 已把 `detail` 解析成 dict，`_audit_item` 按字符串处理
+  `detail.startswith("{")` 会抛 `AttributeError`，被上层 `except` 吞掉后**整块活动静默变空**。
+  已改 `_detail_text()` 兼容 dict/str，并由测试锁定。
+- **提交**：`3e8b5f7`
+- **验证**：`tests/test_activity.py` 6 项
+
+## R-15 · 新测试用"重载 pcc.* 模块"污染了其它测试
+
+- **现象**：新增测试在 `setUpClass` 里 `del sys.modules['pcc.*']`，导致后续测试模块持有
+  另一份 `pcc` 对象，`test_kernelcli` / `test_manifests` 由绿转红。
+- **修复**：改为直接改 `CONFIG.role` 再恢复，不再重载模块。
+- **教训**：**不要为了让本测试隔离而重载共享模块**；隔离测试状态用配置注入，不动模块表。
