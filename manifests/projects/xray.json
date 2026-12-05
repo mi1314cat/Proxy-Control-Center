@@ -83,7 +83,7 @@
       },
       "uninstall_client": {
         "status": "supported",
-        "invoke": "bash uninstall-xray-client.sh --yes"
+        "invoke": "bash uninstall-xray-client.sh --keep-nodes（交互，需输入 yes；非交互用 --yes）"
       },
       "update_project_scripts": {
         "status": "supported",
@@ -130,52 +130,6 @@
     "notes": "审计发现: install.sh --status 会顺带联网检查更新，版本读取应走 panel-status；node.sh 用系统 xray 校验删除，在只有 xrayls 的主机上会误判。"
   },
   "actions": [
-    {
-      "id": "panel.open.client",
-      "title": "打开 Xray 客户端面板（原生菜单）",
-      "role": "client",
-      "group": "system",
-      "risk": "low",
-      "description": "直接进入本项目自己的客户端面板（l.sh）。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/l.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "l.sh",
-          "Client/l.sh"
-        ]
-      },
-      "requires_confirm": false,
-      "confidence": "verified"
-    },
-    {
-      "id": "panel.open",
-      "title": "打开 Xray 服务端面板（原生菜单）",
-      "role": "server",
-      "group": "system",
-      "risk": "low",
-      "description": "直接进入本项目自己的服务端面板，全部原生功能在终端里操作。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/xray-panel.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          ".panel/xray-panel.sh",
-          "xray-panel.sh"
-        ]
-      },
-      "requires_confirm": false,
-      "confidence": "verified"
-    },
     {
       "id": "service.start",
       "title": "启动服务",
@@ -604,6 +558,65 @@
       "supports_progress": true
     },
     {
+      "id": "panel.open.client",
+      "title": "进入 Xray 客户端面板（本角色菜单）",
+      "role": "client",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的客户端面板（xbd menu）：节点 / 分组 / 浏览器拨号 / 服务 / 端口 / 多出站 / 分发 / Web 面板 / 诊断。安装器是另一个入口（core.install.client），这里不会再问你服务端还是客户端 —— 本机角色是什么就进哪个菜单。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/bin/xbd",
+        "steps": [],
+        "args": [
+          "menu"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "interpreter": "bash",
+        "path_candidates": [
+          "bin/xbd"
+        ],
+        "search_globs": [
+          "bin/xbd"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "panel.open",
+      "title": "进入 Xray 服务端面板（本角色菜单）",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的服务端面板，全部原生功能在终端里操作。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/xray-panel.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          ".panel/xray-panel.sh",
+          "xray-panel.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "core.install.server",
       "title": "安装 Xray 服务端（交互面板）",
       "role": "server",
@@ -641,7 +654,7 @@
       "role": "client",
       "group": "lifecycle",
       "risk": "high",
-      "description": "Client/l.sh 是原项目的一键客户端安装器（下载 xbd-client 包后调用 RUN.sh）；不带 --yes 时逐项提问，所以在网页终端里跑。已安装的客户端目录里同样保留了这个脚本（/opt/xray-browser-dialer/l.sh），因此不依赖源码缓存。全自动安装请用 core.install.client.batch。",
+      "description": "Client/l.sh 是原项目的一键客户端安装器（下载 xbd-client 包后调用 RUN.sh）；不带 --yes 时逐项提问，所以在网页终端里跑。已安装的客户端目录里同样保留了这个脚本（/opt/xray-browser-dialer/l.sh），因此不依赖源码缓存。全自动安装请用 core.install.client.batch。args 故意留空：l.sh 只认 --yes / -h 等少数旗标（l.sh:100-136，未知参数直接 die），这里要的就是它的交互提问；--yes 的非交互形态已由 core.install.client.batch 覆盖。",
       "params": {},
       "exec": {
         "kind": "pty",
@@ -704,11 +717,11 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Xray 服务端（交互确认）",
+      "title": "卸载 Xray 服务端（原生卸载器，保留配置）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "uninstall_xray.sh 默认保留证书与节点配置；脚本会要求输入 yes 二次确认（uninstall_xray.sh:133-145），终端里按提示输入即可。",
+      "description": "原项目自己的卸载器（uninstall_xray.sh，脚本头 5-9 行文档化 --dry-run / --yes / --keep-data / --purge-backups），本动作固定传 --keep-data：只卸内核与面板，conf/（节点片段）和 out/（客户端产物）留着。脚本仍会先列清单并要求输入 yes（不带 --yes 就不跳过确认，uninstall_xray.sh:132-139），终端里按提示输入即可。要连数据一起删，请在终端里改用不带 --keep-data 的形式（会先自动打包备份）。",
       "params": {
         "keep_data": {
           "kind": "bool",
@@ -736,7 +749,70 @@
       "confidence": "experimental",
       "timeout": 900,
       "scope": "core",
-      "supports_progress": true
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "/root/catmi/xray 整个安装目录 —— 但 --keep-data 只删内核与面板，保留 conf/（节点片段）与 out/（客户端产物）",
+          "/etc/systemd/system/xrayls.service（systemd 单元文件，另留一份 .uninstall-bak）",
+          "nginx 里由本项目插入并带标记的 location 片段（段外一个字符都不动）",
+          "旧版遗留路径 /etc/xrayls、/usr/local/bin/xrayls（存在才删）"
+        ],
+        "keeps": [
+          "证书目录（通常在 $(dirname $SRV_ROOT)/certs）",
+          "nginx 站点文件本身（只摘我们标记的那几段）",
+          "$SRV_ROOT 同目录下的其它东西（别的内核 / 备份 / 你自己的文件）",
+          "公共分享服务 proxy-share-service 及其记录（独立服务，不在这里卸）"
+        ]
+      }
+    },
+    {
+      "id": "core.uninstall.client",
+      "title": "卸载 Xray 客户端（原生卸载器，保留节点）",
+      "role": "client",
+      "group": "lifecycle",
+      "risk": "critical",
+      "description": "原项目自己的客户端卸载器（Client/uninstall-xray-client.sh，脚本头 5-10 行文档化 --dry-run / --yes / --keep-nodes / --prefix；未知参数直接 die）。本动作固定传 --keep-nodes：节点先打包到 /root/xbd-nodes-backup-<时间戳>.tar.gz 再删目录。脚本仍会先逐项列出要删的东西并要求输入 yes（不传 --yes 就不跳过，uninstall-xray-client.sh:224-232），终端里按提示输入即可。每一项都做归属校验：别人的 Xray / mihomo / 配置一律不动。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/uninstall-xray-client.sh",
+        "steps": [],
+        "args": [
+          "--keep-nodes"
+        ],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "uninstall-xray-client.sh",
+          "Client/uninstall-xray-client.sh"
+        ],
+        "search_globs": [
+          "uninstall-xray-client.sh",
+          "uninstall*.sh"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": true,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "/opt/xray-browser-dialer（xbd、lib/、内核、日志、配置目录；节点目录会先备份到 /root/xbd-nodes-backup-*.tar.gz）",
+          "本项目单元：xray-client / xbd-share / chromium-browser-dialer / browser-dialer-panel / browser-dialer-health(.timer)（存在才删）",
+          "/usr/local/bin/xbd（内容指向本安装目录才删）",
+          "/etc/profile.d/proxy.sh 与 docker 代理配置（内容指向本项目端口才删）",
+          "旧版遗留的 nftables table ip xbd_takeover（存在才删）"
+        ],
+        "keeps": [
+          "/etc/xray、/usr/local/etc/xray、/usr/local/share/xray",
+          "/usr/local/bin/xray（系统 Xray 二进制）",
+          "xray.service、xrayls.service（系统自带 / 服务端那套）",
+          "mihomo 及其配置、其它用户服务",
+          "防火墙默认策略与路由表"
+        ]
+      }
     },
     {
       "id": "node.create",

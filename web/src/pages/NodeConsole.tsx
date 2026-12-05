@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  AlertTriangle, Copy, Eraser, Maximize2, Minimize2, Play, RefreshCw, RotateCcw,
+  AlertTriangle, Copy, Eraser, Lock, Maximize2, Minimize2, Play, RefreshCw, RotateCcw,
   ShieldAlert, Square, SquareTerminal, Unplug,
 } from 'lucide-react'
 import { api, type Role } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Badge, Spinner } from '../components/ui'
+import { ImpactPreview } from '../components/ActionRunner'
 import Terminal, {
   type PtyHello, type TerminalHandle, type TerminalStatus,
 } from '../components/Terminal'
@@ -36,6 +37,8 @@ interface PtyAction {
   risk: string
   requires_confirm?: boolean
   description: string
+  /** 影响预览：卸载类动作在开终端之前就把"会删什么 / 保留什么"摊开 */
+  impact?: { deletes?: string[]; keeps?: string[] }
   params: PtyParams
 }
 interface PtySessionCreated {
@@ -82,17 +85,26 @@ const SELECT_CLS =
 
 /* ================================================================== page */
 export default function NodeConsole() {
-  const { hosts, projects, refreshHosts } = useStore()
+  const { hosts, projects, refreshHosts, role: instanceRole } = useStore()
 
   /* 入口参数只读取一次：Create / CoreDetail 会带上 host+project+role(+action)。 */
   const [sp, setSp] = useSearchParams()
-  const initial = useMemo(() => ({
-    host: sp.get('host') ?? '',
-    project: sp.get('project') ?? '',
-    role: (sp.get('role') === 'client' ? 'client' : 'server') as Role,
-    action: sp.get('action') ?? '',
-    intent: sp.get('intent') ?? '',
-  }), [])   // eslint-disable-line react-hooks/exhaustive-deps
+  const initial = useMemo(() => {
+    /* 角色来源优先级：URL（内核工作区点进来时一定带）→ 本实例角色 → server。
+       以前缺省写死 server，客户端实例打开 /console 会默认落在服务端菜单上，
+       于是"点内核进面板"变成"先让你选服务端还是客户端"。 */
+    const fromUrl = sp.get('role')
+    const fallback: Role = instanceRole === 'client' ? 'client' : 'server'
+    return {
+      host: sp.get('host') ?? '',
+      project: sp.get('project') ?? '',
+      role: (fromUrl === 'client' || fromUrl === 'server' ? fromUrl : fallback) as Role,
+      action: sp.get('action') ?? '',
+      intent: sp.get('intent') ?? '',
+      /** 从内核工作区进来（带 role 或 intent=menu）：本角色已确定，不再提问 */
+      rolePinned: fromUrl === 'client' || fromUrl === 'server' || sp.get('intent') === 'menu',
+    }
+  }, [])   // eslint-disable-line react-hooks/exhaustive-deps
 
   const [actions, setActions] = useState<PtyAction[]>([])
   const [loading, setLoading] = useState(true)
@@ -101,6 +113,8 @@ export default function NodeConsole() {
   const [hostId, setHostId] = useState('')
   const [projectId, setProjectId] = useState('')
   const [role, setRole] = useState<Role>(initial.role)
+  /** 入口已确定角色时锁住选择器（允许手动解锁，但默认不再问） */
+  const [rolePinned, setRolePinned] = useState(initial.rolePinned)
   const [actionId, setActionId] = useState('')
   const [confirmed, setConfirmed] = useState(false)
 
@@ -206,7 +220,7 @@ export default function NodeConsole() {
       if (initial.action && projectActions.some((a) => a.action_id === initial.action)) {
         return initial.action
       }
-      // 从内核工作区点「打开内核面板」进来：优先选中该内核自己的面板动作
+      // 从内核工作区点「进入<角色>原生菜单」进来：优先选中该内核自己的面板动作
       if (initial.intent === 'menu') {
         const panelA = projectActions.find((a) => a.action_id.startsWith('panel.open'))
         if (panelA) return panelA.action_id
@@ -346,7 +360,7 @@ export default function NodeConsole() {
     setStatus('closed')
   }
 
-  /* 从内核工作区点「打开内核面板」：自动拉起该项目自己的面板，省掉两步点击。 */
+  /* 从内核工作区点「进入<角色>原生菜单」：自动拉起该项目自己的面板，省掉两步点击。 */
   const menuIntentRef = useRef(false)
   useEffect(() => {
     if (initial.intent !== 'menu' || menuIntentRef.current) return
@@ -441,19 +455,40 @@ export default function NodeConsole() {
             </select>
           </Picker>
 
-          <Picker label="角色">
-            <select
-              className={clsx(SELECT_CLS, 'w-[4.8rem]')}
-              value={role}
-              onChange={(e) => {
-                setRole(e.target.value as Role)
-                writeQuery({ role: e.target.value, action: null })
-              }}
-            >
-              <option value="server" disabled={!project?.roles?.server?.supported}>服务端</option>
-              <option value="client" disabled={!project?.roles?.client?.supported}>客户端</option>
-            </select>
-          </Picker>
+          {rolePinned ? (
+            /* 从内核工作区 / 角色入口进来：本机角色已经确定，不再问"服务端还是客户端"。
+               真要切角色仍然可以点「切换」，但默认不打扰。 */
+            <Picker label="角色">
+              <span
+                className="flex h-7 items-center gap-1.5 rounded-md border border-line bg-elevated px-2 text-[12px]"
+                title="PCC 已按角色部署：这个入口直达本角色菜单"
+              >
+                <Lock size={11} className="text-muted" />
+                {role === 'server' ? '服务端' : '客户端'}
+                <button
+                  type="button"
+                  className="text-[10.5px] text-muted underline-offset-2 hover:text-ink hover:underline"
+                  onClick={() => setRolePinned(false)}
+                >
+                  切换
+                </button>
+              </span>
+            </Picker>
+          ) : (
+            <Picker label="角色">
+              <select
+                className={clsx(SELECT_CLS, 'w-[4.8rem]')}
+                value={role}
+                onChange={(e) => {
+                  setRole(e.target.value as Role)
+                  writeQuery({ role: e.target.value, action: null })
+                }}
+              >
+                <option value="server" disabled={!project?.roles?.server?.supported}>服务端</option>
+                <option value="client" disabled={!project?.roles?.client?.supported}>客户端</option>
+              </select>
+            </Picker>
+          )}
 
           <Picker label="菜单">
             <select
@@ -545,6 +580,20 @@ export default function NodeConsole() {
               </div>
             )}
             {needsConfirm && action && (
+              <div className="mb-2">
+                <ImpactPreview
+                  action={{
+                    id: action.action_id, project_id: action.project_id,
+                    role: action.role === 'client' ? 'client' : 'server',
+                    title: action.title, description: '', risk: 'critical',
+                    group: 'lifecycle', scope: 'core', requires_backup: false,
+                    requires_confirm: true, confidence: 'verified', timeout: 900,
+                    params: {}, impact: action.impact,
+                  }}
+                />
+              </div>
+            )}
+            {needsConfirm && action && (
               <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/8 px-2.5 py-1.5">
                 <input
                   type="checkbox"
@@ -599,7 +648,7 @@ export default function NodeConsole() {
                   ? '没有已配置执行方式的主机。请先到「主机管理」添加本机或 SSH 执行器。'
                   : projectActions.length === 0
                     ? '该项目/角色在清单里还没有登记网页交互菜单。'
-                    : '在顶部选择主机、项目与角色，再选择要运行的菜单。'}
+                    : '在顶部确认主机与项目，再选择要运行的菜单（本机角色已经确定）。'}
             </p>
 
             {host && !host.online && (

@@ -44,6 +44,9 @@ def register(router, ctx: Ctx) -> None:
                     "role": act.role, "risk": act.risk,
                     "requires_confirm": act.requires_confirm,
                     "description": act.description,
+                    # 影响预览（会删什么 / 保留什么）：网页终端在开之前也要能看到，
+                    # 否则"二次确认"只剩一个复选框，用户根本不知道会删到哪。
+                    "impact": {k: list(v) for k, v in (act.impact or {}).items()},
                     "params": {k: v for k, v in act.params.items()},
                 })
         return {"actions": out}

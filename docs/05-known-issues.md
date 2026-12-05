@@ -66,6 +66,12 @@
   复制过来的真实证书。
 - **本项目策略**：`core.uninstall.server` 标 `critical` + 强制确认 + 强制备份；
   执行前 UI 会显示影响范围提示。
+- 2.1 起每个内核 × 每个角色都有独立的卸载动作（`core.uninstall.server|client`），
+  全部指向**内核自己的卸载脚本**（PCC 不做任何 rm），并在清单里带 `impact`
+  （`deletes` / `keeps`）—— 网页上的确认弹窗和网页终端的确认区都逐条展示，
+  数据来自脚本自己打印的清单，不做推断。
+- 只有 Hysteria2 例外：上游没有"只卸客户端"的入口（`core.uninstall.client`
+  标 `unverified`，它打开的是主菜单 4→4 卸载全部，会连服务端一起清掉）。
 
 ### 1.9 Mihomo：`server.sh` 没有 `BASH_SOURCE` 守卫
 

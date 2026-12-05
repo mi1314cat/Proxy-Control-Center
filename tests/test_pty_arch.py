@@ -101,11 +101,24 @@ class RouteClassificationTests(unittest.TestCase):
         # update_kernel 等菜单入口 + .batch 非交互变体）。这里只校验"每个 pty
         # 动作都是菜单脚本"这条不变量，不再绑定某个数字。
         self.assertGreaterEqual(len(pty), 13, [f"{a.project_id}/{a.id}" for a in pty])
+        # 唯一允许"无 .sh 后缀"的菜单入口：Xray 客户端的 bin/xbd —— 上游发布的
+        # 就是无扩展名的 bash 脚本（xbd_main 的 menu 分支 = 客户端面板）。
+        # 它的路径必须在这里逐条登记，且必须显式声明解释器，这样终端侧的程序
+        # 白名单（只放行解释器与 *.sh/*.bash，pcc/pty/session.py:_default_guard）
+        # 一点都没有被放宽。
+        extensionless_menu = {
+            ("xray", "panel.open.client"): "{_install_dir}/bin/xbd",
+        }
         for act in pty:
             ex = act.exec or {}
             self.assertEqual(ex.get("kind"), "pty", act.id)
-            self.assertTrue(str(ex.get("path") or "").endswith((".sh", ".bash")),
-                            f"{act.project_id}/{act.id}: {ex.get('path')}")
+            path = str(ex.get("path") or "")
+            if not path.endswith((".sh", ".bash")):
+                self.assertEqual(
+                    extensionless_menu.get((act.project_id, act.id)), path,
+                    f"{act.project_id}/{act.id}: 未登记的菜单脚本路径 {path}")
+                self.assertIn(str(ex.get("interpreter") or ""), ("bash", "sh"),
+                              f"{act.project_id}/{act.id}: 无扩展名入口必须声明解释器")
             self.assertIsInstance(ex.get("steps"), list, act.id)
         ids = {(a.project_id, a.id) for a in pty}
         for pair in (("xray", "node.delete"), ("xray", "core.install.server"),

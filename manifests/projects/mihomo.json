@@ -145,52 +145,6 @@
   },
   "actions": [
     {
-      "id": "panel.open.client",
-      "title": "打开 Mihomo 客户端面板（原生菜单）",
-      "role": "client",
-      "group": "system",
-      "risk": "low",
-      "description": "直接进入本项目自己的客户端面板。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/src/client.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "src/client.sh",
-          "client.sh"
-        ]
-      },
-      "requires_confirm": false,
-      "confidence": "verified"
-    },
-    {
-      "id": "panel.open",
-      "title": "打开 Mihomo 服务端面板（原生菜单）",
-      "role": "server",
-      "group": "system",
-      "risk": "low",
-      "description": "直接进入本项目自己的服务端面板。",
-      "params": {},
-      "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/src/server.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "src/server.sh",
-          "server.sh"
-        ]
-      },
-      "requires_confirm": false,
-      "confidence": "verified"
-    },
-    {
       "id": "service.start",
       "title": "启动服务",
       "role": "server",
@@ -618,6 +572,60 @@
       "supports_progress": true
     },
     {
+      "id": "panel.open.client",
+      "title": "进入 Mihomo 客户端面板（本角色菜单）",
+      "role": "client",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的客户端面板：不带子命令时 client.sh 打开交互菜单（节点 / 分组 / 订阅 / 服务）。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/src/client.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "src/client.sh",
+          "client.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "panel.open",
+      "title": "进入 Mihomo 服务端面板（本角色菜单）",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "直接进入本项目自己的服务端面板：不带子命令时 server.sh 打开主菜单（节点 / 协议 / 内核 / 分享）。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_scripts}/src/server.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "src/server.sh",
+          "server.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "core.install.server",
       "title": "安装 Mihomo 服务端（交互）",
       "role": "server",
@@ -741,11 +749,11 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Mihomo 服务端（交互菜单）",
+      "title": "卸载 Mihomo 服务端（原生卸载菜单）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "server.sh 文档化子命令 `uninstall`（src/server.sh 末尾 case），会进入原项目自己的卸载确认流程。",
+      "description": "server.sh 文档化子命令 `uninstall`（src/server.sh:1686 → uninstall_service）。原生菜单三档，必须自己选：1) 仅卸载服务（删单元，保留配置/证书/out/分享记录）· 2) 卸载服务+节点（再删 config.d/*.yaml 与客户端产物）· 3) 彻底删除（下面这份清单）。删单元前会校验 unit 文件里的 ExecStart 指向本安装目录，指向别处就不碰。",
       "params": {},
       "exec": {
         "kind": "pty",
@@ -769,15 +777,30 @@
       "confidence": "experimental",
       "timeout": 900,
       "scope": "core",
-      "supports_progress": true
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "选 1/2/3 都会：停止并删除 mihomo.service 与 mihomo-share 单元（仅当 unit 归属本安装目录）",
+          "选 2 再加：config.d/*.yaml 节点配置、out/*_client-*.yaml 客户端产物",
+          "选 3 再加：$SRV_ROOT 整目录（内核 / src 面板脚本 / conf / share / settings.env / .secret）",
+          "选 3 还会回收 .fw-ports 里登记过的防火墙端口（不动其它规则）",
+          "选 3 需输入字面量 DELETE 才执行"
+        ],
+        "keeps": [
+          "证书 / out / 分享记录（1、2 档保留；3 档才删目录）",
+          "公共基础服务 proxy-share-service（被 M/SB/X 共用，卸载任何一个都不带走）",
+          "本机其它 mihomo 实例（unit 归属校验不通过就不碰）",
+          "防火墙默认策略、路由表、ssh/系统端口（fw_close_port 三道闸门）"
+        ]
+      }
     },
     {
       "id": "core.uninstall.client",
-      "title": "卸载 Mihomo 客户端（交互菜单）",
+      "title": "卸载 Mihomo 客户端（原生卸载菜单）",
       "role": "client",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "client.sh 文档化子命令 `uninstall`（src/client.sh:2162-2163 → cli_uninstall）。",
+      "description": "client.sh 文档化子命令 `uninstall`（src/client.sh:2172-2173 → cli_uninstall:1681）。原生菜单两档，必须自己选：1) 仅卸载服务（停服务+删单元，保留配置/节点）· 2) 彻底删除（需输入字面量 DELETE）。",
       "params": {},
       "exec": {
         "kind": "pty",
@@ -801,7 +824,18 @@
       "confidence": "experimental",
       "timeout": 900,
       "scope": "core",
-      "supports_progress": true
+      "supports_progress": true,
+      "impact": {
+        "deletes": [
+          "选 1/2 都会：mihomo-client 与 mihomo-client-share 单元（停止 + 删 unit，仅当归属本安装目录）",
+          "选 2 再加：$CLI_ROOT 整目录（内核 / src / conf / share / settings.env / .secret）",
+          "选 2 还会回收 .fw-ports 登记过的防火墙端口"
+        ],
+        "keeps": [
+          "选 1 保留配置与节点（$CLI_ROOT 原样留着）",
+          "本机其它 mihomo 实例、公共分享服务、防火墙默认策略与路由表"
+        ]
+      }
     },
     {
       "id": "node.create",

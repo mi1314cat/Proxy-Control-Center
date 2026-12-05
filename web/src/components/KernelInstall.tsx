@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import clsx from 'clsx'
-import { CheckCircle2, CircleSlash, Download, RefreshCw, ServerCog, TerminalSquare } from 'lucide-react'
+import { Link, useNavigate } from 'react-router-dom'
+import {
+  CheckCircle2, CircleSlash, Download, RefreshCw, ServerCog, TerminalSquare, Trash2,
+} from 'lucide-react'
 import { api, fmtTime, KERNEL_LABEL, type ActionDef, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Badge, Card, CardHeader, ProjectMark, Spinner, StatusPill, useToast } from '../components/ui'
@@ -18,6 +20,7 @@ interface Row {
   lastCheck: number | null
   action: ActionDef | null
   actionId: string
+  uninstallId: string
 }
 
 function terminalState(s: string): boolean {
@@ -41,6 +44,7 @@ async function waitTask(taskId: string, onState?: (s: string, progress?: number)
 export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   const { role, projects, hosts, refreshProjects } = useStore()
   const { push } = useToast()
+  const navigate = useNavigate()
   const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   const localHost = useMemo(() => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
 
@@ -49,6 +53,18 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   const [busy, setBusy] = useState<string | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
   const [runner, setRunner] = useState<ActionDef | null>(null)
+  /** kind=pty 的动作只能开网页终端（服务端也会拒绝把它们塞进任务队列） */
+  const [ptyIds, setPtyIds] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    api.get<{ actions: { project_id: string; action_id: string }[] }>('/api/pty/actions')
+      .then((r) => setPtyIds(new Set((r.actions ?? []).map((a) => `${a.project_id}/${a.action_id}`))))
+      .catch(() => setPtyIds(new Set()))
+  }, [])
+
+  const isPty = useCallback(
+    (kernel: string, a: ActionDef | null) => !!a && ptyIds.has(`${kernel}/${a.id}`),
+    [ptyIds])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -61,10 +77,12 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
       const list: Row[] = MANAGED.map((k) => {
         const proj = (projects as ProjectDef[]).find((p) => p.id === k)
         const core = byKernel.get(k)
+        // 单内核入口：优先本角色那一条，其次任何本角色可用的安装动作
         const wantId = `core.install.${currentRole}`
         const want = (proj?.actions ?? []).find((a) => a.id === wantId)
           ?? (proj?.actions ?? []).find((a) => a.id.includes('install') && a.role === currentRole)
           ?? null
+        const uninstall = (proj?.actions ?? []).find((a) => a.id === `core.uninstall.${currentRole}`)
         return {
           kernel: k,
           installed: Boolean(core?.installed),
@@ -74,6 +92,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           lastCheck: core?.last_check ?? null,
           action: want,
           actionId: want?.id ?? '',
+          uninstallId: uninstall?.id ?? '',
         }
       })
       setRows(list)
@@ -86,9 +105,19 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
 
   const missing = rows.filter((r) => !r.installed && r.action)
 
+  /** 交互式安装器（原项目的菜单/向导）→ 直接开网页终端，不再假装能后台批量装。 */
+  const openInConsole = useCallback((r: Row) => {
+    if (!r.action) return
+    navigate(`/console?host=${encodeURIComponent(localHost?.id ?? 'local')}`
+      + `&project=${r.kernel}&role=${currentRole}&action=${encodeURIComponent(r.action.id)}`)
+  }, [navigate, localHost, currentRole])
+
+  /** 返回 true = 已经跑完（成功或失败）；false = 交给用户（需要填表 / 开终端）。 */
   const installOne = async (r: Row): Promise<boolean> => {
     if (!r.action || !localHost) { push('err', '该项目没有登记安装动作'); return false }
-    // 有参数 -> 用表单；无参数（原生交互脚本）-> 直接派发，进度看任务抽屉
+    // 交互式动作只能进终端：派发到队列会被 409 拒绝（pty 护栏）
+    if (isPty(r.kernel, r.action)) { openInConsole(r); return false }
+    // 有参数 -> 用表单
     if (r.action.params && Object.keys(r.action.params).length > 0) {
       setRunner(r.action)
       return false
@@ -118,11 +147,23 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
 
   const installAll = async () => {
     if (!missing.length) { push('info', '没有缺失的内核'); return }
-    push('info', `开始依次安装 ${missing.length} 个内核…`)
-    for (const r of missing) {
-      const ok = await installOne(r)
-      if (!ok && r.action && Object.keys(r.action.params ?? {}).length > 0) break // 需要人工填表
+    const interactive = missing.filter((r) => isPty(r.kernel, r.action))
+    const scripted = missing.filter((r) => !isPty(r.kernel, r.action))
+
+    // 这些内核的安装是原项目的交互式装机器（要在终端里回答问题），批量只能逐个开。
+    if (!scripted.length) {
+      push('info', `缺失的 ${interactive.length} 个内核都需要交互式安装，正在打开第一个终端…`)
+      if (interactive[0]) openInConsole(interactive[0])
+      return
+    }
+    push('info', `开始依次安装 ${scripted.length} 个内核…`)
+    for (const r of scripted) {
+      const done = await installOne(r)
+      if (!done) break           // 需要人工填表 / 开终端
       await load()
+    }
+    if (interactive.length) {
+      push('info', `另有 ${interactive.length} 个内核是交互式安装，装完这轮后逐个点「安装」打开终端`)
     }
     await Promise.all([load(), refreshProjects()])
   }
@@ -141,7 +182,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           icon={<ServerCog size={13} />}
           dense={compact}
           subtitle={allInstalled
-            ? '三个内核都已安装'
+            ? '三个内核都已安装；要重装/卸载单个内核，用每一行的按钮'
             : `缺少 ${rows.filter((r) => !r.installed).length} 个内核；安装调用的是各项目自己的安装脚本`}
           right={
             <div className="flex items-center gap-1.5">
@@ -173,11 +214,28 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                 </div>
               </div>
               {r.installed ? (
-                <CheckCircle2 size={15} className="text-ok" />
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <CheckCircle2 size={15} className="text-ok" />
+                  {r.action && (
+                    <button className="btn-ghost btn-sm" disabled={!!busy}
+                      title="调用内核自己的安装入口重装这一个（不影响其它内核）"
+                      onClick={() => void installOne(r)}>
+                      {busy === r.kernel ? <Spinner /> : <Download size={12} />} 重装
+                    </button>
+                  )}
+                  <Link to={`/cores/${r.kernel}`} className="btn-ghost btn-sm"
+                    title="卸载要去内核工作区：那里有影响预览 + 二次确认，再由内核自己的卸载脚本执行">
+                    <Trash2 size={12} /> 卸载…
+                  </Link>
+                </div>
               ) : r.action ? (
-                <button className="btn-outline btn-sm" disabled={!!busy}
+                <button className="btn-outline btn-sm shrink-0" disabled={!!busy}
+                  title={isPty(r.kernel, r.action)
+                    ? '原项目的交互式安装器：点击后打开网页终端逐项确认'
+                    : '调用内核自己的安装脚本'}
                   onClick={() => void installOne(r)}>
-                  {busy === r.kernel ? <Spinner /> : <Download size={12} />} 安装
+                  {busy === r.kernel ? <Spinner /> : <Download size={12} />}
+                  {isPty(r.kernel, r.action) ? ' 安装（终端）' : ' 安装'}
                 </button>
               ) : (
                 <span className="flex items-center gap-1 text-[11px] text-faint">
@@ -190,6 +248,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
         <div className="flex items-start gap-1.5 border-t border-line px-4 py-2 text-[10.5px] leading-relaxed text-faint">
           <TerminalSquare size={11} className="mt-0.5 shrink-0" />
           安装调用各项目自己的安装脚本（部分为交互菜单，会打开原生终端）；PCC 不在本地重新实现安装逻辑。
+          单个内核的卸载在「内核工作区 → 概览 → 安装 / 卸载」里，先看影响预览再确认。
         </div>
       </Card>
 
