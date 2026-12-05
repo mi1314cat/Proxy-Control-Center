@@ -200,7 +200,14 @@ class ListEscapeTest(ConfigViewBase):
 
 
 class RootPathBoundaryTest(unittest.TestCase):
-    """审核发现 A2：`inside()` 在 root="/" 时 `root + os.sep` == "//" → 全部不命中。"""
+    """审核发现 A2：`inside()` 在 root="/" 时 `root + os.sep` == "//" → 全部不命中。
+
+    注意（复核 R-4 后的行为反转）：本类原来的
+    `test_root_slash_reads_file_under_it` 断言 root="/" **可以**读到
+    `/etc/hostname`，那正是"root 退化 = 放行整机"的固化。现在根 "/" 必须被拒绝
+    （控制端 `roots_for()` 第一道闸 + `_VIEW_PY.inside()` 第二道闸），
+    该断言随之反转为 400，测试相应改名为 `test_root_slash_is_rejected`。
+    """
 
     def setUp(self):
         self._old = _set_role("server")
@@ -215,12 +222,14 @@ class RootPathBoundaryTest(unittest.TestCase):
         return {"id": "local", "name": "local", "kind": "local",
                 "transport": "local", "address": "127.0.0.1", "enabled": 1}
 
-    def test_root_slash_reads_file_under_it(self):
+    def test_root_slash_is_rejected(self):
+        """root="/" 不再放行整机：读 /etc/hostname 必须 400 root_not_allowed。"""
         from pcc import configs
-        out = configs.read_config(self._ctx("/"), self._host(), "xray", "server",
-                                  "/etc/hostname", redact=False)
-        self.assertTrue(os.path.basename(out["path"]) == "hostname")
-        self.assertTrue(out["text"])
+        with self.assertRaises(Exception) as cm:
+            configs.read_config(self._ctx("/"), self._host(), "xray", "server",
+                                "/etc/hostname", redact=False)
+        self.assertEqual(getattr(cm.exception, "status", None), 400)
+        self.assertEqual(getattr(cm.exception, "code", None), "root_not_allowed")
 
     def test_sibling_prefix_is_still_rejected(self):
         """根修复不能退化成"前缀匹配"：/tmp/x 不得放行 /tmp/xX。"""
@@ -236,6 +245,97 @@ class RootPathBoundaryTest(unittest.TestCase):
         with self.assertRaises(Exception) as cm:
             configs.read_config(self._ctx(root), self._host(), "xray", "server", target)
         self.assertEqual(getattr(cm.exception, "status", None), 400)
+
+
+class RootDepthGuardTest(unittest.TestCase):
+    """复核 R-4：`roots_for()` 必须拒绝过浅/系统级的根（深度 < 2）。
+
+    `inside()` 在 root="/" 时"一切绝对路径都算在根内"——当前 manifest 没有 "/"，
+    但少了一道校验就是少了一道防线：manifest 是外部数据，写错/被改就放行整机。
+    这里锁定两层：控制端 `roots_for()` 拒绝，`_VIEW_PY.inside()` 也不放行。
+    """
+
+    def setUp(self):
+        self._old = _set_role("server")
+
+    def tearDown(self):
+        _restore_role(self._old)
+
+    def _host(self):
+        return {"id": "local", "name": "local", "kind": "local",
+                "transport": "local", "address": "127.0.0.1", "enabled": 1}
+
+    def _roots(self, config_path):
+        from pcc import configs
+        return configs.roots_for(_Reg(config_path), "xray", "server")
+
+    def test_rejects_shallow_and_system_roots(self):
+        """"/"、"/etc"、"" 以及同类过浅的系统级根一律拒绝。"""
+        for bad in ("/", "/etc", "", "/usr", "/root", "/home", "/var", "/opt", "/tmp",
+                    "/etc/", "/tmp/", "//", "conf/app"):
+            self.assertEqual(self._roots(bad), [], bad)
+
+    def test_accepts_normal_manifest_roots(self):
+        """既有 manifest 的根（含单文件形态）必须全部仍然通过。"""
+        for good in ("/etc/hysteria",
+                     "/root/catmi/hysteria2-client",
+                     "/root/catmi/hy2_client/current.yaml",   # 单文件形态
+                     "/root/catmi/mihomo/conf",
+                     "/root/catmi/mihomo-client/conf",
+                     "/root/catmi/sing-box/config",
+                     "/root/catmi/xray/conf",
+                     "/opt/sb-client/conf",
+                     "/opt/xray-browser-dialer/nodes",
+                     "/etc/proxy-share-service/env",          # 单文件形态
+                     "/etc/hysteria/",                        # 尾斜杠归一
+                     "/etc/../etc/hysteria"):                 # 归一后深度 2
+            self.assertEqual(self._roots(good), [good], good)
+
+    def test_path_depth_scale(self):
+        """深度口径："/"=0、"/etc"=1、"/etc/hysteria"=2、单文件深度 4。"""
+        from pcc import configs
+        self.assertEqual(configs.path_depth("/"), 0)
+        self.assertEqual(configs.path_depth("/etc"), 1)
+        self.assertEqual(configs.path_depth("/etc/hysteria"), 2)
+        self.assertEqual(configs.path_depth("/etc/hysteria/"), 2)
+        self.assertEqual(configs.path_depth("/root/catmi/hy2_client/current.yaml"), 4)
+        self.assertEqual(configs.path_depth("relative/app"), -1)
+        self.assertEqual(configs.path_depth(""), -1)
+
+    def test_list_configs_reports_shallow_root(self):
+        """list 阶段：files 空 + 固定原因，不能伪装成"未声明"。"""
+        from pcc import configs
+        out = configs.list_configs(_Ctx("/"), self._host(), "xray", "server")
+        self.assertEqual(out["files"], [])
+        self.assertEqual(out["reason"], "根路径不合规（过浅），已拒绝")
+        # 未声明与不合规必须可区分
+        out2 = configs.list_configs(_Ctx(""), self._host(), "xray", "server")
+        self.assertEqual(out2["files"], [])
+        self.assertNotEqual(out2["reason"], out["reason"])
+
+    def test_read_config_raises_400_root_not_allowed(self):
+        """read 阶段：根为 "/" 时抛 400 root_not_allowed（不是 path_not_allowed）。"""
+        from pcc import configs
+        for root in ("/", "/etc", "/tmp"):
+            with self.assertRaises(Exception) as cm:
+                configs.read_config(_Ctx(root), self._host(), "xray", "server",
+                                    os.path.join(root, "hostname"), redact=False)
+            self.assertEqual(getattr(cm.exception, "status", None), 400, root)
+            self.assertEqual(getattr(cm.exception, "code", None), "root_not_allowed", root)
+
+    def test_reader_inside_rejects_root_slash(self):
+        """第二道闸：即使绕过 roots_for()，reader 的 inside() 也不放行 "/"。"""
+        import subprocess
+        from pcc import configs
+        ref = "/etc/hostname" if os.path.isfile("/etc/hostname") else "/etc/passwd"
+        proc = subprocess.run(
+            [sys.executable, "-c", configs._VIEW_PY, "read", json.dumps(["/"]),
+             ref, "4096"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr[:300])
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(out.get("error"), "path_not_allowed")
+        self.assertNotIn("text", out)
 
 
 class RedactTextTest(unittest.TestCase):
