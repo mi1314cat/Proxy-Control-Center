@@ -148,3 +148,18 @@ class SchemaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostCheckEndpointTests(unittest.TestCase):
+    """回归：POST /api/hosts/{id}/check 曾把主机级动作丢进任务队列，
+    导致 runner 报 'unknown project None' —— 连通性检查永远失败、
+    清点也从不发生（用户看到的是过期数据）。现在改为就地执行 + 清点。
+    """
+
+    def test_check_does_not_create_task(self):
+        import inspect
+        from pcc import api_hosts
+        src = inspect.getsource(api_hosts.register)
+        self.assertIn("scan_host", src, "check 必须触发清点")
+        self.assertNotIn('create_task("system.ping"', src,
+                         "check 不能再把主机级动作塞进任务队列")
