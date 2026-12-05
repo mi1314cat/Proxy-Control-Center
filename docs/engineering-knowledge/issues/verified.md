@@ -80,7 +80,7 @@
 | V-62 | P1 | `kctl.sh` 也非 source 安全：无参分支无条件 `exit 2` | `kctl.sh:340-343` | source 会杀掉调用方 shell |
 | V-63 | P1 | `shunt_show` 的 python 块 `import sys` 却用 `re.search` → 必 `NameError` | `hy2-panel-b.sh:2878-2891` | 菜单「服务端→5→1」必崩 |
 | V-64 | P2 | `create_shortcut` 把 `catmihy2` 指向**旧版** `hy2-panel.sh`（v1.1.0），不是 3541 行的 panel-b（v2.1.6） | `:796-800`；旧版 `:104-108` | 用户按 README 装到的永远是旧版 |
-| V-65 | P2 | `unlog.sh` 不移除 `override.conf` → 日志重定向无法撤销；清理脚本用 `find <file> -mtime +7 -delete` 对单文件无效 | `log.sh:29-33/58`、`unlog.sh` 全文 | "取消日志"不完整、清理不生效 |
+| V-65 | P2 | `unlog.sh` 不移除 `override.conf`（无 rm / 无 daemon-reload / 无 restart）→ 日志重定向无法撤销；清理脚本 `find <file> -mtime +7 -delete` **对单具名文件会求值**，但日志持续 append 使 mtime 恒新 → 谓词恒假、永不触发；且它只能删整个文件，无法兑现注释承诺的「删 7 天前的行」；`unlog.sh:39` 只加不删 cron、`log.sh:72` 已装含该路径的行 → unlog 的周期实际未生效 | `log.sh:6/25/31-32/58/72`、`unlog.sh:25/39` 全文 | 取消日志不完整、清理不生效、空间不释放（hysteria 持 append fd） |
 | V-66 | P2 | `/root/catmi/hy2/config.yaml` 不是合法 YAML（无 `proxies:` 头、含 `*****` 分隔行） | `:1029-1049` | 任何解析器都会失败（只能人读） |
 | V-67 | P3 | 使用未定义的 `${CYAN}`；文案写 10808 而默认端口是 26542/26543；`server_port()` 正则取不到端口跳跃区间 | `:2061`、`:1851-1853`、`:2457` | 输出/文案错误 |
 | V-68 | P3 | 卸载不对称：panel-b 保留 `catmihy2` 与内核，旧版会删；默认证书算法 RSA+SAN vs EC 无 SAN | `:2395-2436` vs 旧版 `:252`；`:786` vs `:94` | 行为不一致 |
