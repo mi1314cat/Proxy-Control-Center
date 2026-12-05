@@ -59,7 +59,11 @@
 
 | 任务 | 状态 | 分支 | commit | 备注 |
 |---|---|---|---|---|
-| T-A1..T-D2 | 已下发，执行中 | `pcc/2.1-min-fixes`（各仓库） | — | — |
+| T-D1 | ✅ 已交付并通过审核 | `pcc/2.1-min-fixes` | `3e3a6c4` | 1 行修复 `import re`；主 Agent 已复核 diff |
+| T-D2 | ✅ 已交付（核验） | — | — | V-64/V-65/V-62 全部成立；**修正了 V-65 的表述**（find 对单文件会求值，真实缺陷是 append 使 mtime 恒新 + 无法裁剪行） |
+| T-A1/A2 | 执行中 | `pcc/2.1-min-fixes` | — | — |
+| T-B1/B2 | 执行中 | `pcc/2.1-min-fixes` | — | — |
+| T-C1/C2 | 执行中 | `pcc/2.1-min-fixes` | — | — |
 | T-E1 | 已下发，执行中 | `pcc/2.1-optimization` | — | — |
 | R-1 独立审核 | 待批次 1 交付后启动 | — | — | Beam Contributor |
 
