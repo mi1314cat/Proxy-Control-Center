@@ -61,8 +61,8 @@
 | T-D3 | hysteria2 | `b06f32e` / `798df45` / `603b2fc` | V-64 快捷方式 + V-65 日志裁剪/撤销 + V-62 source 守卫 | ✅ 主 Agent 通过 |
 | T-E2 | PCC | `d95c2c3` | A1/A2/D1/B4/E 五项 + 队列 2（sing-box 来源展示） | ✅ 524 测试 |
 | R-2 审核（四核 diff） | — | — | **有条件通过** | 见下 |
-| T-B4 | mihomo | 执行中 | 审核发现的 P0 绕过 + 死循环残留 + 布局判据 | 待 |
-| T-F1 | xray | 执行中 | V-00：kctl 纳入安装分发（含升级/失败/权限） | 待 |
+| T-B4 | mihomo | `425b95a` | R-2 的 P0 绕过（修前 import 真的覆盖服务端 config.yaml，哨兵 sha256 变化；修后 exit 3 且逐位不变）+ `_need_value` + 布局互斥 | ✅ 已验收 |
+| T-F1 | xray | 执行中 | V-00：kctl 纳入安装分发（含升级/失败/权限） | 待交付 |
 
 #### R-2 审核结论（Beam Contributor，四核批次 1 diff）
 
@@ -141,3 +141,12 @@
 4. 是否引入配置覆盖风险
 5. 是否与其它仓库的改动冲突
 6. 未通过的不得标记完成
+
+
+## 五、主 Agent 对争议点的裁定（记录在案，供复核方引用）
+
+| 争议 | 裁定 | 理由 |
+|---|---|---|
+| mihomo `kctl capabilities` 在"根冲突"时该不该 exit 3 | **保持 exit 0，用 `commands.*.supported=false` + reason 表达** | `capabilities` 是能力探测接口：调用方要的是"能做什么"，不是"失败了"。PCC 的 `kernelcli.capabilities()` 也按 `supported` 判断并缓存 300s；改成非 0 会让探测与缓存语义都变味。执行类命令（`client list/import/remove`）必须 exit 3，这一条已满足。 |
+| sing-box `status.node_count` 与 `server.nodes` 计数口径不一致（分片数 vs inbound 数） | **记录为待产品确认，暂不统一** | 两个字段语义不同（"有多少个配置分片"vs"有多少个入站"）；shadowtls 一片两入站是设计事实。统一前需先确定 PCC 侧展示口径，属产品决定。 |
+| xray `subs.json` `nodes[]` 的混合形式（basename / 目录 / 无扩展名） | **记为已知限制 V-76，本批不修** | 内核自己写入的是 basename，混合形式只可能来自手工编辑；按 basename 归一化会掩盖真正的脏数据。PCC 侧不做猜测。 |
