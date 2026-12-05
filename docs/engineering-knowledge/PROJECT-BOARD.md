@@ -50,7 +50,41 @@
 - hysteria2 V-64 快捷方式指向
 - PCC 队列：~~Sing-box 来源展示~~（已完成，见 R-1 处置下的「批次 2 交付」）→ Mihomo Provider 树 → 常驻日志 → 历史指标 → 工作区统一 → UI 收敛
 
-### 批次 3（需用户决策，暂停）
+
+### 批次 2（执行中 · 2026-12-04 夜）
+
+| 任务 | 仓库 | commit | 内容 | 审核 |
+|---|---|---|---|---|
+| T-A3 | sing-box | 执行中 | to_sb.py：V-11/12/14 + V-74(utls) + V-13 显式跳过 | 待 |
+| T-B3 | mihomo | `e002f43` | V-32 **三重**失效（路径/参数/`-o` stdout）+ V-33 守卫 | ✅ 主 Agent 通过 |
+| T-C3 | xray | `b47fbad` + `ac74115` | V-70 CERT_FILE unbound + V-73 fallback 跳 `*-front` | ✅ 主 Agent 通过 |
+| T-D3 | hysteria2 | `b06f32e` / `798df45` / `603b2fc` | V-64 快捷方式 + V-65 日志裁剪/撤销 + V-62 source 守卫 | ✅ 主 Agent 通过 |
+| T-E2 | PCC | `d95c2c3` | A1/A2/D1/B4/E 五项 + 队列 2（sing-box 来源展示） | ✅ 524 测试 |
+| R-2 审核（四核 diff） | — | — | **有条件通过** | 见下 |
+| T-B4 | mihomo | 执行中 | 审核发现的 P0 绕过 + 死循环残留 + 布局判据 | 待 |
+| T-F1 | xray | 执行中 | V-00：kctl 纳入安装分发（含升级/失败/权限） | 待 |
+
+#### R-2 审核结论（Beam Contributor，四核批次 1 diff）
+
+| 编号 | 结论 | 处置 |
+|---|---|---|
+| M-P0 绕过 | `_client_root_conflicts` 只在 `CLIENT_ROOT == ROOT` 时判冲突；`MIHOMO_ROOT` 指别处时可把服务端根当客户端 | → T-B4 必修 |
+| M-死循环残留 | mihomo `client import/remove` 仍是 `shift 2`，`--url` 末位会挂死 | → T-B4 必修 |
+| M-布局误判 | `_is_client_layout` 任一文件命中即为客户端（服务端残留 `nodes/` 会误判） | → T-B4 必修 |
+| S-计数口径 | sing-box `status.node_count` 数分片、`server nodes` 数 inbounds，shadowtls 单文件 2 inbound → 差 1 | 记录（口径待产品确认） |
+| X-台账形式 | `subs.json` 的 `nodes[]` 以 basename 为主；混合形式（目录/无扩展名）清不掉 | → 已知限制，记 V-76 |
+| X-退出码 | 台账清理失败只 warn 仍 exit 0 | 记录（PCC 只看退出码会误判） |
+| 其余 | hy2 通过；`--json` 语义、`cmd_client_apply` 退出码、文件范围均成立 | ✅ |
+
+### 批次 3（用户已批准仓库级修改，排队中）
+
+| 任务 | 仓库 | 内容 | 依赖 |
+|---|---|---|---|
+| T-H | sing-box | V-02 原生 JSON 加前缀（`src/client/client.sh`） | 等 T-A3 完成（同仓库独占） |
+| T-G | sing-box | V-10 重生成 `VERSION` | 依赖 T-H（src 变更后哈希才稳定） |
+| T-F2 | mihomo | V-00：`src/manifest.txt` 纳入 kctl | 等 T-B4 完成 |
+
+### 旧批次 3 记录（已获授权）
 - V-02 sing-box 原生 JSON 加前缀（改 `src/client/client.sh`）
 - V-10 VERSION 机制（影响所有已装机器的更新链）
 - V-00 kctl.sh 分发（改三家安装器）
