@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-from . import egress, kernelcli
+from . import egress, kernelcli, role
 from .config import CONFIG
 
 SETTINGS_KEY = "client.subscription"
@@ -644,18 +644,27 @@ def _drop_pcc_fragment(prefix: str) -> None:
             pass
 
 
-def _serve_content_local(content: str, ctype: str = "application/json"):
+def _serve_content_local(content: str, ctype: str = "application/json", *,
+                         name: str = "sub", port: int = 0):
     """把已取到的内容用一次性回环 HTTP 服务供出去，返回 (url, stop())。
 
     为什么要这个：kctl.sh 由内核自己用 curl 拉 URL，**不认 PCC 的证书指纹**。
     服务端用自签证书时直连必然失败。PCC 已经用自己的信任链把内容取到了，
     这里就在 127.0.0.1 上开一个一次性服务，让 kctl 从本地拉——
     既绕开证书问题，也避免同一份订阅拉两次。
+
+    name / port 只给「内核原生入口」用：
+      * 原生入口按 URL 最后一段给 provider/分组命名 → name 必须是本来源的 prefix，
+        否则多个来源会挤进同一个 `sub.yaml`；
+      * port 固定可让 URL 在重复同步时保持稳定 → xray 的台账按 URL 去重，
+        端口每次都变会堆出一串 `prefix-2/-3` 组。
+    默认值保持旧的 `/sub` 行为，kctl 路径不受影响。
     """
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     body = content.encode("utf-8")
+    path = "/sub" if (not name or name == "sub") else "/sub/" + name
 
     class _H(BaseHTTPRequestHandler):
         def log_message(self, *a):   # 静默
@@ -670,11 +679,11 @@ def _serve_content_local(content: str, ctype: str = "application/json"):
             except OSError:
                 pass
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    srv = ThreadingHTTPServer(("127.0.0.1", int(port or 0)), _H)
     srv.daemon_threads = True
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    port = srv.server_address[1]
+    sport = srv.server_address[1]
 
     def stop():
         try:
@@ -682,11 +691,15 @@ def _serve_content_local(content: str, ctype: str = "application/json"):
         except Exception:            # noqa: BLE001
             pass
         try:
+            t.join(timeout=1.0)
+        except Exception:            # noqa: BLE001
+            pass
+        try:
             srv.server_close()
         except Exception:            # noqa: BLE001
             pass
 
-    return f"http://127.0.0.1:{port}/sub", stop
+    return f"http://127.0.0.1:{sport}{path}", stop
 
 
 def _apply_via_cli(source: "Source", kernel: str, content: str = "",
@@ -738,6 +751,352 @@ def _apply_via_cli(source: "Source", kernel: str, content: str = "",
         if stop:
             stop()
         _drop_pcc_fragment(prefix)
+
+
+# --------------------------------------------------------------------------- 内核原生入口
+#: kctl.sh 不可用时，内核**本来就有的**非交互客户端入口（阶段一审计 C 类能力）：
+#:   mihomo : bash <root>/src/client.sh sub <url>      → node_add 的非交互分支
+#:   xray   : <root>/bin/xbd node sub <url> <组名>     → actions.sh cmd_node_subscription
+#: 这是第三优先路径（kctl → sing-box 片段 → native-cli → 明确拒绝）。
+NATIVE_CLI_KERNELS = ("mihomo", "xray")
+NATIVE_CLI_TIMEOUT = 240
+
+#: 只放**客户端**安装布局。服务端根（/root/catmi/mihomo、/root/catmi/xray）
+#: 绝不进候选：mihomo 的 kctl 曾因 CLIENT_ROOT 回落 ROOT，把服务端 config.yaml
+#: 全量重写（V-30）。PCC 这里宁可拒绝，也不猜路径。
+_NATIVE_CLIENT_ROOTS: dict[str, tuple[str, ...]] = {
+    "mihomo": ("/root/catmi/mihomo-client", "/opt/mihomo-client",
+               "/etc/mihomo-client"),
+    "xray": ("/opt/xray-browser-dialer", "/root/catmi/xray-client"),
+}
+
+
+def _native_env_key(kernel: str) -> str:
+    return f"PCC_KERNEL_{kernel.upper().replace('-', '_')}_DIR"
+
+
+def _is_server_layout(kernel: str, root: str) -> bool:
+    """该目录是否像**服务端**根（这正是 V-30 事故的形态）。"""
+    if kernel == "mihomo":
+        return (os.path.isfile(os.path.join(root, "src", "server.sh"))
+                or os.path.isdir(os.path.join(root, "conf", "config.d")))
+    if kernel == "xray":
+        return (os.path.isfile(os.path.join(root, "xrayls"))
+                or os.path.isfile(os.path.join(root, "bin", "xray_install.sh")))
+    return False
+
+
+def _native_layout_ok(kernel: str, root: str) -> bool:
+    """严格客户端布局判定：缺一不可，且服务端布局一律不认。"""
+    if not root or not os.path.isdir(root):
+        return False
+    if _is_server_layout(kernel, root):
+        return False
+    if kernel == "mihomo":
+        return (os.path.isfile(os.path.join(root, "src", "client.sh"))
+                and os.path.isdir(os.path.join(root, "conf")))
+    if kernel == "xray":
+        xbd = os.path.join(root, "bin", "xbd")
+        return (os.path.isfile(xbd) and os.access(xbd, os.X_OK)
+                and (os.path.isdir(os.path.join(root, "runtime"))
+                     or os.path.isdir(os.path.join(root, "nodes"))))
+    return False
+
+
+def _native_probe(kernel: str) -> tuple[str, str]:
+    """找显式客户端根，返回 (root, 拒绝原因)。找不到或像服务端都返回空 root。"""
+    if kernel not in NATIVE_CLI_KERNELS:
+        return "", f"{kernel} 没有已验证的内核原生非交互导入入口"
+    cands: list[str] = []
+    env_root = os.environ.get(_native_env_key(kernel), "")
+    if env_root:
+        cands.append(env_root)
+    cands.extend(_NATIVE_CLIENT_ROOTS.get(kernel, ()))
+    seen: list[str] = []
+    server_like: list[str] = []
+    for raw in cands:
+        root = os.path.abspath(os.path.expanduser(raw or ""))
+        if not root or not os.path.isdir(root):
+            continue
+        if root not in seen:
+            seen.append(root)
+        if _native_layout_ok(kernel, root):
+            return root, ""
+        if _is_server_layout(kernel, root):
+            server_like.append(root)
+    if server_like:
+        return "", (f"只找到服务端布局（{server_like[0]}），不是客户端根；"
+                    "拒绝把服务端配置当客户端根执行（防 V-30 配置损坏）")
+    if seen:
+        return "", (f"目录存在但不是 {kernel} 客户端布局（缺少入口文件或 conf/runtime）："
+                    + "、".join(seen))
+    return "", (f"未找到 {kernel} 客户端安装目录（已查："
+                + "、".join(cands) + "）")
+
+
+def native_cli_status(kernel: str) -> dict:
+    """native-cli 路径的前置状态（供 UI / 日志解释「为什么走 / 不走这条路」）。"""
+    root, why = _native_probe(kernel)
+    try:
+        current = role.current()
+        role_ok = current == role.CLIENT
+    except Exception:                        # noqa: BLE001
+        current = "unknown"
+        role_ok = False
+    if not role_ok:
+        why = (f"当前角色是 {current}，不是 client；订阅消费只允许在客户端执行"
+               + (f"（{why}）" if why else ""))
+    usable = bool(root) and role_ok
+    return {"kernel": kernel, "available": usable, "root": root,
+            "role": current, "role_ok": role_ok,
+            "reason": "" if usable else (why or "不可用")}
+
+
+def native_cli_available(kernel: str) -> bool:
+    """该内核的 native-cli 路径当前是否可用（布局 + 角色）。"""
+    try:
+        return bool(native_cli_status(kernel).get("available"))
+    except Exception:                        # noqa: BLE001
+        return False
+
+
+def _tail(text: str, limit: int = 400) -> str:
+    """错误输出尾部（≤400 字），给用户看真实原因，不做任何改写。"""
+    out = (text or "").strip()
+    return out[-limit:] if out else ""
+
+
+def _file_sig(path: str):
+    """文件签名 (size, mtime_ns, sha256)；用于判断内核是否真的落了盘。"""
+    import hashlib
+    try:
+        st = os.stat(path)
+        if not os.path.isfile(path):
+            return None
+        h = ""
+        if st.st_size <= 4 * 1024 * 1024:
+            with open(path, "rb") as fh:
+                h = hashlib.sha256(fh.read()).hexdigest()
+        return (st.st_size, st.st_mtime_ns, h)
+    except OSError:
+        return None
+
+
+def _dir_snapshot(path: str) -> dict[str, tuple]:
+    """目录快照（只读状态，不解析内核配置格式）。"""
+    out: dict[str, tuple] = {}
+    try:
+        names = sorted(os.listdir(path))
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(path, n)
+        sig = _file_sig(p)
+        if sig is not None:
+            out[n] = sig
+    return out
+
+
+def _read_json_state(path: str):
+    """只读内核台账 JSON（判断成功与否，不做修复/改写）。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _ledger_entries(doc) -> list[dict]:
+    """兼容两家的台账结构：mihomo 是 subscriptions[]，xray 是 subs[]。"""
+    if not isinstance(doc, dict):
+        return []
+    for key in ("subs", "subscriptions"):
+        val = doc.get(key)
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _native_relay_ports(name: str) -> list[int]:
+    """由 prefix 派生一组稳定端口：重复同步时 URL 不变，台账才会原地更新。"""
+    import zlib
+    base = 24000 + (zlib.crc32((name or "pcc").encode("utf-8")) % 12000)
+    return [base + i for i in range(4)]
+
+
+def _serve_native_relay(name: str, content: str, ctype: str):
+    """优先用稳定端口；都占用才退回随机端口（URL 变了最多多一个组，绝不写错）。"""
+    last: OSError | None = None
+    for port in _native_relay_ports(name):
+        try:
+            return _serve_content_local(content, ctype, name=name, port=port)
+        except OSError as e:
+            last = e
+    try:
+        return _serve_content_local(content, ctype, name=name)
+    except OSError as e:
+        raise (last or e)
+
+
+def _verify_mihomo_native(root: str, prefix: str, url: str,
+                          before: dict[str, tuple]) -> tuple[bool, str, list[str], bool]:
+    """mihomo 成功后复核：provider 文件真的出现/更新了吗（防内核「假成功」）。"""
+    providers = os.path.join(root, "conf", "providers")
+    after = _dir_snapshot(providers)
+    changed = sorted(n for n, sig in after.items() if before.get(n) != sig)
+    ledger = _read_json_state(os.path.join(root, "subscriptions.json"))
+    rec = next((s for s in _ledger_entries(ledger)
+                if (s.get("url") or "").strip() == url), None)
+    pname = str((rec or {}).get("prefix") or prefix)
+    pfile = f"{pname}.yaml"
+    ok = pfile in after and pfile in changed
+    return ok, pname, changed, bool(rec)
+
+
+def _verify_xray_native(root: str, url: str, sig_before):
+    """xray 成功后复核：runtime/subs.json 里本次来源的组真的新增/更新了吗。"""
+    ledger_path = os.path.join(root, "runtime", "subs.json")
+    sig_after = _file_sig(ledger_path)
+    doc = _read_json_state(ledger_path)
+    rec = next((s for s in _ledger_entries(doc)
+                if (s.get("url") or "").strip() == url), None)
+    nodes = rec.get("nodes") if isinstance(rec, dict) else None
+    nodes = nodes if isinstance(nodes, list) else []
+    updated = sig_after is not None and sig_after != sig_before
+    return (bool(nodes) and updated), rec, nodes
+
+
+def _native_env(extra: dict[str, str]) -> dict[str, str]:
+    """给内核子进程的环境：显式根/前缀 + 本机地址直连（不走内核自己配的下载代理）。
+
+    回环中继是 127.0.0.1 地址；内核的下载通道若被设为「走本机节点」，
+    curl 会把 `--proxy` 也用到 127.0.0.1 上，可能被代理自身拒绝。
+    这里只对 loopback 关闭代理，不影响直连源 URL 的原有行为。
+    """
+    env = dict(os.environ)
+    env.update(extra)
+    existing = env.get("no_proxy") or env.get("NO_PROXY") or ""
+    if existing.strip() == "*":
+        merged = "*"          # 保留用户「全部不走代理」的语义，不拆掉通配
+    else:
+        merged = ",".join(p for p in (existing, "127.0.0.1", "localhost") if p)
+    env["no_proxy"] = merged
+    env["NO_PROXY"] = merged
+    return env
+
+
+def _native_mihomo_import(root: str, prefix: str, url: str, url_source: str) -> dict:
+    providers = os.path.join(root, "conf", "providers")
+    before = _dir_snapshot(providers)
+    argv = ["bash", os.path.join(root, "src", "client.sh"), "sub", url]
+    env = _native_env({
+        "CLIENT_ROOT": root,
+        # client.sh 实际读 CLI_ROOT；两个都给，避免版本差异下回落到内核默认根。
+        "CLI_ROOT": root,
+        "M_NO_SRV_DIRS": "1",
+        "CLIENT_SUB_NAME": prefix,
+    })
+    rc, out = _run(argv, timeout=NATIVE_CLI_TIMEOUT, env=env)
+    tail = _tail(out)
+    detail = {"root": root, "prefix": prefix, "url_source": url_source,
+              "exit": rc, "output_tail": tail}
+    if rc != 0:
+        return {"ok": False, "stage": "native-cli", "via": "native-cli",
+                "message": f"mihomo 原生入口失败（exit={rc}）：{tail or '无输出'}",
+                "detail": detail}
+    ok, pname, changed, in_ledger = _verify_mihomo_native(root, prefix, url, before)
+    detail.update({"provider": pname, "changed": changed[:10],
+                   "ledger": in_ledger})
+    if not ok:
+        return {"ok": False, "stage": "verify", "via": "native-cli",
+                "message": (f"mihomo 原生入口返回 0，但 provider {pname}.yaml "
+                            "没有出现/更新；已拒绝判为成功"),
+                "detail": detail}
+    return {"ok": True, "stage": "done", "via": "native-cli",
+            "message": f"经 mihomo 原生入口导入（prefix={prefix}，provider={pname}.yaml）",
+            "detail": detail}
+
+
+def _native_xray_import(root: str, prefix: str, url: str, url_source: str) -> dict:
+    xbd = os.path.join(root, "bin", "xbd")
+    ledger_path = os.path.join(root, "runtime", "subs.json")
+    sig_before = _file_sig(ledger_path)
+    env = _native_env({"XBD_PREFIX": root, "CLIENT_SUB_NAME": prefix})
+    argv = [xbd, "node", "sub", url, prefix]
+    rc, out = _run(argv, timeout=NATIVE_CLI_TIMEOUT, env=env)
+    tail = _tail(out)
+    detail = {"root": root, "prefix": prefix, "url_source": url_source,
+              "exit": rc, "output_tail": tail}
+    if rc != 0:
+        return {"ok": False, "stage": "native-cli", "via": "native-cli",
+                "message": f"xray 原生入口导入失败（exit={rc}）：{tail or '无输出'}",
+                "detail": detail}
+    apply_argv = [xbd, "apply"]
+    arc, aout = _run(apply_argv, timeout=NATIVE_CLI_TIMEOUT, env=env)
+    atail = _tail(aout)
+    detail.update({"apply_exit": arc, "apply_output_tail": atail})
+    if arc != 0:
+        return {"ok": False, "stage": "native-cli", "via": "native-cli",
+                "message": (f"xray 已导入节点，但 xbd apply 失败（exit={arc}）："
+                            f"{atail or '无输出'}"),
+                "detail": detail}
+    ok, rec, nodes = _verify_xray_native(root, url, sig_before)
+    detail.update({"group": (rec or {}).get("prefix", ""),
+                   "group_name": (rec or {}).get("name", ""),
+                   "nodes": len(nodes)})
+    if not ok:
+        return {"ok": False, "stage": "verify", "via": "native-cli",
+                "message": ("xray 原生入口返回 0，但 runtime/subs.json 里没有"
+                            "本次来源对应的节点组（或节点为空）；已拒绝判为成功"),
+                "detail": detail}
+    return {"ok": True, "stage": "done", "via": "native-cli",
+            "message": (f"经 xray 原生入口导入（prefix={prefix}，"
+                        f"分组 {(rec or {}).get('prefix', '')}，{len(nodes)} 个节点）"),
+            "detail": detail}
+
+
+def _apply_via_native_cli(source: "Source", kernel: str, content: str = "",
+                          ctype: str = "application/json") -> dict:
+    """第三优先：直接调用内核自带的非交互客户端入口（不经过 kctl.sh）。
+
+    严格预检（任一不满足就拒绝，绝不猜路径、绝不回落服务端根）：
+      1. 必须是 Client 角色（订阅消费本来就只发生在客户端）；
+      2. 客户端根必须真实存在且是客户端布局
+         （mihomo: src/client.sh + conf；xray: bin/xbd 可执行 + runtime/nodes），
+         只找到服务端布局时直接拒绝（V-30 教训）；
+      3. prefix 由 PCC 显式指定：source.prefix → _safe_token(source)；
+      4. 一律 argv 数组、subprocess 不走 shell、超时 240s；
+      5. 不拼任何内核配置文件，只调内核入口；成功后必须在内核自己的
+         provider / 台账里复核到本次结果，否则判失败（防「假成功」）。
+    """
+    status = native_cli_status(kernel)
+    if not status.get("available"):
+        return {"ok": False, "stage": "preflight", "via": "native-cli",
+                "message": status.get("reason") or "native-cli 预检未通过",
+                "detail": status}
+    root = str(status.get("root") or "")
+    prefix = (source.prefix or "").strip() or _safe_token(source)
+
+    url = source.url
+    url_source = "direct"
+    stop = None
+    if content:
+        # 内容已经用 PCC 的信任链取到了：走回环中继，避免重复拉取/自签证书问题。
+        try:
+            url, stop = _serve_native_relay(prefix, content, ctype)
+            url_source = "relay"
+        except OSError:
+            url = source.url          # 中继起不来就退回直连
+    try:
+        if kernel == "mihomo":
+            return _native_mihomo_import(root, prefix, url, url_source)
+        if kernel == "xray":
+            return _native_xray_import(root, prefix, url, url_source)
+        return {"ok": False, "stage": "unsupported", "via": "native-cli",
+                "message": f"{kernel} 没有已验证的内核原生非交互导入入口"}
+    finally:
+        if stop:
+            stop()
 
 
 def remove_via_cli(source: "Source", kernel: str) -> dict:
@@ -876,10 +1235,12 @@ def _safe_token(source: "Source") -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", raw)[:24] or "src"
 
 
-def _run(argv: list[str], timeout: int = 30):
+def _run(argv: list[str], timeout: int = 30, env: dict | None = None):
+    """argv 数组直接执行（不经 shell）。env 只用于给内核原生入口显式传根/前缀。"""
     import subprocess
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           env=env)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except (OSError, subprocess.SubprocessError) as e:
         return 127, str(e)
@@ -890,6 +1251,8 @@ def summarize_results(src_results: list[dict], *, dry_run: bool = False) -> str:
 
     规则：只有全部通道都成功才叫"已同步"；部分成功/全部失败必须如实写出来。
     历史实现无条件写"已同步"，是虚假成功反馈（见 issues/verified.md）。
+    现在通道有三条成功路径（kctl / 片段 / native-cli），但**回执口径不变**：
+    只有 ok=True 的通道才算成功，任何被拒绝或校验失败都计入其余。
     """
     total = len(src_results)
     ok_n = sum(1 for r in src_results if r.get("ok"))
@@ -909,9 +1272,12 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
          source_id: str | None = None) -> dict:
     """同步：可按来源单独同步，也可全部同步。
 
-    每个来源各自拉 manifest（各自扣 1 次额度）+ 各自应用；不同来源互不覆盖：
-    - sing-box 写到独立片段文件（原生合并）
-    - mihomo / xray 目前**不支持**安全写入，会明确拒绝而不是写错地方
+    每个来源各自拉 manifest（各自扣 1 次额度）+ 各自应用；不同来源互不覆盖。
+    单个通道的导入优先级（自高到低）：
+      1. kctl.sh（内核声明 client.import 且 isolated=true）
+      2. PCC 写独立片段（只有 sing-box 支持分片合并）
+      3. native-cli：内核自带的非交互入口（mihomo `client.sh sub` / xray `xbd node sub`）
+      4. 明确拒绝（不手工拼配置、不写单文件覆盖）
     """
     wanted = [k for k in (kernels or list(KERNELS)) if k in KERNELS]
     if not wanted:
@@ -986,17 +1352,28 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
                 continue
 
             # ② 回退：内核支持分片合并时由 PCC 写片段（sing-box）
-            if k not in FRAGMENT_SUPPORT:
-                _append({**base_row, "ok": False, "stage": "unsupported",
-                                "message": (f"{k} 既没有可用的 kctl.sh，也不支持分片合并；"
-                                            "直接写单文件配置会覆盖现有节点/规则，已拒绝")})
+            if k in FRAGMENT_SUPPORT:
+                if k == "sing-box":
+                    r = _apply_singbox_fragment(src, content)
+                    _append({**base_row, **r})
+                else:
+                    _append({**base_row, "ok": False, "stage": "unsupported",
+                             "message": f"{k} 的分片合并路径尚未实现，已拒绝"})
                 continue
-            if k == "sing-box":
-                r = _apply_singbox_fragment(src, content)
+
+            # ③ 第三优先：内核自带的非交互客户端入口（mihomo / xray）。
+            #    预检不通过时 _apply_via_native_cli 会返回明确的拒绝原因，
+            #    这里绝不猜路径、也不试图手工拼配置。
+            if k in NATIVE_CLI_KERNELS:
+                r = _apply_via_native_cli(src, k, content, ctype or "application/json")
                 _append({**base_row, **r})
-            else:
-                _append({**base_row, "ok": False, "stage": "unsupported",
-                                "message": "暂不支持"})
+                continue
+
+            # ④ 明确拒绝：三条路都不可用时如实返回
+            _append({**base_row, "ok": False, "stage": "unsupported",
+                     "message": (f"{k} 没有可用的导入通道：kctl.sh 不可用、"
+                                 "不支持分片合并、也没有已验证的内核原生非交互入口；"
+                                 "直接写单文件配置会覆盖现有节点/规则，已拒绝")})
 
         src.last_sync = started
         src.last_kernels = list(wanted)

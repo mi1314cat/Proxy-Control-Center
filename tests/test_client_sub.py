@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server"))
@@ -412,3 +413,270 @@ class SummarizeResultsTests(unittest.TestCase):
         got = self.s([{"ok": True}], dry_run=True)
         self.assertIn("预览", got)
         self.assertNotIn("已同步", got)
+
+
+class NativeCliTests(Base):
+    """T-E1：kctl.sh 不可用时的「内核原生 CLI 直调」路径。
+
+    全部用临时目录伪造内核布局；`_run` 一律替换成假命令，
+    **绝不调用真实内核**（本机也不存在真实客户端安装）。
+    """
+
+    def _source(self, prefix: str = "rn"):
+        from pcc import client_sub
+        return client_sub.Source(id="s1", label="RN", prefix=prefix,
+                                 url="https://srv.example/sub/tok")
+
+    def _fake_mihomo(self, *, server_layout: bool = False) -> str:
+        root = os.path.join(self.tmp, "mihomo-client")
+        os.makedirs(os.path.join(root, "src"))
+        os.makedirs(os.path.join(root, "conf", "providers"))
+        with open(os.path.join(root, "src", "client.sh"), "w", encoding="utf-8") as fh:
+            fh.write("# fake mihomo client entry\n")
+        if server_layout:
+            # 服务端根的真实形态：有 src/client.sh，但也有 server.sh / conf/config.d
+            with open(os.path.join(root, "src", "server.sh"), "w", encoding="utf-8") as fh:
+                fh.write("# fake mihomo server entry\n")
+            os.makedirs(os.path.join(root, "conf", "config.d"), exist_ok=True)
+        return root
+
+    def _fake_xray(self) -> str:
+        root = os.path.join(self.tmp, "xray-client")
+        os.makedirs(os.path.join(root, "bin"))
+        os.makedirs(os.path.join(root, "runtime"))
+        os.makedirs(os.path.join(root, "nodes"))
+        xbd = os.path.join(root, "bin", "xbd")
+        with open(xbd, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+        os.chmod(xbd, 0o755)
+        return root
+
+    # ---------------------------------------------------------------- 预检
+    def test_no_client_layout_is_rejected(self):
+        from pcc import client_sub
+        empty = os.path.join(self.tmp, "empty")
+        os.makedirs(empty)
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (empty,)}):
+            r = client_sub._apply_via_native_cli(self._source(), "mihomo",
+                                                 "proxies: []", "text/yaml")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["via"], "native-cli")
+        self.assertEqual(r["stage"], "preflight")
+        self.assertIn("客户端布局", r["message"])
+
+    def test_server_layout_is_rejected(self):
+        """V-30 回归：只有服务端布局时必须拒绝，绝不能把服务端根当客户端根。"""
+        from pcc import client_sub
+        root = self._fake_mihomo(server_layout=True)
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (root,)}):
+            r = client_sub._apply_via_native_cli(self._source(), "mihomo",
+                                                 "proxies: []", "text/yaml")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["stage"], "preflight")
+        self.assertIn("服务端", r["message"])
+        self.assertNotEqual(r.get("detail", {}).get("root"), root)
+
+    def test_non_client_role_is_rejected(self):
+        from pcc import client_sub
+        from pcc.config import CONFIG
+        root = self._fake_mihomo()
+        CONFIG.role = "server"
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (root,)}):
+            r = client_sub._apply_via_native_cli(self._source(), "mihomo",
+                                                 "proxies: []", "text/yaml")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["stage"], "preflight")
+        self.assertIn("client", r["message"])
+
+    def test_native_cli_available_requires_layout_and_role(self):
+        from pcc import client_sub
+        from pcc.config import CONFIG
+        root = self._fake_mihomo()
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (root,)}):
+            self.assertTrue(client_sub.native_cli_available("mihomo"))
+            CONFIG.role = "server"
+            self.assertFalse(client_sub.native_cli_available("mihomo"))
+
+    # ---------------------------------------------------------------- mihomo
+    def test_mihomo_success_passes_argv_env_and_prefix(self):
+        from pcc import client_sub
+        root = self._fake_mihomo()
+        calls = []
+
+        def fake_run(argv, timeout=30, env=None):
+            calls.append({"argv": argv, "timeout": timeout, "env": env})
+            self.assertIsInstance(argv, list)
+            url = argv[-1]
+            with open(os.path.join(root, "conf", "providers", "rn.yaml"),
+                      "w", encoding="utf-8") as fh:
+                fh.write("proxies:\n  - name: n1\n")
+            with open(os.path.join(root, "subscriptions.json"),
+                      "w", encoding="utf-8") as fh:
+                json.dump({"subscriptions": [{"prefix": "rn", "url": url}]}, fh)
+            return 0, "[OK] 已写入 provider"
+
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (root,)}), \
+                mock.patch.object(client_sub, "_run", side_effect=fake_run):
+            r = client_sub._apply_via_native_cli(self._source(), "mihomo",
+                                                 "proxies: []", "text/yaml")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["stage"], "done")
+        self.assertEqual(r["via"], "native-cli")
+        self.assertEqual(len(calls), 1)
+        one = calls[0]
+        self.assertEqual(one["argv"][0], "bash")
+        self.assertEqual(one["argv"][1], os.path.join(root, "src", "client.sh"))
+        self.assertEqual(one["argv"][2], "sub")
+        self.assertIn("127.0.0.1", one["argv"][3])
+        self.assertIn("/rn", one["argv"][3])
+        self.assertEqual(one["timeout"], 240)
+        self.assertEqual(one["env"]["CLIENT_ROOT"], root)
+        self.assertEqual(one["env"]["CLI_ROOT"], root)
+        self.assertEqual(one["env"]["CLIENT_SUB_NAME"], "rn")
+        self.assertEqual(one["env"]["M_NO_SRV_DIRS"], "1")
+
+    def test_mihomo_nonzero_reports_real_output_tail(self):
+        from pcc import client_sub
+        root = self._fake_mihomo()
+
+        def fake_run(argv, timeout=30, env=None):
+            return 1, "stdout noise\n[Error] provider rejected: bad yaml"
+
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (root,)}), \
+                mock.patch.object(client_sub, "_run", side_effect=fake_run):
+            r = client_sub._apply_via_native_cli(self._source(), "mihomo",
+                                                 "proxies: []", "text/yaml")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["stage"], "native-cli")
+        self.assertIn("provider rejected", r["message"])
+        self.assertLessEqual(len(r["detail"]["output_tail"]), 400)
+
+    def test_mihomo_zero_exit_without_provider_is_rejected(self):
+        """内核返回 0 但 provider 文件没出现 → 必须 ok=False（防假成功）。"""
+        from pcc import client_sub
+        root = self._fake_mihomo()
+
+        def fake_run(argv, timeout=30, env=None):
+            return 0, "[OK] 假装成功"
+
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (root,)}), \
+                mock.patch.object(client_sub, "_run", side_effect=fake_run):
+            r = client_sub._apply_via_native_cli(self._source(), "mihomo",
+                                                 "proxies: []", "text/yaml")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["stage"], "verify")
+        self.assertIn("没有出现", r["message"])
+
+    # ---------------------------------------------------------------- xray
+    def test_xray_success_registers_group_via_argv(self):
+        from pcc import client_sub
+        root = self._fake_xray()
+        calls = []
+
+        def fake_run(argv, timeout=30, env=None):
+            calls.append({"argv": argv, "timeout": timeout, "env": env})
+            if argv[1:3] == ["node", "sub"]:
+                url = argv[3]
+                with open(os.path.join(root, "runtime", "subs.json"),
+                          "w", encoding="utf-8") as fh:
+                    json.dump({"schema": 1,
+                               "subs": [{"prefix": "rn", "name": "RN", "url": url,
+                                         "nodes": ["n1.json"]}]}, fh)
+            return 0, "ok"
+
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"xray": (root,)}), \
+                mock.patch.object(client_sub, "_run", side_effect=fake_run):
+            r = client_sub._apply_via_native_cli(self._source(), "xray",
+                                                 "vless://x@h:443#n1", "text/plain")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["stage"], "done")
+        self.assertEqual(len(calls), 2)
+        first, second = calls
+        self.assertEqual(first["argv"][0], os.path.join(root, "bin", "xbd"))
+        self.assertEqual(first["argv"][1:3], ["node", "sub"])
+        self.assertIn("127.0.0.1", first["argv"][3])
+        self.assertEqual(first["argv"][4], "rn")          # 组名 = PCC 指定的 prefix
+        self.assertEqual(first["timeout"], 240)
+        self.assertEqual(first["env"]["XBD_PREFIX"], root)
+        self.assertEqual(first["env"]["CLIENT_SUB_NAME"], "rn")
+        self.assertEqual(second["argv"], [os.path.join(root, "bin", "xbd"), "apply"])
+
+    def test_xray_zero_exit_without_ledger_is_rejected(self):
+        from pcc import client_sub
+        root = self._fake_xray()
+
+        def fake_run(argv, timeout=30, env=None):
+            return 0, "ok"
+
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"xray": (root,)}), \
+                mock.patch.object(client_sub, "_run", side_effect=fake_run):
+            r = client_sub._apply_via_native_cli(self._source(), "xray",
+                                                 "vless://x@h:443#n1", "text/plain")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["stage"], "verify")
+        self.assertIn("subs.json", r["message"])
+
+    def test_xray_nonzero_reports_real_output_tail(self):
+        from pcc import client_sub
+        root = self._fake_xray()
+
+        def fake_run(argv, timeout=30, env=None):
+            return 1, "xbd: 订阅里没有解析出节点"
+
+        with mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"xray": (root,)}), \
+                mock.patch.object(client_sub, "_run", side_effect=fake_run):
+            r = client_sub._apply_via_native_cli(self._source(), "xray",
+                                                 "vless://x@h:443#n1", "text/plain")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["stage"], "native-cli")
+        self.assertIn("没有解析出节点", r["message"])
+
+
+class NativeCliRoutingTests(Base):
+    """sync() 的第三优先顺序：kctl → 片段 → native-cli → 拒绝。"""
+
+    def _save_source(self, srv: "_FakeServer"):
+        from pcc import client_sub
+        url = f"http://127.0.0.1:{srv.port}/sub/tok123"
+        src = client_sub.Source(id="s1", label="RN", prefix="rn",
+                                url=url, token="tok123")
+        client_sub.upsert_source(self.db, src)
+        return url
+
+    def test_sync_uses_native_cli_when_kctl_missing(self):
+        from pcc import client_sub
+        srv = _FakeServer()
+        self.addCleanup(srv.close)
+        self._save_source(srv)
+        calls = []
+
+        def fake_native(source, kernel, content="", ctype="application/json"):
+            calls.append((kernel, ctype))
+            return {"ok": True, "stage": "done", "via": "native-cli",
+                    "message": "经 mihomo 原生入口导入", "detail": {}}
+
+        with mock.patch.object(client_sub, "cli_import_supported", return_value=False), \
+                mock.patch.object(client_sub, "_apply_via_native_cli", side_effect=fake_native):
+            out = client_sub.sync(self.db, ["mihomo"])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(calls, [("mihomo", "application/json")])
+        self.assertEqual(out["results"][0]["via"], "native-cli")
+        self.assertEqual(client_sub.get_source(self.db, "s1").last_result, "已同步（1/1）")
+
+    def test_sync_rejects_with_reason_when_native_preflight_fails(self):
+        from pcc import client_sub
+        srv = _FakeServer()
+        self.addCleanup(srv.close)
+        self._save_source(srv)
+        empty = os.path.join(self.tmp, "mihomo-empty")
+        os.makedirs(empty)
+        with mock.patch.object(client_sub, "cli_import_supported", return_value=False), \
+                mock.patch.dict(client_sub._NATIVE_CLIENT_ROOTS, {"mihomo": (empty,)}):
+            out = client_sub.sync(self.db, ["mihomo"])
+        self.assertFalse(out["ok"], out)
+        row = out["results"][0]
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["stage"], "preflight")
+        self.assertEqual(row["via"], "native-cli")
+        self.assertIn("客户端布局", row["message"])
+
