@@ -20,6 +20,12 @@ PCC 2.1 · 需求 B；「出站可操作」见文件后半段「分流写操作�
   * `kctl server shunt rule delete --name N (--index I | --value EXPR)`
   * `kctl server shunt apply --name N [--backup BAK]`
 
+中继映射的增删与应用（PCC 2.1 追加 · 「中继与分流」Tab 的三步向导）：
+  * `kctl server relay mapping add --local <端口|host:port> --remote <host:port> [--proto]`
+  * `kctl server relay mapping remove (--index I | --local P)`
+  * `kctl server relay apply`（**唯一会重启中继客户端**的一步；失败自动回滚）
+  * `kctl server relay probe --host H --port P [--proto]`（只读探测，UDP 只证明去程）
+
 四条硬边界（与 D-004 / D-006 修订一致）：
   * **不写内核文件**：本模块不 `open(..., "w")` 任何 `/etc/hysteria/*`、不生成 yaml、
     不重启服务。写/备份/校验/预检/回滚全在内核那一份实现里（`shunt_*_core`）。
@@ -473,7 +479,8 @@ def _empty_view(role: str | None) -> dict:
         "relay": {
             "available": False, "reason": None, "ready": False,
             "count": 0, "mappings": [],
-            "server": {"addr": "", "sni": "", "auth_set": False, "source": ""},
+            "applied_count": 0, "pending_count": 0, "pending_apply": False,
+            "server": {"addr": "", "sni": "", "auth_set": False, "source": "", "node": ""},
             "files": {
                 "relay_conf": {"path": "", "present": False},
                 "server_conf": {"path": "", "present": False},
@@ -482,6 +489,13 @@ def _empty_view(role: str | None) -> dict:
                 "unit": {"path": "", "present": False,
                          "active": "", "enabled": ""},
             },
+            # 映射增删/下发的写能力（真源 = kctl capabilities；缺就灰按钮 + 原因）
+            # + 三步向导的状态机 + 协议/状态字典（前端只画，不在前端再猜一遍）
+            "ops": _relay_ops_unknown(),
+            "wizard": relay_wizard(None, _relay_ops_unknown()),
+            "protos": [{"id": p, "note": RELAY_PROTO_NOTES[p]} for p in RELAY_PROTOS],
+            "apply_states": {k: dict(v) for k, v in RELAY_APPLY_STATES.items()},
+            "probe_states": {k: dict(v) for k, v in RELAY_PROBE_STATES.items()},
         },
         "shunt": {
             "available": False, "reason": None, "node": "",
@@ -599,6 +613,27 @@ def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
         "hop_range_open": None,
         # 每节点的防火墙块（真源 = kctl）：backend/auto_rules[] 决定「放行端口/撤销放行」按钮
         "firewall": _norm_node_firewall(raw.get("firewall")),
+        # obfs / auth_summary 摘要：只报"有没有设"（kctl 只给这些，不回显口令）；
+        # 中继向导「从我的节点导入」用它们展示摘要
+        "obfs": {
+            "type": _str((raw.get("obfs") or {}).get("type")) if isinstance(raw.get("obfs"), dict) else "",
+            "enabled": bool((raw.get("obfs") or {}).get("enabled")) if isinstance(raw.get("obfs"), dict) else False,
+            "password_set": bool((raw.get("obfs") or {}).get("password_set")) if isinstance(raw.get("obfs"), dict) else False,
+        },
+        # 注意键名不是 "auth"：既有安全测试禁止 overview 里出现 `"auth":`（怕带出口令），
+        # 这里只放"类型 + 有没有设"，叫 auth_summary 更不容易被误读
+        "auth_summary": {
+            "type": (_str((raw.get("auth") or {}).get("type")) or "password")
+            if isinstance(raw.get("auth"), dict) else "password",
+            "password_set": bool((raw.get("auth") or {}).get("password_set"))
+            if isinstance(raw.get("auth"), dict) else False,
+        },
+        # ECH 摘要（configList 不在这里展开：那是客户端要的东西，节点表不需要）
+        "ech": {
+            "enabled": bool((raw.get("ech") or {}).get("enabled")) if isinstance(raw.get("ech"), dict) else False,
+            "public_name": _str((raw.get("ech") or {}).get("public_name")) if isinstance(raw.get("ech"), dict) else "",
+            "parse_ok": (raw.get("ech") or {}).get("parse_ok") if isinstance(raw.get("ech"), dict) else None,
+        },
         # 端口跳跃（kctl server nodes 的 hop{}）：enabled/range/first_port/range_length。
         # PCC 用它做"端口/区间冲突"校验，也用来在节点表里显示跳跃区间。
         "hop": {
@@ -632,9 +667,14 @@ def _norm_relay(data: dict) -> tuple[dict, list[str]]:
             "index": _int(m.get("index")),
             "line": _int(m.get("line")),
             "proto": _str(m.get("proto")),
-            "listen": _str(m.get("listen")),
+            # listen 是新旧字段的分界：新版 kctl 也叫 local（同值），老 kctl 只有 listen
+            "listen": _str(m.get("listen")) or _str(m.get("local")),
+            "local": _str(m.get("local")) or _str(m.get("listen")),
             "remote": _str(m.get("remote")),
+            "port": _int(m.get("port")),
             "malformed": bool(m.get("malformed")),
+            # enabled = 这条映射已写进 client-relay.yaml（真正生效还需单元 active）
+            "enabled": bool(m.get("enabled")),
         }
         if not item["listen"] or not item["remote"]:
             partial.append(f"relay.mappings[{item['index'] or '?'}]: listen/remote 缺失")
@@ -646,11 +686,19 @@ def _norm_relay(data: dict) -> tuple[dict, list[str]]:
         "ready": bool(data.get("ready")),
         "count": _int(relay.get("count", len(mappings))),
         "mappings": mappings,
+        # 与映射表同一套计数（老 kctl 没有就跟 mappings 现算，不编）
+        "applied_count": _int(relay.get("applied_count",
+                                        sum(1 for m in mappings if m["enabled"]))),
+        "pending_count": _int(relay.get("pending_count",
+                                        sum(1 for m in mappings if not m["enabled"]))),
+        "pending_apply": bool(relay.get("pending_apply",
+                                        any(not m["enabled"] for m in mappings))),
         "server": {
             "addr": _str(server.get("addr")),
             "sni": _str(server.get("sni")),
             "auth_set": bool(server.get("auth_set")),
             "source": _str(server.get("source")),
+            "node": _str(server.get("node")),
         },
         "files": {
             "relay_conf": {"path": _str(relay.get("conf_file")),
@@ -675,6 +723,643 @@ def _norm_relay(data: dict) -> tuple[dict, list[str]]:
     if not any(out["files"][k]["present"] for k in out["files"]):
         out["reason"] = "这台机器上没有中继产物（relay.conf / relay-server.conf / client-relay.yaml / 单元都不存在）"
     return out, partial
+
+
+# =========================================================================== 中继映射 + 下发（写）
+# 用户原话："希望能在 Web 界面上直观使用" —— 但**写文件/重启服务永远在内核那一份实现里**：
+#   加/删映射 → `kctl server relay mapping add|remove`（内核校验 + 备份 relay.conf + 原子写）
+#   应用     → `kctl server relay apply`（内核渲染配置 + 写单元 + 重启 + 轮询 active + 失败回滚）
+# PCC 只做三件事：① 参数先在本机挡一遍（填错了零 kctl 调用）② 能力闸门（kctl 太旧就灰按钮）
+# ③ 把内核的结构化结果（含 kernel_error / rolled_back / backup）原样交给前端。
+#: 中继映射的两种协议（内核只认这两个）
+RELAY_PROTOS = ("tcp", "udp")
+RELAY_PROTO_NOTES = {
+    "tcp": "目标服务走 TCP（网页 / 面板 / 数据库 / SSH 都是）",
+    "udp": "目标服务走 UDP（DNS / NTP / 游戏 / QUIC）；UDP 探测只能证明去程包已发出",
+}
+
+#: apply 的状态 → 人话 + 颜色（前端只画，不再自己猜）
+RELAY_APPLY_STATES = {
+    "OK": {"label": "已生效", "tone": "ok",
+           "what": "配置已写好、单元已重启、轮询 is-active 确认 active"},
+    "VALIDATION_FAILED": {"label": "配置不完整", "tone": "warn",
+                          "what": "渲染不了客户端配置（没有映射 / 中继服务端信息不齐）"},
+    "BACKUP_FAILED": {"label": "备份失败，已拒绝写入", "tone": "bad",
+                      "what": "写前备份失败，一个字节都没改、服务没重启"},
+    "APPLY_FAILED": {"label": "下发失败", "tone": "bad",
+                     "what": "第一次下发就起不来，没有上一份配置可回滚"},
+    "STOP_FAILED": {"label": "停止失败", "tone": "bad",
+                    "what": "0 条映射时应停止中继客户端，但没停下来"},
+    "ROLLED_BACK": {"label": "已回滚", "tone": "warn",
+                    "what": "下发失败，已用写前备份回滚并确认 active（环境是好的）"},
+    "ROLLBACK_FAILED": {"label": "回滚失败", "tone": "bad",
+                        "what": "回滚后仍未 active，需要照 message 里的手工命令处理"},
+    "MISSING_DEPENDENCY": {"label": "缺依赖", "tone": "bad",
+                           "what": "本机没有 systemd 或 kctl 太旧，配置一个字节都没动"},
+    "INTERNAL": {"label": "失败", "tone": "bad",
+                 "what": "看 kernel_error / log_tail"},
+}
+
+#: probe 三态（内核只给 evidence，PCC 负责把"没报错 ≠ 通"讲清楚）
+RELAY_PROBE_STATES = {
+    "ok": {"label": "通", "tone": "ok", "what": "TCP 三次握手成功，对端在该端口监听且本机可达"},
+    "sent_only": {"label": "仅去程已发出", "tone": "warn",
+                  "what": "UDP 无连接：包确实发出去了，但对端不监听也不会回包 —— 不能当成通"},
+    "unreachable": {"label": "不通", "tone": "bad",
+                    "what": "超时 / 被拒 / 解析失败 / 收到 ICMP port unreachable"},
+    "error": {"label": "探测失败", "tone": "bad", "what": "探测命令本身失败（参数/权限/缺依赖）"},
+}
+
+#: 能力清单里这四条决定"能不能在 Web 里改映射/应用"
+_RELAY_OPS_KEYS = {
+    "mapping_list": "server.relay.mapping.list",
+    "mapping_add": "server.relay.mapping.add",
+    "mapping_remove": "server.relay.mapping.remove",
+    "apply": "server.relay.apply",
+}
+
+#: 本地监听 / 远端地址的解析（端口或 host:port；IPv6 用 [::1]:443）
+RELAY_ADDR_RE = re.compile(r"^\[?([A-Za-z0-9._:-]+)\]?:(\d{1,5})$")
+RELAY_PORT_RE = re.compile(r"^\d{1,5}$")
+
+
+def relay_write_capability() -> str:
+    """中继写命令要的能力名：中继是**客户端方向**的能力，两种角色各用各的写权限。
+
+    server 角色 = `nodes.manage`（与节点/分流写命令同一把钥匙）；
+    client 角色 = `cores.client.edit`（客户端机上改自己的客户端配置/单元）。
+    """
+    try:
+        current = role_mod.current()
+    except Exception:                            # noqa: BLE001
+        current = ""
+    return "cores.client.edit" if current == role_mod.CLIENT else "nodes.manage"
+
+
+def _relay_ops_unknown(reason: str = "尚未查询 kctl 能力") -> dict:
+    return {
+        "available": False,
+        "reason": reason,
+        "requires_root": True,
+        "kctl": "",
+        "capability": relay_write_capability(),
+        "ops": {k: False for k in _RELAY_OPS_KEYS},
+        "protos": [{"id": p, "note": RELAY_PROTO_NOTES[p]} for p in RELAY_PROTOS],
+        "apply_states": {k: dict(v) for k, v in RELAY_APPLY_STATES.items()},
+        "probe_states": {k: dict(v) for k, v in RELAY_PROBE_STATES.items()},
+        "notes": [],
+    }
+
+
+def relay_write_availability(caps: dict | None = None) -> dict:
+    """能不能在 Web 里改映射/下发，以及**为什么不能**（缺能力就置灰 + 给原因）。
+
+    与 `shunt_write_availability` / `create_availability` 同一口径：拿不到就说拿不到。
+    判定顺序：kctl 在不在 → capabilities 里这四条是不是 supported。
+    角色闸门在 API 层（`require_capability`），这里只报告属性，不抛异常。
+    """
+    out = _relay_ops_unknown("")
+    out["kctl"] = kernelcli.find_kctl(KERNEL)
+    out["notes"] = [
+        "加/删映射**只改 relay.conf，不重启**：点「添加/删除」之后必须再点「应用」才生效。",
+        "内核会在写 relay.conf / client-relay.yaml / 单元之前先备份到 /tmp/hy2-relay-bak，"
+        "备份失败就拒绝写（不会留半截配置）。",
+        "「应用」会重启 hysteria-relayclient（断几秒中继流量）；重启后必须轮询到 active 才算成功，"
+        "失败自动用写前备份回滚，并把内核 FATAL 原文（kernel_error）带回来。",
+        "relay.conf 0 条映射时，「应用」的终态是**已停止**（停掉并 disable 中继客户端），这不是错误。",
+        "中继服务端（relay-server.conf：连哪台 HY2、认证、SNI）本版仍要在内核菜单里写一次；"
+        "本页第 1 段只做只读展示（含从节点导入的摘要）。",
+    ]
+    if not out["kctl"]:
+        out["reason"] = ("未找到 hysteria2 的 kctl.sh（可用 PCC_KERNEL_HYSTERIA2_KCTL 指定路径）；"
+                         "没有它 PCC 不会绕开内核自己去写 relay.conf / 重启中继单元，"
+                         "所以这台机器上没法在 Web 里改中继")
+        return out
+    if caps is None:
+        caps = kernelcli.capabilities(KERNEL)
+    if caps is None:
+        out["reason"] = ("读不到 kctl.sh 的能力清单：要么这台机器的 kctl.sh 太旧（不认 `--json`），"
+                         "要么它还没有中继写命令。为了不瞎写配置，这里先禁用（升级到带 "
+                         "`server relay mapping add|remove` + `server relay apply` 的 kctl.sh 后刷新即可）")
+        return out
+    cmds = caps.get("commands") or {}
+    missing: list[str] = []
+    for key, cap_key in _RELAY_OPS_KEYS.items():
+        supported = bool((cmds.get(cap_key) or {}).get("supported"))
+        out["ops"][key] = supported
+        if not supported:
+            missing.append(cap_key)
+    if missing:
+        first = cmds.get(missing[0]) or {}
+        out["reason"] = (
+            first.get("reason")
+            or f"这台机器上的 kctl.sh 缺少中继写命令：{' / '.join(missing)}"
+               "（capabilities 里不是 supported）；升级内核侧的 kctl.sh 后刷新即可，"
+               "PCC 不会绕开它自己写配置/重启服务")
+        return out
+    out["available"] = True
+    return out
+
+
+# ---------------------------------------------------------------- 参数校验（零 kctl 调用）
+def _relay_local(raw) -> tuple[str, int, str]:
+    """`8080` / `127.0.0.1:8080` / `[::1]:8080` → (host, port, 错误)。"""
+    s = _str(raw).strip()
+    if not s:
+        return "", 0, "缺少「本地端口」：填一个本机想监听的端口（如 8080）"
+    if RELAY_PORT_RE.match(s):
+        port = int(s)
+        if not (1 <= port <= 65535):
+            return "", 0, f"本地端口要在 1-65535 之间，收到 {s!r}"
+        return "127.0.0.1", port, ""
+    m = RELAY_ADDR_RE.match(s)
+    if not m:
+        return "", 0, (f"「本地端口」格式不对：{s!r}。可以只填端口（8080），"
+                       "也可以填 host:port（127.0.0.1:8080 / 0.0.0.0:8080）")
+    host, port = m.group(1), int(m.group(2))
+    if not (1 <= port <= 65535):
+        return "", 0, f"本地端口要在 1-65535 之间，收到 {port}"
+    return host, port, ""
+
+
+def _relay_remote(raw_host=None, raw_port=None, raw=None) -> tuple[str, int, str]:
+    """`host:port`（或 host + port 两个字段）→ (host, port, 错误)。"""
+    host = _str(raw_host).strip()
+    port_raw = _str(raw_port).strip()
+    if host and port_raw:
+        if not RELAY_PORT_RE.match(port_raw):
+            return "", 0, f"远端端口要是数字，收到 {port_raw!r}"
+        port = int(port_raw)
+        if not (1 <= port <= 65535):
+            return "", 0, f"远端端口要在 1-65535 之间，收到 {port}"
+        if ":" in host and not RELAY_ADDR_RE.match(f"{host}:{port}"):
+            return "", 0, f"远端地址非法：{host!r}"
+        return host, port, ""
+    s = _str(raw).strip()
+    if not s:
+        return "", 0, ("缺少「远端地址」：填**从服务端视角看**的可达目标，"
+                       "例如 127.0.0.1:22（服务端自己）或 10.0.0.6:80（服务端内网）")
+    m = RELAY_ADDR_RE.match(s)
+    if not m:
+        return "", 0, (f"「远端地址」必须是 host:port（从**服务端**看的地址）：{s!r}。"
+                       "最容易错的是把本机地址当成远端 —— 127.0.0.1 指服务端自己")
+    host, port = m.group(1), int(m.group(2))
+    if not (1 <= port <= 65535):
+        return "", 0, f"远端端口要在 1-65535 之间，收到 {port}"
+    return host, port, ""
+
+
+def validate_relay_mapping_add(body: dict) -> tuple[dict, list[str]]:
+    """加映射的参数校验（与 kctl `--local/--remote/--proto` 同规则，先在本机挡）。"""
+    values = {"local": "", "remote": "", "proto": "tcp", "host": "", "port": 0}
+    errors: list[str] = []
+    host, port, err = _relay_local(body.get("local") if body.get("local") is not None
+                                   else body.get("listen"))
+    if err:
+        errors.append(err)
+    else:
+        local = f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
+        values.update({"local": local, "host": host, "port": port})
+    rhost, rport, rerr = _relay_remote(body.get("remote_host"), body.get("remote_port"),
+                                       body.get("remote"))
+    if rerr:
+        errors.append(rerr)
+    else:
+        values["remote"] = f"[{rhost}]:{rport}" if ":" in rhost and not rhost.startswith("[") \
+            else f"{rhost}:{rport}"
+    proto = (_str(body.get("proto")) or "tcp").strip().lower()
+    if proto not in RELAY_PROTOS:
+        errors.append(f"协议只支持 tcp / udp（收到 {proto!r}）；目标服务走 TCP 就选 tcp")
+    else:
+        values["proto"] = proto
+    return values, errors
+
+
+def validate_relay_mapping_remove(body: dict) -> tuple[dict, list[str]]:
+    """删映射：`--index N` 与 `--local P` 二选一（同时给等于没删清哪条）。"""
+    values = {"index": 0, "local": ""}
+    errors: list[str] = []
+    raw_index = body.get("index")
+    raw_local = body.get("local")
+    has_index = raw_index not in (None, "")
+    has_local = raw_local not in (None, "")
+    if has_index == has_local:
+        errors.append("要么按编号删（index），要么按本地端口删（local），二选一")
+        return values, errors
+    if has_index:
+        try:
+            index = int(str(raw_index).strip())
+        except (TypeError, ValueError):
+            errors.append(f"编号要是整数，收到 {raw_index!r}")
+            return values, errors
+        if index < 1:
+            errors.append(f"编号从 1 开始，收到 {index}")
+            return values, errors
+        values["index"] = index
+        return values, errors
+    host, port, err = _relay_local(raw_local)
+    if err:
+        errors.append(err.replace("本地端口", "本地端口").replace("缺少「", "缺少「"))
+        return values, errors
+    values["local"] = f"{host}:{port}"
+    values["port"] = port
+    return values, errors
+
+
+def validate_relay_apply(body: dict) -> tuple[dict, list[str]]:
+    """apply 没有必填参数（配置来自 relay.conf / relay-server.conf）；只挡未知字段。"""
+    values = {"note": ""}
+    errors: list[str] = []
+    for key in ("local", "remote", "index"):
+        if body.get(key) not in (None, ""):
+            errors.append(f"「应用」不接受 {key}：映射请先在「映射表」里加/删，再点应用")
+    return values, errors
+
+
+def validate_relay_probe(body: dict) -> tuple[dict, list[str]]:
+    """探测远端可达性：host+port（或 remote=host:port）+ proto。"""
+    values = {"host": "", "port": 0, "proto": "tcp", "remote": ""}
+    errors: list[str] = []
+    host, port, err = _relay_remote(body.get("host"), body.get("port"), body.get("remote"))
+    if err:
+        errors.append(err.replace("「远端地址」", "「探测目标」"))
+    else:
+        values.update({"host": host, "port": port,
+                       "remote": f"{host}:{port}"})
+    proto = (_str(body.get("proto")) or "tcp").strip().lower()
+    if proto not in RELAY_PROTOS:
+        errors.append(f"探测协议只支持 tcp / udp（收到 {proto!r}）")
+    else:
+        values["proto"] = proto
+    return values, errors
+
+
+# ---------------------------------------------------------------- 正常化（内核 payload → 前端模型）
+def _relay_mapping_item(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        "index": _int(raw.get("index")),
+        "line": _int(raw.get("line")),
+        "local": _str(raw.get("local")) or _str(raw.get("listen")),
+        "remote": _str(raw.get("remote")),
+        "proto": _str(raw.get("proto")),
+        "port": _int(raw.get("port")),
+        "enabled": bool(raw.get("enabled")),
+        "malformed": bool(raw.get("malformed")),
+    }
+
+
+def relay_mapping_view(data: dict) -> dict:
+    """`kctl server relay mapping list` 的 data → 前端「映射表」用的模型。"""
+    data = data if isinstance(data, dict) else {}
+    mappings = [_relay_mapping_item(m) for m in (data.get("mappings") or [])]
+    mappings = [m for m in mappings if m]
+    srv = data.get("server") if isinstance(data.get("server"), dict) else {}
+    svc = data.get("service") if isinstance(data.get("service"), dict) else {}
+    out = {
+        "available": True,
+        "reason": None,
+        "conf_file": _str(data.get("conf_file")),
+        "present": bool(data.get("present")),
+        "count": _int(data.get("count")) or len(mappings),
+        "applied_count": _int(data.get("applied_count")),
+        "pending_count": _int(data.get("pending_count")),
+        "pending_apply": bool(data.get("pending_apply")),
+        "mappings": mappings,
+        "server": {
+            "addr": _str(srv.get("addr")),
+            "sni": _str(srv.get("sni")),
+            "auth_set": bool(srv.get("auth_set")),
+            "source": _str(srv.get("source")),
+        },
+        "service": {
+            "unit": _str(svc.get("unit")),
+            "unit_file": _str(svc.get("unit_file")),
+            "unit_file_present": bool(svc.get("unit_file_present")),
+            "active": _str(svc.get("active")) or "unknown",
+            "enabled": _str(svc.get("enabled")) or "unknown",
+        },
+    }
+    return out
+
+
+def _relay_add_payload(data: dict, values: dict, args: list[str]) -> dict:
+    data = data if isinstance(data, dict) else {}
+    mapping = _relay_mapping_item(data.get("mapping"))
+    added = bool(data.get("added"))
+    out = {
+        "ok": True,
+        "added": added,
+        "dup": bool(data.get("dup")) or not added,
+        "index": _int(data.get("index")) or mapping.get("index", 0),
+        "count": _int(data.get("count")),
+        "mapping": mapping,
+        "local": _str(data.get("local")) or values.get("local", ""),
+        "remote": _str(data.get("remote")) or values.get("remote", ""),
+        "proto": _str(data.get("proto")) or values.get("proto", "tcp"),
+        "conf_file": _str(data.get("conf_file")),
+        "backup": _str(data.get("backup")),
+        "message": _str(data.get("message")) or ("已添加映射" if added else "这条映射已经存在（幂等）"),
+        "applied": False,
+        "apply_hint": ("还没生效：点「应用」后中继客户端才会按新映射重启"
+                       if added else "无变化（没有重复写入）；如未生效点「应用」即可"),
+        "command": ["server", "relay", "mapping", "add"] + args,
+    }
+    return out
+
+
+def _relay_remove_payload(data: dict, values: dict, args: list[str]) -> dict:
+    data = data if isinstance(data, dict) else {}
+    mapping = _relay_mapping_item(data.get("mapping"))
+    out = {
+        "ok": True,
+        "removed": bool(data.get("removed", True)),
+        "index": _int(data.get("index")) or mapping.get("index", 0),
+        "count": _int(data.get("count")),
+        "mapping": mapping,
+        "conf_file": _str(data.get("conf_file")),
+        "backup": _str(data.get("backup")),
+        "message": _str(data.get("message")) or "已删除映射",
+        "applied": False,
+        "apply_hint": "还没生效：点「应用」后中继客户端才会重启（删完最后一条时 apply 会停掉它）",
+        "command": ["server", "relay", "mapping", "remove"] + args,
+    }
+    return out
+
+
+def _relay_apply_payload(data: dict, args: list[str]) -> dict:
+    """apply 的结果 → 三态模型（成功 / 已回滚 / 失败），字段名与内核一致。"""
+    data = data if isinstance(data, dict) else {}
+    code = _str(data.get("code")) or "INTERNAL"
+    label = RELAY_APPLY_STATES.get(code) or {"label": code, "tone": "bad", "what": ""}
+    gen_raw = data.get("generated") if isinstance(data.get("generated"), dict) else {}
+    generated = {
+        "written": bool(gen_raw.get("written")),
+        "path": _str(gen_raw.get("path")),
+        "tcp": _int(gen_raw.get("tcp")),
+        "udp": _int(gen_raw.get("udp")),
+        "server": _str(gen_raw.get("server")),
+        "hop": _str(gen_raw.get("hop")),
+        "obfs": bool(gen_raw.get("obfs")),
+        "ech": bool(gen_raw.get("ech")),
+        "socks5": bool(gen_raw.get("socks5")),
+        "bytes": _int(gen_raw.get("bytes")),
+        "sha256": _str(gen_raw.get("sha256")),
+    }
+    svc_raw = data.get("service") if isinstance(data.get("service"), dict) else {}
+    service = {
+        "unit": _str(svc_raw.get("unit")),
+        "unit_file": _str(svc_raw.get("unit_file")),
+        "active": _str(svc_raw.get("active")) or "unknown",
+        "enabled": _str(svc_raw.get("enabled")) or "unknown",
+    }
+    backup = _str(data.get("backup"))
+    conf_file = _str(data.get("conf_file"))
+    manual = (f"cp {backup} {conf_file} && systemctl restart {service['unit']}"
+              if (backup and conf_file and service["unit"]) else "")
+    applied = bool(data.get("applied"))
+    restarted = bool(data.get("restarted"))
+    rolled_back = bool(data.get("rolled_back"))
+    ok = bool(data.get("ok"))
+    state = ("applied" if ok and applied and restarted
+             else "stopped" if ok and bool(data.get("stopped"))
+             else "rolled_back" if rolled_back
+             else "failed")
+    return {
+        "ok": ok,
+        "code": code,
+        "state": state,
+        "state_label": label["label"],
+        "state_tone": label["tone"],
+        "state_what": label["what"],
+        "message": _str(data.get("message")),
+        "applied": applied,
+        "restarted": restarted,
+        "stopped": bool(data.get("stopped")),
+        "rolled_back": rolled_back,
+        "final_state": _str(data.get("final_state")) or "unknown",
+        "generated": generated,
+        "service": service,
+        "conf_file": conf_file,
+        "backup": backup,
+        "failed_config_backup": _str(data.get("failed_config_backup")),
+        "kernel_error": _str(data.get("kernel_error")),
+        "log_tail": [str(x) for x in (data.get("log_tail") or [])][-20:],
+        "manual_command": manual,
+        "command": ["server", "relay", "apply"] + args,
+    }
+
+
+def _relay_probe_payload(data: dict, values: dict, code: str) -> dict:
+    data = data if isinstance(data, dict) else {}
+    reachable = data.get("reachable")
+    evidence = _str(data.get("evidence"))
+    if evidence == "udp_sent_only" or (reachable is None and evidence.startswith("udp")):
+        state = "sent_only"
+    elif reachable is True:
+        state = "ok"
+    elif reachable is False:
+        state = "unreachable"
+    else:
+        state = "error" if code not in ("OK", "") else "sent_only"
+    label = RELAY_PROBE_STATES.get(state) or RELAY_PROBE_STATES["error"]
+    return {
+        "ok": True,                     # 请求本身跑成功了（"不通"也是一种结果）
+        "state": state,
+        "state_label": label["label"],
+        "state_tone": label["tone"],
+        "state_what": label["what"],
+        "reachable": reachable,
+        "sent": bool(data.get("sent")),
+        "evidence": evidence,
+        "elapsed_ms": _int(data.get("elapsed_ms")),
+        "host": _str(data.get("host")) or values.get("host", ""),
+        "port": _int(data.get("port")) or values.get("port", 0),
+        "proto": _str(data.get("proto")) or values.get("proto", "tcp"),
+        "note": _str(data.get("note")),
+        "error": _str(data.get("error")),
+        "kernel_code": code,
+        "command": ["server", "relay", "probe", "--host", values.get("host", ""),
+                    "--port", str(values.get("port", "")), "--proto", values.get("proto", "tcp")],
+    }
+
+
+def relay_wizard(relay: dict | None, ops: dict | None = None) -> dict:
+    """「三步向导」的状态机（纯函数，测试直接喂不同 payload 断言步骤状态）。
+
+    步骤：1 中继服务端 → 2 映射表 → 3 应用。
+    状态：done（该步完成）/ warn（能继续但有隐患）/ todo（还没做）/ blocked（缺前置条件）。
+    `current_step` = 第一个没完成的步骤（1-3；4 = 三步都完成）。
+    """
+    relay = relay if isinstance(relay, dict) else {}
+    ops = ops if isinstance(ops, dict) else {}
+    srv = relay.get("server") if isinstance(relay.get("server"), dict) else {}
+    mappings = relay.get("mappings") if isinstance(relay.get("mappings"), list) else []
+    files = relay.get("files") if isinstance(relay.get("files"), dict) else {}
+    unit = files.get("unit") if isinstance(files.get("unit"), dict) else {}
+    active = _str(unit.get("active")) or "unknown"
+    addr = _str(srv.get("addr"))
+    auth_set = bool(srv.get("auth_set"))
+    source = _str(srv.get("source"))
+    source_text = {"relay-server.conf": "来自 relay-server.conf",
+                   "local_default": "没有 relay-server.conf，回退到本机 default 节点"}.get(
+                       source, source or "来源未知")
+    writable = bool(ops.get("available"))
+    write_reason = _str(ops.get("reason"))
+
+    # ---- 第 1 步：中继服务端（只读展示；写仍在面板菜单）
+    if addr and auth_set:
+        step1 = {"id": "server", "index": 1, "label": "中继服务端", "status": "done",
+                 "detail": f"当前生效：{addr}（{source_text}）",
+                 "blocked_reason": ""}
+    elif addr or auth_set:
+        step1 = {"id": "server", "index": 1, "label": "中继服务端", "status": "warn",
+                 "detail": ("有地址但认证没设置" if addr else "有认证但地址没设置")
+                 + f"（{source_text}）：apply 会因配置不完整被拒绝",
+                 "blocked_reason": ""}
+    else:
+        step1 = {"id": "server", "index": 1, "label": "中继服务端", "status": "blocked",
+                 "detail": "还没有「连哪台 HY2、用什么认证」",
+                 "blocked_reason": (
+                     "先在内核菜单『2 客户端 → 9 中继管理 → 5 配置中继服务端』里设置一次"
+                     "（从本机节点导入或手填 IP:端口 + 认证 + SNI），写进 "
+                     "relay-server.conf 后回到本页刷新。中继服务端的写入本版没有 Web 端点。")}
+
+    # ---- 第 2 步：映射表
+    if not mappings:
+        step2 = {"id": "mapping", "index": 2, "label": "映射表", "status": "todo",
+                 "detail": "还没有映射：至少加一条「本地端口 → 服务端视角的远端地址」",
+                 "blocked_reason": "" if writable else write_reason}
+    else:
+        pending = [m for m in mappings if isinstance(m, dict) and not m.get("enabled")]
+        step2 = {"id": "mapping", "index": 2, "label": "映射表",
+                 "status": "done",
+                 "detail": (f"{len(mappings)} 条映射"
+                            + (f"，其中 {len(pending)} 条还没应用" if pending else "，都已写入配置")),
+                 "blocked_reason": ""}
+
+    # ---- 第 3 步：应用
+    applied_all = bool(mappings) and all(
+        isinstance(m, dict) and m.get("enabled") for m in mappings)
+    if not mappings:
+        step3 = {"id": "apply", "index": 3, "label": "应用", "status": "todo",
+                 "detail": "没有映射可应用；0 条映射时点「应用」= 停止中继客户端",
+                 "blocked_reason": "" if writable else write_reason}
+    elif not applied_all:
+        step3 = {"id": "apply", "index": 3, "label": "应用", "status": "todo",
+                 "detail": "有映射还没写进 client-relay.yaml：点「应用」才会生效",
+                 "blocked_reason": "" if writable else write_reason}
+    elif active == "active":
+        step3 = {"id": "apply", "index": 3, "label": "应用", "status": "done",
+                 "detail": f"已生效：中继客户端 active，{len(mappings)} 条映射在跑",
+                 "blocked_reason": ""}
+    else:
+        step3 = {"id": "apply", "index": 3, "label": "应用", "status": "warn",
+                 "detail": (f"配置已写入，但中继客户端现在是 {active}"
+                            "（删空映射后 apply 会停掉它；否则请点「应用」并看 kernel_error）"),
+                 "blocked_reason": ""}
+
+    steps = [step1, step2, step3]
+    current = next((s["index"] for s in steps if s["status"] != "done"), 4)
+    can_apply = writable and bool(mappings) and bool(addr) and auth_set
+    if not writable:
+        apply_block = write_reason
+    elif not addr or not auth_set:
+        apply_block = "第 1 步还没完成：中继服务端信息不齐，apply 会被内核拒绝"
+    elif not mappings:
+        apply_block = "没有映射：先在第 2 段加一条（0 条映射时应用=停止中继客户端）"
+    else:
+        apply_block = ""
+    return {
+        "steps": steps,
+        "current_step": current,
+        "completed": current == 4,
+        "can_apply": can_apply,
+        "apply_blocked_reason": apply_block,
+        "writable": writable,
+        "write_reason": write_reason,
+        "topology": {
+            "text": "你的电脑 ──(HY2 隧道)──> <服务端> ──> <目标地址>",
+            "note": ("远端地址以**服务端视角**填写：127.0.0.1:22 是服务端自己的 22 端口，"
+                     "10.0.0.6:80 是服务端内网里的机器。本地端口才是你自己电脑上要监听的那个。"),
+        },
+    }
+
+
+def relay_mapping_list() -> dict:
+    """读映射明细（`kctl server relay mapping list`，只读）。"""
+    data = kernelcli.data(KERNEL, "server", "relay", "mapping", "list", timeout=30)
+    return relay_mapping_view(data)
+
+
+def relay_mapping_add(values: dict) -> dict:
+    """加一条映射（**唯一写路径** = kctl；内核对引擎校验 + 备份 + 原子写 relay.conf）。"""
+    local = _str(values.get("local"))
+    remote = _str(values.get("remote"))
+    proto = _str(values.get("proto")) or "tcp"
+    args = ["--local", local, "--remote", remote, "--proto", proto]
+    doc = kernelcli.call(KERNEL, "server", "relay", "mapping", "add", *args, timeout=60)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    payload = _relay_add_payload(data, values, args)
+    payload["kctl"] = {"code": _str(doc.get("code")) or "OK",
+                       "message": _str(doc.get("message")),
+                       "duration_ms": _int(doc.get("_duration_ms"))}
+    return payload
+
+
+def relay_mapping_remove(values: dict) -> dict:
+    """删一条映射（按编号或本地端口）。"""
+    if values.get("index"):
+        args = ["--index", str(values["index"])]
+    else:
+        local = _str(values.get("local"))
+        port = local.rsplit(":", 1)[-1] if ":" in local else local
+        args = ["--local", port]
+    doc = kernelcli.call(KERNEL, "server", "relay", "mapping", "remove", *args, timeout=60)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    payload = _relay_remove_payload(data, values, args)
+    payload["kctl"] = {"code": _str(doc.get("code")) or "OK",
+                       "message": _str(doc.get("message")),
+                       "duration_ms": _int(doc.get("_duration_ms"))}
+    return payload
+
+
+def relay_apply(values: dict) -> dict:
+    """应用（唯一会重启中继客户端的路径）：生成配置 → 写单元 → 重启 → 轮询 active → 失败回滚。"""
+    args: list[str] = []
+    doc = kernelcli.call(KERNEL, "server", "relay", "apply", *args, timeout=180)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    payload = _relay_apply_payload(data, args)
+    payload["kctl"] = {"code": _str(doc.get("code")) or "OK",
+                       "message": _str(doc.get("message")),
+                       "duration_ms": _int(doc.get("_duration_ms"))}
+    return payload
+
+
+def relay_probe(values: dict) -> dict:
+    """探测「从服务端看」的目标可达性（只读：只发探测包/建连接）。
+
+    "不通"不是异常：内核回 `UNREACHABLE`/exit 1，这里翻译成 `state=unreachable` 的**正常结果**
+    （探测确实跑完了，结论是不通）。参数错/缺依赖才会抛 CliError。
+    """
+    host = _str(values.get("host"))
+    port = int(_int(values.get("port")))
+    proto = _str(values.get("proto")) or "tcp"
+    args = ["--host", host, "--port", str(port), "--proto", proto]
+    try:
+        doc = kernelcli.call(KERNEL, "server", "relay", "probe", *args, timeout=30)
+    except kernelcli.CliError as e:              # noqa: PERF203 - 只有 UNREACHABLE 是真结论
+        if e.code == "UNREACHABLE":
+            data = e.detail if isinstance(e.detail, dict) else {}
+            payload = _relay_probe_payload(data, values, e.code)
+            payload["message"] = e.message
+            return payload
+        raise
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    payload = _relay_probe_payload(data, values, _str(doc.get("code")) or "OK")
+    payload["message"] = _str(doc.get("message"))
+    return payload
 
 
 # =========================================================================== 分流
@@ -2751,6 +3436,8 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
                        "PCC 不会自己去解析 /etc/hysteria"),
         })
         view["relay"]["reason"] = view["reason"]
+        view["relay"]["ops"] = relay_write_availability()
+        view["relay"]["wizard"] = relay_wizard(view["relay"], view["relay"]["ops"])
         view["shunt"]["reason"] = view["reason"]
         # 出站/分流的展示模型跟着说同一个原因（不是"没有出站"，是"读不到"）
         view["egress"]["unavailable_reason"] = view["reason"]
@@ -2792,6 +3479,12 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
     except kernelcli.CliError as e:
         view["relay"]["reason"] = _clearly(e, "中继列表")
         partial_fields.append(f"relay: {e.code}")
+    # 中继的写能力 + 三步向导状态：**同一份** kctl capabilities 真值（缺能力就置灰 + 原因）
+    view["relay"]["ops"] = relay_write_availability()
+    view["relay"]["wizard"] = relay_wizard(view["relay"], view["relay"]["ops"])
+    view["relay"]["protos"] = [{"id": p, "note": RELAY_PROTO_NOTES[p]} for p in RELAY_PROTOS]
+    view["relay"]["apply_states"] = {k: dict(v) for k, v in RELAY_APPLY_STATES.items()}
+    view["relay"]["probe_states"] = {k: dict(v) for k, v in RELAY_PROBE_STATES.items()}
 
     # ---- 分流（只对服务端节点有意义）
     wanted = (node or "").strip()

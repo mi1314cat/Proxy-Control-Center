@@ -1,0 +1,890 @@
+"""中继映射的增删与应用 + PCC 三步向导（用户："希望能在 Web 界面上直观使用"）。
+
+这一组测试盯的是**接口契约与唯一路径**，不是实现细节：
+
+  * 加/删映射的唯一写路径 = `kctl server relay mapping add|remove`（argv 逐字断言），
+    应用 = `kctl server relay apply`，探测 = `kctl server relay probe`；PCC 不写文件、不碰 systemd。
+  * 映射增删**不重启**（`applied:false` + `apply_hint`），只有 apply 会重启。
+  * 幂等：同一条映射重复添加 → 内核回 `added:false` → 200，不是错误。
+  * 冲突：本地端口被占 / 已指向别的远端 → 409，detail 里带 `conflict_with` / `port_check`。
+  * apply 三态：200 已生效（带 generated 摘要）/ 409 已回滚（带 kernel_error + manual_command）
+    / 500 回滚失败或第一次下发就失败；0 条映射时 apply=停止（200 + state=stopped）。
+  * probe 三态：ok（TCP 真连）/ sent_only（UDP 只证明去程）/ unreachable（"不通"也是 200）。
+  * 向导步骤状态机（`hy2.relay_wizard` 是纯函数，这里直接喂 payload 断言状态）。
+  * 能力缺失（老 kctl）→ 409/503 + 原因；client 角色 → 403；参数错 → 400 且**零 kctl 写调用**。
+
+数据全部来自**假 kctl.sh**（只按 argv 输出写死 JSON + 记录 argv），不碰本机任何文件。
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+
+ENV_KCTL = "PCC_KERNEL_HYSTERIA2_KCTL"
+ENV_DATA = "PCC_TEST_RELAY_DATA"
+ENV_REC = "PCC_TEST_RELAY_REC"
+WEB = os.path.join(ROOT, "web", "src")
+
+# ------------------------------------------------------------------ 数据 fixture
+NODES = {
+    "count": 1,
+    "nodes": [{
+        "name": "rnhy2-1", "file": "/etc/hysteria/rnhy2-1.yaml",
+        "listen": ":59860-59875", "sni": "node-a.example.org",
+        "protocol": "hysteria2", "state": "active", "active": True,
+        "enabled": "enabled", "unit": "hysteria-server@rnhy2-1.service",
+        "cert": "/etc/hysteria/server.crt", "cert_mode": "link", "cert_source": "",
+        "cert_stale": False,
+        # 中继向导"从我的节点导入"要展示的摘要（只有存在性，没有口令）
+        "obfs": {"type": "salamander", "enabled": True, "password_set": True},
+        "auth": {"type": "password", "password_set": True},
+        "ech": {"enabled": True, "key_path": "/etc/hysteria/ech-rnhy2-1.pem",
+                "config_list": "AET+DQ...", "public_name": "www.microsoft.com",
+                "parse_ok": True, "config_list_source": "pem:ECH CONFIGS",
+                "dns_verified": None, "note": ""},
+        "hop": {"enabled": True, "range": "59860-59875", "first_port": 59860,
+                "range_length": 16},
+        "firewall": {"first_port_open": True, "hop_range_open": True,
+                     "backend": "ufw", "auto_rules": [], "available": True},
+    }],
+}
+
+RELAY_LIST = {
+    "install_dir": "/root/catmi/hy2",
+    "relay": {"conf_file": "/root/catmi/hy2/relay.conf", "present": True,
+              "count": 1, "pending_apply": True, "applied_count": 0, "pending_count": 1,
+              "mappings": [{"index": 1, "line": 1, "proto": "tcp",
+                            "listen": "127.0.0.1:18080", "local": "127.0.0.1:18080",
+                            "remote": "127.0.0.1:22", "port": 18080,
+                            "enabled": False, "raw": "tcp 127.0.0.1:18080 127.0.0.1:22"}]},
+    "server": {"file": "/root/catmi/hy2/relay-server.conf", "present": True,
+               "source": "relay-server.conf", "addr": "127.0.0.1:59860",
+               "auth_set": True, "sni": "node-a.example.org", "node": "rnhy2-1"},
+    "client_config": {"file": "/root/catmi/hy2/client-relay.yaml", "present": False,
+                      "tcp_forwarding": 0, "udp_forwarding": 0, "has_socks5": False},
+    "service": {"unit": "hysteria-relayclient.service",
+                "unit_file": "/etc/systemd/system/hysteria-relayclient.service",
+                "unit_file_present": False, "active": "inactive", "enabled": "not-found"},
+    "ready": True,
+}
+
+MAPPING_LIST = {
+    "conf_file": "/root/catmi/hy2/relay.conf", "present": True,
+    "count": 1, "applied_count": 0, "pending_count": 1, "pending_apply": True,
+    "mappings": [{"index": 1, "line": 1, "local": "127.0.0.1:18080",
+                  "remote": "127.0.0.1:22", "proto": "tcp", "port": 18080,
+                  "enabled": False}],
+    "server": {"addr": "127.0.0.1:59860", "sni": "node-a.example.org",
+               "auth_set": True, "source": "relay-server.conf"},
+    "service": {"unit": "hysteria-relayclient.service",
+                "unit_file": "/etc/systemd/system/hysteria-relayclient.service",
+                "unit_file_present": False, "active": "inactive", "enabled": "not-found"},
+}
+
+ADD_OK = {
+    "ok": True, "added": True, "index": 1, "count": 1,
+    "mapping": {"index": 1, "line": 1, "proto": "tcp",
+                "local": "127.0.0.1:18080", "remote": "127.0.0.1:22"},
+    "conf_file": "/root/catmi/hy2/relay.conf", "backup": "",
+    "message": "已添加映射 #1（tcp 127.0.0.1:18080 -> 127.0.0.1:22）",
+}
+
+ADD_DUP = {
+    **ADD_OK, "added": False, "dup": True, "backup": "",
+    "message": "这条映射已经存在（幂等：没有重复写入）",
+}
+
+ADD_CONFLICT = {
+    "ok": False, "code": "CONFLICT", "state": "conflict",
+    "conflict_with": {"index": 1, "line": 1, "proto": "tcp",
+                      "local": "127.0.0.1:18080", "remote": "127.0.0.1:22"},
+    "message": ("本地端口 18081 已经有一条 tcp 映射指向 127.0.0.1:22（#1）；"
+                "同一个本地端口不允许同时指向两个远端。要么先删掉它，要么换一个本地端口。"),
+}
+
+REMOVE_OK = {
+    "ok": True, "removed": True, "index": 1, "count": 0,
+    "mapping": {"index": 1, "line": 1, "proto": "tcp",
+                "local": "127.0.0.1:18080", "remote": "127.0.0.1:22"},
+    "conf_file": "/root/catmi/hy2/relay.conf",
+    "backup": "/tmp/hy2-relay-bak/relay.conf-20261206-040402-3581013",
+    "message": "已删除映射 #1（tcp 127.0.0.1:18080 -> 127.0.0.1:22）",
+}
+
+APPLY_OK = {
+    "ok": True, "code": "OK",
+    "message": "中继客户端已重启并确认 active（hysteria-relayclient.service=active）",
+    "applied": True, "restarted": True, "stopped": False,
+    "final_state": "active", "rolled_back": False,
+    "generated": {"tcp": 1, "udp": 0, "server": "127.0.0.1:59860-59875",
+                  "hop": "59860-59875", "obfs": True, "ech": True, "socks5": True,
+                  "bytes": 895, "sha256": "2d64eb607c3be62d",
+                  "path": "/root/catmi/hy2/client-relay.yaml", "written": True},
+    "service": {"unit": "hysteria-relayclient.service",
+                "unit_file": "/etc/systemd/system/hysteria-relayclient.service",
+                "active": "active", "enabled": "enabled"},
+    "kernel_error": "", "log_tail": [], "backup": "",
+    "failed_config_backup": "",
+    "conf_file": "/root/catmi/hy2/client-relay.yaml",
+}
+
+APPLY_STOPPED = {
+    **APPLY_OK,
+    "message": "relay.conf 里没有映射: 已停止并 disable 中继客户端（hysteria-relayclient.service=inactive）",
+    "applied": True, "restarted": False, "stopped": True,
+    "final_state": "inactive",
+    "generated": {},
+    "service": {"unit": "hysteria-relayclient.service",
+                "unit_file": "/etc/systemd/system/hysteria-relayclient.service",
+                "active": "inactive", "enabled": "disabled"},
+}
+
+#: 已回滚：apply 失败 → 内核用写前备份盖回去并重启确认 active
+APPLY_ROLLED_BACK = {
+    **APPLY_OK, "ok": False, "code": "ROLLED_BACK",
+    "message": ("apply 后 hysteria-relayclient.service 没稳定在 active（最终状态: activating）。"
+                "内核原文: FATAL failed to run TCP forwarding {\"error\": \"invalid config: listen: "
+                "listen tcp4 127.0.0.1:18081: bind: address already in use\"}；"
+                "已用写前备份回滚并确认 active（备份: /tmp/hy2-relay-bak/client-relay.yaml-1）"),
+    "applied": False, "restarted": True, "stopped": False,
+    "final_state": "active", "rolled_back": True,
+    "generated": {**APPLY_OK["generated"], "tcp": 2, "written": True},
+    "backup": "/tmp/hy2-relay-bak/client-relay.yaml-20261206-040229-3579663",
+    "failed_config_backup": "/tmp/hy2-relay-bak/client-relay-failed-1.yaml",
+    "kernel_error": ("FATAL failed to run TCP forwarding {\"error\": \"invalid config: listen: "
+                     "listen tcp4 127.0.0.1:18081: bind: address already in use\"}"),
+    "log_tail": ["Started hysteria-relayclient.service", "FATAL failed to run TCP forwarding"],
+}
+
+APPLY_ROLLBACK_FAILED = {
+    **APPLY_ROLLED_BACK, "code": "ROLLBACK_FAILED",
+    "message": ("... 回滚到 /tmp/hy2-relay-bak/client-relay.yaml-1 后 hysteria-relayclient.service "
+                "仍未 active（最后状态: failed）。手工恢复: cp /tmp/hy2-relay-bak/client-relay.yaml-1 "
+                "/root/catmi/hy2/client-relay.yaml && systemctl restart hysteria-relayclient"),
+    "final_state": "failed", "restarted": False,
+}
+
+APPLY_FIRST_FAILED = {
+    **APPLY_ROLLED_BACK, "code": "APPLY_FAILED", "rolled_back": False,
+    "message": ("apply 后 hysteria-relayclient.service 没稳定在 active（最终状态: failed）。"
+                "内核原文: FATAL failed to initialize client；这是第一次下发（没有上一份 client-relay.yaml "
+                "可回滚）, 已停掉中继客户端。"),
+    "backup": "", "final_state": "inactive",
+}
+
+APPLY_VALIDATION = {
+    "ok": False, "code": "VALIDATION_FAILED",
+    "message": "没有中继映射, 请先添加 (relay.conf 不存在)",
+    "applied": False, "restarted": False, "stopped": False,
+    "final_state": "unknown", "rolled_back": False,
+    "generated": {}, "service": {"unit": "hysteria-relayclient.service",
+                                 "unit_file": "", "active": "unknown", "enabled": "unknown"},
+    "kernel_error": "", "log_tail": [], "backup": "", "failed_config_backup": "",
+    "conf_file": "/root/catmi/hy2/client-relay.yaml",
+}
+
+PROBE_OK = {
+    "host": "127.0.0.1", "port": 22, "proto": "tcp", "reachable": True, "sent": True,
+    "evidence": "tcp_connect_ok", "elapsed_ms": 4, "errno": None, "error": "", "note": "",
+    "scope": "在本机发起的一次探测",
+}
+
+PROBE_SENT_ONLY = {
+    "host": "127.0.0.1", "port": 18090, "proto": "udp", "reachable": None, "sent": True,
+    "evidence": "udp_sent_only", "elapsed_ms": 1505, "errno": None, "error": "",
+    "note": ("UDP 无连接: 这里只证明**去程包已从本机发出**, 不能证明对端在监听/放行"),
+}
+
+PROBE_UNREACHABLE = {
+    "host": "127.0.0.1", "port": 12345, "proto": "tcp", "reachable": False, "sent": False,
+    "evidence": "tcp_refused", "elapsed_ms": 2, "errno": 111,
+    "error": "[Errno 111] Connection refused",
+    "note": "收到 RST: 包能到对端主机, 但那个端口没人监听",
+}
+
+CAPS = {
+    "schema": 1, "role": "server",
+    "entrypoints": {"menu": "hy2-panel-b.sh"},
+    "commands": {
+        "server.nodes": {"supported": True},
+        "server.relay.list": {"supported": True},
+        "server.relay.probe": {"supported": True},
+        "server.relay.mapping.list": {"supported": True},
+        "server.relay.mapping.add": {"supported": True, "root_required": True,
+                                     "idempotent": True},
+        "server.relay.mapping.remove": {"supported": True, "root_required": True},
+        "server.relay.apply": {"supported": True, "root_required": True,
+                               "restarts_service": True},
+        "server.shunt.show": {"supported": True},
+        "server.firewall": {"supported": True},
+    },
+}
+
+#: 老 kctl：没有中继写命令（PCC 必须置灰 + 给原因，而不是让人点了吃 409）
+CAPS_OLD = {
+    **CAPS,
+    "commands": {k: v for k, v in CAPS["commands"].items()
+                 if not k.startswith("server.relay.mapping.")
+                 and k != "server.relay.apply"},
+}
+
+_FAKE_KCTL = r"""#!/bin/bash
+rec="${PCC_TEST_RELAY_REC:-}"
+if [[ -n "$rec" ]]; then printf '%s\n' "$*" >> "$rec"; fi
+d="${PCC_TEST_RELAY_DATA:-}"
+args=""
+for a in "$@"; do
+  case "$a" in --json) ;; *) args="${args:+$args }$a" ;; esac
+done
+key="${args# }"
+mode="$(cat "$d/mode" 2>/dev/null || echo ok)"
+case "$key" in
+  capabilities) cat "$d/caps.json" ;;
+  "server nodes") cat "$d/nodes.json" ;;
+  "server relay list") cat "$d/relay.json" ;;
+  "server relay mapping list") cat "$d/mapping_list.json" ;;
+  "server relay probe --host 127.0.0.1 --port 22 --proto tcp")
+    cat "$d/probe_ok.json" ;;
+  "server relay probe --host 127.0.0.1 --port 18090 --proto udp")
+    cat "$d/probe_sent.json" ;;
+  "server relay probe --host 127.0.0.1 --port 12345 --proto tcp")
+    cat "$d/probe_unreach.json"; exit 1 ;;
+  "server relay mapping add --local 127.0.0.1:18082 --remote 127.0.0.1:22 --proto tcp")
+    cat "$d/add_dup.json" ;;
+  "server relay mapping add --local 127.0.0.1:18081 --remote 127.0.0.1:22 --proto tcp")
+    cat "$d/add_conflict.json"; exit 5 ;;
+  "server relay mapping add "*)
+    cat "$d/add_ok.json" ;;
+  "server relay mapping remove --index 9")
+    cat "$d/remove_notfound.json"; exit 4 ;;
+  "server relay mapping remove "*)
+    cat "$d/remove_ok.json" ;;
+  "server relay mapping remove --index 9")
+    cat "$d/remove_notfound.json"; exit 4 ;;
+  "server relay apply")
+    cat "$d/apply_${mode}.json"; case "$mode" in
+      ok|stopped) exit 0 ;;
+      validation) exit 2 ;;
+      rolledback|rollbackfailed|firstfailed) exit 1 ;;
+      *) exit 1 ;; esac ;;
+  "server shunt show --name rnhy2-1") printf '%s\n' '{"ok":true,"code":"OK","data":{"name":"rnhy2-1","mode":"direct","acl":{"present":false,"count":0,"rules":[]},"outbounds":{"items":[],"count":0},"note":""},"meta":{"schema":1,"project":"hysteria2"}}' ;;
+  "server firewall") printf '%s\n' '{"ok":true,"code":"OK","data":{"backend":"ufw","backends_active":["ufw"],"nodes":[]},"meta":{"schema":1,"project":"hysteria2"}}' ;;
+  *)
+    printf '%s\n' '{"ok":false,"code":"INVALID_ARGUMENT","message":"unknown","data":null,"meta":{"schema":1,"project":"hysteria2"}}'
+    exit 2 ;;
+esac
+"""
+
+
+def _doc(data: dict, ok: bool = True, code: str = "OK", message: str = "ok") -> dict:
+    return {"ok": ok, "code": code, "message": message, "data": data,
+            "meta": {"schema": 1, "project": "hysteria2"}}
+
+
+def _read(*parts: str) -> str:
+    with open(os.path.join(*parts), encoding="utf-8") as fh:
+        return fh.read()
+
+
+class _Base(unittest.TestCase):
+    #: ok / stopped / validation / rolledback / rollbackfailed / firstfailed
+    mode = "ok"
+    caps = CAPS
+
+    def setUp(self):
+        from pcc import kernelcli
+        from pcc.config import CONFIG
+        self.tmp = tempfile.mkdtemp(prefix="pcc-relay-")
+        self.dir = os.path.join(self.tmp, "hy2")
+        os.makedirs(self.dir, exist_ok=True)
+        self.rec = os.path.join(self.tmp, "calls.txt")
+        self.old_env = {k: os.environ.get(k) for k in (ENV_KCTL, ENV_DATA, ENV_REC)}
+        self.old_role = CONFIG.role
+        CONFIG.role = "server"
+        kernelcli.invalidate()
+        self.write_kctl()
+        os.environ[ENV_REC] = self.rec
+
+    def tearDown(self):
+        from pcc import kernelcli
+        from pcc.config import CONFIG
+        CONFIG.role = self.old_role
+        kernelcli.invalidate()
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def write_kctl(self) -> str:
+        data = os.path.join(self.tmp, "data")
+        os.makedirs(data, exist_ok=True)
+        files = {
+            "caps.json": _doc(self.caps),
+            "nodes.json": _doc(NODES),
+            "relay.json": _doc(RELAY_LIST),
+            "mapping_list.json": _doc(MAPPING_LIST),
+            "add_ok.json": _doc(ADD_OK),
+            "add_dup.json": _doc(ADD_DUP),
+            "add_conflict.json": _doc(ADD_CONFLICT, ok=False, code="CONFLICT",
+                                      message=ADD_CONFLICT["message"]),
+            "remove_ok.json": _doc(REMOVE_OK),
+            "remove_notfound.json": _doc(
+                {"ok": False, "code": "NOT_FOUND", "state": "not_found",
+                 "message": "没有找到 序号 #9 对应的中继映射（relay.conf 里共 1 条）"},
+                ok=False, code="NOT_FOUND",
+                message="没有找到 序号 #9 对应的中继映射（relay.conf 里共 1 条）"),
+            "apply_ok.json": _doc(APPLY_OK),
+            "apply_stopped.json": _doc(APPLY_STOPPED),
+            "apply_validation.json": _doc(APPLY_VALIDATION, ok=False, code="VALIDATION_FAILED",
+                                          message=APPLY_VALIDATION["message"]),
+            "apply_rolledback.json": _doc(APPLY_ROLLED_BACK, ok=False, code="ROLLED_BACK",
+                                          message=APPLY_ROLLED_BACK["message"]),
+            "apply_rollbackfailed.json": _doc(APPLY_ROLLBACK_FAILED, ok=False,
+                                              code="ROLLBACK_FAILED",
+                                              message=APPLY_ROLLBACK_FAILED["message"]),
+            "apply_firstfailed.json": _doc(APPLY_FIRST_FAILED, ok=False, code="APPLY_FAILED",
+                                           message=APPLY_FIRST_FAILED["message"]),
+            "probe_ok.json": _doc(PROBE_OK),
+            "probe_sent.json": _doc(PROBE_SENT_ONLY, message="UDP 探测包已发出 127.0.0.1:18090 (仅证明去程)"),
+            "probe_unreach.json": _doc(PROBE_UNREACHABLE, ok=False, code="UNREACHABLE",
+                                       message="TCP 127.0.0.1:12345 被拒绝 (端口没监听)"),
+        }
+        for name, doc in files.items():
+            with open(os.path.join(data, name), "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, ensure_ascii=False)
+        os.environ[ENV_DATA] = data
+        with open(os.path.join(data, "mode"), "w", encoding="utf-8") as fh:
+            fh.write(self.mode)
+        path = os.path.join(self.dir, "kctl.sh")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(_FAKE_KCTL)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IRUSR)
+        os.environ[ENV_KCTL] = self.dir
+        return path
+
+    # ---------------------------------------------------------------- helpers
+    def set_mode(self, mode: str) -> None:
+        with open(os.path.join(self.tmp, "data", "mode"), "w", encoding="utf-8") as fh:
+            fh.write(mode)
+
+    def calls(self) -> list[str]:
+        if not os.path.exists(self.rec):
+            return []
+        with open(self.rec, encoding="utf-8") as fh:
+            return [ln.rstrip("\n") for ln in fh if ln.strip()]
+
+    def writes(self) -> list[str]:
+        """只看中继**写**调用（`--json` 是 kernelcli 统一加的，去掉便于逐字断言）。"""
+        out = []
+        for c in self.calls():
+            if not (c.startswith("server relay mapping") or c.startswith("server relay apply")):
+                continue
+            out.append(c.replace(" --json", "").strip())
+        return out
+
+    def call(self, body, path="/api/client/hysteria2/relay/mapping", method="POST"):
+        from pcc import api_hy2
+        from pcc.util import ApiError
+        from pcc.web import App, Request, Router
+
+        class _Auth:
+            def authenticate_user(self, req):
+                req.ctx["user"] = {"id": 1, "username": "t", "role": "admin"}
+                return req.ctx["user"]
+
+            def check_csrf(self, req):
+                return None
+
+            def require_admin(self, req):
+                return None
+
+        ctx = type("Ctx", (), {"db": None, "hub": None, "reg": None,
+                               "cfg": None, "probes": {}})()
+        router = Router()
+        api_hy2.register(router, ctx)
+        app = App(router, None)
+        app.auth = _Auth()
+        req = Request()
+        req.method = method
+        req.path = path
+        req.query = {}
+        req.body = b"" if body is None else json.dumps(body).encode("utf-8")
+        req.headers = {"content-type": "application/json"}
+        req.ctx = {"user": {"username": "t"}, "csrf": True}
+        req.client_ip = "127.0.0.1"
+        try:
+            resp = app.handle(req)
+        except ApiError as e:
+            return e.status, {"code": e.code, "message": e.message, "detail": e.detail}
+        return getattr(resp, "status", 200), resp.body
+
+
+# ============================================================== 1) 写命令的 argv 契约
+class MappingWriteContractTest(_Base):
+    """加/删映射的唯一路径是 kctl（argv 逐字），且**不重启**。"""
+
+    def test_add_mapping_forwards_args_and_does_not_restart(self):
+        status, body = self.call({"local": "18080", "remote": "127.0.0.1:22",
+                                  "proto": "tcp"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["added"])
+        self.assertFalse(body["applied"], "加映射不该重启中继客户端")
+        self.assertIn("应用", body["apply_hint"])
+        self.assertEqual(self.writes(),
+                         ["server relay mapping add --local 127.0.0.1:18080 "
+                          "--remote 127.0.0.1:22 --proto tcp"])
+
+    def test_add_accepts_host_port_local_and_udp(self):
+        status, _ = self.call({"local": "0.0.0.0:18080", "remote": "10.0.0.6:53",
+                               "proto": "udp"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.writes(),
+                         ["server relay mapping add --local 0.0.0.0:18080 "
+                          "--remote 10.0.0.6:53 --proto udp"])
+
+    def test_remove_by_index(self):
+        status, body = self.call({"index": 1}, method="DELETE")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["removed"])
+        self.assertEqual(self.writes(), ["server relay mapping remove --index 1"])
+
+    def test_remove_by_local_port(self):
+        status, _ = self.call({"local": "18080"}, method="DELETE")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.writes(), ["server relay mapping remove --local 18080"])
+
+    def test_apply_is_the_only_call_that_restarts(self):
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "applied")
+        self.assertTrue(body["restarted"])
+        self.assertEqual(body["final_state"], "active")
+        self.assertEqual(self.writes(), ["server relay apply"])
+
+    def test_apply_reports_generated_summary(self):
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 200)
+        gen = body["generated"]
+        self.assertTrue(gen["written"])
+        self.assertEqual(gen["tcp"], 1)
+        self.assertTrue(gen["obfs"])          # obfs/ECH/跳跃 都被抄进客户端配置
+        self.assertTrue(gen["ech"])
+        self.assertEqual(gen["hop"], "59860-59875")
+        self.assertEqual(gen["sha256"], "2d64eb607c3be62d")
+
+
+# ============================================================== 2) 幂等 / 冲突 / 参数
+class MappingStatesTest(_Base):
+    """幂等 → 200；冲突 → 409 + conflict_with；参数错 → 400 且零写调用。"""
+
+    def test_duplicate_mapping_is_idempotent_not_an_error(self):
+        status, body = self.call({"local": "18082", "remote": "127.0.0.1:22"})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["added"])
+        self.assertTrue(body["dup"])
+        self.assertIn("幂等", body["message"])
+
+    def test_local_conflict_returns_409_with_the_existing_mapping(self):
+        status, body = self.call({"local": "18081", "remote": "127.0.0.1:22"})
+        self.assertEqual(status, 409)
+        detail = body["detail"]
+        self.assertEqual(detail["conflict_with"]["index"], 1)
+        self.assertEqual(detail["conflict_with"]["remote"], "127.0.0.1:22")
+        self.assertIn("18081", body["message"])
+
+    def test_bad_local_port_is_400_and_calls_nothing(self):
+        for local in ("0", "70000", "abc", "1.2.3.4"):
+            status, body = self.call({"local": local, "remote": "127.0.0.1:80"})
+            self.assertEqual(status, 400, local)
+            self.assertIn("errors", body["detail"])
+        self.assertEqual(self.calls(), [], "参数校验失败时一次 kctl 都不该调")
+
+    def test_bad_remote_is_400_and_calls_nothing(self):
+        for remote in ("", "127.0.0.1", "host:", "host:70000"):
+            status, _ = self.call({"local": "18080", "remote": remote})
+            self.assertEqual(status, 400, remote)
+        self.assertEqual(self.calls(), [])
+
+    def test_bad_proto_is_400_and_calls_nothing(self):
+        status, body = self.call({"local": "18080", "remote": "127.0.0.1:80",
+                                  "proto": "sctp"})
+        self.assertEqual(status, 400)
+        self.assertIn("tcp", body["message"])
+        self.assertEqual(self.calls(), [])
+
+    def test_remove_needs_exactly_one_of_index_or_local(self):
+        status, _ = self.call({}, method="DELETE")
+        self.assertEqual(status, 400)
+        status, _ = self.call({"index": 1, "local": "18080"}, method="DELETE")
+        self.assertEqual(status, 400)
+        status, _ = self.call({"index": 0}, method="DELETE")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.calls(), [])
+
+    def test_remove_unknown_index_is_404(self):
+        status, body = self.call({"index": 9}, method="DELETE")
+        self.assertEqual(status, 404)
+        self.assertIn("#9", body["message"])
+
+
+# ============================================================== 3) apply 三态
+class ApplyThreeStatesTest(_Base):
+    """已生效 / 已回滚（带 kernel_error + 手工命令）/ 回滚失败 / 第一次就失败。"""
+
+    def test_applied(self):
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["code"], "OK")
+        self.assertEqual(body["state"], "applied")
+        self.assertEqual(body["state_label"], "已生效")
+        self.assertEqual(body["service"]["active"], "active")
+
+    def test_stopped_when_no_mappings(self):
+        self.set_mode("stopped")
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "stopped")
+        self.assertTrue(body["stopped"])
+        self.assertFalse(body["restarted"])
+        self.assertEqual(body["final_state"], "inactive")
+
+    def test_validation_failed_is_400(self):
+        self.set_mode("validation")
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 400)
+        self.assertIn("relay.conf", body["message"])
+
+    def test_rolled_back_is_409_with_kernel_error_and_manual_command(self):
+        self.set_mode("rolledback")
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 409)
+        detail = body["detail"]
+        self.assertEqual(detail["state"], "ROLLED_BACK")
+        self.assertEqual(detail["state_label"], "已回滚")
+        self.assertTrue(detail["rolled_back"])
+        self.assertEqual(detail["final_state"], "active")     # 回滚后确实起来了
+        self.assertIn("address already in use", detail["kernel_error"])
+        self.assertIn("cp ", detail["manual_command"])
+        self.assertIn("systemctl restart", detail["manual_command"])
+        self.assertTrue(detail["backup"])
+        self.assertTrue(detail["failed_config_backup"])
+        self.assertIn("FATAL", body["message"])
+
+    def test_rollback_failed_is_500(self):
+        self.set_mode("rollbackfailed")
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 500)
+        detail = body["detail"]
+        self.assertEqual(detail["state"], "ROLLBACK_FAILED")
+        self.assertEqual(detail["state_label"], "回滚失败")
+        self.assertTrue(detail["rolled_back"])
+        self.assertEqual(detail["final_state"], "failed")
+        self.assertIn("systemctl restart", detail["manual_command"])
+
+    def test_first_apply_failure_is_500_without_rollback(self):
+        self.set_mode("firstfailed")
+        status, body = self.call({}, path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 500)
+        detail = body["detail"]
+        self.assertEqual(detail["state"], "APPLY_FAILED")
+        self.assertFalse(detail["rolled_back"])
+        self.assertIn("FATAL", detail["kernel_error"])
+
+    def test_apply_rejects_mapping_args(self):
+        status, body = self.call({"local": "18080"},
+                                 path="/api/client/hysteria2/relay/apply")
+        self.assertEqual(status, 400)
+        self.assertIn("映射请先在", body["message"])
+        self.assertEqual(self.calls(), [])
+
+
+# ============================================================== 4) probe 三态
+class ProbeStatesTest(_Base):
+    """TCP 真连上 = ok；UDP 只证明去程 = sent_only；不通 = unreachable（也是 200）。"""
+
+    def test_tcp_reachable(self):
+        status, body = self.call({"host": "127.0.0.1", "port": 22, "proto": "tcp"},
+                                 path="/api/client/hysteria2/relay/probe")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "ok")
+        self.assertEqual(body["state_label"], "通")
+        self.assertTrue(body["reachable"])
+        self.assertEqual(body["evidence"], "tcp_connect_ok")
+
+    def test_udp_sent_only_is_not_reported_as_reachable(self):
+        status, body = self.call({"host": "127.0.0.1", "port": 18090, "proto": "udp"},
+                                 path="/api/client/hysteria2/relay/probe")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "sent_only")
+        self.assertEqual(body["state_label"], "仅去程已发出")
+        self.assertIsNone(body["reachable"])
+        self.assertIn("不能当成通", body["state_what"])
+
+    def test_unreachable_is_a_normal_result(self):
+        status, body = self.call({"host": "127.0.0.1", "port": 12345, "proto": "tcp"},
+                                 path="/api/client/hysteria2/relay/probe")
+        self.assertEqual(status, 200, "探测跑完了、结论是不通 —— 不是接口错误")
+        self.assertEqual(body["state"], "unreachable")
+        self.assertEqual(body["state_label"], "不通")
+        self.assertFalse(body["reachable"])
+        self.assertEqual(body["evidence"], "tcp_refused")
+        # 探测命令本身没失败，所以 argv 里只有这一条
+        self.assertEqual(self.writes(), [])
+
+    def test_probe_accepts_remote_string(self):
+        status, body = self.call({"remote": "127.0.0.1:22", "proto": "tcp"},
+                                 path="/api/client/hysteria2/relay/probe")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "ok")
+
+    def test_probe_bad_args_are_400_and_call_nothing(self):
+        status, _ = self.call({"host": "127.0.0.1"}, path="/api/client/hysteria2/relay/probe")
+        self.assertEqual(status, 400)
+        status, _ = self.call({"host": "127.0.0.1", "port": 22, "proto": "sctp"},
+                              path="/api/client/hysteria2/relay/probe")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.calls(), [])
+
+
+# ============================================================== 5) 向导状态机
+class WizardStateMachineTest(unittest.TestCase):
+    """三步向导的状态机（纯函数）：每步 done/warn/todo/blocked + current_step + can_apply。"""
+
+    @staticmethod
+    def _relay(mappings, addr="127.0.0.1:59860", auth=True, active="inactive",
+               source="relay-server.conf"):
+        return {
+            "server": {"addr": addr, "auth_set": auth, "sni": "x.example.org",
+                       "source": source},
+            "mappings": [{"index": i + 1, "enabled": e} for i, e in enumerate(mappings)],
+            "files": {"unit": {"active": active}},
+        }
+
+    def test_fresh_machine_starts_at_step_1(self):
+        from pcc import hy2
+        w = hy2.relay_wizard(self._relay([], addr="", auth=False, source=""),
+                             {"available": True})
+        self.assertEqual([s["status"] for s in w["steps"]],
+                         ["blocked", "todo", "todo"])
+        self.assertEqual(w["current_step"], 1)
+        self.assertFalse(w["can_apply"])
+        self.assertIn("relay-server.conf", w["steps"][0]["blocked_reason"])
+
+    def test_mapping_not_applied_puts_you_on_step_3(self):
+        from pcc import hy2
+        w = hy2.relay_wizard(self._relay([False]), {"available": True})
+        self.assertEqual([s["status"] for s in w["steps"]],
+                         ["done", "done", "todo"])
+        self.assertEqual(w["current_step"], 3)
+        self.assertTrue(w["can_apply"])
+        self.assertEqual(w["apply_blocked_reason"], "")
+
+    def test_applied_and_active_means_completed(self):
+        from pcc import hy2
+        w = hy2.relay_wizard(self._relay([True], active="active"), {"available": True})
+        self.assertEqual([s["status"] for s in w["steps"]], ["done", "done", "done"])
+        self.assertEqual(w["current_step"], 4)
+        self.assertTrue(w["completed"])
+
+    def test_applied_but_service_down_is_a_warning(self):
+        from pcc import hy2
+        w = hy2.relay_wizard(self._relay([True], active="inactive"), {"available": True})
+        self.assertEqual(w["steps"][2]["status"], "warn")
+        self.assertEqual(w["current_step"], 3)
+
+    def test_missing_server_blocks_apply_even_with_mappings(self):
+        from pcc import hy2
+        w = hy2.relay_wizard(self._relay([False], addr="", auth=False), {"available": True})
+        self.assertFalse(w["can_apply"])
+        self.assertIn("第 1 步", w["apply_blocked_reason"])
+
+    def test_no_write_capability_marks_steps_blocked_with_reason(self):
+        from pcc import hy2
+        ops = {"available": False, "reason": "这台机器的 kctl.sh 太旧"}
+        w = hy2.relay_wizard(self._relay([]), ops)
+        self.assertFalse(w["writable"])
+        self.assertFalse(w["can_apply"])
+        self.assertIn("kctl.sh", w["apply_blocked_reason"])
+
+    def test_topology_text_says_target_is_server_side(self):
+        from pcc import hy2
+        w = hy2.relay_wizard(self._relay([]), {"available": True})
+        self.assertIn("你的电脑", w["topology"]["text"])
+        self.assertIn("服务端视角", w["topology"]["note"])
+
+
+# ============================================================== 6) overview 接线
+class OverviewRelayTest(_Base):
+    """overview 里要带 ops / wizard / 映射的 enabled，以及节点的 obfs+ECH 摘要。"""
+
+    def test_relay_ops_and_wizard_are_in_overview(self):
+        from pcc import hy2
+        view = hy2.collect(role="server")
+        relay = view["relay"]
+        self.assertTrue(relay["ops"]["available"])
+        self.assertTrue(relay["ops"]["ops"]["mapping_add"])
+        self.assertTrue(relay["ops"]["ops"]["apply"])
+        self.assertEqual(relay["wizard"]["steps"][0]["status"], "done")
+        self.assertEqual(relay["wizard"]["current_step"], 3)
+        self.assertEqual([p["id"] for p in relay["protos"]], ["tcp", "udp"])
+        self.assertIn("ROLLED_BACK", relay["apply_states"])
+        self.assertIn("sent_only", relay["probe_states"])
+
+    def test_mapping_enabled_flags_are_normalized(self):
+        from pcc import hy2
+        relay = hy2.collect(role="server")["relay"]
+        m = relay["mappings"][0]
+        self.assertEqual(m["local"], "127.0.0.1:18080")
+        self.assertFalse(m["enabled"])
+        self.assertEqual(relay["pending_count"], 1)
+        self.assertTrue(relay["pending_apply"])
+        # raw 行不许透出（与既有安全口径一致）
+        self.assertNotIn("raw", json.dumps(relay, ensure_ascii=False))
+
+    def test_node_import_summary_has_no_secrets(self):
+        from pcc import hy2
+        node = hy2.collect(role="server")["nodes"][0]
+        self.assertEqual(node["obfs"]["type"], "salamander")
+        self.assertTrue(node["obfs"]["password_set"])
+        self.assertIsInstance(node["obfs"], dict)
+        self.assertTrue(node["auth_summary"]["password_set"])
+        # 只报"有没有"，不报密码本身
+        self.assertNotIn("password\":", json.dumps(node["auth_summary"], ensure_ascii=False))
+        # 既有的"不许出现 auth 口令块"口径继续成立
+        self.assertNotIn('"auth":', json.dumps(node, ensure_ascii=False))
+
+
+class OverviewOldKctlTest(_Base):
+    """老 kctl（没有中继写命令）：读还能读，写必须灰掉 + 说清升级什么。"""
+
+    caps = CAPS_OLD
+
+    def test_read_still_works_but_writes_are_unavailable(self):
+        from pcc import hy2
+        view = hy2.collect(role="server")
+        relay = view["relay"]
+        self.assertTrue(relay["available"])
+        self.assertFalse(relay["ops"]["available"])
+        self.assertIn("kctl.sh", relay["ops"]["reason"])
+        self.assertTrue(any("server.relay.mapping.add" in x for x in relay["ops"]["reason"].split())
+                        or "中继写命令" in relay["ops"]["reason"])
+        self.assertFalse(relay["wizard"]["writable"])
+        self.assertFalse(relay["wizard"]["can_apply"])
+
+    def test_write_endpoint_returns_409_with_reason(self):
+        status, body = self.call({"local": "18080", "remote": "127.0.0.1:22"})
+        self.assertEqual(status, 409)
+        self.assertIn("kctl", body["message"])
+        self.assertEqual(self.writes(), [], "能力缺失时不许真的去写")
+
+
+class ClientRoleTest(_Base):
+    """client 角色：中继是**客户端方向**的能力，用 cores.client.edit（可以写）。"""
+
+    def setUp(self):
+        super().setUp()
+        from pcc import kernelcli
+        from pcc.config import CONFIG
+        CONFIG.role = "client"
+        kernelcli.invalidate()
+
+    def test_client_role_uses_its_own_capability(self):
+        from pcc import hy2
+        self.assertEqual(hy2.relay_write_capability(), "cores.client.edit")
+        status, body = self.call({"local": "18080", "remote": "127.0.0.1:22"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.writes(),
+                         ["server relay mapping add --local 127.0.0.1:18080 "
+                          "--remote 127.0.0.1:22 --proto tcp"])
+
+    def test_client_role_can_read_and_probe(self):
+        status, body = self.call(None, method="GET")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["available"])
+        status, body = self.call({"host": "127.0.0.1", "port": 22},
+                                 path="/api/client/hysteria2/relay/probe")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "ok")
+
+
+class ServerRoleCapabilityTest(_Base):
+    """server 角色用的是 nodes.manage（与节点/分流写同一个钥匙）。"""
+
+    def test_server_role_capability_is_nodes_manage(self):
+        from pcc import hy2
+        self.assertEqual(hy2.relay_write_capability(), "nodes.manage")
+
+
+# ============================================================== 7) 前端接线
+class RelayWizardFrontendTest(unittest.TestCase):
+    """三步向导的前端：拓扑图 / Help 来源 / 五个端点 / 能力缺失置灰 / 三态渲染。"""
+
+    def setUp(self):
+        self.src = _read(WEB, "components", "Hy2RelayWizard.tsx")
+
+    def test_topology_and_the_server_side_hint_are_on_screen(self):
+        self.assertIn("你的电脑", self.src)
+        self.assertIn("HY2 隧道", self.src)
+        self.assertIn("目标地址以", self.src)
+        self.assertIn("服务端视角", self.src)
+
+    def test_help_blocks_cite_the_kernel_doc(self):
+        self.assertIn("<Help", self.src)
+        # 来源是"FEATURES.zh.md + 章节号"，章节号由 RELAY_HELP 的 section 决定
+        self.assertIn("FEATURES.zh.md", self.src)
+        self.assertIn("source={`FEATURES.zh.md ${h.section}`}", self.src)
+        self.assertIn("section: '§3.14'", self.src)
+        self.assertIn("section: '§3.15'", self.src)
+        # 字段级 Help 至少覆盖：本地端口、远端地址、协议、应用
+        for key in ("localhost", "remote", "proto", "apply"):
+            self.assertIn(f"relayHelp('{key}')", self.src)
+
+    def test_all_five_endpoints_are_wired(self):
+        self.assertIn("'/api/client/hysteria2/relay/mapping'", self.src)
+        self.assertIn("'/api/client/hysteria2/relay/apply'", self.src)
+        self.assertIn("'/api/client/hysteria2/relay/probe'", self.src)
+        self.assertIn("api.del", self.src)
+        self.assertIn("api.post", self.src)
+
+    def test_apply_three_states_are_rendered(self):
+        self.assertIn("state_label", self.src)
+        self.assertIn("kernel_error", self.src)
+        self.assertIn("rolled_back", self.src)
+        self.assertIn("manual_command", self.src)
+        self.assertIn("final_state", self.src)
+        self.assertIn("generated", self.src)
+
+    def test_ui_is_gated_by_backend_ops(self):
+        self.assertIn("writable", self.src)
+        self.assertIn("ops?.available", self.src)
+        self.assertIn("apply_blocked_reason", self.src)
+        self.assertIn("wizard", self.src)
+        self.assertIn("steps", self.src)
+
+    def test_udp_probe_is_labeled_honestly(self):
+        self.assertIn("仅去程", self.src)
+        self.assertIn("sent_only", self.src)
+        self.assertIn("UDP", self.src)
+
+    def test_mapping_table_has_add_and_delete(self):
+        self.assertIn("添加一行", self.src)
+        self.assertIn("删除", self.src)
+        self.assertIn("自动挑一个空闲", self.src)
+        self.assertIn("探测可达性", self.src)
+
+    def test_relay_tab_mounts_the_wizard(self):
+        workspace = _read(WEB, "components", "Hy2Workspace.tsx")
+        self.assertIn("Hy2RelayWizard", workspace)
+        self.assertIn("<Hy2RelayWizard", workspace)
+
+
+if __name__ == "__main__":
+    unittest.main()

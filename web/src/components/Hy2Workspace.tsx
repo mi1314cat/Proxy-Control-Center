@@ -21,6 +21,9 @@ import {
   outboundOptions, outboundWarnings, RULE_MATCH_HELP,
   type OutboundForm, type RuleForm,
 } from '../lib/hy2ShuntForm'
+import {
+  Hy2RelayWizard, type RelayOps, type RelayStatefulLabel, type RelayWizardState,
+} from './Hy2RelayWizard'
 
 /** 口径：帮助文案**全部**转写自内核自己的中文说明书
  *  `hysteria2-core/docs/FEATURES.zh.md`（578 行），每项都标章节号。
@@ -119,8 +122,10 @@ export const HY2_FEATURES: Hy2Feature[] = [
     what: '中转背后是四样东西：relay.conf（你要转发哪几对端口）、relay-server.conf（连哪个服务端、'
       + '认证与 SNI）、client-relay.yaml（真正喂给客户端的配置）、hysteria-relayclient.service（独立单元）。'
       + '看懂这四件产物的状态，就知道"我到底配了几条映射、服务端信息齐不齐、单元在不在"。',
-    when: '别用它在 Web 里改映射——PCC 只读。要增删映射请进内核的原生菜单（客户端 → 9 中继管理）。',
-    risk: '它没有端口占用预检，冲突只会在启动时失败，要去 journalctl -u hysteria-relayclient 看。',
+    when: '别指望"改完映射就生效"：加/删只改 relay.conf，必须再点「应用」（或 `kctl server relay apply`）'
+      + '才会重启中继客户端。中继服务端（relay-server.conf：连哪台 HY2 + 认证）本版仍要在内核菜单里写一次。',
+    risk: '应用会重启中继客户端（断几秒）。端口占用、本地端口已被另一条映射占用都会在"加映射"时就被内核拒绝；'
+      + 'apply 失败会自动回滚上一份配置，但第一次下发失败没有备份可回，会停掉服务并把内核 FATAL 原文给你。',
   },
   {
     key: 'shunt',
@@ -319,7 +324,8 @@ export function Hy2IntroBar({ role }: { role: Role }) {
         </li>
         <li>
           与另外三家最大的区别：它是唯一「单协议」的内核，也是唯一没有客户端订阅的内核。
-          本页的节点／中继／分流是<b className="text-ink">只读</b>展示，改动仍走内核自己的菜单。
+          节点／中继／分流的写操作都<b className="text-ink">能在这里做</b>，但都只透传内核的 kctl，
+          而且一律「先写、再应用」两步——写不会重启，应用才重启。
         </li>
       </ul>
     </div>
@@ -373,6 +379,10 @@ export interface Hy2Node {
   hop_range_open?: boolean | null
   /** 每节点防火墙块（新版 kctl `server nodes` 自带；老 kctl 由探测结果补） */
   firewall?: Hy2NodeFirewall
+  /** obfs / auth_summary / ECH 摘要（只报"有没有设"；中继向导"从我的节点导入"用） */
+  obfs?: { type?: string; enabled?: boolean; password_set?: boolean }
+  auth_summary?: { type?: string; password_set?: boolean }
+  ech?: { enabled?: boolean; public_name?: string; parse_ok?: boolean | null }
 }
 
 /** 一条由 pcc-auto 标记的规则（“放行端口”加进去的，撤销只删这些）。 */
@@ -574,6 +584,8 @@ export interface Hy2NodeDeleteResult {
 }
 export interface Hy2RelayMapping {
   index: number; line: number; proto: string; listen: string; remote: string; malformed: boolean
+  /** 同 listen（新版 kctl 叫 local）；port = 本地端口数字；enabled = 已写进 client-relay.yaml */
+  local: string; port: number; enabled: boolean
 }
 /** 建节点表单的"规则"与"默认值"：**全部来自后端**（`hy2.CREATE_DEFAULTS` /
  *  `hy2.CREATE_CONSTRAINTS`，源头是 hy2-panel-b.sh 里"直接回车"的默认与
@@ -709,9 +721,21 @@ export interface Hy2Overview {
   relay: {
     available: boolean; reason: string | null; ready: boolean; count: number
     mappings: Hy2RelayMapping[]
-    server: { addr: string; sni: string; auth_set: boolean; source: string }
+    /** 映射有没有"写进配置"：pending_apply=true 就是"改了还没应用" */
+    applied_count?: number; pending_count?: number; pending_apply?: boolean
+    conf_file?: string; present?: boolean
+    server: { addr: string; sni: string; auth_set: boolean; source: string; node?: string }
+    service?: { unit: string; unit_file?: string; unit_file_present?: boolean
+      active: string; enabled: string }
     files: Record<string, { path: string; present: boolean; active?: string
       enabled?: string; tcp_forwarding?: number; udp_forwarding?: number }>
+    /** 中继写能力（真源 = kctl capabilities；缺就灰按钮 + 原因） */
+    ops?: RelayOps
+    /** 三步向导状态机（后端 relay_wizard 算好，前端只画） */
+    wizard?: RelayWizardState
+    protos?: { id: string; note: string }[]
+    apply_states?: Record<string, RelayStatefulLabel>
+    probe_states?: Record<string, RelayStatefulLabel>
   }
   shunt: {
     available: boolean; reason: string | null; node: string; file?: string
@@ -2715,6 +2739,12 @@ export function Hy2NodesTab() {
 /* ------------------------------------------------------------------ 中继与分流 */
 /** 「中继与分流」：**只**讲中继（客户端 tcpForwarding/udpForwarding）与分流。
  *
+ *  用户原话："中继这个功能我不知道怎么用，需要三台服务器吗？希望能在 Web 界面上直观使用。"
+ *  以前这里是纯只读表格 + 一句"增删请进内核菜单"；现在换成**三步向导**
+ *  （`Hy2RelayWizard`：1 中继服务端 → 2 映射表 → 3 应用），写动作全部只透传 kctl：
+ *    * `GET/POST/DELETE /api/client/hysteria2/relay/mapping`
+ *    * `POST /api/client/hysteria2/relay/apply`、`POST /api/client/hysteria2/relay/probe`
+ *
  *  节点表已经搬到「节点」Tab（同一批磁盘节点，以前重复渲染两张表，用户直接问
  *  "这两个到底有什么区别"）。这里保留的是**客户端方向**的中继产物，与节点表无关。
  */
@@ -2758,7 +2788,7 @@ export function Hy2NodesRelayTab() {
     return (
       <div className="space-y-3">
         <Card>
-          <EmptyState icon={<AlertTriangle size={18} />} title="这台机器上没法只读读取 HY2 的结构"
+          <EmptyState icon={<AlertTriangle size={18} />} title="这台机器上没法读取 HY2 的结构"
             hint={view.reason || 'kctl 不可用。'}
             action={<button className="btn-outline btn-sm" onClick={() => void load()}>
               <RefreshCw size={12} /> 再试一次</button>} />
@@ -2766,8 +2796,9 @@ export function Hy2NodesRelayTab() {
             为什么不去直接读配置：HY2 的中继产物分散在 <span className="font-mono">relay.conf</span>、
             <span className="font-mono"> client-relay.yaml</span> 和 systemd 单元里，
             PCC 自己去解析等于制造第二套真相。所以这里只认内核自己的
-            <span className="kbd mx-1">kctl.sh</span> 只读命令
-            <span className="font-mono"> server relay list</span>。
+            <span className="kbd mx-1">kctl.sh</span> 命令
+            <span className="font-mono"> server relay list</span> /
+            <span className="font-mono"> server relay mapping list</span>。
             {view.kctl ? <div className="mt-1 font-mono text-[10.5px] text-faint">kctl: {view.kctl}</div> : null}
           </div>
         </Card>
@@ -2784,91 +2815,26 @@ export function Hy2NodesRelayTab() {
         </div>
       )}
 
-      <Card>
-        <CardHeader title="中继（客户端 tcpForwarding / udpForwarding）"
-          icon={<ArrowRightLeft size={13} />} dense
-          subtitle="来自 kctl server relay list --json · 只读"
-          right={<div className="flex items-center gap-1.5">
-            <Hy2Help featureKey="forwarding" />
-            <Hy2Help featureKey="relay" />
-            <button className="btn-ghost btn-sm" onClick={() => void load()}>
-              <RefreshCw size={12} /> 刷新
-            </button>
-          </div>} />
-        <div className="space-y-2 p-3">
-          <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
-            <span className="text-muted">中继状态</span>
-            {relay?.ready ? <Badge tone="ok" dot>就绪</Badge>
-              : <Badge tone="warn" dot>未就绪</Badge>}
-            <span className="text-faint">·</span>
-            <span className="text-muted">映射 <b className="text-ink">{relay?.mappings.length ?? 0}</b> 条</span>
-            {relay?.server.addr && (
-              <span className="font-mono text-[10.5px] text-faint">{relay.server.addr}</span>
-            )}
-            {relay?.server.auth_set ? <Badge tone="neutral">认证已设置</Badge>
-              : <Badge tone="warn">认证未设置</Badge>}
-          </div>
+      {/* 三步向导（拓扑图 + 1 服务端 → 2 映射表 → 3 应用） */}
+      <Hy2RelayWizard view={view} onChanged={() => void load()} />
 
-          {relay?.reason && (
-            <div className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
-              {relay.reason}
-            </div>
-          )}
-
-          {relay && relay.mappings.length > 0 && (
-            <div className="overflow-x-auto rounded-lg border border-line">
-              <table className="table">
-                <thead>
-                  <tr><th className="w-10">#</th><th>协议</th><th>本地监听</th><th>远端（从服务器看）</th></tr>
-                </thead>
-                <tbody>
-                  {relay.mappings.map((m) => (
-                    <tr key={`${m.index}-${m.line}`}>
-                      <td className="tabular-nums text-faint">{m.index}</td>
-                      <td><span className="tag">{m.proto || '—'}</span></td>
-                      <td className="font-mono text-[11px]">{m.listen || '—'}</td>
-                      <td className={clsx('font-mono text-[11px]',
-                        m.malformed ? 'text-warn' : 'text-muted')}
-                        title={m.malformed ? '这一行少于 3 段，面板会静默跳过' : ''}>
-                        {m.remote || (m.malformed ? '（这一行格式不完整）' : '—')}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <div className="rounded-lg border border-line">
-            <div className="border-b border-line px-2.5 py-1.5 text-[10.5px] uppercase tracking-wide text-faint">
-              相关文件 / 单元
-            </div>
-            <div className="divide-y divide-line/60">
-              {relay && Object.entries(relay.files).map(([key, f]) => (
-                <div key={key} className="flex items-start justify-between gap-2 px-2.5 py-1.5">
-                  <div className="min-w-0">
-                    <div className="text-[11.5px]">{FILE_LABEL[key] ?? key}</div>
-                    <div className="truncate font-mono text-[10px] text-faint" title={f.path}>
-                      {f.path || '—'}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {f.present ? <Badge tone="ok">存在</Badge> : <Badge tone="neutral">不存在</Badge>}
-                    {f.active ? (
-                      <Badge tone={f.active === 'active' ? 'ok' : 'warn'}>{f.active}</Badge>
-                    ) : null}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="text-[10.5px] leading-relaxed text-faint">
-            这条链路是"客户端 → 服务器方向"：本机开端口，经隧道送到服务器网络里的地址。
-            增删映射仍要进内核原生菜单（客户端 → 9 中继管理），Web 侧只读。
-          </div>
-        </div>
-      </Card>
+      {/* 一行只读摘要：映射条数 + 单元状态（数据来自 kctl server relay list --json） */}
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-[11.5px]">
+        <span className="text-muted">中继</span>
+        {relay?.ready ? <Badge tone="ok" dot>就绪</Badge> : <Badge tone="warn" dot>未就绪</Badge>}
+        <span className="text-faint">·</span>
+        <span className="text-muted">映射 <b className="text-ink">{relay?.mappings.length ?? 0}</b> 条</span>
+        {relay?.server.addr && (
+          <span className="font-mono text-[10.5px] text-faint">{relay.server.addr}</span>
+        )}
+        {relay?.server.auth_set ? <Badge tone="neutral">认证已设置</Badge>
+          : <Badge tone="warn">认证未设置</Badge>}
+        {relay?.files.unit.active && (
+          <Badge tone={relay.files.unit.active === 'active' ? 'ok' : 'warn'}>
+            单元 {relay.files.unit.active}
+          </Badge>
+        )}
+      </div>
 
       {/* 节点表已搬到「节点」Tab，这里只留一句指路，避免两张表各说各话 */}
       <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11px] leading-relaxed text-muted">

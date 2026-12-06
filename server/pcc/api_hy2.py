@@ -42,6 +42,19 @@
            apply 是单独一次请求（用户要能"先看再应用"），返回三态：
            成功 / 已回滚（带 kernel_error 原文）/ 回滚失败（带备份路径 + 手工命令）。
 
+中继映射的增删与应用（PCC 2.1 追加 · 「中继与分流」Tab 的三步向导）：
+    GET    /api/client/hysteria2/relay/mapping
+    POST   /api/client/hysteria2/relay/mapping   {local, remote, proto}
+    DELETE /api/client/hysteria2/relay/mapping   {index | local}
+    POST   /api/client/hysteria2/relay/apply
+    POST   /api/client/hysteria2/relay/probe     {host, port, proto}
+         → 唯一路径是 `kctl server relay mapping add|remove` + `kctl server relay apply`；
+           加/删映射**不重启**（applied:false + apply_hint），只有 apply 会重启中继客户端。
+           apply 三态：200 已生效（带 generated 摘要）/ 409 已回滚（带 kernel_error +
+           manual_command）/ 500 回滚失败或第一次下发就失败；relay.conf 0 条映射时
+           apply = 停止（200 + state=stopped）。probe 三态：ok / sent_only（UDP 只证明
+           去程包已发出）/ unreachable（"不通"也是 200 —— 探测确实跑完了）。
+
 路径里的 `client` 是为了与前端既有的 `/api/client/<内核>/<视图>` 习惯保持一致
 （`/api/client/mihomo/structure`），**不代表只有 client 角色能调**：HY2 的节点 /
 中继 / 分流数据在角色两边都来自本机同一批内核产物。四条写端点 **要**过角色闸门
@@ -240,6 +253,273 @@ def _audit(ctx, req: Request, action: str, target: str, detail: dict) -> None:
         return
     db.audit((req.ctx.get("user") or {}).get("username", ""), action,
              target=target, ip=req.client_ip, detail=detail)
+
+
+#: 中继写命令的 code → HTTP（在内核 KCTL_STATUS 之上的补充）
+#:
+#:   * `PERMISSION`      —— 内核 `_kctl_require_root` 的 code（不是 PERMISSION_DENIED）
+#:   * `BACKUP_FAILED`   —— 写前备份失败（内核拒绝写，不是我们写坏了）→ 500
+#:   * `ROLLED_BACK`     —— apply 失败但已回滚（环境是好的）→ 409
+#:   * `ROLLBACK_FAILED` —— 回滚后仍不 active（要人工）→ 500
+#:   * `APPLY_FAILED`    —— 第一次下发就失败（没有备份可回滚）→ 500
+#:   * `MISSING_DEPENDENCY` —— kctl 缺失 / 本机没有 systemd → 503
+RELAY_STATUS = {
+    **KCTL_STATUS,
+    "MISSING_DEPENDENCY": 503,
+    "PERMISSION": 403,
+    "BACKUP_FAILED": 500,
+    "APPLY_FAILED": 500,
+    "STOP_FAILED": 500,
+    "ROLLED_BACK": 409,
+    "ROLLBACK_FAILED": 500,
+}
+
+#: apply 会走到的那几个 code（这几种失败的 detail 要把三态字段全带上）
+_RELAY_APPLY_CODES = ("VALIDATION_FAILED", "BACKUP_FAILED", "APPLY_FAILED",
+                      "STOP_FAILED", "ROLLED_BACK", "ROLLBACK_FAILED",
+                      "MISSING_DEPENDENCY")
+
+
+def _require_relay_write(what: str) -> dict:
+    """中继写端点的公共闸门：角色 → kctl 在不在 → capabilities 里四条写命令是否 supported。
+
+    位置很关键：它**在参数校验之后**调用。校验失败时一次 kctl 都不跑。
+    """
+    role_mod.require_capability(hy2.relay_write_capability())
+    avail = hy2.relay_write_availability()
+    if not avail["available"]:
+        raise ApiError(503 if not avail.get("kctl") else 409,
+                       "relay_write_unavailable", avail["reason"],
+                       {"kctl": avail.get("kctl") or "",
+                        "ops": {k: v for k, v in (avail.get("ops") or {}).items()}})
+    return avail
+
+
+def _relay_api_error(e, what: str) -> ApiError:
+    """把内核 CliError 翻成 ApiError：三种结果（冲突 / 已回滚 / 失败）的现场一个都不丢。"""
+    status = RELAY_STATUS.get(e.code, 500)
+    data = e.detail if isinstance(e.detail, dict) else {}
+    detail: dict = {"kctl_code": e.code, "kctl_message": e.message}
+    errors = data.get("errors") if isinstance(data.get("errors"), list) else []
+    if errors:
+        detail["errors"] = [str(x) for x in errors][:20]
+
+    # 映射表的"为什么不行"：冲突的那条 / 被占的端口
+    if isinstance(data.get("conflict_with"), dict):
+        c = data["conflict_with"]
+        detail["conflict_with"] = {
+            "index": hy2._int(c.get("index")),
+            "proto": hy2._str(c.get("proto")),
+            "local": hy2._str(c.get("local")) or hy2._str(c.get("listen")),
+            "remote": hy2._str(c.get("remote")),
+        }
+    for key in ("local", "remote", "proto", "index", "count", "port_check",
+                "backup", "conf_file"):
+        if data.get(key) not in (None, ""):
+            detail[key] = data[key]
+
+    # apply 的三态：成功 / 已回滚（带 kernel_error）/ 回滚失败（带手工命令）
+    if e.code in _RELAY_APPLY_CODES and any(
+            k in data for k in ("final_state", "rolled_back", "generated", "service")):
+        payload = hy2._relay_apply_payload({**data, "code": hy2._str(data.get("code")) or e.code},
+                                           [])
+        detail.update({
+            "action": "apply",
+            "state": e.code,
+            "state_label": payload["state_label"],
+            "state_tone": payload["state_tone"],
+            "state_what": payload["state_what"],
+            "applied": payload["applied"],
+            "restarted": payload["restarted"],
+            "stopped": payload["stopped"],
+            "rolled_back": payload["rolled_back"],
+            "final_state": payload["final_state"],
+            "generated": payload["generated"],
+            "service": payload["service"],
+            "backup": payload["backup"],
+            "conf_file": payload["conf_file"],
+            "failed_config_backup": payload["failed_config_backup"],
+            "kernel_error": payload["kernel_error"],
+            "manual_command": payload["manual_command"],
+            "log_tail": payload["log_tail"],
+            "message": e.message,
+        })
+
+    msg = f"内核拒绝{what}（{e.code}）：{e.message or '没有给出原因'}"
+    kernel_error = hy2._str(detail.get("kernel_error"))
+    if kernel_error and kernel_error not in msg:
+        msg += f"｜内核原文：{kernel_error}"
+    elif detail.get("errors"):
+        msg += "｜" + "；".join(str(x) for x in detail["errors"][:5])
+    return ApiError(status, str(e.code).lower(), msg, detail)
+
+
+def _register_relay(router, ctx: Ctx) -> None:
+    """中继映射的增删 + 应用 + 探测（**全部只透传 kctl**，PCC 不碰文件、不碰 systemd）。
+
+    用户原话："中继这个功能我不知道怎么用，需要三台服务器吗？希望能在 Web 界面上直观使用。"
+    所以这里把「三步向导」要的动作补齐：
+      1. 服务端状态 → `GET .../relay/mapping`（只读）
+      2. 映射表     → `POST/DELETE .../relay/mapping`（写 relay.conf，不重启）
+                      + `POST .../relay/probe`（只读探测"从服务端看"的目标通不通）
+      3. 应用       → `POST .../relay/apply`（唯一会重启中继客户端的端点）
+    """
+
+    @router.get("/api/client/hysteria2/relay/mapping")
+    def hysteria2_relay_mapping_list(req: Request):
+        """只读：映射明细 + 服务端状态 + 三步向导状态 + 写能力（缺能力就置灰 + 原因）。"""
+        from . import kernelcli
+        try:
+            data = hy2.relay_mapping_list()
+        except kernelcli.CliError as e:
+            raise _relay_api_error(e, "读取中继映射") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"读取中继映射失败：{type(e).__name__}: {e}") from None
+        data["ops"] = hy2.relay_write_availability()
+        data["wizard"] = hy2.relay_wizard(data, data["ops"])
+        data["protos"] = [{"id": p, "note": hy2.RELAY_PROTO_NOTES[p]}
+                          for p in hy2.RELAY_PROTOS]
+        data["apply_states"] = hy2.RELAY_APPLY_STATES
+        data["probe_states"] = hy2.RELAY_PROBE_STATES
+        return data
+
+    @router.post("/api/client/hysteria2/relay/mapping", auth="admin")
+    def hysteria2_relay_mapping_add(req: Request):
+        """加一条映射（`kctl server relay mapping add --local … --remote … --proto …`）。
+
+        幂等：同一条映射重复添加 → `added:false` + 200（内核没有重复写入）。
+        本地端口被占 / 已指向别的远端 → 409（detail 里带 `conflict_with` 或 `port_check`）。
+        **不重启**：`applied:false`，要让映射生效必须再调 `.../relay/apply`。
+        """
+        role_mod.require_capability(hy2.relay_write_capability())
+        body = req.json({})
+        body = body if isinstance(body, dict) else {}
+        values, errors = hy2.validate_relay_mapping_add(body)
+        if errors:
+            # 校验失败**一次 kctl 都不调**：这是"用户填错了"，不是"内核拒绝了"
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in ("local", "remote", "proto")}})
+        _require_relay_write("加中继映射")
+        from . import kernelcli
+        try:
+            result = hy2.relay_mapping_add(values)
+        except kernelcli.CliError as e:
+            err = _relay_api_error(e, "加中继映射")
+            _audit(ctx, req, "hysteria2.relay.mapping.add",
+                   target=f"hysteria2/relay/{values['local']}",
+                   detail={"ok": False, "code": e.code, "local": values["local"],
+                           "remote": values["remote"], "proto": values["proto"]})
+            raise err from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"加中继映射失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.relay.mapping.add",
+               target=f"hysteria2/relay/{values['local']}",
+               detail={"ok": True, "added": result["added"], "index": result["index"],
+                       "local": result["local"], "remote": result["remote"],
+                       "proto": result["proto"], "backup": result["backup"],
+                       "command": result["command"]})
+        return result
+
+    @router.delete("/api/client/hysteria2/relay/mapping", auth="admin")
+    def hysteria2_relay_mapping_remove(req: Request):
+        """删一条映射（`--index N` 与 `--local P` 二选一；body 或 query 都收）。
+
+        越界/不存在 → 404；**不重启**（删完要调 apply 才生效；删掉最后一条时 apply 会停掉中继客户端）。
+        """
+        role_mod.require_capability(hy2.relay_write_capability())
+        body = req.json({})
+        body = dict(body) if isinstance(body, dict) else {}
+        for key in ("index", "local"):
+            if body.get(key) in (None, "") and req.q(key):
+                body[key] = req.q(key)
+        values, errors = hy2.validate_relay_mapping_remove(body)
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in ("index", "local")}})
+        _require_relay_write("删除中继映射")
+        from . import kernelcli
+        try:
+            result = hy2.relay_mapping_remove(values)
+        except kernelcli.CliError as e:
+            err = _relay_api_error(e, "删除中继映射")
+            _audit(ctx, req, "hysteria2.relay.mapping.remove",
+                   target=f"hysteria2/relay/{values.get('index') or values.get('local')}",
+                   detail={"ok": False, "code": e.code})
+            raise err from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"删除中继映射失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.relay.mapping.remove",
+               target=f"hysteria2/relay/{values.get('index') or values.get('local')}",
+               detail={"ok": True, "index": result["index"], "count": result["count"],
+                       "removed": result["removed"], "backup": result["backup"],
+                       "command": result["command"]})
+        return result
+
+    @router.post("/api/client/hysteria2/relay/apply", auth="admin")
+    def hysteria2_relay_apply(req: Request):
+        """**单独一步**：生成配置 → 写单元 → 重启 → 轮询确认 active（失败自动回滚）。
+
+        三态对外表现：200 已生效（`generated` 里有配置摘要）/ 409 已回滚（带 `kernel_error`）/
+        500 回滚失败或第一次下发就失败（带 `backup`/`manual_command`）。
+        `relay.conf` 0 条映射时终态是**已停止**：200 + `state=stopped` + `final_state=inactive`。
+        """
+        role_mod.require_capability(hy2.relay_write_capability())
+        body = req.json({})
+        values, errors = hy2.validate_relay_apply(body if isinstance(body, dict) else {})
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors), {"errors": errors})
+        _require_relay_write("应用中继配置")
+        from . import kernelcli
+        try:
+            result = hy2.relay_apply(values)
+        except kernelcli.CliError as e:
+            err = _relay_api_error(e, "应用中继配置")
+            _audit(ctx, req, "hysteria2.relay.apply", target="hysteria2/relay",
+                   detail={"ok": False, "code": e.code,
+                           "kernel_error": (err.detail or {}).get("kernel_error", ""),
+                           "final_state": (err.detail or {}).get("final_state", "")})
+            raise err from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"应用中继配置失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.relay.apply", target="hysteria2/relay",
+               detail={"ok": True, "state": result["state"],
+                       "applied": result["applied"], "stopped": result["stopped"],
+                       "final_state": result["final_state"],
+                       "generated": {k: result["generated"].get(k) for k in
+                                     ("tcp", "udp", "obfs", "ech", "hop", "sha256")},
+                       "command": result["command"]})
+        return result
+
+    @router.post("/api/client/hysteria2/relay/probe")
+    def hysteria2_relay_probe(req: Request):
+        """探测「从服务端看」的目标可达性（`kctl server relay probe`，只读）。
+
+        结论三态：`ok`（TCP 真连上）/ `sent_only`（UDP 只证明去程包已发出）/ `unreachable`。
+        **"不通"也是 200**：探测确实跑完了，只是结论是不通（前端画红色 + evidence）。
+        只有参数错 / 缺 kctl 才会 4xx/5xx。
+        """
+        body = req.json({})
+        body = body if isinstance(body, dict) else {}
+        values, errors = hy2.validate_relay_probe(body)
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in ("host", "port", "proto")}})
+        from . import kernelcli
+        try:
+            result = hy2.relay_probe(values)
+        except kernelcli.CliError as e:
+            raise _relay_api_error(e, "探测中继目标") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"探测中继目标失败：{type(e).__name__}: {e}") from None
+        return result
 
 
 def _register_shunt(router, ctx: Ctx) -> None:
@@ -748,3 +1028,4 @@ def register(router, ctx: Ctx) -> None:
     _register_firewall(router, ctx)
     _register_ports(router, ctx)
     _register_shunt(router, ctx)
+    _register_relay(router, ctx)

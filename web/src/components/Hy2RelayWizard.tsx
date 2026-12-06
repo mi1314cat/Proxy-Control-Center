@@ -1,0 +1,1037 @@
+/** 中继三步向导（「中继与分流」Tab 的主体）。
+ *
+ *  用户原话："中继这个功能我不知道怎么用，需要三台服务器吗？希望能在 Web 界面上直观使用。"
+ *
+ *  所以这里按**三步**组织，顺序就是内核做事的顺序，一步都不能跳：
+ *    1. 中继服务端 —— 中继客户端连哪台 HY2、用什么认证/SNI（本页只读展示 + 从节点导入摘要）
+ *    2. 映射表     —— 列已有映射，加/删一行，旁边可「探测可达性」
+ *    3. 应用       —— 一键下发（生成配置 → 写单元 → 重启 → 确认 active；失败自动回滚）
+ *
+ *  三条铁律（与后端/内核的分工一致）：
+ *    * 所有写动作**只透传 kctl**（`server relay mapping add|remove` / `server relay apply`），
+ *      页面自己不写文件、不碰 systemd；
+ *    * 加/删映射**不重启**，只有「应用」会重启 —— 界面上必须一眼看出来；
+ *    * 做不到的事就说做不到：能力缺失（老 kctl）就置灰按钮 + 显示后端给的原因，
+ *      不让人点了才吃一个 409。
+ *
+ *  文案口径：每个字段都带 `<Help>`，内容转写自内核 `docs/FEATURES.zh.md` §3.14 / §3.15，
+ *  并标出章节号 —— 页面里没有一句话是 PCC 自己编的。
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertTriangle, ArrowRight, ArrowRightLeft, Check, Info, Plus, RefreshCw,
+  Trash2, Wand2, Zap,
+} from 'lucide-react'
+import clsx from 'clsx'
+import { api, ApiError } from '../lib/api'
+import { Badge, Card, CardHeader, EmptyState, Field, Help, Modal, Spinner } from './ui'
+
+/* ------------------------------------------------------------------ 后端契约的类型 */
+/** `/api/client/hysteria2/relay/mapping` 的一条映射（与 kctl `mapping list` 同字段）。 */
+export interface RelayMapping {
+  index: number; line: number
+  local: string; remote: string; proto: string
+  port: number; enabled: boolean; malformed: boolean
+}
+/** 三步向导的一步（后端 `relay_wizard` 算好的，前端只画）。 */
+export interface RelayWizardStep {
+  id: string; index: number; label: string
+  status: 'done' | 'warn' | 'todo' | 'blocked'
+  detail: string; blocked_reason: string
+}
+export interface RelayWizardState {
+  steps: RelayWizardStep[]
+  current_step: number
+  completed: boolean
+  can_apply: boolean
+  apply_blocked_reason: string
+  writable: boolean
+  write_reason: string
+  topology: { text: string; note: string }
+}
+export interface RelayStatefulLabel { label: string; tone: string; what: string }
+export interface RelayOps {
+  available: boolean; reason: string; requires_root: boolean; kctl: string
+  capability: string
+  ops: { mapping_list: boolean; mapping_add: boolean; mapping_remove: boolean; apply: boolean }
+  protos: { id: string; note: string }[]
+  apply_states: Record<string, RelayStatefulLabel>
+  probe_states: Record<string, RelayStatefulLabel>
+  notes: string[]
+}
+export interface RelayData {
+  available?: boolean; reason?: string | null
+  /** 下面四个在 overview 里可能是可选的（老后端），`fromOverview()` 会补齐 */
+  conf_file?: string; present?: boolean
+  count: number
+  applied_count?: number; pending_count?: number; pending_apply?: boolean
+  mappings: RelayMapping[]
+  server: { addr: string; sni: string; auth_set: boolean; source: string; node?: string }
+  /** overview 里没有 service 块（只有 files.unit），`fromOverview()` 会补齐 */
+  service?: { unit: string; unit_file?: string; unit_file_present?: boolean
+    active: string; enabled: string }
+  ops?: RelayOps
+  wizard?: RelayWizardState
+  protos?: { id: string; note: string }[]
+  apply_states?: Record<string, RelayStatefulLabel>
+  probe_states?: Record<string, RelayStatefulLabel>
+  files?: Record<string, { path: string; present: boolean; active?: string; enabled?: string }>
+}
+/** overview 里的节点（只列这里用到的字段；不 import Hy2Workspace 的类型避免循环依赖）。 */
+export interface RelayNode {
+  name: string; listen: string; sni: string; state: string; active: boolean
+  unit?: string; ech?: { enabled?: boolean; public_name?: string; parse_ok?: boolean | null }
+  obfs?: { type?: string; enabled?: boolean; password_set?: boolean }
+  auth_summary?: { type?: string; password_set?: boolean }
+  hop?: { enabled: boolean; range: string; first_port: number; range_length: number }
+}
+export interface RelayWizardView {
+  role?: string
+  nodes: RelayNode[]
+  relay: RelayData
+}
+
+export interface RelayProbeResult {
+  ok: boolean; state: 'ok' | 'sent_only' | 'unreachable' | 'error'
+  state_label: string; state_tone: string; state_what: string
+  reachable: boolean | null; sent: boolean; evidence: string
+  elapsed_ms: number; host: string; port: number; proto: string
+  note: string; error: string; message?: string
+}
+export interface RelayApplyResult {
+  ok: boolean; code: string; state: string
+  state_label: string; state_tone: string; state_what: string
+  message: string; applied: boolean; restarted: boolean; stopped: boolean
+  rolled_back: boolean; final_state: string
+  generated: { written: boolean; path: string; tcp: number; udp: number
+    server: string; hop: string; obfs: boolean; ech: boolean; socks5: boolean
+    bytes: number; sha256: string }
+  service: { unit: string; active: string; enabled: string }
+  backup: string; conf_file: string; failed_config_backup: string
+  kernel_error: string; log_tail: string[]; manual_command: string
+}
+
+/* ------------------------------------------------------------------ 字段说明（FEATURES.zh.md §3.14 / §3.15） */
+const RELAY_HELP: Record<string, { name: string; section: string
+  what: string; when: string; risk: string }> = {
+  server: {
+    name: '中继服务端（连接哪台 HY2）',
+    section: '§3.14',
+    what: '中继客户端要连的那台 Hysteria 服务端：地址 + 认证 + SNI。它决定"隧道打到哪去"。'
+      + '本页把它**只读**展示出来：来源是 relay-server.conf（面板菜单写过就有），'
+      + '没有这个文件时内核会回退到本机 default 节点的地址/认证/SNI。',
+    when: '中继客户端和 HY2 服务端不是同一台机器时必须先在内核菜单里配置；'
+      + '同一台机器（比如服务端自己也当中继客户端）用回退值就行。',
+    risk: '填错地址/认证 → apply 后配置能写、进程能起，但连不上服务端（日志里没有 connected to server），'
+      + '映射看起来"配好了却不通"。本版 Web 端没有写 relay-server.conf 的端点。',
+  },
+  import: {
+    name: '从我的节点导入（只读摘要）',
+    section: '§3.15',
+    what: '把本机 HY2 节点的关键信息带出来给你核对：地址（127.0.0.1:首端口）、认证是否已设置、'
+      + 'SNI、obfs 类型、ECH、端口跳跃区间。**只做展示**，不改任何文件；'
+      + '也不会显示认证密码明文（只显示"已设置"）。',
+    when: '中继客户端就跑在这台服务端机器上、想确认"等一下生成的配置连的是不是我以为的那个节点"时用。',
+    risk: '它不会替你写 relay-server.conf —— 导入只是核对。真要换服务端，去内核菜单'
+      + '『2 客户端 → 9 中继管理 → 5 配置中继服务端』。',
+  },
+  localhost: {
+    name: '本地端口（你自己电脑上监听的）',
+    section: '§3.14',
+    what: '中继客户端在**本机**监听的端口：你（或本机软件）连 127.0.0.1:<这个端口>，'
+      + '流量就经隧道送到下面的远端地址。只填数字 = 绑 127.0.0.1；要整段内网可用就填 0.0.0.0:端口。',
+    when: '端口必须本机没被占用（内核用 ss + 真 bind 探过，被占会直接拒绝）；'
+      + '低位端口（<1024）要 root，一般选 10000 以上。',
+    risk: '填 0.0.0.0 会让同局域网的其他设备也能用这个入口；端口冲突时内核直接 CONFLICT，不会写半截。',
+  },
+  remote: {
+    name: '远端地址（以服务端视角填）',
+    section: '§3.14',
+    what: '**从服务端看**的可达目标：127.0.0.1:22 指服务端自己的 22 端口；'
+      + '10.0.0.6:80 指服务端内网里的另一台机器。这是整个功能最容易填错的一格。',
+    when: '要访问"服务端上只监听 127.0.0.1 的面板"就填 127.0.0.1:<那个端口>；'
+      + '要进服务端内网就填内网 IP。填你本机的地址是没意义的（服务端看不到你的本机）。',
+    risk: '填成自己电脑的地址 → 隧道另一头连的是服务端自己，等于连到别处；'
+      + '目标服务只监听 127.0.0.1 而你在远端写公网 IP，也连不上。',
+  },
+  proto: {
+    name: '协议（tcp / udp）',
+    section: '§3.14',
+    what: '目标服务走 TCP 就选 tcp（网页/面板/数据库/SSH 都是），走 UDP 就选 udp'
+      + '（DNS/NTP/游戏/QUIC 是 UDP）。',
+    when: '拿不准看目标服务的监听：`ss -lun` 是 UDP、`ss -ltn` 是 TCP。',
+    risk: '协议选错的表现是"本地端口能连上但一直没数据/超时"；'
+      + 'UDP 还要注意会话超时（内核给 20s），长 UDP 会话可能被回收。',
+  },
+  probe: {
+    name: '探测可达性（从本机发一次）',
+    section: '§3.14',
+    what: '在**本机**测一次"到远端地址通不通"：TCP 会真建一次连接（握手成功才算通）；'
+      + 'UDP 只能说"去程包已发出"，因为 UDP 无连接、对端不监听也不会回包。',
+    when: '映射加好了但要先确认目标活着、端口开着；或者 apply 之后连不上，用来分清'
+      + '"本机到目标不通"还是"隧道/认证的问题"。',
+    risk: 'UDP 的"仅去程已发出"**不等于通**；TCP 超时也分不清是端口没开、防火墙 DROP 还是路由黑洞。',
+  },
+  enabled: {
+    name: '已写入配置（enabled）',
+    section: '§3.15',
+    what: '这条映射是否已经写进了 client-relay.yaml（也就是"应用过"）。'
+      + '真正生效还要看中继客户端单元是不是 active。',
+    when: 'enabled=false 就是"加了但还没应用"；enabled=true 但单元不在跑，说明应用过又被停掉了。',
+    risk: '只看 enabled 会误判：配置写进去了、进程却没起来（比如端口被占），要点「应用」看 final_state。',
+  },
+  apply: {
+    name: '应用（唯一会重启中继客户端的一步）',
+    section: '§3.15',
+    what: '按当前 relay.conf + relay-server.conf 重新生成 client-relay.yaml、写/更新 '
+      + 'hysteria-relayclient.service、重启，并**轮询确认真的 active**（沿用 node start 的'
+      + '稳定性判据：active + running + MainPID≠0 稳定 1.5s）。',
+    when: '加/删映射之后必须点它才生效。relay.conf 里 0 条映射时，应用 = '
+      + '停止并 disable 中继客户端（这是"删完最后一条"的正确终态）。',
+    risk: '会重启中继客户端（现有中继流量断几秒）。失败时内核带 FATAL 原文并**自动回滚**上一份配置，'
+      + '回滚后仍起不来会给你手工恢复命令。',
+  },
+  index: {
+    name: '编号（#）',
+    section: '§3.15',
+    what: 'relay.conf 里的映射编号（按非空行计数）；删除时按这个编号删，注释/空行不会影响。',
+    when: '想删错行时先看编号：内核是按"编号 → 物理行号"换算后删的，不会像老版本那样删错行。',
+    risk: '编号在每次增删后会重排；按编号删之前先刷新一下表格。',
+  },
+}
+
+function relayHelp(key: keyof typeof RELAY_HELP) {
+  const h = RELAY_HELP[key]
+  return <Help name={h.name} what={h.what} when={h.when} risk={h.risk}
+    source={`FEATURES.zh.md ${h.section}`} />
+}
+
+/* ------------------------------------------------------------------ 小工具 */
+const STEP_LABEL: Record<string, string> = {
+  done: '已完成', warn: '待确认', todo: '待完成', blocked: '被阻塞',
+}
+const STEP_TONE: Record<string, 'ok' | 'warn' | 'bad' | 'neutral'> = {
+  done: 'ok', warn: 'warn', todo: 'neutral', blocked: 'bad',
+}
+function splitListen(local: string): number {
+  const m = /:(\d{1,5})$/.exec(local || '')
+  return m ? Number(m[1]) : 0
+}
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+function nodeAddr(n: RelayNode): string {
+  const p = splitListen(n.listen)
+  return p ? `127.0.0.1:${p}` : ''
+}
+
+/** overview 的 relay 块 → 向导用的 RelayData（首次渲染不等额外请求；之后以 GET 为准）。 */
+function fromOverview(relay: RelayData): RelayData {
+  const files = relay.files || {}
+  const unit = files.unit || { path: '', present: false, active: '', enabled: '' }
+  return {
+    ...relay,
+    conf_file: relay.conf_file || files.relay_conf?.path || '',
+    present: !!relay.present || !!files.relay_conf?.present,
+    service: relay.service || {
+      unit: 'hysteria-relayclient.service',
+      unit_file: unit.path, unit_file_present: unit.present,
+      active: unit.active || 'unknown', enabled: unit.enabled || 'unknown',
+    },
+  }
+}
+
+/* ------------------------------------------------------------------ 主组件 */
+export function Hy2RelayWizard({ view, onChanged }: {
+  view: RelayWizardView
+  onChanged?: () => void
+}) {
+  const [data, setData] = useState<RelayData>(() => fromOverview(view.relay))
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState('')
+  const [step, setStep] = useState(1)
+
+  // 第 1 步：从节点导入 / 手工核对
+  const [importNode, setImportNode] = useState('')
+  const [manualAddr, setManualAddr] = useState('')
+  const [serverProbe, setServerProbe] = useState<RelayProbeResult | null>(null)
+
+  // 第 2 步：加映射表单 + 每行探测结果
+  const [local, setLocal] = useState('')
+  const [remote, setRemote] = useState('')
+  const [proto, setProto] = useState<'tcp' | 'udp'>('tcp')
+  const [formErr, setFormErr] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState('')
+  const [probes, setProbes] = useState<Record<string, RelayProbeResult>>({})
+
+  // 第 3 步：应用结果（三态）
+  const [outcome, setOutcome] = useState<RelayApplyResult | null>(null)
+  const [applyErr, setApplyErr] = useState('')
+  const [delTarget, setDelTarget] = useState<RelayMapping | null>(null)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const d = await api.get<RelayData>('/api/client/hysteria2/relay/mapping')
+      setData(d)
+      setErr('')
+    } catch (e) {
+      setErr(errText(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 父组件（Tab）刷新 overview 之后，重新拉一次映射明细 + 向导状态。
+  //   ★ 用 ref 跳过第一次：mount 时已经拉过一次，不要双请求。
+  const firstView = useRef(true)
+  useEffect(() => {
+    if (firstView.current) { firstView.current = false; return }
+    void load()
+  }, [view.relay, load])
+
+  const ops = data.ops
+  const wizard = data.wizard
+  const writable = !!ops?.available
+  const canAdd = writable && !!ops?.ops?.mapping_add
+  const canRemove = writable && !!ops?.ops?.mapping_remove
+  const canApply = writable && !!wizard?.can_apply
+
+  const currentStep = wizard?.current_step ?? 1
+  const pickedNode = useMemo(
+    () => view.nodes.find(n => n.name === importNode) || null, [view.nodes, importNode])
+
+  /* ---------------- 动作：加映射 */
+  const addMapping = useCallback(async () => {
+    setBusy('add'); setFormErr(''); setNotice('')
+    try {
+      const r = await api.post<{ added: boolean; index: number; message: string
+        local: string; remote: string; proto: string }>(
+        '/api/client/hysteria2/relay/mapping', { local, remote, proto })
+      setNotice(r.added
+        ? `已添加映射 #${r.index}（${r.proto} ${r.local} → ${r.remote}）—— 还没生效，下一步点「应用」`
+        : `这条映射已经存在（幂等，没有重复写入）—— 如未生效点「应用」即可`)
+      setLocal(''); setRemote('')
+      await load()
+      onChanged?.()
+    } catch (e) {
+      if (e instanceof ApiError) {
+        const d = (e.detail ?? {}) as { conflict_with?: { index: number; proto: string
+          local: string; remote: string } }
+        setFormErr(d.conflict_with
+          ? `${e.message}（冲突的是 #${d.conflict_with.index}：${d.conflict_with.proto} `
+            + `${d.conflict_with.local} → ${d.conflict_with.remote}）`
+          : e.message)
+      } else {
+        setFormErr(errText(e))
+      }
+    } finally {
+      setBusy('')
+    }
+  }, [local, remote, proto, load, onChanged])
+
+  /* ---------------- 动作：自动挑一个空闲端口 */
+  const pickFreePort = useCallback(async () => {
+    setBusy('pick'); setFormErr('')
+    try {
+      const r = await api.post<{ start: number; range: string }>(
+        '/api/client/hysteria2/ports/free', { count: 1, min: 10000, max: 65000, proto: 'both' })
+      setLocal(String(r.start))
+      setNotice(`已挑一个当前空闲的本地端口：${r.start}（区间 ${r.range}，内核只读探测）`)
+    } catch (e) {
+      setFormErr(`自动挑端口失败：${errText(e)}`)
+    } finally {
+      setBusy('')
+    }
+  }, [])
+
+  /* ---------------- 动作：删映射（先确认：删完要点应用才生效，但误点没必要） */
+  const askRemove = useCallback((m: RelayMapping) => setDelTarget(m), [])
+
+  const removeMapping = useCallback(async (m: RelayMapping) => {
+    setBusy(`del-${m.index}`); setFormErr(''); setNotice('')
+    try {
+      const r = await api.del<{ index: number; count: number; message: string }>(
+        '/api/client/hysteria2/relay/mapping', { index: m.index })
+      setNotice(`${r.message} —— 还没生效，点「应用」（删掉最后一条时应用会停掉中继客户端）`)
+      await load()
+      onChanged?.()
+    } catch (e) {
+      setFormErr(errText(e))
+    } finally {
+      setBusy('')
+    }
+  }, [load, onChanged])
+
+  /* ---------------- 动作：探测可达性（映射行 / 手工地址） */
+  const probeRemote = useCallback(async (remoteAddr: string, p: 'tcp' | 'udp',
+    key: string) => {
+    setBusy(`probe-${key}`)
+    try {
+      const r = await api.post<RelayProbeResult>('/api/client/hysteria2/relay/probe',
+        { remote: remoteAddr, proto: p })
+      if (key === 'server') setServerProbe(r)
+      else setProbes(prev => ({ ...prev, [key]: r }))
+    } catch (e) {
+      const msg = errText(e)
+      if (key === 'server') setServerProbe(null)
+      setFormErr(`探测 ${remoteAddr} 失败：${msg}`)
+    } finally {
+      setBusy('')
+    }
+  }, [])
+
+  /* ---------------- 动作：应用（三态） */
+  const applyNow = useCallback(async () => {
+    setBusy('apply'); setOutcome(null); setApplyErr('')
+    try {
+      const r = await api.post<RelayApplyResult>('/api/client/hysteria2/relay/apply', {})
+      setOutcome(r)
+      await load()
+      onChanged?.()
+    } catch (e) {
+      if (e instanceof ApiError) {
+        const d = (e.detail ?? {}) as Partial<RelayApplyResult>
+        setOutcome({
+          ok: false,
+          code: d.state ?? 'ERROR',
+          state: d.state ?? 'failed',
+          state_label: d.state_label ?? '没有生效',
+          state_tone: d.state_tone ?? 'bad',
+          state_what: d.state_what ?? '',
+          message: e.message,
+          applied: false, restarted: !!d.restarted, stopped: false,
+          rolled_back: !!d.rolled_back,
+          final_state: d.final_state ?? 'unknown',
+          generated: d.generated ?? {
+            written: false, path: '', tcp: 0, udp: 0, server: '', hop: '',
+            obfs: false, ech: false, socks5: false, bytes: 0, sha256: '' },
+          service: d.service ?? { unit: '', active: 'unknown', enabled: 'unknown' },
+          backup: d.backup ?? '',
+          conf_file: d.conf_file ?? '',
+          failed_config_backup: d.failed_config_backup ?? '',
+          kernel_error: d.kernel_error ?? '',
+          log_tail: d.log_tail ?? [],
+          manual_command: d.manual_command ?? '',
+        })
+      } else {
+        setApplyErr(errText(e))
+      }
+      void load()
+    } finally {
+      setBusy('')
+    }
+  }, [load, onChanged])
+
+  /* ---------------- 渲染 */
+  if (err && !data) {
+    return <Card className="p-4">
+      <div className="text-[12.5px] font-medium text-danger">读取中继映射失败</div>
+      <div className="mt-1 text-[11.5px] leading-relaxed text-muted">{err}</div>
+      <button className="btn-outline btn-sm mt-3" onClick={() => void load()}>
+        <RefreshCw size={12} /> 重试
+      </button>
+    </Card>
+  }
+
+  const server = data.server
+  const mappings = data.mappings || []
+  const service = data.service || { unit: 'hysteria-relayclient.service',
+    active: 'unknown', enabled: 'unknown' }
+  const steps = wizard?.steps || []
+  const goStep = (i: number) => setStep(i)
+
+  return (
+    <div className="space-y-3">
+      {/* ------------------------------ 拓扑图（最容易搞错的那件事先讲） */}
+      <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <ArrowRightLeft size={13} className="text-accent" />
+          <span className="text-[12.5px] font-semibold">中继是怎么走的</span>
+          <Badge tone="neutral">不需要三台服务器</Badge>
+          <Badge tone={writable ? 'accent' : 'neutral'}>
+            {writable ? '可加映射 · 可应用' : '当前只能看'}
+          </Badge>
+          <div className="ml-auto flex items-center gap-1.5">
+            {relayHelp('server')}
+            {relayHelp('apply')}
+            <button className="btn-ghost btn-sm" onClick={() => void load()}>
+              <RefreshCw size={12} /> 刷新
+            </button>
+          </div>
+        </div>
+        <div className="mt-2 overflow-x-auto rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[11.5px] leading-relaxed">
+          <span className="text-muted">你的电脑</span>
+          <span className="mx-1 text-faint">──(</span>
+          <span className="text-accent">HY2 隧道</span>
+          <span className="text-faint">)──&gt;</span>
+          <span className="ml-1 text-ink">{server.addr || '<服务端>'}</span>
+          <span className="mx-1 text-faint">──&gt;</span>
+          <span className="text-ink">
+            {mappings.length ? (mappings[0].remote || '<目标地址>') : '<目标地址>'}
+          </span>
+          {mappings.length > 1
+            ? <span className="ml-1 text-faint">等 {mappings.length} 个目标</span> : null}
+        </div>
+        <div className="mt-1.5 flex items-start gap-1 text-[11px] leading-relaxed text-warn">
+          <AlertTriangle size={11} className="mt-[2px] shrink-0" />
+          <span>
+            <b>目标地址以服务端视角填写</b>：{wizard?.topology.note
+              || '127.0.0.1:22 是服务端自己的端口，10.0.0.6:80 是服务端内网里的机器。'}
+            这里说的"服务端"就是上面那个 HY2 服务端，<b>不是</b>你眼前这台电脑。
+          </span>
+        </div>
+        {!writable && ops?.reason && (
+          <div className="mt-2 rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-warn">
+            写操作已置灰：{ops.reason}
+          </div>
+        )}
+      </div>
+
+      {/* ------------------------------ 三步指示器 */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {steps.map((s, i) => (
+          <div key={s.id} className="flex items-center gap-1.5">
+            <button onClick={() => goStep(s.index)}
+              className={clsx('flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] transition-colors',
+                step === s.index ? 'border-accent bg-accent-soft text-accent-ink'
+                  : 'border-line bg-surface text-muted hover:text-ink')}>
+              <span className={clsx('flex h-4 w-4 items-center justify-center rounded-full text-[10px]',
+                s.status === 'done' ? 'bg-ok text-white'
+                  : s.status === 'blocked' ? 'bg-danger text-white'
+                    : s.status === 'warn' ? 'bg-warn text-white' : 'bg-line-strong text-ink')}>
+                {s.status === 'done' ? <Check size={9} /> : s.index}
+              </span>
+              {s.label}
+              <Badge tone={STEP_TONE[s.status]}>{STEP_LABEL[s.status]}</Badge>
+            </button>
+            {i < steps.length - 1 && <ArrowRight size={11} className="text-faint" />}
+          </div>
+        ))}
+        {wizard?.completed && <Badge tone="ok" dot>三步都完成了</Badge>}
+        {!wizard?.completed && currentStep <= 3 && (
+          <span className="text-[11px] text-faint">下一步：第 {currentStep} 步</span>
+        )}
+      </div>
+
+      {/* ============================== 第 1 步：中继服务端 */}
+      {step === 1 && (
+        <Card>
+          <CardHeader title="1. 中继服务端（连哪台 HY2）" dense
+            icon={<ArrowRight size={13} />}
+            subtitle="只读展示：来源 = relay-server.conf（没有就回退本机 default 节点）"
+            right={<div className="flex items-center gap-1.5">
+              {relayHelp('server')}{relayHelp('import')}
+            </div>} />
+          <div className="space-y-2.5 p-3">
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <KV2 k="地址" v={server.addr || '—'} mono />
+              <KV2 k="认证" v={server.auth_set ? '已设置（不显示明文）' : '未设置'} />
+              <KV2 k="SNI" v={server.sni || '—'} mono />
+              <KV2 k="来源" v={server.source === 'local_default'
+                ? '回退：本机 default 节点' : (server.source || '—')} />
+            </div>
+            {(!server.addr || !server.auth_set) && (
+              <div className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
+                中继服务端信息不完整 → 「应用」会被内核拒绝（VALIDATION_FAILED）。
+                先在内核菜单『2 客户端 → 9 中继管理 → 5 配置中继服务端』里设置一次
+                （从本机节点导入，或手填 IP:端口 + 认证 + SNI），写进 relay-server.conf 后回到本页刷新。
+              </div>
+            )}
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div>
+                <Field label={<span className="flex items-center gap-1">
+                  从我的节点导入（只读摘要）{relayHelp('import')}</span>}>
+                  <select className="input h-8 w-full text-[11.5px]" value={importNode}
+                    disabled={view.nodes.length === 0}
+                    onChange={(e) => { setImportNode(e.target.value); setServerProbe(null) }}>
+                    <option value="">（选一个本机节点看摘要）</option>
+                    {view.nodes.map(n => (
+                      <option key={n.name} value={n.name}>
+                        {n.name} {n.active ? '· 运行中' : '· 未运行'}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
+                  导入只是把节点摘要带出来核对，<b>不会</b>改 relay-server.conf。
+                </div>
+              </div>
+              <div>
+                <Field label={<span className="flex items-center gap-1">
+                  手工核对服务端地址（IP:端口）{relayHelp('probe')}</span>}
+                  hint="用来核对/探测" >
+                  <div className="flex gap-1.5">
+                    <input className="input h-8 w-full font-mono text-[11.5px]" value={manualAddr}
+                      placeholder="1.2.3.4:443"
+                      onChange={(e) => { setManualAddr(e.target.value); setServerProbe(null) }} />
+                    <button className="btn-outline btn-sm shrink-0"
+                      disabled={!manualAddr || busy === 'probe-server'}
+                      onClick={() => void probeRemote(manualAddr, 'udp', 'server')}>
+                      {busy === 'probe-server' ? <Spinner /> : <Wand2 size={12} />} 探测
+                    </button>
+                  </div>
+                </Field>
+                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
+                  服务端走 UDP（QUIC），所以这里只能证明「去程包已发出」，不代表一定通。
+                </div>
+              </div>
+            </div>
+
+            {pickedNode && (
+              <div className="rounded-lg border border-line bg-surface p-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  <span className="font-medium">{pickedNode.name}</span>
+                  <Badge tone={pickedNode.active ? 'ok' : 'neutral'}>
+                    {pickedNode.active ? '运行中' : pickedNode.state || '未运行'}
+                  </Badge>
+                  <span className="font-mono text-[10.5px] text-faint">
+                    {nodeAddr(pickedNode) || pickedNode.listen || '—'}
+                  </span>
+                  <span className="text-faint">·</span>
+                  <span className="text-muted">SNI {pickedNode.sni || '—'}</span>
+                  <span className="text-faint">·</span>
+                  <span className="text-muted">
+                    认证 {pickedNode.auth_summary?.password_set ? '已设置' : '未设置'}
+                  </span>
+                  <span className="text-faint">·</span>
+                  <span className="text-muted">
+                    obfs {pickedNode.obfs?.enabled
+                      ? (pickedNode.obfs.type || 'salamander') : '未开'}
+                  </span>
+                  <span className="text-faint">·</span>
+                  <span className="text-muted">
+                    ECH {pickedNode.ech?.enabled
+                      ? `已开${pickedNode.ech.public_name ? `（${pickedNode.ech.public_name}）` : ''}`
+                      : '未开'}
+                  </span>
+                  {pickedNode.hop?.enabled && (
+                    <>
+                      <span className="text-faint">·</span>
+                      <span className="text-muted">跳跃 {pickedNode.hop.range}</span>
+                    </>
+                  )}
+                </div>
+                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
+                  摘要来自 kctl server nodes（只报"有没有设"，不显示密码）；生成配置时
+                  obfs / ECH / 端口跳跃都会从这个节点的 yaml 抄进 client-relay.yaml。
+                </div>
+              </div>
+            )}
+
+            {serverProbe && <ProbeBanner result={serverProbe} />}
+
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] text-faint">
+                relay-server.conf：{data.present ? '存在' : '不存在'}
+                {server.node ? ` · 目标节点 ${server.node}` : ''}
+              </div>
+              <button className="btn-primary btn-sm" onClick={() => goStep(2)}>
+                下一步：映射表 <ArrowRight size={12} />
+              </button>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* ============================== 第 2 步：映射表 */}
+      {step === 2 && (
+        <Card>
+          <CardHeader title="2. 映射表（本地端口 → 服务端视角的目标）" dense
+            icon={<ArrowRightLeft size={13} />}
+            subtitle="来自 kctl server relay mapping list --json · 增删只改 relay.conf，不重启"
+            right={<div className="flex items-center gap-1.5">
+              {relayHelp('localhost')}{relayHelp('remote')}{relayHelp('proto')}{relayHelp('enabled')}
+            </div>} />
+          <div className="space-y-2.5 p-3">
+            {mappings.length === 0 ? (
+              <EmptyState compact icon={<ArrowRightLeft size={16} />}
+                title="还没有映射"
+                hint="至少加一条：本地端口（你电脑上监听）→ 远端地址（从服务端看）。加完再点「应用」。" />
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-line">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th className="w-10">#</th>
+                      <th>本地端口</th>
+                      <th>远端（服务端视角）</th>
+                      <th className="w-16">协议</th>
+                      <th className="w-24">状态</th>
+                      <th className="w-44">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {mappings.map((m) => {
+                      const key = `${m.index}-${m.local}-${m.remote}`
+                      const pr = probes[key]
+                      return (
+                        <tr key={key}>
+                          <td className="tabular-nums text-faint">{m.index}</td>
+                          <td className="font-mono text-[11px]">{m.local || '—'}</td>
+                          <td className={clsx('font-mono text-[11px]',
+                            m.malformed ? 'text-warn' : 'text-muted')}>
+                            {m.remote || (m.malformed ? '（这一行格式不完整）' : '—')}
+                          </td>
+                          <td><span className="tag">{m.proto || '—'}</span></td>
+                          <td>
+                            {m.enabled
+                              ? <Badge tone="ok" dot>已写入配置</Badge>
+                              : <Badge tone="warn" dot>未应用</Badge>}
+                          </td>
+                          <td>
+                            <div className="flex items-center gap-1">
+                              <button className="btn-ghost btn-sm"
+                                disabled={busy === `probe-${key}`}
+                                onClick={() => void probeRemote(
+                                  m.remote, (m.proto === 'udp' ? 'udp' : 'tcp'), key)}>
+                                {busy === `probe-${key}` ? <Spinner /> : <Wand2 size={12} />}
+                                探测可达性
+                              </button>
+                              <button className="btn-ghost btn-sm text-danger"
+                                disabled={!canRemove || busy === `del-${m.index}`}
+                                title={writable ? '删除这一条（不重启，删完要点应用）'
+                                  : (ops?.reason || '当前不可写')}
+                                onClick={() => askRemove(m)}>
+                                {busy === `del-${m.index}` ? <Spinner /> : <Trash2 size={12} />}
+                                删除
+                              </button>
+                            </div>
+                            {pr && <div className="mt-1"><ProbeBanner result={pr} compact /></div>}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* 添加一行 */}
+            <div className="rounded-lg border border-dashed border-line-strong p-2.5">
+              <div className="mb-2 flex items-center gap-1.5">
+                <Plus size={12} className="text-accent" />
+                <span className="text-[11.5px] font-medium">添加一行</span>
+                <span className="text-[10.5px] text-faint">只写 relay.conf，不重启；写完记得点「应用」</span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label={<span className="flex items-center gap-1">
+                  本地端口{relayHelp('localhost')}</span>}>
+                  <div className="flex gap-1.5">
+                    <input className="input h-8 w-full font-mono text-[11.5px]" value={local}
+                      placeholder="18080 或 0.0.0.0:18080"
+                      onChange={(e) => setLocal(e.target.value)} />
+                    <button className="btn-outline btn-sm shrink-0"
+                      disabled={!canAdd || busy === 'pick'}
+                      title="让内核只读探测一个当前空闲端口"
+                      onClick={() => void pickFreePort()}>
+                      {busy === 'pick' ? <Spinner /> : <Wand2 size={12} />} 自动挑一个空闲
+                    </button>
+                  </div>
+                </Field>
+                <Field label={<span className="flex items-center gap-1">
+                  远端地址（服务端视角）{relayHelp('remote')}</span>}>
+                  <input className="input h-8 w-full font-mono text-[11.5px]" value={remote}
+                    placeholder="127.0.0.1:22"
+                    onChange={(e) => setRemote(e.target.value)} />
+                </Field>
+                <Field label={<span className="flex items-center gap-1">
+                  协议{relayHelp('proto')}</span>}>
+                  <select className="input h-8 w-full text-[11.5px]" value={proto}
+                    onChange={(e) => setProto(e.target.value as 'tcp' | 'udp')}>
+                    <option value="tcp">tcp（网页/面板/SSH/数据库）</option>
+                    <option value="udp">udp（DNS/NTP/游戏/QUIC）</option>
+                  </select>
+                </Field>
+                <div className="flex items-end">
+                  <button className="btn-primary btn-sm w-full"
+                    disabled={!canAdd || !local || !remote || busy === 'add'}
+                    title={writable ? '加一条映射（不重启）' : (ops?.reason || '当前不可写')}
+                    onClick={() => void addMapping()}>
+                    {busy === 'add' ? <Spinner /> : <Plus size={12} />} 添加这一行
+                  </button>
+                </div>
+              </div>
+              {!canAdd && (
+                <div className="mt-1.5 text-[10.5px] leading-relaxed text-warn">
+                  添加已置灰：{ops?.reason || '这台机器上的 kctl 没有 mapping add'}
+                </div>
+              )}
+              {formErr && (
+                <div className="mt-1.5 rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-danger">
+                  {formErr}
+                </div>
+              )}
+              {notice && (
+                <div className="mt-1.5 rounded-lg border border-ok/25 bg-ok-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-ok">
+                  {notice}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between">
+              <div className="text-[11px] text-faint">
+                共 {mappings.length} 条 · 已写入配置 {data.applied_count ?? 0} 条
+                {data.pending_apply ? ` · 还有 ${data.pending_count ?? 0} 条没应用` : ''}
+              </div>
+              <div className="flex gap-1.5">
+                <button className="btn-outline btn-sm" onClick={() => goStep(1)}>
+                  上一步
+                </button>
+                <button className="btn-primary btn-sm" onClick={() => goStep(3)}>
+                  下一步：应用 <ArrowRight size={12} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* ============================== 第 3 步：应用 */}
+      {step === 3 && (
+        <Card>
+          <CardHeader title="3. 应用（唯一会重启中继客户端的一步）" dense
+            icon={<Zap size={13} />}
+            subtitle="生成 client-relay.yaml → 写/更新单元 → 重启 → 轮询确认 active；失败自动回滚"
+            right={<div className="flex items-center gap-1.5">{relayHelp('apply')}</div>} />
+          <div className="space-y-2.5 p-3">
+            <div className="grid gap-2 sm:grid-cols-3">
+              <KV2 k="映射" v={`${mappings.length} 条（${mappings.filter(m => m.enabled).length} 条已写入）`} />
+              <KV2 k="单元" v={`${service.unit || 'hysteria-relayclient.service'} · ${service.active}`} />
+              <KV2 k="写前备份" v="/tmp/hy2-relay-bak（由内核做，失败就拒绝写）" />
+            </div>
+
+            {mappings.length === 0 && (
+              <div className="rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11.5px] leading-relaxed text-muted">
+                现在 <b>0 条映射</b>：点「应用」= 停止并 disable 中继客户端（删完最后一条时的正确终态，
+                不是错误）。
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button className="btn-primary btn-sm"
+                disabled={!canApply || busy === 'apply'}
+                title={canApply ? '生成配置并重启中继客户端'
+                  : (wizard?.apply_blocked_reason || ops?.reason || '当前不可应用')}
+                onClick={() => void applyNow()}>
+                {busy === 'apply' ? <Spinner /> : <Zap size={12} />} 应用
+              </button>
+              <span className="text-[10.5px] leading-relaxed text-faint">
+                成功判据不是 systemctl 返回码：要轮询到 active + running + MainPID≠0 并稳定 1.5s。
+              </span>
+            </div>
+            {!canApply && (
+              <div className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-2 text-[11px] leading-relaxed text-warn">
+                应用已置灰：{wizard?.apply_blocked_reason || ops?.reason
+                  || '条件不满足（看向导第 1/2 步）'}
+              </div>
+            )}
+            {applyErr && (
+              <div className="rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-2 text-[11px] text-danger">
+                {applyErr}
+              </div>
+            )}
+
+            {outcome && <ApplyOutcome outcome={outcome} />}
+
+            <div className="flex items-center justify-between">
+              <button className="btn-outline btn-sm" onClick={() => goStep(2)}>上一步</button>
+              <span className="text-[10.5px] text-faint">
+                想改中继服务端（连哪台 HY2）？仍在内核菜单：2 客户端 → 9 中继管理 → 5
+              </span>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* 删除确认：列清楚要删哪一条 + 提醒"要应用才生效" */}
+      <Modal open={!!delTarget} onClose={() => setDelTarget(null)}
+        title="删除这条中继映射？" width="sm"
+        footer={<>
+          <button className="btn-ghost btn-sm" onClick={() => setDelTarget(null)}>取消</button>
+          <button className="btn-danger btn-sm" disabled={busy === 'del'}
+            onClick={async () => {
+              const m = delTarget
+              if (!m) return
+              setBusy('del')
+              await removeMapping(m)
+              setDelTarget(null)
+            }}>
+            {busy === 'del' ? <Spinner /> : <Trash2 size={12} />} 删除
+          </button>
+        </>}>
+        {delTarget && (
+          <div className="space-y-2 text-[11.5px] leading-relaxed">
+            <div className="rounded-lg border border-line bg-surface px-2.5 py-2 font-mono text-[11px]">
+              #{delTarget.index} · {delTarget.proto || '—'} · {delTarget.local || '—'}
+              {' → '}{delTarget.remote || '—'}
+            </div>
+            <div className="text-muted">
+              删除只改 <span className="font-mono">relay.conf</span>（内核会先备份到
+              <span className="font-mono"> /tmp/hy2-relay-bak</span>），<b>不会</b>立刻断开中继：
+              要点「应用」才生效。删掉最后一条后应用 = 停止中继客户端。
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* ------------------------------ 产物状态（overview 的只读块） */}
+      {data.files && (
+        <div className="rounded-lg border border-line">
+          <div className="border-b border-line px-2.5 py-1.5 text-[10.5px] uppercase tracking-wide text-faint">
+            中继的四件产物 / 一个单元（kctl server relay list --json）
+          </div>
+          <div className="divide-y divide-line/60">
+            {Object.entries(data.files).map(([key, f]) => (
+              <div key={key} className="flex items-start justify-between gap-2 px-2.5 py-1.5">
+                <div className="min-w-0">
+                  <div className="text-[11.5px]">{FILE_LABEL[key] ?? key}</div>
+                  <div className="truncate font-mono text-[10px] text-faint" title={f.path}>
+                    {f.path || '—'}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {f.present ? <Badge tone="ok">存在</Badge>
+                    : <Badge tone="neutral">不存在</Badge>}
+                  {f.active ? (
+                    <Badge tone={f.active === 'active' ? 'ok' : 'warn'}>{f.active}</Badge>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {loading && <div className="flex items-center gap-1.5 text-[11px] text-faint">
+        <Spinner /> 正在刷新…
+      </div>}
+      {err && <div className="text-[11px] text-danger">刷新失败：{err}</div>}
+    </div>
+  )
+}
+
+const FILE_LABEL: Record<string, string> = {
+  relay_conf: 'relay.conf（映射清单）',
+  server_conf: 'relay-server.conf（服务端信息）',
+  client_config: 'client-relay.yaml（实际配置）',
+  unit: 'hysteria-relayclient.service（单元）',
+}
+
+function KV2({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
+  return (
+    <div className="rounded-lg border border-line bg-surface px-2.5 py-1.5">
+      <div className="text-[10px] uppercase tracking-wide text-faint">{k}</div>
+      <div className={clsx('mt-0.5 text-[11.5px] text-ink', mono && 'font-mono text-[11px]')}>{v}</div>
+    </div>
+  )
+}
+
+function ProbeBanner({ result, compact }: { result: RelayProbeResult; compact?: boolean }) {
+  return (
+    <div className={clsx('rounded-lg border px-2.5 py-1.5 text-[11px] leading-relaxed',
+      result.state_tone === 'ok' ? 'border-ok/25 bg-ok-soft text-ok'
+        : result.state_tone === 'warn' ? 'border-warn/25 bg-warn-soft text-warn'
+          : 'border-danger/25 bg-danger-soft text-danger')}>
+      <span className="font-medium">
+        {result.state_label}
+      </span>
+      <span className="ml-1 font-mono text-[10.5px] opacity-80">
+        {result.host}:{result.port}/{result.proto}
+      </span>
+      {result.evidence && <span className="ml-1 opacity-80">· evidence={result.evidence}</span>}
+      {typeof result.elapsed_ms === 'number' && <span className="ml-1 opacity-80">{result.elapsed_ms}ms</span>}
+      {!compact && (
+        <div className="mt-0.5 text-[10.5px] opacity-90">
+          {result.state_what}
+          {result.note ? ` ${result.note}` : ''}
+          {result.error ? `（${result.error}）` : ''}
+        </div>
+      )}
+      {compact && (result.note || result.error) && (
+        <div className="mt-0.5 text-[10px] opacity-90">{result.error || result.note}</div>
+      )}
+    </div>
+  )
+}
+
+function ApplyOutcome({ outcome }: { outcome: RelayApplyResult }) {
+  const tone = outcome.state_tone === 'ok' ? 'ok'
+    : outcome.state_tone === 'warn' ? 'warn' : 'bad'
+  return (
+    <div className={clsx('rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed',
+      tone === 'ok' ? 'border-ok/25 bg-ok-soft'
+        : tone === 'warn' ? 'border-warn/25 bg-warn-soft' : 'border-danger/25 bg-danger-soft')}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge tone={tone} dot>{outcome.state_label}</Badge>
+        <span className="font-mono text-[10.5px] opacity-70">{outcome.code}</span>
+        {outcome.applied && <Badge tone="ok">已下发</Badge>}
+        {outcome.restarted && <Badge tone="ok">已重启</Badge>}
+        {outcome.stopped && <Badge tone="warn">已停止（0 条映射）</Badge>}
+        {outcome.rolled_back && <Badge tone="warn">已回滚</Badge>}
+        <span className="text-[10.5px] opacity-80">
+          final_state = <b className="font-mono">{outcome.final_state}</b>
+        </span>
+      </div>
+      {outcome.message && <div className="mt-1 whitespace-pre-wrap">{outcome.message}</div>}
+
+      {outcome.generated?.written && (
+        <div className="mt-1.5 rounded-md border border-line/60 bg-surface px-2 py-1.5 font-mono text-[10.5px] text-muted">
+          生成配置：tcp {outcome.generated.tcp} · udp {outcome.generated.udp}
+          {' · '}server {outcome.generated.server || '—'}
+          {outcome.generated.hop ? ` · 跳跃 ${outcome.generated.hop}` : ''}
+          {outcome.generated.obfs ? ' · obfs' : ''}
+          {outcome.generated.ech ? ' · ECH' : ''}
+          {' · '}{outcome.generated.bytes}B · sha256 {outcome.generated.sha256 || '—'}
+          <div className="truncate text-faint">{outcome.generated.path}</div>
+        </div>
+      )}
+
+      {outcome.kernel_error && (
+        <div className="mt-1.5">
+          <div className="text-[10.5px] font-medium">内核原文（FATAL）</div>
+          <pre className="mt-0.5 whitespace-pre-wrap break-all rounded-md bg-ink/80 px-2 py-1.5 font-mono text-[10px] text-white">
+            {outcome.kernel_error}
+          </pre>
+        </div>
+      )}
+      {outcome.manual_command && (
+        <div className="mt-1.5">
+          <div className="text-[10.5px] font-medium">手工恢复命令</div>
+          <pre className="mt-0.5 whitespace-pre-wrap break-all rounded-md bg-ink/80 px-2 py-1.5 font-mono text-[10px] text-white">
+            {outcome.manual_command}
+          </pre>
+        </div>
+      )}
+      {(outcome.backup || outcome.failed_config_backup) && (
+        <div className="mt-1 font-mono text-[10px] opacity-80">
+          {outcome.backup ? `写前备份：${outcome.backup}` : ''}
+          {outcome.failed_config_backup
+            ? `${outcome.backup ? ' · ' : ''}坏配置另存：${outcome.failed_config_backup}` : ''}
+        </div>
+      )}
+      {outcome.log_tail?.length > 0 && (
+        <details className="mt-1.5">
+          <summary className="cursor-pointer text-[10.5px] opacity-80">
+            日志尾部（{outcome.log_tail.length} 行）
+          </summary>
+          <pre className="mt-0.5 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md bg-ink/80 px-2 py-1.5 font-mono text-[10px] text-white scroll-thin">
+            {outcome.log_tail.join('\n')}
+          </pre>
+        </details>
+      )}
+      {!outcome.ok && (
+        <div className="mt-1 flex items-start gap-1 text-[10.5px]">
+          <Info size={10} className="mt-[2px] shrink-0" />
+          <span>
+            失败不影响已有映射：relay.conf 还在。改好映射（或端口）后重新点「应用」即可。
+          </span>
+        </div>
+      )}
+    </div>
+  )
+}

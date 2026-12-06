@@ -152,7 +152,8 @@ export function EmptyState({ icon, title, hint, action, compact }:
 
 /* ------------------------------------------------------------------ 表单 */
 export function Field({ label, hint, children, required }:
-  { label: string; hint?: string; children: React.ReactNode; required?: boolean }) {
+  // label 允许 ReactNode：表单格子旁边要能挂「说明」按钮（中继向导的每一格都有）
+  { label: React.ReactNode; hint?: string; children: React.ReactNode; required?: boolean }) {
   return (
     <label className="block">
       <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
