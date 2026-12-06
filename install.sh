@@ -470,7 +470,7 @@ ProtectSystem=full
 # 内核写操作（HY2 建节点会往 /etc/hysteria 复制证书、写节点 yaml）必须可写，
 # 否则子进程继承 ProtectSystem=full 的只读 /etc，cp 直接 EROFS（实测：
 # 内核报"证书复制失败: /home/web/certs/…"，真实原因是 /etc 只读）。
-ReadWritePaths=$DATA $ETC /etc/hysteria -/etc/environment.d -/etc/profile.d
+ReadWritePaths=$DATA $ETC -/etc/hysteria -/etc/environment.d -/etc/profile.d
 RuntimeDirectory=pcc-$ROLE
 StateDirectory=pcc-$ROLE
 
