@@ -24,6 +24,7 @@ import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRun
 import {
   Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2NodesTab, Hy2ShuntTab,
 } from '../components/Hy2Workspace'
+import { Hy2Doctor } from '../components/Hy2Doctor'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
 interface BackupRow {
@@ -326,6 +327,11 @@ export default function KernelWorkspace() {
       {/* HY2：解除只读（D-006 修订）后仍然要让用户知道它跟另外三家不一样：
           单协议、没有客户端订阅。这段说明是"我看得懂我在干什么"的入口。 */}
       {isHy2 && <Hy2IntroBar role={currentRole} />}
+
+      {/* HY2 一键体检：一次调用读全 14 项（服务/端口/防火墙/证书/ECH/obfs/跳跃/IPv6/中继/认证/磁盘/kctl）。
+          默认收起成「体检」按钮 + 一行摘要；点开才是紧凑列表 + 详情 + 修复入口。
+          放在工作区最顶部：任何 Tab 下都能一眼看到"这台机器哪里不对"。 */}
+      {isHy2 && <Hy2Doctor />}
 
       {readonly && (
         <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">

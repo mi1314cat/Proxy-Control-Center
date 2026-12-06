@@ -31,6 +31,8 @@ import {
  *  用户明确说过"不懂中转这类功能"，所以这里只写大白话：
  *  先「解决什么问题」，再「什么时候别用」，最后一句「风险」。 */
 
+import { DoctorNodeLamp, Hy2DoctorChip } from './Hy2Doctor'
+
 export interface Hy2Feature {
   key: string
   name: string
@@ -2564,6 +2566,9 @@ export function Hy2NodesTab() {
                         {n.name}
                         {n.name === 'default'
                           ? <span className="ml-1 text-[10px] text-faint">（默认节点）</span> : null}
+                        {/* 体检健康灯：与工作区顶部「体检」用**同一份 level**（内核 nodes[].level），
+                            不再由前端另算一套"绿/黄/红"，避免两处口径不一致。 */}
+                        <DoctorNodeLamp name={n.name} />
                       </td>
                       <td className="font-mono text-[11px]">
                         {n.listen || '—'}
@@ -2829,6 +2834,9 @@ export function Hy2NodesRelayTab() {
           {view.partial_fields.length > 6 ? ` 等 ${view.partial_fields.length} 项` : ''}
         </div>
       )}
+
+      {/* 体检徽标：与工作区顶部面板同一份 level/摘要（点「去体检」跳到顶部展开） */}
+      <Hy2DoctorChip />
 
       {/* 三步向导（拓扑图 + 1 服务端 → 2 映射表 → 3 应用） */}
       <Hy2RelayWizard view={view} onChanged={() => void load()} />
@@ -3661,6 +3669,9 @@ export function Hy2ShuntTab() {
 
   return (
     <div className="space-y-3">
+      {/* 体检徽标：与工作区顶部面板同一份 level/摘要 */}
+      <Hy2DoctorChip />
+
       {/* ------------------------------ 一句话把规则讲清楚 */}
       <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">
         <div className="flex flex-wrap items-center gap-2">

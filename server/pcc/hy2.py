@@ -4190,3 +4190,334 @@ def _redact_args(args: list[str]) -> list[str]:
         if a in ("--auth", "--pass", "--password"):
             hide = True
     return out
+
+
+# ============================================================================
+# 一键体检（PCC 2.1 追加）：`kctl server doctor` 的透传 + 展示模型
+#
+# 用户原话："PCC 面板界面很简单、清晰度足够高，操作自由度也很高，但要有很高的防呆，
+# 而且要足够简洁。"
+# → HY2 工作区顶部一个「体检」按钮：**一次调用**拿全 14 项，用户第一眼看到一行摘要，
+#   展开才是证据与修复入口。
+#
+# 这里的三条硬边界（与全项目一致）：
+#   * **不重新实现检查**：所有检查项、level 判定、修复建议都来自 `kctl server doctor`；
+#     PCC 只做展示模型（level→颜色/文案、fix→派发目标），不自己读 systemd/ss/证书；
+#   * **unknown 不等于正常**：unknown 一律照实显示「无法检查 + 原因」，且**不给修复按钮**
+#     （即使内核误给了 action，这里也强制降级为 none —— 防呆的第二道闸）；
+#   * **绝不自动修**：fix 只是"可以怎么修"；真正的执行由用户在确认弹窗里点，走既有写端点。
+# ============================================================================
+
+#: 体检的四个 level → 展示语义（前端只认这四个；文案集中在这里，避免两处口径不一致）。
+DOCTOR_LEVELS: dict[str, dict] = {
+    "ok": {"label": "正常", "tone": "ok", "order": 3,
+           "what": "这一项没问题"},
+    "warn": {"label": "需要注意", "tone": "warn", "order": 1,
+             "what": "还能用，但有隐患或更省事的做法（黄标不是坏）"},
+    "error": {"label": "异常", "tone": "bad", "order": 0,
+              "what": "这一项坏了，会直接影响连接（先修这个）"},
+    "unknown": {"label": "无法检查", "tone": "neutral", "order": 2,
+                "what": "读不到状态，**不等于正常**；原因写在每一项里"},
+}
+
+#: 后端「修复入口」的派发表：内核给的 action → PCC 既有的写端点。
+#: 故意只收**已经存在**的动作（节点启停 / 防火墙放行 / 中继应用），
+#: 新动作没登记就只显示命令、不给按钮 —— 不临时发明一个写路径。
+DOCTOR_FIX_DISPATCH: dict[str, dict] = {
+    "server.node.start": {
+        "method": "POST", "path": "/api/client/hysteria2/node/action", "action": "start",
+        "body": {"node": "params.name", "action": "action"},
+        "label": "启动节点", "restarts": False,
+    },
+    "server.node.restart": {
+        "method": "POST", "path": "/api/client/hysteria2/node/action", "action": "restart",
+        "body": {"node": "params.name", "action": "action"},
+        "label": "重启节点", "restarts": True,
+    },
+    "server.node.stop": {
+        "method": "POST", "path": "/api/client/hysteria2/node/action", "action": "stop",
+        "body": {"node": "params.name", "action": "action"},
+        "label": "停止节点", "restarts": True,
+    },
+    "server.firewall.allow": {
+        "method": "POST", "path": "/api/client/hysteria2/firewall/allow",
+        "body": {"node": "params.node", "port": "params.port", "proto": "params.proto"},
+        "label": "放行端口", "restarts": False,
+    },
+    "server.firewall.deny": {
+        "method": "POST", "path": "/api/client/hysteria2/firewall/deny",
+        "body": {"node": "params.node", "port": "params.port", "proto": "params.proto"},
+        "label": "撤销放行", "restarts": False,
+    },
+    "server.relay.apply": {
+        "method": "POST", "path": "/api/client/hysteria2/relay/apply",
+        "body": {}, "label": "应用中继映射", "restarts": True,
+    },
+}
+
+#: 体检接口的通用说明（每次响应都带：这是只读的、unknown 不等于正常、不会自动修）。
+DOCTOR_NOTES = [
+    "体检是**只读**的：一次调用读全 14 项，不写配置、不启停服务、不做网络请求。",
+    "unknown（无法检查）不等于正常：非 root、旧 kctl、缺工具时读不到，原因写在每一项里。",
+    "「修复」不会自动执行：点按钮 → 看影响预览 → 二次确认后才走既有写端点；能直达命令的只给可复制命令。",
+]
+
+
+def _doctor_level(raw: str) -> str:
+    """内核 level → PCC 的四个 level（认不出的一律 unknown，不猜成 ok）。"""
+    v = _str(raw).strip().lower()
+    return v if v in DOCTOR_LEVELS else "unknown"
+
+
+def _doctor_fix(raw, level: str, node: str = "", can_fix: bool = True) -> dict:
+    """归一化 fix：action|command|none + 派发目标（dispatch）。
+
+    * level=unknown 时**强制** kind=none（防呆：状态都没读到，不许给修复按钮）；
+    * action 必须在 `DOCTOR_FIX_DISPATCH` 里登记过才给 dispatch，否则只保留命令文本；
+    * 所有字段补齐（前端不用再判断 undefined）。
+    """
+    fix = raw if isinstance(raw, dict) else {}
+    kind = _str(fix.get("kind")).strip().lower()
+    if kind not in ("action", "command", "none"):
+        kind = "none"
+    out = {
+        "kind": kind,
+        "action": _str(fix.get("action")),
+        "params": fix.get("params") if isinstance(fix.get("params"), dict) else {},
+        "command": _str(fix.get("command")),
+        "label": _str(fix.get("label")) or ("修复" if kind != "none" else ""),
+        "impact": _str(fix.get("impact")),
+        "hint": _str(fix.get("hint")),
+        "look_at": _str(fix.get("look_at")),
+        "dispatch": None,
+        "why_no_dispatch": "",
+    }
+    if level == "unknown":
+        # 第二道闸：unknown 不给修复入口，只给"先去这里看"
+        if out["kind"] != "none":
+            out["hint"] = out["hint"] or "状态读不到，先别动；按上面 detail 里的原因把状态读出来"
+            out["kind"] = "none"
+        out["action"] = ""
+        out["command"] = ""
+        out["params"] = {}
+        return out
+    if out["kind"] == "action" and out["action"]:
+        spec = DOCTOR_FIX_DISPATCH.get(out["action"]) if can_fix else None
+        if not spec:
+            if not can_fix:
+                out["why_no_dispatch"] = (
+                    "当前是 client 角色：体检是只读的，不能在 Web 里执行修复；"
+                    "命令可以复制，到有权限的机器上执行")
+            else:
+                out["why_no_dispatch"] = (
+                    f"内核建议的动作 `{out['action']}` 还没有登记到 PCC 的派发表："
+                    "PCC 不临时发明写路径，请按左边的命令手工执行")
+            out["kind"] = "command" if out["command"] else "none"
+        else:
+            body: dict = {}
+            for key, ref in (spec.get("body") or {}).items():
+                if ref == "action":
+                    body[key] = spec.get("action") or ""
+                elif ref.startswith("params."):
+                    val = out["params"].get(ref.split(".", 1)[1])
+                    if val not in (None, ""):
+                        body[key] = val
+                elif ref:
+                    body[key] = ref
+            out["dispatch"] = {
+                "method": spec.get("method"), "path": spec.get("path"),
+                "body": body, "label": spec.get("label") or out["label"],
+                "restarts": bool(spec.get("restarts")),
+            }
+            if not out["label"]:
+                out["label"] = out["dispatch"]["label"]
+            if not out["impact"]:
+                out["impact"] = ("会重启该节点的服务，短暂断开在线连接"
+                                 if spec.get("restarts") else
+                                 "只改本机防火墙/配置，不重启服务" if not spec.get("restarts") else "")
+    elif out["kind"] == "command":
+        if not out["command"]:
+            out["kind"] = "none"
+    if out["kind"] == "none" and not (out["hint"] or out["look_at"]):
+        out["hint"] = "这一项没有可自动执行的修复：按 detail 里的说明手工处理"
+    return out
+
+
+def doctor_view(data: dict, *, availability: dict | None = None,
+                duration_ms: int | None = None, node: str = "",
+                can_fix: bool = True) -> dict:
+    """把 `kctl server doctor` 的 data 收敛成前端要的模型（**只搬运 level，不重算**）。"""
+    data = data if isinstance(data, dict) else {}
+    avail = availability or {}
+    raw_checks = data.get("checks")
+    checks: list[dict] = []
+    ignored: list[str] = []
+    if isinstance(raw_checks, list):
+        for raw in raw_checks:
+            if not isinstance(raw, dict):
+                continue
+            cid = _str(raw.get("id"))
+            if not cid:
+                ignored.append("(没有 id 的检查项)")
+                continue
+            level = _doctor_level(raw.get("level"))
+            if _str(raw.get("level")).strip().lower() not in DOCTOR_LEVELS:
+                ignored.append(f"{cid}: 内核给了未知 level {raw.get('level')!r} → 按 unknown 显示")
+            scope_node = _str(raw.get("node")) or _str((data.get("scope") or {}).get("node"))
+            checks.append({
+                "id": cid,
+                "level": level,
+                "level_label": DOCTOR_LEVELS[level]["label"],
+                "tone": DOCTOR_LEVELS[level]["tone"],
+                "title": _str(raw.get("title")) or cid,
+                "detail": _str(raw.get("detail")) or "（内核没有给出说明）",
+                "evidence": raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {},
+                "why": _str(raw.get("why")),
+                "docs": _str(raw.get("docs")) or "FEATURES.zh.md §3.28",
+                "fix": _doctor_fix(raw.get("fix"), level, scope_node, can_fix),
+                "node": scope_node,
+            })
+
+    # 计数：**以 checks 的真实 level 为准**（内核的 summary 若与 checks 不一致，以 checks 为准，
+    # 并把差异记进 notes —— 两处口径不一致时不能装作没看见）。
+    summary = {k: 0 for k in ("ok", "warn", "error", "unknown")}
+    for c in checks:
+        summary[c["level"]] = summary.get(c["level"], 0) + 1
+    kernel_summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    summary_mismatch = bool(kernel_summary) and any(
+        _int(kernel_summary.get(k)) != summary[k] for k in summary)
+
+    nodes: list[dict] = []
+    for raw in (data.get("nodes") or []):
+        if not isinstance(raw, dict) or not _str(raw.get("name")):
+            continue
+        nodes.append({
+            "name": _str(raw.get("name")),
+            "level": _doctor_level(raw.get("level")),
+            "unit": _str(raw.get("unit")),
+            "active": bool(raw.get("active")),
+            "state": _str(raw.get("state")),
+            "enabled": _str(raw.get("enabled")),
+            "reasons": [str(x) for x in (raw.get("reasons") or [])][:10],
+        })
+
+    partial = not isinstance(raw_checks, list) or not checks
+    reason = "" if not partial else (
+        "kctl 返回的体检数据里没有 checks 列表（命令版本不匹配？）：PCC 不自己补检查项，"
+        "所以这次什么也不能断言")
+    scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
+    version = data.get("version") if isinstance(data.get("version"), dict) else {}
+    notes = list(DOCTOR_NOTES)
+    if partial:
+        notes.append(reason)
+    if summary_mismatch:
+        notes.append("内核 summary 与 checks 的计数不一致：页面按 checks 重新统计（如实呈现每项 level）")
+    if ignored:
+        notes.append("有检查项没被采纳：" + "；".join(ignored[:5]))
+    if avail.get("reason") and not avail.get("available"):
+        notes.append(avail["reason"])
+
+    return {
+        "available": True,
+        "partial": partial,
+        "reason": reason,
+        "role": _str(data.get("role")) or "server",
+        "node": node or _str(scope.get("node")),
+        "scope": {
+            "mode": _str(scope.get("mode")),
+            "node": _str(scope.get("node")),
+            "nodes": [str(x) for x in (scope.get("nodes") or [])],
+            "other_nodes": [str(x) for x in (scope.get("other_nodes") or [])],
+            "note": _str(scope.get("note")),
+        },
+        "version": {
+            "core": _str(version.get("core")) or "unknown",
+            "panel": _str(version.get("panel")) or "unknown",
+            "kctl": _int(version.get("kctl")),
+        },
+        "summary": summary,
+        "total": len(checks),
+        # 全部正常 → 前端只显示一句"未发现问题"（不弹一堆绿条）；这里给出结论供前端直接用
+        "all_ok": bool(checks) and summary["ok"] == len(checks),
+        "can_fix": bool(can_fix),
+        "fix_blocked_reason": ("" if can_fix else
+                               "当前是 client 角色：体检只读，修复按钮不可用（命令仍可复制）"),
+        "checks": checks,
+        "nodes": nodes,
+        "levels": {k: dict(v) for k, v in DOCTOR_LEVELS.items()},
+        "fix_actions": {k: {"label": v.get("label"), "path": v.get("path"),
+                            "method": v.get("method"), "restarts": bool(v.get("restarts"))}
+                        for k, v in DOCTOR_FIX_DISPATCH.items()},
+        "notes": notes,
+        "kctl": _str(avail.get("kctl")) or kernelcli.find_kctl(KERNEL),
+        "duration_ms": duration_ms if duration_ms is not None else _int(data.get("duration_ms")),
+    }
+
+
+def doctor_availability() -> dict:
+    """体检能不能做（kctl 不在 / 旧 kctl 没有 server.doctor → available:false + 原因）。"""
+    kctl = kernelcli.find_kctl(KERNEL)
+    if not kctl:
+        return {
+            "available": False, "kctl": "",
+            "reason": ("未找到 hysteria2 的 kctl.sh（可用 PCC_KERNEL_HYSTERIA2_KCTL 指定）；"
+                       "没有它就无法做体检 —— PCC 不会自己去读 systemd / ss / /etc/hysteria"),
+            "readonly": True, "network": False, "root_required": False,
+        }
+    caps = kernelcli.capabilities(KERNEL) or {}
+    cmd = ((caps.get("commands") or {}).get("server.doctor")) if isinstance(
+        caps.get("commands"), dict) else None
+    item = cmd if isinstance(cmd, dict) else {}
+    if not item.get("supported"):
+        old_reason = _str(item.get("reason")) or (
+            "这台机器上的 kctl.sh 没有 `server.doctor`"
+            "（内核版本旧：升级 hysteria2-core 后重跑 install.sh）")
+        return {
+            "available": False, "kctl": kctl,
+            "reason": f"这台机器上没法做体检：{old_reason}",
+            "readonly": True, "network": False, "root_required": False,
+        }
+    return {
+        "available": True, "kctl": kctl,
+        "reason": "",
+        "readonly": bool(item.get("readonly", True)),
+        "root_required": bool(item.get("root_required", False)),
+        "network": False,
+        "since": _int(item.get("since")),
+        "note": _str(item.get("note")),
+    }
+
+
+def doctor(node: str | None = None, *, can_fix: bool | None = None) -> dict:
+    """跑一次体检：**唯一路径**是 `kctl server doctor [--name N]`。
+
+    kctl 缺失 / 旧版本 → 200 + `available:false` + 原因（不是 500：这台机器就是没这个能力）；
+    真正执行失败（内核回了非结构化错误）→ 由 api 层按 CliError 映射成 4xx/5xx。
+    """
+    if can_fix is None:
+        try:
+            can_fix = role_mod.current() != role_mod.CLIENT
+        except Exception:                       # noqa: BLE001 - 非法 PCC_ROLE 也如实处理
+            can_fix = False
+    avail = doctor_availability()
+    if not avail.get("available"):
+        return {
+            **avail, "partial": True, "role": "server",
+            "can_fix": bool(can_fix),
+            "fix_blocked_reason": ("" if can_fix else "当前是 client 角色：体检只读"),
+            "node": node or "", "scope": {"mode": "name" if node else "auto", "node": node or "",
+                                          "nodes": [], "other_nodes": [], "note": avail.get("reason") or ""},
+            "version": {"core": "unknown", "panel": "unknown", "kctl": 0},
+            "summary": {"ok": 0, "warn": 0, "error": 0, "unknown": 0},
+            "total": 0, "all_ok": False, "checks": [], "nodes": [],
+            "levels": {k: dict(v) for k, v in DOCTOR_LEVELS.items()},
+            "fix_actions": {}, "notes": list(DOCTOR_NOTES) + [avail.get("reason") or ""],
+            "duration_ms": 0,
+        }
+    args = ["server", "doctor"]
+    if node:
+        args += ["--name", node]
+    doc = kernelcli.call(KERNEL, *args, timeout=30)
+    return doctor_view(doc.get("data") or {}, availability=avail,
+                       duration_ms=_int(doc.get("_duration_ms")), node=node or "",
+                       can_fix=bool(can_fix))

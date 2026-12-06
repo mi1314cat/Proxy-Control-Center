@@ -1,0 +1,328 @@
+/** HY2 一键体检的前端模型（PCC 2.1）。
+
+ *  数据源只有一个：`GET /api/client/hysteria2/doctor`（后端透传 `kctl server doctor`）。
+ *  这里**不推导健康结论**，只做三件事：
+ *    1. level → 文案/颜色（四个 level 与内核同源：ok / warn / error / unknown）；
+ *    2. 排序与摘要文案（默认 error 在最上、ok 压底；全部正常只说一句"未发现问题"）；
+ *    3. 一个极简的全局缓存（`useDoctor()`）：体检结果在「节点 / 中继与分流 / 出站与分流」
+ *       三个 Tab 之间共用，节点行的健康灯与顶部体检面板用**同一份 level**，不出现两套口径。
+ *
+ *  防呆：unknown 永远不给修复入口（后端已强制，前端这里再判一次）。
+ */
+import { useSyncExternalStore } from 'react'
+import { api } from './api'
+
+export type DoctorLevel = 'ok' | 'warn' | 'error' | 'unknown'
+
+export type DoctorTone = 'ok' | 'warn' | 'bad' | 'neutral'
+
+export interface DoctorLevelMeta {
+  label: string
+  tone: DoctorTone
+  order: number
+  what: string
+}
+
+/** 后端没给 levels 时的兜底（正常情况下用后端下发的同一份文案）。 */
+export const DOCTOR_LEVELS: Record<DoctorLevel, DoctorLevelMeta> = {
+  error: { label: '异常', tone: 'bad', order: 0, what: '这一项坏了，会直接影响连接（先修这个）' },
+  warn: { label: '需要注意', tone: 'warn', order: 1, what: '还能用，但有隐患或更省事的做法（黄标不是坏）' },
+  unknown: { label: '无法检查', tone: 'neutral', order: 2, what: '读不到状态，不等于正常；原因写在每一项里' },
+  ok: { label: '正常', tone: 'ok', order: 3, what: '这一项没问题' },
+}
+
+export const DOCTOR_LEVEL_ORDER: DoctorLevel[] = ['error', 'warn', 'unknown', 'ok']
+
+/** 14 项体检 id → 中文短标题（内核给了 title 就用内核的；这里只是兜底/文档化的对照表）。
+ *  与 `kctl server doctor` 的 14 个 id 一一对应，顺序同内核（FEATURES.zh.md §3.28 的表）。 */
+export const DOCTOR_CHECK_LABELS: Record<string, string> = {
+  'service.running': '服务在运行',
+  'port.listening': '监听端口',
+  'firewall.first_port': '首端口已放行',
+  'firewall.range_hint': '跳跃区间整段放行',
+  'cert.mode': '证书模式与副本新鲜度',
+  'cert.readable': '服务用户能读证书/私钥',
+  'ech.config': 'ECH 配置',
+  'obfs': 'obfs 混淆',
+  'hop.conflict': '跳跃区间不冲突',
+  'ipv6.quic': 'IPv6 / QUIC 源地址',
+  'relay.state': '中继状态',
+  'auth.users': '认证与用户',
+  'disk.space': '磁盘空间',
+  'kctl.version': '面板 / kctl 版本匹配',
+}
+
+/** 列表行标题：内核 title 优先，缺了用对照表，再缺就用 id（绝不显示空白）。 */
+export function checkTitle(id: string, title?: string): string {
+  return (title || '').trim() || DOCTOR_CHECK_LABELS[id] || id
+}
+
+export function levelMeta(level: string, levels?: Record<string, DoctorLevelMeta>): DoctorLevelMeta {
+  const hit = (levels && levels[level]) || DOCTOR_LEVELS[level as DoctorLevel]
+  return hit || DOCTOR_LEVELS.unknown
+}
+
+export function levelTone(level: string, levels?: Record<string, DoctorLevelMeta>): DoctorTone {
+  return levelMeta(level, levels).tone
+}
+
+export function levelLabel(level: string, levels?: Record<string, DoctorLevelMeta>): string {
+  return levelMeta(level, levels).label
+}
+
+export interface DoctorFixDispatch {
+  method: string
+  path: string
+  body: Record<string, unknown>
+  label: string
+  restarts: boolean
+}
+
+export interface DoctorFix {
+  kind: 'action' | 'command' | 'none'
+  action: string
+  params: Record<string, unknown>
+  command: string
+  label: string
+  impact: string
+  hint: string
+  look_at: string
+  dispatch: DoctorFixDispatch | null
+  why_no_dispatch: string
+}
+
+export interface DoctorCheck {
+  id: string
+  level: DoctorLevel
+  level_label: string
+  tone: DoctorTone
+  title: string
+  detail: string
+  evidence: Record<string, unknown>
+  why: string
+  docs: string
+  fix: DoctorFix
+  node: string
+}
+
+export interface DoctorNodeHealth {
+  name: string
+  level: DoctorLevel
+  unit: string
+  active: boolean
+  state: string
+  enabled: string
+  reasons: string[]
+}
+
+export interface DoctorSummary {
+  ok: number
+  warn: number
+  error: number
+  unknown: number
+}
+
+export interface DoctorView {
+  available: boolean
+  partial?: boolean
+  reason?: string
+  role?: string
+  node?: string
+  scope?: { mode?: string; node?: string; nodes?: string[]; other_nodes?: string[]; note?: string }
+  version?: { core?: string; panel?: string; kctl?: number }
+  can_fix?: boolean
+  fix_blocked_reason?: string
+  summary: DoctorSummary
+  total: number
+  all_ok: boolean
+  checks: DoctorCheck[]
+  nodes: DoctorNodeHealth[]
+  levels?: Record<string, DoctorLevelMeta>
+  fix_actions?: Record<string, { label?: string; path?: string; method?: string; restarts?: boolean }>
+  notes?: string[]
+  kctl?: string
+  duration_ms?: number
+}
+
+/** 体检列表排序：异常 → 注意 → 无法检查 → 正常（同级保持内核给的顺序）。
+ *  用户第一眼要看到"坏的"，所以 ok 压在最底下。 */
+export function sortDoctorChecks(checks: DoctorCheck[]): DoctorCheck[] {
+  const rank = (l: string) => {
+    const i = DOCTOR_LEVEL_ORDER.indexOf(l as DoctorLevel)
+    return i < 0 ? 2 : i
+  }
+  return checks
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => (rank(a.c.level) - rank(b.c.level)) || (a.i - b.i))
+    .map((x) => x.c)
+}
+
+/** 顶部一行摘要：`3 项正常 · 2 项需要注意 · 1 项异常 · 1 项无法检查`。
+ *  全部正常时只回一句"未发现问题"（不铺一排绿条）。 */
+export function doctorSummaryText(summary: DoctorSummary, total: number): string {
+  if (!total) return '没有可体检的项'
+  if (summary.ok === total) return '未发现问题'
+  const parts: string[] = []
+  if (summary.ok) parts.push(`${summary.ok} 项正常`)
+  if (summary.warn) parts.push(`${summary.warn} 项需要注意`)
+  if (summary.error) parts.push(`${summary.error} 项异常`)
+  if (summary.unknown) parts.push(`${summary.unknown} 项无法检查`)
+  return parts.join(' · ')
+}
+
+/** 其它 Tab 顶部的短徽标（只显示"要你管"的那几项）。 */
+export function doctorBadgeText(summary: DoctorSummary, total: number): string {
+  if (!total) return '无法体检'
+  if (summary.ok === total) return '未发现问题'
+  const parts: string[] = []
+  if (summary.error) parts.push(`${summary.error} 异常`)
+  if (summary.warn) parts.push(`${summary.warn} 注意`)
+  if (summary.unknown) parts.push(`${summary.unknown} 无法检查`)
+  return parts.join(' · ') || '未发现问题'
+}
+
+/** 一行摘要的 tone：有异常就是红，否则有注意/无法检查就是黄，否则绿。 */
+export function doctorSummaryTone(summary: DoctorSummary, total: number): DoctorTone {
+  if (!total) return 'neutral'
+  if (summary.error) return 'bad'
+  if (summary.warn || summary.unknown) return 'warn'
+  return 'ok'
+}
+
+/** 这个节点在体检结果里的健康灯（与面板顶部同一份 level）。 */
+export function doctorLevelForNode(view: DoctorView | null | undefined, name: string): DoctorNodeHealth | null {
+  if (!view || !view.available) return null
+  return (view.nodes || []).find((n) => n.name === name) || null
+}
+
+/** evidence → 可直接渲染的 "键: 值" 行（对象/数组用紧凑 JSON，长列表截断）。 */
+export function evidenceRows(ev: Record<string, unknown> | null | undefined): { key: string; value: string }[] {
+  if (!ev || typeof ev !== 'object') return []
+  const rows: { key: string; value: string }[] = []
+  for (const [k, v] of Object.entries(ev)) {
+    if (v === null || v === undefined) {
+      rows.push({ key: k, value: '—' })
+      continue
+    }
+    if (typeof v === 'object') {
+      let text = ''
+      try {
+        text = JSON.stringify(v)
+      } catch {
+        text = String(v)
+      }
+      rows.push({ key: k, value: text.length > 220 ? `${text.slice(0, 220)}…` : text })
+      continue
+    }
+    const text = String(v)
+    rows.push({ key: k, value: text.length > 220 ? `${text.slice(0, 220)}…` : text })
+  }
+  return rows
+}
+
+/** 这一项能不能给「修复」入口。
+ *  unknown 一律 false（防呆：状态都没读到，不许动手）；只有登记过 dispatch 的动作，
+ *  或内核给了可直接复制的命令，才算有入口。 */
+export function hasFixEntry(check: DoctorCheck): boolean {
+  if (!check || check.level === 'unknown') return false
+  const fix = check.fix
+  if (!fix) return false
+  if (fix.kind === 'action') return !!fix.dispatch
+  if (fix.kind === 'command') return !!fix.command
+  return false
+}
+
+/** 修复按钮的短标签（action → "修复：重启节点"；command → "查看修复命令"）。 */
+export function fixEntryLabel(check: DoctorCheck): string {
+  const fix = check.fix
+  if (!fix) return ''
+  if (fix.kind === 'action') return `修复：${fix.label || '执行'}`
+  if (fix.kind === 'command') return '修复命令'
+  return ''
+}
+
+/** 执行一个 action 型修复（**只走既有写端点**；真正的二次确认在弹窗里）。 */
+export async function runDoctorFix(fix: DoctorFix): Promise<unknown> {
+  const d = fix.dispatch
+  if (!d) throw new Error('这一项没有可派发的修复入口')
+  const method = (d.method || 'POST').toUpperCase()
+  if (method === 'POST') return api.post<unknown>(d.path, d.body)
+  if (method === 'DELETE') return api.del<unknown>(d.path, d.body)
+  if (method === 'PUT') return api.put<unknown>(d.path, d.body)
+  throw new Error(`不支持的修复方法：${method}`)
+}
+
+/* ------------------------------------------------------------------ 全局缓存 */
+
+interface DoctorState {
+  view: DoctorView | null
+  loading: boolean
+  error: string
+  open: boolean
+  /** 手动展开"全部正常时"的明细列表（默认不铺绿条） */
+  showOk: boolean
+}
+
+let state: DoctorState = { view: null, loading: false, error: '', open: false, showOk: false }
+const listeners = new Set<() => void>()
+
+function emit() {
+  for (const fn of listeners) fn()
+}
+
+function setState(patch: Partial<DoctorState>) {
+  state = { ...state, ...patch }
+  emit()
+}
+
+function subscribe(fn: () => void): () => void {
+  listeners.add(fn)
+  return () => { listeners.delete(fn) }
+}
+
+function getSnapshot(): DoctorState {
+  return state
+}
+
+/** 拉一次体检（node 为空 = 机器级，与后端 `--name` 语义一致）。 */
+export async function loadDoctor(node?: string): Promise<void> {
+  if (state.loading) return
+  setState({ loading: true })
+  try {
+    const q = node ? `?node=${encodeURIComponent(node)}` : ''
+    const view = await api.get<DoctorView>(`/api/client/hysteria2/doctor${q}`)
+    setState({ view, loading: false, error: '' })
+  } catch (e) {
+    setState({ loading: false, error: e instanceof Error ? e.message : String(e) })
+  }
+}
+
+/** 刷新（忽略缓存） */
+export function refreshDoctor(node?: string): Promise<void> {
+  setState({ view: null })
+  return loadDoctor(node)
+}
+
+export function setDoctorOpen(open: boolean): void {
+  setState({ open })
+  if (open && !state.view && !state.loading) void loadDoctor()
+}
+
+export function toggleDoctorShowOk(showOk?: boolean): void {
+  setState({ showOk: showOk === undefined ? !state.showOk : showOk })
+}
+
+/** 供「其它 Tab 的体检徽标」用：打开顶部体检面板并把它滚进视野。 */
+export function openDoctorPanel(): void {
+  setDoctorOpen(true)
+  if (typeof document !== 'undefined') {
+    const el = document.getElementById('hy2-doctor')
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }
+}
+
+export function useDoctor(): DoctorState {
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}

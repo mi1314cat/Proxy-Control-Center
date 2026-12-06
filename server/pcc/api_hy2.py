@@ -33,6 +33,14 @@
            ⚠️ 云安全组在主机之外，这两个端点**改不到**，响应里每次都带
            `cloud_security_group.required=true` + 一句人话。
 
+一键体检（PCC 2.1 追加，只读；任何已登录角色）：
+    GET    /api/client/hysteria2/doctor[?node=<节点名>]
+         → **透传** `kctl server doctor --json`（PCC 不重新实现任何检查项）：
+           一次拿全 14 项，每项 level(ok|warn|error|unknown) + detail + evidence + why + fix。
+           kctl 不在 / 旧 kctl 没有 `server.doctor` → 200 + `available:false` + 原因
+           （不是 500：这台机器就是没这个能力，PCC 也不会自己去读 systemd/ss 顶替）；
+           unknown 项**强制不给修复按钮**（防呆第二道闸）；fix 只给派发目标，绝不自动执行。
+
 出站与分流（PCC 2.1 追加，全部 admin + nodes.manage；client 角色 403）：
     POST   /api/client/hysteria2/shunt/outbound   {node, tag, type, addr, port, user?, pass?}
     POST   /api/client/hysteria2/shunt/rule       {node, match, value, outbound}
@@ -1006,6 +1014,31 @@ def _register_create(router, ctx: Ctx) -> None:
         return result
 
 
+def _register_doctor(router, ctx: Ctx) -> None:
+    """HY2 一键体检（**纯只读**，一次调用读全 14 项）。
+
+    用户原话："…但要有很高的防呆，而且要足够简洁。" 所以这一层只做三件事：
+      1. 透传 `kctl server doctor [--name N] --json`（PCC 不认识任何检查项的实现）；
+      2. 把内核的 level/fix 归一化成前端模型（同时把 unknown 的 fix 强制降级为 none）；
+      3. kctl 缺失/旧版 → 200 + `available:false` + 原因（不假装"没有问题"）。
+    """
+
+    @router.get("/api/client/hysteria2/doctor")
+    def hysteria2_doctor(req: Request):
+        node = (req.q("node") or "").strip()
+        if node and not hy2.NODE_NAME_RE.match(node):
+            raise ApiError(400, "bad_request",
+                           f"节点名不合法（要求 {hy2.NODE_NAME_RE.pattern}）：{node!r}")
+        from . import kernelcli
+        try:
+            return hy2.doctor(node or None)
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "体检") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"体检失败：{type(e).__name__}: {e}") from None
+
+
 def _register_share(router, ctx: Ctx) -> None:
     """单节点导出 / 订阅链接 / 中继服务端（**全部只透传 kctl**，PCC 不生成也不写配置）。
 
@@ -1152,6 +1185,7 @@ def register(router, ctx: Ctx) -> None:
         return view
 
     _register_create(router, ctx)
+    _register_doctor(router, ctx)
     _register_node_ops(router, ctx)
     _register_firewall(router, ctx)
     _register_ports(router, ctx)
