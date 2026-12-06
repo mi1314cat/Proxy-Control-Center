@@ -23,6 +23,16 @@
            启停三态：OK（带 final_state）/ *_FAILED（带 kernel_error 原文 + log_tail）/
            ROLLED_BACK（共用状态机的回滚态，目前内核不会发）。**建完不自动启动**。
 
+端口放行 / 撤销放行（PCC 2.1 追加，admin + nodes.manage；client 角色 403）：
+    POST   /api/client/hysteria2/firewall/allow   {node? , port?, proto?}
+    POST   /api/client/hysteria2/firewall/deny    {node? , port?, proto?}
+         → 唯一路径是 `kctl server firewall allow|deny --port P --proto udp|tcp|both`；
+           PCC 不调 ufw/nft/iptables、不改 /etc/hysteria、不重启服务。
+           三态：OK（规则已写并复查到）/ PARTIAL_APPLY（部分后端成功，applied 与 failed 并列）
+           / APPLY_FAILED·NOT_VERIFIED（带内核原文）。deny 只删 `pcc-auto-<port>` 标记的规则。
+           ⚠️ 云安全组在主机之外，这两个端点**改不到**，响应里每次都带
+           `cloud_security_group.required=true` + 一句人话。
+
 出站与分流（PCC 2.1 追加，全部 admin + nodes.manage；client 角色 403）：
     POST   /api/client/hysteria2/shunt/outbound   {node, tag, type, addr, port, user?, pass?}
     POST   /api/client/hysteria2/shunt/rule       {node, match, value, outbound}
@@ -103,6 +113,38 @@ NODE_STATUS = {
     "ROLLED_BACK": 409,
     "ROLLBACK_FAILED": 500,
 }
+
+
+#: 端口放行/撤销的 code → HTTP。
+#:   PARTIAL_APPLY / NOT_VERIFIED → 409（"你要的结果没完全达成，但机器状态是自洽的"）
+#:   NO_FIREWALL → 503（这台机器没有主机防火墙可改，不是参数错）
+#:   PERMISSION → 403（要 root）
+FIREWALL_STATUS = {
+    **KCTL_STATUS,
+    "NO_FIREWALL": 503,
+    "PERMISSION": 403,
+    "PARTIAL_APPLY": 409,
+    "NOT_VERIFIED": 409,
+    "APPLY_FAILED": 500,
+}
+
+
+def _firewall_api_error(e, action: str, node: str, port: int) -> ApiError:
+    """放行/撤销失败：detail 里带上**完整**三态现场（前端只画，不再猜）。"""
+    data = e.detail if isinstance(e.detail, dict) else {}
+    payload = hy2._firewall_payload(data, action, node, port,
+                                    hy2._str(data.get("proto")) or "udp", str(e.code))
+    payload["state"] = str(e.code)          # 外层 code 更可靠（data.code 可能缺）
+    label = hy2.FIREWALL_STATES.get(str(e.code)) or {}
+    payload["state_label"] = label.get("label", "失败")
+    payload["state_tone"] = label.get("tone", "bad")
+    payload["kctl"] = {"code": str(e.code), "message": e.message}
+    msg = (f"内核拒绝{hy2.FIREWALL_ACTION_LABELS.get(action, action)} "
+           f"{('端口 %d' % port) if port else (node or '')}（{e.code}）："
+           f"{e.message or '没有给出原因'}")
+    if payload.get("kernel_error") and payload["kernel_error"] not in msg:
+        msg += f"｜内核原文：{payload['kernel_error']}"
+    return ApiError(FIREWALL_STATUS.get(e.code, 500), str(e.code).lower(), msg, payload)
 
 
 def _node_api_error(e, action: str, node: str) -> ApiError:
@@ -405,6 +447,91 @@ def _register_node_ops(router, ctx: Ctx) -> None:
         return result
 
 
+def _require_firewall_write(what: str) -> dict:
+    """写端点的公共闸门：角色 → kctl 在不在 → capabilities 里 allow|deny 是否 supported。
+
+    与 `_require_shunt_write` 同一位置策略：**参数校验之后**调用，填错了零 kctl 调用。
+    """
+    role_mod.require_capability("nodes.manage")
+    avail = hy2.firewall_ops_availability()
+    if not avail["available"]:
+        raise ApiError(503 if not avail.get("kctl") else 409,
+                       "firewall_write_unavailable", avail["reason"],
+                       {"kctl": avail.get("kctl") or "",
+                        "ops": {a: v["supported"] for a, v in (avail.get("ops") or {}).items()},
+                        "cloud_security_group": avail.get("cloud_security_group")})
+    return avail
+
+
+def _register_firewall(router, ctx: Ctx) -> None:
+    """端口放行 / 撤销放行（`kctl server firewall allow|deny` 的薄透传）。"""
+
+    def _run(req: Request, action: str):
+        role_mod.require_capability("nodes.manage")     # client 角色先 403（不查 kctl）
+        body = req.json({})
+        values, errors = hy2.validate_firewall_op(
+            {**(body if isinstance(body, dict) else {}), "action": action})
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors, "values": values})
+        _require_firewall_write(hy2.FIREWALL_ACTION_LABELS[action])
+        # 只给 node 没给 port：端口取该节点首端口（内核数据，不猜）。解析失败就是参数问题，
+        # 这里直接 4xx，**一次写命令都不发**。
+        port, perr = hy2.firewall_resolve_port(values)
+        if perr or not port:
+            raise ApiError(404 if perr.startswith("节点不存在") else 400,
+                           "bad_request", perr or "拿不到端口",
+                           {"errors": [perr or "拿不到端口"], "values": values})
+        values["port"] = port
+        from . import kernelcli
+        try:
+            result = hy2.firewall_apply(values)
+        except kernelcli.CliError as e:
+            err = _firewall_api_error(e, action, values["node"], values["port"])
+            _audit(ctx, req, f"hysteria2.firewall.{action}",
+                   target=f"hysteria2/{values['node'] or ('port:' + str(values['port']))}",
+                   detail={"ok": False, "code": e.code,
+                           "port": values["port"], "proto": values["proto"],
+                           "kernel_error": (err.detail or {}).get("kernel_error", "")})
+            raise err from None
+        except Exception as e:                    # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"{hy2.FIREWALL_ACTION_LABELS[action]}失败："
+                           f"{type(e).__name__}: {e}") from None
+        _audit(ctx, req, f"hysteria2.firewall.{action}",
+               target=f"hysteria2/{values['node'] or ('port:' + str(values['port']))}",
+               detail={"ok": result.get("ok"), "state": result.get("state"),
+                       "port": result.get("port"), "proto": result.get("proto"),
+                       "backend": result.get("backend"),
+                       "backends_active": result.get("backends_active"),
+                       "changed": result.get("changed"),
+                       "applied": len(result.get("applied") or []),
+                       "skipped": len(result.get("skipped") or []),
+                       "failed": len(result.get("failed") or []),
+                       "backup": result.get("backup") or "",
+                       "command": result.get("command")})
+        return result
+
+    @router.post("/api/client/hysteria2/firewall/allow", auth="admin")
+    def hysteria2_firewall_allow(req: Request):
+        """放行本机防火墙的端口（`kctl server firewall allow --port P --proto ...`）。
+
+        body：`{node?, port?, proto?}` —— node 与 port 至少给一个；只给 node 时端口取
+        该节点的首端口（端口跳跃时宿主侧只需要它）。proto 默认 udp（HY2 是 QUIC/UDP）。
+        返回三态 + 影响预览 + 云安全组提示；**幂等**：重复放行 → `changed:false`。
+        """
+        return _run(req, "allow")
+
+    @router.post("/api/client/hysteria2/firewall/deny", auth="admin")
+    def hysteria2_firewall_deny(req: Request):
+        """撤销放行（`kctl server firewall deny --port P --proto ...`）。
+
+        只删带 `pcc-auto-<port>` 标记的规则：你手加的规则一条都不动（内核保证）。
+        幂等：本来没有 → `changed:false` + skipped(not_present) + 200。
+        """
+        return _run(req, "deny")
+
+
 def _register_ports(router, ctx: Ctx) -> None:
     """端口自动挑选 / 端口校验（建节点表单的两个只读辅助端点）。
 
@@ -618,5 +745,6 @@ def register(router, ctx: Ctx) -> None:
 
     _register_create(router, ctx)
     _register_node_ops(router, ctx)
+    _register_firewall(router, ctx)
     _register_ports(router, ctx)
     _register_shunt(router, ctx)

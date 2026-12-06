@@ -87,9 +87,18 @@ web/src/
    字段时标成"未启用（未读到）"，不假装确定。
 2. **首端口放行** = `kctl server firewall` 的 `first_port_open`。`null` = 没读到（显示"—"），
    **不是**"没放行"；端口跳跃时另标 `hop_range_open`（宿主侧靠 REDIRECT 够用，云安全组要整段）。
+   `first_port_open=false` 的那一行直接给「放行端口」按钮（详见下面第 4 条）。
 3. **启停三态** = 内核 `node_ctl_core` 的 `code`：`OK`（带 `final_state`）/ `START_FAILED`
    ·`RESTART_FAILED`·`STOP_FAILED`（带 `kernel_error` 原文 + `log_tail`）/ `ROLLED_BACK`
    ·`ROLLBACK_FAILED`（共用状态机的回滚态）。**不自动启动**：默认仍是"先看再动"。
+4. **放行端口 / 撤销放行** = `kctl server firewall allow|deny`（*唯一*写路径；PCC 不调
+   ufw/nft/iptables）。弹窗里先给**影响预览**（会调哪个后端 / 加什么规则 / **不会**动什么 /
+   云安全组改不到），再给三态：`OK`（规则已写并复查到）/ `PARTIAL_APPLY`（部分后端成功，
+   `applied` 与 `failed` 并列）/ `APPLY_FAILED`·`NOT_VERIFIED`（带内核原文）。
+   规则文本来自后端 `firewall.impact_templates`（与内核真执行的命令同源），前端只填
+   `{port}/{proto}` 占位；能力缺失（老 kctl）→ 按钮置灰 + `reason`。
+   ⚠️ **云安全组在主机之外**：表格下方与弹窗里都常驻一句警告（`cloud_security_group.text`），
+   这一条永远自动化不了。
 
 ## 4. 与后端的契约
 
@@ -103,5 +112,5 @@ web/src/
 | 项 | 说明 |
 |---|---|
 | 浏览器视觉验收未完成 | 环境浏览器受策略限制（`ERR_BLOCKED_BY_ADMINISTRATOR`），替代验证为 `vite build` + `tsc` + curl 实测 200 |
-| 无浏览器单测 | 前端交互仍靠 Python 侧源码/纯函数测试（当前 918 项）+ `tsc` + `vite build` 兜底 |
+| 无浏览器单测 | 前端交互仍靠 Python 侧源码/纯函数测试（当前 957 项）+ `tsc` + `vite build` 兜底 |
 | 构建产物 | `web/dist` 由后端静态服务（`web.py` 带 CSP + SPA fallback） |

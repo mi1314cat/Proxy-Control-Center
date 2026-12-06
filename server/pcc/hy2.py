@@ -502,10 +502,21 @@ def _empty_view(role: str | None) -> dict:
             "constraints": constraints_for(create_option_fields(None)),
             "notes": [],
         },
-        # 防火墙只读探测（只为回答"首端口放行了吗 / 为什么连不上"）
+        # 防火墙只读探测（"首端口放行了吗"）+ 放行/撤销的写能力与影响预览模板
         "firewall": {
             "available": False, "reason": "尚未探测", "backend": "",
-            "active": None, "notes": [], "ports_open_count": 0,
+            "backends_active": [], "active": None, "notes": [], "ports_open_count": 0,
+            "auto_rules": [], "auto_rules_count": 0, "pcc_auto_table_present": False,
+            # 写能力（真源 = kctl capabilities；缺就灰按钮 + 原因）
+            "ops": firewall_ops_availability(),
+            "cloud_security_group": {
+                "required": True, "text": CLOUD_SECURITY_GROUP_NOTE,
+                "how": ("去云厂商控制台 → 该实例的「安全组/防火墙」→ 入站规则 → "
+                        "放行 UDP <端口>（跳跃区间要整段）；这一步 PCC 做不了，也没有 API 授权。"),
+            },
+            "backends": dict(FIREWALL_BACKEND_ONELINERS),
+            "impact_templates": {b: tpl for b, tpl in FIREWALL_WILL_DO.items()},
+            "wont_touch": list(FIREWALL_WONT_TOUCH),
         },
         # 节点启停/删除的写能力（真源 = kctl capabilities，缺能力就灰按钮 + 原因）
         "node_ops": node_ops_availability(),
@@ -517,6 +528,38 @@ def _empty_view(role: str | None) -> dict:
 
 
 # =========================================================================== 节点
+def _norm_node_firewall(raw) -> dict:
+    """kctl `server nodes` 的每节点 `firewall{first_port_open,hop_range_open,backend,auto_rules[]}`。
+
+    没这个块（老 kctl）→ `available=false`，所有判定留 None：PCC 不猜，前端显示 —。
+    `auto_rules` 是**带 pcc-auto-<port> 标记**的规则本身（deny 的回收凭据），原样搬运。
+    """
+    if not isinstance(raw, dict):
+        return {"available": False, "first_port_open": None, "hop_range_open": None,
+                "backend": "", "auto_rules": [], "auto_rule_count": 0}
+    rules = []
+    for r in (raw.get("auto_rules") or []):
+        if not isinstance(r, dict):
+            continue
+        rules.append({
+            "backend": _str(r.get("backend")),
+            "port": _int(r.get("port")),
+            "proto": _str(r.get("proto")),
+            "v6": bool(r.get("v6")),
+            "raw": _str(r.get("raw")),
+        })
+    fpop = raw.get("first_port_open")
+    hrop = raw.get("hop_range_open")
+    return {
+        "available": bool(raw.get("available", True)),
+        "first_port_open": (None if fpop is None else bool(fpop)),
+        "hop_range_open": (None if hrop is None else bool(hrop)),
+        "backend": _str(raw.get("backend")),
+        "auto_rules": rules,
+        "auto_rule_count": len(rules),
+    }
+
+
 def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
     """把 kctl 的一条节点记录收敛成前端要的字段。
 
@@ -549,10 +592,13 @@ def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
         "cert_mode": _str(raw.get("cert_mode")),
         "cert_source": _str(raw.get("cert_source")),
         "cert_stale": raw.get("cert_stale"),
-        # 防火墙：`kctl server firewall` 的 first_port_open 合并进来（下面 firewall 段填），
+        # 防火墙：新版 kctl 的 `server nodes` 每节点自带 firewall{...}；
+        # 老 kctl 没有 → 由 `server firewall` 的探测结果合并进来（见 collect 的 firewall 段）。
         # None = 没读到（PCC 不猜），True/False = 内核的判定
         "first_port_open": None,
         "hop_range_open": None,
+        # 每节点的防火墙块（真源 = kctl）：backend/auto_rules[] 决定「放行端口/撤销放行」按钮
+        "firewall": _norm_node_firewall(raw.get("firewall")),
         # 端口跳跃（kctl server nodes 的 hop{}）：enabled/range/first_port/range_length。
         # PCC 用它做"端口/区间冲突"校验，也用来在节点表里显示跳跃区间。
         "hop": {
@@ -1039,6 +1085,353 @@ def node_delete(values: dict) -> dict:
                  "duration_ms": _int(doc.get("_duration_ms"))},
         "command": ["server", "node", "delete", "--name", node],
     }
+
+
+#: =========================================================================== 端口放行 / 撤销放行
+#: 用户原话："你做的这个启动放行我很喜欢，但是它没有自动去开放端口。有什么好的方法吗？"
+#: 所以「节点」Tab 里 `first_port_open=false` 的那一行不再是静态提示，而是「放行端口」按钮：
+#:   点开 → 影响预览（会调哪个后端/加什么规则/不会动什么/云安全组改不到）→ 执行 → 三态
+#:   撤销 = `server firewall deny`，只删 `pcc-auto-<port>` 标记的规则。
+#: 三条硬边界（与建节点/启停同一套）：
+#:   * 唯一写路径是 `kctl server firewall allow|deny`，PCC 不碰 ufw/nft/iptables 命令；
+#:   * 能力缺失（老 kctl / client 角色）→ 按钮置灰 + 原因，不假装能点；
+#:   * 内核原文（applied/skipped/failed/notes）原样透出，不换成一句"失败了"。
+FIREWALL_ACTIONS = ("allow", "deny")
+FIREWALL_ACTION_LABELS = {"allow": "放行端口", "deny": "撤销放行"}
+
+#: 内核会回的 code → 三态展示（前端只画，不再猜）
+FIREWALL_STATES = {
+    "OK": {"tone": "ok", "label": "已生效", "partial": False,
+           "what": "内核已写规则并复查到（ufw status / nft list / iptables -S 再看了一遍）"},
+    "PARTIAL_APPLY": {"tone": "warn", "label": "部分后端成功", "partial": True,
+                      "what": "有的后端写进去了、有的失败：applied 是成功的，failed 是失败的（内核原文）"},
+    "NOT_VERIFIED": {"tone": "warn", "label": "复查未通过", "partial": True,
+                     "what": "命令返回成功，但复查看不到规则 —— 按内核 message 处理（如 nft 独立表被别的表 drop 盖住）"},
+    "APPLY_FAILED": {"tone": "bad", "label": "失败", "partial": False,
+                     "what": "所有后端都失败；failed[].error 是内核原文"},
+    "NO_FIREWALL": {"tone": "warn", "label": "没有主机防火墙", "partial": False,
+                    "what": "没检测到 ufw/nftables/iptables：本机可能本来就不拦，或拦截在云安全组那一层"},
+    "PERMISSION": {"tone": "bad", "label": "需要 root", "partial": False,
+                   "what": "改防火墙要 root；用 root 跑 PCC 服务（或 sudo）"},
+    "INVALID_ARGUMENT": {"tone": "bad", "label": "参数被拒", "partial": False,
+                         "what": "参数不对（比如传了端口区间 —— 宿主侧只需首端口）"},
+}
+
+#: ⚠️ 这条必须在每一次「放行端口」里都出现（云安全组在主机之外，PCC/kctl 都改不到）
+CLOUD_SECURITY_GROUP_NOTE = (
+    "云安全组 / NAT 网关在主机之外：PCC 与 kctl 都改不到。这里只放行**本机**防火墙；"
+    "云控制台（安全组 / 防火墙策略）必须你自己放行 —— 端口跳跃要放行**整段 UDP**，"
+    "宿主侧只需首端口（内核 PREROUTING 就把其它端口 REDIRECT 到首端口）")
+
+#: 三个后端一句话区别（写进 Help；也用于预览里的"会调哪个后端"）
+FIREWALL_BACKEND_ONELINERS = {
+    "ufw": "ufw：给人类看的 iptables 前端，规则落在 iptables 上；`ufw allow <端口>/<协议> comment ...` 一行搞定，重启后仍然有效。",
+    "nftables": "nftables：内核新一代规则引擎，表/链各自独立；PCC 只往**自己的独立表** inet pcc_auto 里加，不碰别人的表链。",
+    "iptables": "iptables：老牌规则引擎，`-I INPUT` 插一条 ACCEPT；默认**不持久化**，重启后要重新放行。",
+    "multiple": "multiple：ufw 与 nftables 同时被判为生效（常见于 ufw 的 inet filter 命中 'ct state' 的假阳性）；PCC 会在每个生效后端各写一次并逐后端报告。",
+    "none": "none：没检测到生效的防火墙后端 —— 端口本来可能就不拦，或者拦截发生在云安全组那一层。",
+}
+
+#: 「会做什么」的规则模板（占位符由 firewall_impact 填成真值；**与内核命令逐字对应**）
+FIREWALL_WILL_DO = {
+    "ufw": "ufw allow {port}/{proto} comment 'pcc-auto-{port} [--comment]'",
+    "nftables": ("nft add rule inet pcc_auto input {proto} dport {port} accept "
+                 "comment \"pcc-auto-{port}\"（只动独立表 inet pcc_auto）"),
+    "iptables": ("iptables -I INPUT 1 -p {proto} --dport {port} "
+                 "-m comment --comment 'pcc-auto-{port}' -j ACCEPT"),
+}
+
+#: 「绝不会动」的清单（预览里必须原样列出 —— 用户才敢点）
+FIREWALL_WONT_TOUCH = [
+    "别人的 nft 表/链（ufw 的 ip filter、hysteria 内核自建的 hysteria_* 表、你自己建的表）",
+    "iptables 里不是 pcc-auto 标记的规则（包括你手加的 ACCEPT/DROP）",
+    "你手加的 ufw 规则（带 catSafety-auto 等别的自动化注释的也不动）",
+    "节点配置 / 证书 / 服务：不重启、不改 /etc/hysteria 一个字节",
+]
+
+
+def _fmt_rule(tpl: str, port: int, proto: str) -> str:
+    """把模板里的 {port}/{proto} 换成真值（只换这两个，别的一律不动）。"""
+    return tpl.replace("{port}", str(_int(port))).replace("{proto}", proto or "udp")
+
+
+def firewall_ops_availability() -> dict:
+    """能不能在 Web 里点「放行端口 / 撤销放行」，以及为什么不能。
+
+    真源是 kctl 的 `capabilities`（`server.firewall.allow|deny`），**不是**我们猜。
+    老 kctl 没有这两条命令 → supported=false + reason，前端把按钮置灰并显示原因。
+    """
+    caps = kernelcli.capabilities(KERNEL) or {}
+    cmds = caps.get("commands") or {}
+    ops: dict[str, dict] = {}
+    for action in FIREWALL_ACTIONS:
+        key = f"server.firewall.{action}"
+        item = cmds.get(key) if isinstance(cmds, dict) else None
+        item = item if isinstance(item, dict) else {}
+        ok = bool(item.get("supported"))
+        reason = ""
+        if not ok:
+            reason = _str(item.get("reason")) or (
+                f"这台机器上的 kctl.sh 没有 `{key}`（内核版本旧，升级 hysteria2-core 后才有）")
+        ops[action] = {
+            "supported": ok, "key": key,
+            "label": FIREWALL_ACTION_LABELS[action],
+            "root_required": bool(item.get("root_required", True)),
+            "idempotent": bool(item.get("idempotent", True)),
+            "restarts_service": bool(item.get("restarts_service", False)),
+            "default_proto": _str((item.get("defaults") or {}).get("proto")) or "udp",
+            "reason": reason,
+            "note": _str(item.get("note")),
+        }
+    supported = [a for a in FIREWALL_ACTIONS if ops[a]["supported"]]
+    all_ok = len(supported) == len(FIREWALL_ACTIONS)
+    return {
+        "available": all_ok,
+        "reason": "" if all_ok else (
+            "这台机器上的 kctl.sh 缺少端口放行能力："
+            + "；".join(f"{ops[a]['label']}：{ops[a]['reason']}"
+                        for a in FIREWALL_ACTIONS if not ops[a]["supported"])),
+        "ops": ops,
+        "supported_actions": supported,
+        "states": {k: dict(v) for k, v in FIREWALL_STATES.items()},
+        "backends": dict(FIREWALL_BACKEND_ONELINERS),
+        "cloud_security_group": {
+            "required": True,
+            "text": CLOUD_SECURITY_GROUP_NOTE,
+            "how": ("去云厂商控制台 → 该实例的「安全组/防火墙」→ 入站规则 → "
+                    "放行 UDP <端口>（跳跃区间要整段）；这一步 PCC 做不了，也没有 API 授权。"),
+        },
+        "kctl": kernelcli.find_kctl(KERNEL),
+        "notes": [
+            "唯一写路径是 `kctl server firewall allow|deny --port P`：PCC 不调 ufw/nft/iptables，"
+            "也不改 /etc/hysteria。",
+            "放行前内核会把 nft ruleset / ufw status / iptables-save 快照到 "
+            "/tmp/pcc-fw-backup/<UTC>-<动作><端口>/，撤错了能照着 meta.json 恢复。",
+            "只放行单个端口：端口跳跃的宿主侧只需首端口，云安全组才要整段。",
+            CLOUD_SECURITY_GROUP_NOTE,
+        ],
+    }
+
+
+def firewall_impact(backend: str, backends_active: list[str], port: int, proto: str,
+                    action: str = "allow") -> dict:
+    """影响预览（纯函数）：会调哪个后端 / 加什么规则 / **不会**动什么。
+
+    前端在弹窗里原样渲染这一块；allow 与 deny 是同一套模板的两面。
+    预览里的规则文本与内核真执行的命令一一对应（不是 PCC 另编一套说法）。
+    """
+    backends = [b for b in (backends_active or []) if b in FIREWALL_WILL_DO]
+    if not backends and backend in FIREWALL_WILL_DO:
+        backends = [backend]
+    protos = ["udp", "tcp"] if proto == "both" else [proto or "udp"]
+    will_do = []
+    if action == "allow":
+        for b in backends:
+            for p in protos:
+                will_do.append({"backend": b, "proto": p,
+                                "command": _fmt_rule(FIREWALL_WILL_DO[b], port, p)})
+    else:
+        for b in backends:
+            for p in protos:
+                will_do.append({"backend": b, "proto": p,
+                                "command": _fmt_rule(FIREWALL_DENY_DO[b], port, p)})
+    return {
+        "action": action,
+        "action_label": FIREWALL_ACTION_LABELS.get(action, action),
+        "port": _int(port),
+        "proto": proto or "udp",
+        "protos": protos,
+        "backend": backend or "",
+        "backends": backends,
+        "backend_notes": [FIREWALL_BACKEND_ONELINERS.get(b, "") for b in backends],
+        "will_do": will_do,
+        "wont_touch": list(FIREWALL_WONT_TOUCH),
+        "cloud_security_group": {
+            "required": True,
+            "text": CLOUD_SECURITY_GROUP_NOTE,
+        },
+        "rollback": ("kctl.sh server firewall deny --port %d --proto %s"
+                     % (_int(port), proto or "udp") if action == "allow" else
+                     "kctl.sh server firewall allow --port %d --proto %s"
+                     % (_int(port), proto or "udp")),
+        "why_single_port": ("宿主侧只需放行跳跃区间的首端口：内核在 PREROUTING(dstnat) 就把其它端口 "
+                            "REDIRECT 到首端口，且 nat 早于 filter/INPUT。传区间会被内核拒绝（exit 2）。"),
+    }
+
+
+#: deny 的实际动作（预览用；与内核实现逐字对应）
+FIREWALL_DENY_DO = {
+    "ufw": "ufw --force delete <带 pcc-auto-{port} 注释的那几条（v4+v6 都删）>",
+    "nftables": "nft delete rule inet pcc_auto input handle <带 pcc-auto-{port} 注释的规则>",
+    "iptables": ("iptables -D INPUT -p {proto} --dport {port} "
+                 "-m comment --comment 'pcc-auto-{port}' -j ACCEPT"),
+}
+
+
+def validate_firewall_op(body: dict) -> tuple[dict, list[str]]:
+    """放行/撤销的参数校验（不通过就**一次 kctl 都不调**）。
+
+    body：{node? , port?, proto?} —— node 与 port 至少给一个；给了 node 而没给 port
+    时由内核数据（该节点首端口）补齐（见 firewall_resolve_port）。
+    """
+    errors: list[str] = []
+    action = _str(body.get("action")).strip().lower() or "allow"
+    if action not in FIREWALL_ACTIONS:
+        errors.append(f"action 只能是 {'/'.join(FIREWALL_ACTIONS)}（收到 {action or '空'}）")
+    node = _str(body.get("node")).strip().lower()
+    if node and not NODE_NAME_RE.match(node):
+        errors.append(f"节点名不合法（要求 {NODE_NAME_RE.pattern}）：{node!r}")
+    proto = _str(body.get("proto")).strip().lower() or "udp"
+    if proto not in ("udp", "tcp", "both"):
+        errors.append(f"proto 只能是 udp/tcp/both（收到 {proto or '空'}）")
+    raw_port = body.get("port")
+    port = 0
+    if raw_port not in (None, ""):
+        text = _str(raw_port)
+        if isinstance(raw_port, str) and ("-" in text or ":" in text):
+            errors.append(
+                f"只接受单个端口（收到 {text!r}）：宿主侧只需放行跳跃区间的**首端口**"
+                "（内核 PREROUTING 就把其它端口 REDIRECT 到首端口），传首端口即可；"
+                "云安全组要整段，但那要在云控制台开")
+        else:
+            try:
+                port = int(str(raw_port).strip())
+            except (TypeError, ValueError):
+                errors.append(f"port 必须是整数（收到 {raw_port!r}）")
+            else:
+                if not 1 <= port <= 65535:
+                    errors.append(f"port 越界（1-65535）：{port}")
+    if not node and not port and not errors:
+        errors.append("缺少 node 或 port（至少给一个：节点名用来取它的首端口）")
+    return {"action": action, "node": node, "port": port, "proto": proto}, errors
+
+
+def firewall_resolve_port(values: dict) -> tuple[int, str]:
+    """确定要放行的端口：显式 port 优先；否则查该节点的首端口。→ (port, error)"""
+    if _int(values.get("port")):
+        return _int(values["port"]), ""
+    node = _str(values.get("node"))
+    if not node:
+        return 0, "缺少 node 或 port"
+    try:
+        data = kernelcli.data(KERNEL, "server", "nodes", timeout=30)
+    except kernelcli.CliError as e:
+        return 0, f"读不到节点 {node} 的端口：{e.code} {e.message}".strip()
+    for raw in (data.get("nodes") or []):
+        if not isinstance(raw, dict) or _str(raw.get("name")) != node:
+            continue
+        fw = raw.get("firewall") if isinstance(raw.get("firewall"), dict) else {}
+        hop = raw.get("hop") if isinstance(raw.get("hop"), dict) else {}
+        port = _int(fw.get("first_port")) or _int(hop.get("first_port"))
+        if not port:
+            m = re.search(r":(\d+)(?:-(\d+))?$", _str(raw.get("listen")))
+            port = int(m.group(1)) if m else 0
+        if not port:
+            return 0, f"节点 {node} 的 listen 里没有端口（listen={_str(raw.get('listen')) or '空'}）"
+        return port, ""
+    return 0, f"节点不存在：{node}"
+
+
+def _firewall_payload(data: dict, action: str, node: str, port: int, proto: str,
+                      code: str = "") -> dict:
+    """把内核 allow/deny 的 data 收敛成前端三态要的字段（**只搬运，不改写**）。
+
+    `code` 是**外层信封**的 code（`server firewall allow` 的 ok:false 时 data 里也可能没有 code）；
+    内核的 `data` 本身从来不带 `ok` 字段，所以这里不能靠 `data["ok"]` 判断成败。
+    """
+    code = _str(code) or _str(data.get("code")) or "OK"
+    state = FIREWALL_STATES.get(code) or {
+        "tone": "ok" if code == "OK" else "bad",
+        "label": "已生效" if code == "OK" else "失败",
+        "partial": False,
+        "what": "内核返回了未知 code" if code != "OK" else "",
+    }
+    applied = data.get("applied") if isinstance(data.get("applied"), list) else []
+    skipped = data.get("skipped") if isinstance(data.get("skipped"), list) else []
+    failed = data.get("failed") if isinstance(data.get("failed"), list) else []
+    verified = data.get("verified") if isinstance(data.get("verified"), dict) else {}
+    backends = [str(x) for x in (data.get("backends_active") or [])]
+    backend = _str(data.get("backend"))
+    # 失败时把内核原文拼成一句（三态里"失败（内核原文）"那一格）
+    kernel_error = ""
+    if failed:
+        kernel_error = "；".join(
+            f"{_str(f.get('backend'))}: {_str(f.get('error'))}" for f in failed if isinstance(f, dict))
+    ok = code == "OK"
+    return {
+        "ok": ok,
+        "action": action,
+        "action_label": FIREWALL_ACTION_LABELS.get(action, action),
+        "state": code,
+        "state_label": state["label"],
+        "state_tone": state["tone"],
+        "partial": bool(state.get("partial")) or (bool(applied) and bool(failed)),
+        "state_what": state["what"],
+        "node": node,
+        "port": _int(port) or _int(data.get("port")),
+        "proto": proto or _str(data.get("proto")),
+        "protos": [str(x) for x in (data.get("protos") or [])],
+        "marker": _str(data.get("marker")),
+        "backend": backend,
+        "backends_active": backends,
+        "applied": applied,
+        "skipped": skipped,
+        "failed": failed,
+        "verified": verified,
+        "port_open": verified.get("port_open"),
+        "owned": verified.get("owned"),
+        "still_allowed_by_others": verified.get("still_allowed_by_others"),
+        "changed": bool(data.get("changed")),
+        "backup": _str(data.get("backup")),
+        "rollback_hint": _str(data.get("rollback_hint")),
+        "cloud_security_group": {"required": True, "text": CLOUD_SECURITY_GROUP_NOTE},
+        "notes": [str(x) for x in (data.get("notes") or [])][:12],
+        "scope": _str(data.get("scope")),
+        "kernel_error": kernel_error or (_str(data.get("message")) if not ok else ""),
+        "message": _str(data.get("message")),
+        # 三态判定给前端直接用（省得它在那边再猜一遍）
+        "is_ok": ok and code == "OK",
+        "is_partial": code == "PARTIAL_APPLY" or (bool(applied) and bool(failed)),
+        "is_failed": (not ok) and code != "PARTIAL_APPLY",
+    }
+
+
+def firewall_apply(values: dict) -> dict:
+    """调 `kctl server firewall allow|deny --port P --proto ...`（唯一写路径）。"""
+    action = _str(values.get("action")) or "allow"
+    node = _str(values.get("node"))
+    proto = _str(values.get("proto")) or "udp"
+    port, err = firewall_resolve_port(values)
+    if err or not port:
+        return {
+            "ok": False, "action": action,
+            "action_label": FIREWALL_ACTION_LABELS.get(action, action),
+            "state": "INVALID_ARGUMENT", "state_label": "参数被拒", "state_tone": "bad",
+            "partial": False, "state_what": err or "拿不到端口",
+            "node": node, "port": 0, "proto": proto, "protos": [],
+            "applied": [], "skipped": [], "failed": [], "verified": {},
+            "changed": False, "backup": "", "rollback_hint": "",
+            "cloud_security_group": {"required": True, "text": CLOUD_SECURITY_GROUP_NOTE},
+            "notes": [], "kernel_error": err, "message": err,
+            "is_ok": False, "is_partial": False, "is_failed": True,
+            "command": ["server", "firewall", action],
+        }
+    args = ["--port", str(port), "--proto", proto]
+    doc = kernelcli.call(KERNEL, "server", "firewall", action, *args, timeout=90)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    payload = _firewall_payload(data, action, node, port, proto,
+                                _str(doc.get("code")) or "OK")
+    # 人话那一句在内核的**外层信封**（data 里没有 message）；失败时 data.message 已经用上了
+    if not payload["message"]:
+        payload["message"] = _str(doc.get("message"))
+    payload["kctl"] = {"code": _str(doc.get("code")) or "OK",
+                       "message": _str(doc.get("message")),
+                       "duration_ms": _int(doc.get("_duration_ms"))}
+    payload["command"] = ["server", "firewall", action] + args
+    payload["impact"] = firewall_impact(payload.get("backend") or "",
+                                        payload.get("backends_active") or [],
+                                        payload["port"], proto, action)
+    return payload
 
 
 def _ops_unknown(reason: str = "尚未查询 kctl 能力") -> dict:
@@ -2433,19 +2826,47 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
         for raw in (fw.get("nodes") or []):
             if isinstance(raw, dict) and _str(raw.get("name")):
                 by_node[_str(raw["name"])] = raw
+        # 每节点的判定：新版 kctl 在 `server nodes` 里已经给了 firewall{}（同一次探测），
+        # 老 kctl 没有 → 用这条命令的结果补上。**只在缺的时候补**，不覆盖节点自带的值
+        # （两处万一不一致，以 kctl `server nodes` 的为准，因为它是那一条命令亲眼读的）。
         for n in view["nodes"]:
             hit = by_node.get(n["name"])
+            nfw = n.get("firewall") if isinstance(n.get("firewall"), dict) else {}
             if isinstance(hit, dict):
-                n["first_port_open"] = bool(hit.get("first_port_open"))
+                if n.get("first_port_open") is None:
+                    n["first_port_open"] = bool(hit.get("first_port_open"))
                 hr = hit.get("hop_range_open")
-                n["hop_range_open"] = (None if hr is None else bool(hr))
+                if n.get("hop_range_open") is None:
+                    n["hop_range_open"] = (None if hr is None else bool(hr))
+                # 节点自带块里没有 auto_rules（老 kctl）→ 用探测结果里按区间算出来的
+                if not nfw.get("auto_rules") and hit.get("auto_rules"):
+                    nfw["auto_rules"] = [
+                        {"backend": _str(r.get("backend")), "port": _int(r.get("port")),
+                         "proto": _str(r.get("proto")), "v6": bool(r.get("v6")),
+                         "raw": _str(r.get("raw"))}
+                        for r in (hit.get("auto_rules") or []) if isinstance(r, dict)]
+                    nfw["auto_rule_count"] = len(nfw["auto_rules"])
+            if isinstance(nfw, dict) and nfw:
+                if not nfw.get("backend"):
+                    nfw["backend"] = _str(fw.get("backend"))
+                n["firewall"] = nfw
+        auto_rules = [{
+            "backend": _str(r.get("backend")), "port": _int(r.get("port")),
+            "proto": _str(r.get("proto")), "v6": bool(r.get("v6")), "raw": _str(r.get("raw")),
+        } for r in (fw.get("auto_rules") or []) if isinstance(r, dict)]
         view["firewall"] = {
             "available": True,
             "reason": "",
             "backend": _str(fw.get("backend")),
+            "backends_active": [str(x) for x in (fw.get("backends_active") or [])],
             "active": fw.get("active"),
             "notes": [str(x) for x in (fw.get("notes") or [])][:10],
             "ports_open_count": _int(fw.get("ports_open_count")),
+            # pcc-auto 标记的规则（allow 加的；deny 只删这些）+ 独立表是否在
+            "auto_rules": auto_rules,
+            "auto_rules_count": len(auto_rules),
+            "pcc_auto_table_present": bool(fw.get("pcc_auto_table_present")),
+            "marker_prefix": _str(fw.get("marker_prefix")) or "pcc-auto-",
         }
     except kernelcli.CliError as e:
         # 读不到防火墙 ≠ 端口没放行：把 None 留着，前端显示"—（没读到）"。
@@ -2455,6 +2876,20 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
         view["firewall"]["reason"] = _clearly(e, "防火墙状态")
         if e.code not in ("UNSUPPORTED", "INVALID_ARGUMENT"):
             partial_fields.append(f"firewall: {e.code}")
+
+    # 放行/撤销的写能力 + 影响预览模板：与只读探测分开（"能读"不等于"能写"）。
+    # 这是纯函数 + capabilities 查询，读不到防火墙探测时也要给前端（按钮要能灰得有道 理）。
+    fw_ops = firewall_ops_availability()
+    view["firewall"]["ops"] = fw_ops
+    view["firewall"]["impact_templates"] = {b: tpl for b, tpl in FIREWALL_WILL_DO.items()}
+    view["firewall"]["deny_templates"] = {b: tpl for b, tpl in FIREWALL_DENY_DO.items()}
+    view["firewall"]["wont_touch"] = list(FIREWALL_WONT_TOUCH)
+    view["firewall"]["backends"] = dict(FIREWALL_BACKEND_ONELINERS)
+    view["firewall"]["cloud_security_group"] = {
+        "required": True, "text": CLOUD_SECURITY_GROUP_NOTE,
+        "how": ("去云厂商控制台 → 该实例的「安全组/防火墙」→ 入站规则 → "
+                "放行 UDP <端口>（跳跃区间要整段）；这一步 PCC 做不了，也没有 API 授权。"),
+    }
 
     # ---- 统计 / 状态收敛
     view["counts"] = {
@@ -2488,6 +2923,8 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
                      "分流只在服务端存在。")
     if view["partial"]:
         notes.append("有字段没读到（见 partial_fields），PCC 不做推断，缺的显示为 —。")
+    # 「放行端口」只能改本机防火墙：云安全组在主机之外，这条每次都要说（用户最容易踩的坑）
+    notes.append(CLOUD_SECURITY_GROUP_NOTE)
     return view
 
 

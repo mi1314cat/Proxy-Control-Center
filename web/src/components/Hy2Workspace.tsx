@@ -371,16 +371,142 @@ export interface Hy2Node {
    *  **null = 没读到**（PCC 不猜），不是"没放行"。 */
   first_port_open?: boolean | null
   hop_range_open?: boolean | null
+  /** 每节点防火墙块（新版 kctl `server nodes` 自带；老 kctl 由探测结果补） */
+  firewall?: Hy2NodeFirewall
 }
 
-/** 防火墙只读探测（`kctl server firewall`）收敛后的展示块。 */
+/** 一条由 pcc-auto 标记的规则（“放行端口”加进去的，撤销只删这些）。 */
+export interface Hy2AutoRule {
+  backend: string
+  port: number
+  proto: string
+  v6: boolean
+  raw: string
+}
+
+/** kctl `server nodes` 的每节点 firewall{}：放行判定 + 我们加的规则。 */
+export interface Hy2NodeFirewall {
+  available: boolean
+  first_port_open: boolean | null
+  hop_range_open: boolean | null
+  backend: string
+  auto_rules: Hy2AutoRule[]
+  auto_rule_count: number
+}
+
+/** 「放行端口 / 撤销放行」的能力（真源 = kctl capabilities 的 server.firewall.allow|deny）。 */
+export interface Hy2FirewallOpEntry {
+  supported: boolean
+  key: string
+  label: string
+  root_required: boolean
+  idempotent: boolean
+  restarts_service: boolean
+  default_proto: string
+  reason: string
+  note: string
+}
+export interface Hy2FirewallOps {
+  available: boolean
+  reason: string
+  ops: Record<string, Hy2FirewallOpEntry>
+  supported_actions: string[]
+  states: Record<string, { tone: string; label: string; partial: boolean; what: string }>
+  backends: Record<string, string>
+  cloud_security_group: { required: boolean; text: string; how?: string }
+  kctl: string
+  notes: string[]
+}
+
+/** 影响预览：会调哪个后端 / 加什么规则 / **不会**动什么（后端算好的，前端只画）。 */
+export interface Hy2FirewallImpact {
+  action: string
+  action_label: string
+  port: number
+  proto: string
+  protos: string[]
+  backend: string
+  backends: string[]
+  backend_notes: string[]
+  will_do: { backend: string; proto: string; command: string }[]
+  wont_touch: string[]
+  cloud_security_group: { required: boolean; text: string }
+  rollback: string
+  why_single_port: string
+}
+
+/** 防火墙只读探测（`kctl server firewall`）收敛后的展示块 + 写能力 + 预览模板。 */
 export interface Hy2Firewall {
   available: boolean
   reason: string
   backend: string
+  backends_active: string[]
   active: boolean | null
   notes: string[]
   ports_open_count: number
+  /** 由 `pcc-auto-<port>` 标记的规则（allow 加的、deny 只删这些） */
+  auto_rules: Hy2AutoRule[]
+  auto_rules_count: number
+  pcc_auto_table_present: boolean
+  marker_prefix: string
+  /** 放行/撤销能不能点（缺能力 → 按钮置灰 + reason） */
+  ops: Hy2FirewallOps
+  /** 规则模板（含 {port}/{proto} 占位；文本与内核真执行的命令同源） */
+  impact_templates: Record<string, string>
+  deny_templates: Record<string, string>
+  wont_touch: string[]
+  backends: Record<string, string>
+  cloud_security_group: { required: boolean; text: string; how?: string }
+}
+
+/** `POST /api/client/hysteria2/firewall/allow|deny` 的返回（成功与失败同构）。 */
+export interface Hy2FirewallResult {
+  ok: boolean
+  action: string
+  action_label: string
+  state: string
+  state_label: string
+  state_tone: 'ok' | 'warn' | 'bad'
+  partial: boolean
+  state_what: string
+  node: string
+  port: number
+  proto: string
+  protos: string[]
+  marker: string
+  backend: string
+  backends_active: string[]
+  applied: { backend: string; proto: string; rule: string; changed: boolean }[]
+  skipped: { backend: string; proto: string; rule: string; changed: boolean; skipped: string }[]
+  failed: { backend: string; proto: string; error: string }[]
+  verified: {
+    by_backend?: Record<string, Record<string, { present: boolean; owned: boolean }>>
+    port_open?: boolean | null
+    owned?: boolean | null
+    still_allowed_by_others?: boolean | null
+    effective_backends?: string[]
+    nft_blocked?: boolean
+    nft_note?: string
+    nft_shadow?: { policy_drop_present: boolean; dport_drop_rules: string[] } | null
+  }
+  port_open: boolean | null
+  owned: boolean | null
+  still_allowed_by_others: boolean | null
+  changed: boolean
+  backup: string
+  rollback_hint: string
+  cloud_security_group: { required: boolean; text: string }
+  notes: string[]
+  scope: string
+  /** 失败时唯一要看的根因（内核原文，不是"失败了"） */
+  kernel_error: string
+  message: string
+  is_ok: boolean
+  is_partial: boolean
+  is_failed: boolean
+  impact?: Hy2FirewallImpact
+  kctl?: { code: string; message: string; duration_ms?: number }
+  command?: string[]
 }
 
 /** 一条启停/删除能力的可用性（真源 = kctl capabilities）。 */
@@ -1896,6 +2022,326 @@ export function Hy2NodeActionOutcome({ outcome, onClose }:
   )
 }
 
+/* ------------------------------------------------------------------ 放行端口 / 撤销放行 */
+const FW_PROTOS = [
+  { value: 'udp', label: 'UDP（Hysteria 走 QUIC，默认）' },
+  { value: 'tcp', label: 'TCP' },
+  { value: 'both', label: 'TCP + UDP' },
+] as const
+
+/** 节点的「首端口」：跳跃区间只放行起点（内核 PREROUTING 会把其它端口 REDIRECT 过来）。 */
+export function nodeFirstPort(n: Hy2Node): number {
+  if (n.hop?.first_port) return n.hop.first_port
+  const m = /:(\d+)(?:-\d+)?$/.exec(n.listen || '')
+  return m ? Number(m[1]) : 0
+}
+
+/** 这个节点区间里由 pcc-auto 标记的规则（撤销放行只删这些）。 */
+export function nodeAutoRules(n: Hy2Node): Hy2AutoRule[] {
+  const own = n.firewall?.auto_rules || []
+  if (own.length) return own
+  return []
+}
+
+/** 影响预览：**用后端给的模板**填真值（不是前端另编一套说法）。
+ *  后端没给模板（老版本）时退化成一句人话，弹窗照样能开。 */
+function firewallImpact(view: Hy2Overview, port: number, proto: string,
+  action: 'allow' | 'deny') {
+  const fw = view.firewall
+  const templates = (action === 'allow' ? fw.impact_templates : fw.deny_templates) || {}
+  const active = (fw.backends_active || []).filter((b) => templates[b])
+  const backends = active.length ? active : (templates[fw.backend] ? [fw.backend] : [])
+  const protos = proto === 'both' ? ['udp', 'tcp'] : [proto]
+  const willDo = backends.flatMap((b) => protos.map((p) => ({
+    backend: b, proto: p,
+    command: String(templates[b]).replace(/\{port\}/g, String(port)).replace(/\{proto\}/g, p),
+  })))
+  return {
+    backends, protos, willDo,
+    wontTouch: fw.wont_touch || [],
+    cloudSecurityGroup: fw.cloud_security_group,
+    backendNotes: backends.map((b) => fw.backends?.[b]).filter(Boolean) as string[],
+    rollback: action === 'allow'
+      ? `kctl.sh server firewall deny --port ${port} --proto ${proto}`
+      : `kctl.sh server firewall allow --port ${port} --proto ${proto}`,
+  }
+}
+
+/** 三态结果卡：已放行并验证通过 / 部分后端成功 / 失败（内核原文）。 */
+function Hy2FirewallOutcome({ result }: { result: Hy2FirewallResult }) {
+  const tone = result.is_ok ? 'ok' : (result.is_partial || result.state_tone === 'warn') ? 'warn' : 'bad'
+  const box = tone === 'ok' ? 'border-ok/30 bg-ok-soft text-ok'
+    : tone === 'warn' ? 'border-warn/30 bg-warn-soft text-warn'
+      : 'border-danger/30 bg-danger-soft text-danger'
+  const Icon = tone === 'ok' ? CheckCircle2 : tone === 'warn' ? AlertTriangle : XCircle
+  return (
+    <div className={`rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed ${box}`}>
+      <div className="mb-1 flex flex-wrap items-center gap-1.5 font-medium">
+        <Icon size={12} />
+        {result.action_label} · 端口 {result.port}/{result.proto}：{result.state_label}
+        <Badge tone={tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : 'bad'}>
+          {result.changed ? '已改动规则' : '未改动'}
+        </Badge>
+        {result.verified?.port_open ? <Badge tone="ok">复查到规则</Badge> : null}
+        {result.backends_active?.length
+          ? <span className="font-mono text-[10.5px]">后端 {result.backends_active.join(' + ')}</span> : null}
+      </div>
+      {result.applied?.length ? (
+        <div className="mt-1">
+          <div className="text-[10.5px] font-semibold">已成功（{result.applied.length}）</div>
+          <ul className="mt-0.5 space-y-0.5">
+            {result.applied.map((a, i) => (
+              <li key={i} className="break-all font-mono text-[10.5px]">
+                · {a.backend}/{a.proto}：{a.rule}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {result.skipped?.length ? (
+        <div className="mt-1 text-[10.5px]">
+          跳过：
+          {result.skipped.map((s, i) => (
+            <span key={i} className="font-mono">
+              {i ? '；' : ''}{s.backend}/{s.proto} {s.skipped === 'already_present' ? '（已经加过，幂等）'
+                : s.skipped === 'not_present' ? '（本来就没有）'
+                  : s.skipped === 'already_allowed_by_others' ? '（你手加的规则已放行，没动它）'
+                    : `（${s.skipped}）`}
+            </span>
+          ))}
+        </div>
+      ) : null}
+      {result.failed?.length ? (
+        <div className="mt-1">
+          <div className="text-[10.5px] font-semibold">失败（{result.failed.length}）</div>
+          <ul className="mt-0.5 space-y-0.5">
+            {result.failed.map((f, i) => (
+              <li key={i} className="break-all font-mono text-[10.5px]">· {f.backend}/{f.proto}：{f.error}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {result.kernel_error && !result.is_ok ? (
+        <div className="mt-1 rounded-lg border border-danger/25 bg-danger-soft px-2 py-1 font-mono text-[10.5px] text-danger">
+          内核原文：{result.kernel_error}
+        </div>
+      ) : null}
+      {result.verified?.still_allowed_by_others && result.action === 'deny' ? (
+        <div className="mt-1 text-[10.5px]">
+          注意：这个端口还被<b>你自己手加的规则</b>放着（PCC 不删别人的规则）。
+        </div>
+      ) : null}
+      {result.backup ? (
+        <div className="mt-1 text-[10.5px]">改动前规则集快照：<span className="font-mono">{result.backup}</span></div>
+      ) : null}
+      {result.message ? <div className="mt-1 text-[10.5px]">{result.message}</div> : null}
+      {result.notes?.length ? (
+        <ul className="mt-1 space-y-0.5 text-[10.5px] text-muted">
+          {result.notes.slice(0, 4).map((x, i) => <li key={i}>· {x}</li>)}
+        </ul>
+      ) : null}
+    </div>
+  )
+}
+
+/** 「放行端口 / 撤销放行」弹窗：**先看影响再动手**（与删除节点同一套"先看再动"）。
+ *
+ *  预览里必须回答三件事：会调哪个后端、加/删什么规则、**不会**动什么；
+ *  还有一句醒目的：云安全组在主机之外，PCC 改不到，必须去云控制台。
+ */
+function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
+  view: Hy2Overview
+  node: Hy2Node
+  action: 'allow' | 'deny'
+  onClose: () => void
+  onDone: () => void
+}) {
+  const defaultPort = action === 'deny'
+    ? (nodeAutoRules(node)[0]?.port || nodeFirstPort(node))
+    : nodeFirstPort(node)
+  const [port, setPort] = useState(String(defaultPort || ''))
+  const [proto, setProto] = useState<'udp' | 'tcp' | 'both'>('udp')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [result, setResult] = useState<Hy2FirewallResult | null>(null)
+
+  const fw = view.firewall
+  const op = fw.ops?.ops?.[action]
+  const supported = !!op?.supported
+  const portNum = Number(port) || 0
+  const impact = firewallImpact(view, portNum || defaultPort, proto, action)
+  const isAllow = action === 'allow'
+
+  const run = async () => {
+    setBusy(true); setErr('')
+    try {
+      const r = await api.post<Hy2FirewallResult>(
+        `/api/client/hysteria2/firewall/${action}`,
+        { node: node.name, port: portNum || undefined, proto })
+      setResult(r)
+      onDone()
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      const d = (ae?.detail ?? {}) as Partial<Hy2FirewallResult>
+      // 失败也按同一张卡呈现（三态现场都在 detail 里）
+      setResult({
+        ok: false,
+        action, action_label: isAllow ? '放行端口' : '撤销放行',
+        state: (d.state as string) ?? ae?.code ?? 'error',
+        state_label: (d.state_label as string) ?? '失败',
+        state_tone: (d.state_tone as 'ok' | 'warn' | 'bad') ?? 'bad',
+        partial: !!d.partial,
+        state_what: (d.state_what as string) ?? '',
+        node: node.name,
+        port: Number(d.port ?? portNum) || portNum,
+        proto: (d.proto as string) ?? proto,
+        protos: (d.protos as string[]) ?? [],
+        marker: (d.marker as string) ?? '',
+        backend: (d.backend as string) ?? '',
+        backends_active: (d.backends_active as string[]) ?? [],
+        applied: (d.applied as Hy2FirewallResult['applied']) ?? [],
+        skipped: (d.skipped as Hy2FirewallResult['skipped']) ?? [],
+        failed: (d.failed as Hy2FirewallResult['failed']) ?? [],
+        verified: (d.verified as Hy2FirewallResult['verified']) ?? {},
+        port_open: (d.port_open as boolean | null) ?? null,
+        owned: (d.owned as boolean | null) ?? null,
+        still_allowed_by_others: (d.still_allowed_by_others as boolean | null) ?? null,
+        changed: !!d.changed,
+        backup: (d.backup as string) ?? '',
+        rollback_hint: (d.rollback_hint as string) ?? '',
+        cloud_security_group: fw.cloud_security_group,
+        notes: (d.notes as string[]) ?? [],
+        scope: (d.scope as string) ?? '',
+        kernel_error: (d.kernel_error as string) ?? '',
+        message: ae?.message ?? (e instanceof Error ? e.message : String(e)),
+        is_ok: false,
+        is_partial: !!d.is_partial,
+        is_failed: d.is_failed !== false,
+        impact: d.impact,
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal open onClose={() => { if (!busy) onClose() }} width="lg"
+      title={<span className="flex items-center gap-2">
+        <Lock size={13} className="text-accent" />
+        {isAllow ? `放行端口 · ${node.name}` : `撤销放行 · ${node.name}`}
+      </span>}
+      footer={<div className="flex w-full items-center justify-end gap-2">
+        <button className="btn-outline btn-sm" disabled={busy} onClick={onClose}>
+          {result ? '关闭' : '取消'}
+        </button>
+        {!result ? (
+          <button className={isAllow ? 'btn-primary btn-sm' : 'btn-danger btn-sm'}
+            disabled={busy || !supported || !portNum}
+            title={!supported ? (op?.reason || '这台机器上的 kctl 没有这个能力')
+              : !portNum ? '先填端口' : ''}
+            onClick={() => void run()}>
+            {busy ? <Spinner className="h-3 w-3" /> : <Lock size={12} />}
+            {isAllow ? '确认放行' : '确认撤销'}
+          </button>
+        ) : null}
+      </div>}>
+      <div className="space-y-2.5 text-[12px] leading-relaxed">
+        {!supported ? (
+          <div className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
+            <div className="mb-1 flex items-center gap-1.5 font-medium"><Lock size={12} /> 这台机器不能这样做</div>
+            <div>{op?.reason || fw.ops?.reason || 'kctl 缺 server.firewall.allow|deny'}</div>
+          </div>
+        ) : null}
+
+        {!result ? (
+          <>
+            {/* ---- 前端校验：区间一律拒绝（宿主侧只需首端口） ---- */}
+            <div className="grid gap-2 sm:grid-cols-2">
+              <Field label="端口（只填一个）" hint="跳跃区间只放行首端口：内核在 PREROUTING 就把其它端口 REDIRECT 过来">
+                <input className="input font-mono" value={port} inputMode="numeric"
+                  onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))} />
+              </Field>
+              <Field label="协议" hint="Hysteria 走 QUIC/UDP；TCP 只在你有 TCP 服务时要放">
+                <select className="input" value={proto}
+                  onChange={(e) => setProto(e.target.value as 'udp' | 'tcp' | 'both')}>
+                  {FW_PROTOS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              </Field>
+            </div>
+
+            {/* ---- 影响预览 ---- */}
+            <div className="rounded-lg border border-line bg-elevated px-2.5 py-2">
+              <div className="mb-1 text-[11px] font-semibold">会做什么（先看清楚再点）</div>
+              <div className="text-[11px] text-muted">
+                命中后端：<span className="font-mono">{(fw.backends_active || []).join(' + ') || fw.backend || '—'}</span>
+                {impact.backends.length > 1 ? '（每个后端各做一次，逐后端报告）' : ''}
+              </div>
+              <ul className="mt-1 space-y-0.5">
+                {(impact.willDo.length ? impact.willDo : [{ backend: '—', proto: proto, command: '（后端模板没读到）' }])
+                  .map((w, i) => (
+                    <li key={i} className="break-all font-mono text-[10.5px] text-ink">· {w.command}</li>
+                  ))}
+              </ul>
+              {impact.willDo.length ? (
+                <div className="mt-1 text-[10.5px] text-faint">
+                  幂等：同端口重复{isAllow ? '放行' : '撤销'}不会再加/删第二条；命令返回码不算数，内核会再复查一遍。
+                </div>
+              ) : null}
+            </div>
+
+            <div className="rounded-lg border border-line bg-elevated px-2.5 py-2">
+              <div className="mb-1 text-[11px] font-semibold text-ok">不会动什么</div>
+              <ul className="space-y-0.5 text-[11px] text-muted">
+                {impact.wontTouch.map((x, i) => <li key={i}>· {x}</li>)}
+                {isAllow ? null : (
+                  <li>· <b className="text-ink">只删带 {`pcc-auto-${portNum || defaultPort}`} 标记的规则</b>，
+                    你自己手加的规则一条都不删</li>
+                )}
+              </ul>
+              {impact.backendNotes.length ? (
+                <div className="mt-1 space-y-0.5 text-[10.5px] text-faint">
+                  {impact.backendNotes.map((x, i) => <div key={i}>· {x}</div>)}
+                </div>
+              ) : null}
+            </div>
+
+            {/* ---- 云安全组：每次都要醒目说 ---- */}
+            <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2">
+              <div className="mb-1 flex items-center gap-1.5 text-[11.5px] font-semibold text-danger">
+                <AlertTriangle size={12} /> 云安全组在主机之外 —— 这一步 PCC 改不到
+              </div>
+              <div className="text-[11.5px] text-muted">
+                {impact.cloudSecurityGroup?.text
+                  || '这里只放行本机防火墙；云控制台的安全组/防火墙策略必须你自己放行（跳跃要整段 UDP）。'}
+              </div>
+              {impact.cloudSecurityGroup?.how
+                ? <div className="mt-1 text-[10.5px] text-faint">{impact.cloudSecurityGroup.how}</div> : null}
+            </div>
+
+            <div className="text-[10.5px] text-faint">
+              撤销方式：<span className="font-mono">{impact.rollback}</span>
+              {fw.ops?.ops?.[action]?.root_required ? '（要 root）' : ''}
+            </div>
+            {err ? (
+              <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px] text-danger break-words">
+                {err}
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <Hy2FirewallOutcome result={result} />
+            <div className="text-[10.5px] text-faint">
+              PCC 只透传 <span className="font-mono">kctl server firewall {action}</span>；
+              实际执行：<span className="font-mono">{(result.command || []).join(' ') || `server firewall ${action}`}</span>
+            </div>
+          </>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
 export function Hy2NodesTab() {
   const [view, setView] = useState<Hy2Overview | null>(null)
   const [loading, setLoading] = useState(true)
@@ -1906,6 +2352,8 @@ export function Hy2NodesTab() {
   const [delNode, setDelNode] = useState<Hy2Node | null>(null)
   const [delErr, setDelErr] = useState('')
   const [delBusy, setDelBusy] = useState(false)
+  /** 「放行端口 / 撤销放行」弹窗：先看影响预览再动手 */
+  const [fwTarget, setFwTarget] = useState<{ node: Hy2Node; action: 'allow' | 'deny' } | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -2012,6 +2460,13 @@ export function Hy2NodesTab() {
   const opOf = (a: string) => ops?.actions?.[a]
   const opsDisabled = (a: string) => !opOf(a)?.supported
   const opsReason = (a: string) => opOf(a)?.reason || '这台机器上不能做这个操作'
+  // 「放行端口 / 撤销放行」能不能点（真源 = kctl capabilities 的 server.firewall.allow|deny）
+  const fwAvail = view.firewall?.ops
+  const fwOps = {
+    ok: !!(fwAvail?.available && fwAvail?.ops?.allow?.supported),
+    reason: fwAvail?.reason || fwAvail?.ops?.allow?.reason
+      || '这台机器上的 kctl.sh 没有 server.firewall.allow（升级 hysteria2-core 后才有）',
+  }
 
   return (
     <div className="space-y-3">
@@ -2036,10 +2491,15 @@ export function Hy2NodesTab() {
               risk="启动会立刻占用配置里的 UDP 端口；端口被占/证书没权限时内核会 FATAL 退出，界面上会原样显示那段原文。"
               source="kctl server nodes 的 state/enabled + kctl server node start 的 final_state（hysteria2-core/docs/FEATURES.zh.md §3.17 / §3.22）" />
             <Help name="首端口放行（为什么需要放行首端口）"
-              what="Hysteria 走 UDP。开了端口跳跃时，宿主机防火墙**只需放行区间首端口**（内核在 PREROUTING 就把其它端口 REDIRECT 到首端口）；但**云厂商安全组在宿主机之外，必须放行整段 UDP**。这里显示的是 `kctl server firewall` 对首端口的真实判定。"
-              when="「—」表示没读到（不是没放行）；看到 ✗ 就先放行端口，再点「启动」，否则客户端表现为 QUIC 握手超时。"
-              risk="放行端口属于防火墙改动，PCC 只显示判定，不替你改规则。"
-              source="kctl server firewall 的 first_port_open / notes（hysteria2-core/docs/FEATURES.zh.md §3.21）" />
+              what="Hysteria 走 UDP。开了端口跳跃时，宿主机防火墙**只需放行区间首端口**（内核在 PREROUTING 就把其它端口 REDIRECT 到首端口）；但**云厂商安全组在宿主机之外，必须放行整段 UDP**。这里显示的是 `kctl server firewall` 对首端口的真实判定，「放行端口」按钮会真的替你写规则（走 kctl，改前先备份规则集）。"
+              when="「—」表示没读到（不是没放行）；看到 ✗ 就点「放行端口」，再点「启动」，否则客户端表现为 QUIC 握手超时。跳跃区间只传**首端口**（传整段会被内核拒绝）。"
+              risk="放行只改**本机**防火墙；云安全组在主机之外，PCC 改不到，必须去云控制台放行（跳跃要整段 UDP）。"
+              source="kctl server firewall 的 first_port_open / notes（hysteria2-core/docs/FEATURES.zh.md §3.21 / §3.2.1）" />
+            <Help name="放行端口会动什么（ufw / nftables / iptables 的区别）"
+              what="点「放行端口」时，PCC 只透传 `kctl server firewall allow --port P`：内核先探测**本机生效的后端**，再按后端写一条带 `pcc-auto-<端口>` 标记的规则 —— ufw → `ufw allow 端口/协议 comment ...`；nftables → 只写 PCC 自己的**独立表** `inet pcc_auto`（绝不改别人的表/链）；iptables → `-I INPUT` 插一条带 comment 的 ACCEPT。写完会用 `ufw status` / `nft list` / `iptables -S` **复查**，复查不到就是「未通过」，不会假装成功。「撤销放行」只删带这个标记的规则，你手加的规则一条都不动。"
+              when="三个后端一句话区别：**ufw** = 给人类看的 iptables 前端，规则落在 iptables 上、重启仍在；**nftables** = 新一代规则引擎、表链各自独立（但 nft 的 accept 不是终态：别的表有 policy drop 时独立表打不开端口，真正生效的是 ufw/iptables 那侧）；**iptables** = 老牌引擎、`-I INPUT` 插一条 ACCEPT 但默认不持久化，重启后要重新放行。"
+              risk="**云安全组 / NAT 网关在主机之外，这个按钮改不到**：云控制台那层必须你自己放行，跳跃要放行整段 UDP，否则客户端跳到第二个端口就被云防火墙丢了（症状同样是 QUIC 握手超时）。"
+              source="kctl server firewall allow|deny 的契约与 notes（hysteria2-core/docs/FEATURES.zh.md §3.23）" />
             <button className="btn-ghost btn-sm" onClick={() => void load()}>
               <RefreshCw size={12} /> 刷新
             </button>
@@ -2104,11 +2564,35 @@ export function Hy2NodesTab() {
                           ? <div className="mt-0.5 text-[10px] text-warn">副本落后于源</div> : null}
                       </td>
                       <td>
-                        {n.first_port_open === true
-                          ? <Badge tone="ok">已放行</Badge>
-                          : n.first_port_open === false
-                            ? <Badge tone="bad">未放行</Badge>
-                            : <span className="text-faint" title={fw?.reason || '防火墙状态没读到（PCC 不猜）'}>—</span>}
+                        <div className="flex flex-wrap items-center gap-1">
+                          {n.first_port_open === true
+                            ? <Badge tone="ok">已放行</Badge>
+                            : n.first_port_open === false
+                              ? <Badge tone="bad">未放行</Badge>
+                              : <span className="text-faint" title={fw?.reason || '防火墙状态没读到（PCC 不猜）'}>—</span>}
+                          {/* 未放行 → 直接给「放行端口」（不再只是一句静态提示）；
+                              已放行但有 pcc-auto 规则 → 给「撤销放行」。缺能力时置灰 + 原因。 */}
+                          {n.first_port_open === false ? (
+                            <button className="btn-outline btn-sm"
+                              disabled={!fwOps.ok}
+                              title={fwOps.ok
+                                ? `放行 ${nodeFirstPort(n)}/udp（先看影响预览，改前内核会备份规则集）`
+                                : fwOps.reason}
+                              onClick={() => setFwTarget({ node: n, action: 'allow' })}>
+                              <Lock size={11} /> 放行端口
+                            </button>
+                          ) : null}
+                          {nodeAutoRules(n).length ? (
+                            <button className="btn-ghost btn-sm"
+                              disabled={!fwOps.ok}
+                              title={fwOps.ok
+                                ? `撤销 PCC 自己加的规则（只删 pcc-auto-*，不动你手加的）`
+                                : fwOps.reason}
+                              onClick={() => setFwTarget({ node: n, action: 'deny' })}>
+                              撤销放行
+                            </button>
+                          ) : null}
+                        </div>
                         {n.hop?.enabled && n.hop_range_open === false
                           ? <div className="mt-0.5 text-[10px] text-warn" title="宿主侧靠 REDIRECT 仍可用；云安全组要整段放行">区间未整段</div>
                           : null}
@@ -2156,9 +2640,20 @@ export function Hy2NodesTab() {
             : <><Lock size={10} className="mr-1 inline align-[-1px]" />{ops?.reason || '启停能力不可用'}（按钮已置灰）</>}
           {fw?.available
             ? <> · 防火墙后端：<span className="font-mono">{fw.backend || '—'}</span>
-                {fw.active === false ? '（未启用）' : ''} · 已放行条目 {fw.ports_open_count}</>
+                {fw.active === false ? '（未启用）' : ''} · 已放行条目 {fw.ports_open_count}
+                {fw.auto_rules_count ? <> · PCC 加的规则 {fw.auto_rules_count} 条（可撤销）</> : null}</>
             : <> · 防火墙状态：<span className="font-mono">没读到</span>（{fw?.reason || '—'}）</>}
+          {fwAvail?.available
+            ? <> · 放行走 <span className="font-mono">kctl server firewall allow|deny</span>
+                （改前备份规则集、只删 pcc-auto 标记的规则）</>
+            : <> · <Lock size={10} className="mx-1 inline align-[-1px]" />放行能力不可用：{fwOps.reason}</>}
         </div>
+        {fw?.cloud_security_group?.text ? (
+          <div className="border-t border-danger/20 bg-danger-soft/40 px-3 py-2 text-[10.5px] leading-relaxed text-danger">
+            <AlertTriangle size={10} className="mr-1 inline align-[-1px]" />
+            {fw.cloud_security_group.text}
+          </div>
+        ) : null}
         {fw?.notes?.length ? (
           <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-muted">
             {fw.notes.slice(0, 3).map((x, i) => <div key={i}>· {x}</div>)}
@@ -2206,6 +2701,13 @@ export function Hy2NodesTab() {
           )}
         </div>
       </Modal>
+
+      {/* 放行 / 撤销：影响预览 + 三态（与删除同一个"先看再动"） */}
+      {fwTarget ? (
+        <Hy2FirewallDialog view={view} node={fwTarget.node} action={fwTarget.action}
+          onClose={() => setFwTarget(null)}
+          onDone={() => void load()} />
+      ) : null}
     </div>
   )
 }
