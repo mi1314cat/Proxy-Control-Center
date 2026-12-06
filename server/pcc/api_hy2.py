@@ -1048,8 +1048,8 @@ def _register_share(router, ctx: Ctx) -> None:
 
         幂等：同节点同格式已发布过 → 返回原链接（`created:false`）。
         内容 = 上面 GET 导出的该格式片段，发布到用户自己的分享服务（可单独 revoke）。
-        xray / hysteria 原生给 `supported:false + reason`（前者没有 hy2 出站，
-        后者没有订阅机制），**不给假链接**。
+        xray / hysteria 原生给 `supported:false + reason`（xray 核心没有订阅/URL 拉取机制，
+        后者只认配置文件/链接），**不给假链接**。
         """
         role_mod.require_capability(hy2.export_capability())
         body = req.json({})

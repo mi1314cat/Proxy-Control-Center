@@ -3656,13 +3656,14 @@ def summarize(view: dict) -> str:
 EXPORT_FORMATS = ("hysteria", "mihomo", "sing-box", "xray", "share-url")
 #: 卡片顺序（all 由前端按这个顺序展示）
 EXPORT_FORMAT_ORDER = ("hysteria", "mihomo", "sing-box", "xray")
-#: 订阅链接支持的内核格式（hysteria 原生没有订阅协议；xray 没有 hy2 出站）
+#: 订阅链接支持的内核格式（hysteria 原生只认配置文件/链接；xray 核心没有订阅/URL 拉取机制）
 SUBSCRIPTION_FORMATS = ("mihomo", "sing-box", "xray", "hysteria")
 SUBSCRIPTION_UNSUPPORTED = {
     "hysteria": ("hysteria 原生客户端没有订阅/URL 拉取机制（它只认配置文件或 hysteria2:// 链接），"
                  "所以这一栏不给订阅链接——请用上面的「节点配置」或分享链接"),
-    "xray": ("xray 没有 hysteria2 出站协议，给它订阅链接也用不了（实测 xray run -test："
-             "infra/conf: unknown config id: hysteria2）"),
+    "xray": ("xray 核心本身没有订阅/URL 拉取机制（订阅是 v2rayN / v2rayA 这类客户端的活），"
+             "所以这一栏不给订阅链接——请用上面的「节点配置」，那是**整份**配置，"
+             "存成 json 直接 `xray run -c` 就能跑"),
 }
 #: 订阅内容的媒体类型（分享服务按它回 Content-Type）
 _SUB_CONTENT_TYPES = {
@@ -3699,7 +3700,7 @@ EXPORT_FORMAT_LABELS = {
     "hysteria": "hysteria 原生（官方客户端，支持 ECH 与端口跳跃）",
     "mihomo": "mihomo / Clash.Meta（proxies 片段）",
     "sing-box": "sing-box（outbounds 片段）",
-    "xray": "xray（不支持 hysteria2）",
+    "xray": "xray（≥26.x，协议名 hysteria：整份客户端配置）",
     "share-url": "分享链接（hysteria2:// URI）",
 }
 

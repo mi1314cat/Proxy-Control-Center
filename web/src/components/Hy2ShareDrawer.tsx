@@ -6,8 +6,8 @@
  *      每张客户端卡片里**两段式切换**（`节点配置` / `订阅链接`）+ **一个主按钮**，
  *      不是一个卡片堆四个按钮；
  *    * "开了 ECH 只能用它自己的客户端连" → 实测**不成立**（不带 ECH 也连得上，只是 SNI 明文；
- *      hysteria/mihomo/sing-box 三家都能真的用上 ECH）。所以这里按**每个客户端能不能携带
- *      tls.ech** 给徽标，只有真的用不了的（xray 没有 hy2 出站）才置灰并写明原因；
+ *      hysteria/mihomo/sing-box/xray 四家都能真的用上 ECH）。所以这里按**每个客户端能不能携带
+ *      tls.ech** 给徽标，只有真的用不了的格式才置灰并写明原因（当前四家都可用）；
  *    * "分享链接含凭据，请勿公开发布" → 顶部/底部各一处警示，撕不掉的。
  *
  *  数据来源只有一条：`GET/POST /api/client/hysteria2/node/export`（PCC 只透传 kctl，
@@ -110,7 +110,7 @@ const CARD_META: Record<CardId, { short: string; sub: string; kernel: string }> 
   hysteria: { short: 'hysteria', sub: '官方客户端', kernel: '原生 yaml / hysteria2:// 链接' },
   mihomo: { short: 'mihomo', sub: 'Clash.Meta', kernel: 'proxies 片段 / 订阅' },
   'sing-box': { short: 'sing-box', sub: 'SagerNet', kernel: 'outbounds 片段 / 订阅' },
-  xray: { short: 'xray', sub: 'Xray-core', kernel: '不支持 HY2' },
+  xray: { short: 'xray', sub: 'Xray-core', kernel: 'xray ≥26.x（协议名 hysteria）' },
 }
 type Mode = 'config' | 'subscription'
 
@@ -280,7 +280,8 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   const echClients = view?.tls.ech.clients || {}
   const echEnabled = !!view?.tls.ech.enabled
 
-  // 每张卡默认落在"节点配置"；订阅链接只对 mihomo/sing-box 有（xray/hysteria 后端会明确拒绝）
+  // 每张卡默认落在"节点配置"；订阅链接只对 mihomo/sing-box 有（xray 核心没有订阅机制、
+  // hysteria 原生只认配置文件 —— 后端对这两个会明确拒绝，前端就不给按钮）
   const modeOf = (id: string): Mode => mode[id] || 'config'
 
   return (
@@ -345,10 +346,11 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                 把 ECH 材料写进配置了
               </div>
               <div className="mt-1 text-muted">
-                实测（内核 v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7）三家都<b>真的</b>用上了 ECH；
-                <b>不带 ECH 的客户端也照样能连上</b>，只是 SNI 变成明文 ——
+                实测（内核 v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7 / xray 26.3.27）四家都<b>真的</b>
+                用上了 ECH；<b>不带 ECH 的客户端也照样能连上</b>，只是 SNI 变成明文 ——
                 所以 ECH 是"隐私开关"，不是"访问控制"，这里不拿它当白名单（证据见内核
                 <code className="font-mono"> docs/ECH-GATE.md</code>）。
+                xray 的字段是 <code className="font-mono">tlsSettings.echConfigList</code>（base64）。
               </div>
             </div>
           )}
@@ -444,6 +446,11 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                             {f?.ech?.field && echEnabled
                               ? <span className="ml-1 font-mono">ECH 字段：{f.ech.field}</span> : null}
                           </div>
+                          {f?.note ? (
+                            <div className="mt-1 rounded-lg border border-line bg-elevated/40 p-2 text-[10.5px] leading-relaxed text-muted">
+                              {f.note}
+                            </div>
+                          ) : null}
                           {id === 'hysteria' && shareUrl && (
                             <div className="mt-2 rounded-lg border border-line bg-elevated/40 p-2">
                               <div className="flex items-center justify-between gap-2">
@@ -511,7 +518,9 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                           )}
                           {id === 'xray' && (
                             <div className="mt-1 text-[10.5px] text-faint">
-                              xray 没有 hysteria2 出站，给它订阅链接也用不了 —— 宁可不给。
+                              xray 核心本身没有订阅/URL 拉取机制（那是 v2rayN / v2rayA 这类客户端的事），
+                              所以这张卡只有「节点配置」——配置是<b>整份</b>的，存成 json 直接
+                              <code className="mx-0.5 font-mono">xray run -c</code> 就能跑。
                             </div>
                           )}
                         </div>
@@ -560,10 +569,10 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             显示完整凭据（关掉则脱敏，只看前缀）
           </label>
           <div className="flex items-center gap-1.5">
-            <Help name="为什么四张卡只有三张能用" source="FEATURES.zh.md §3.25"
-              what="四类片段全部由内核 `kctl server node export` 生成：hysteria 原生 / mihomo / sing-box / xray。"
-              when="xray 那张恒不可用：xray 没有 hysteria2 出站协议（实测 xray run -test 报 unknown config id: hysteria2），给它编一份配置只会让你拿着连不上。"
-              risk="别把不同客户端的片段混用：sing-box 的 tls.ech 必须是 PEM，hysteria 的 tls.ech 必须是 base64，混了就握手失败。" />
+            <Help name="四张卡各自的坑" source="docs/XRAY-HY2-EXPORT.md"
+              what="四类配置全部由内核 `kctl server node export` 生成：hysteria 原生 / mihomo / sing-box / xray（四家都可用）。"
+              when="xray 只吃 ≥26.x：协议名是 hysteria（不是 hysteria2），端口跳跃要 finalmask.quicParams.udpHop 且 interval 必填、带宽要带单位。xray run -test 通过不代表字段生效（搬家的字段只打 warning 或被静默丢弃）。"
+              risk="别把不同客户端的片段混用：sing-box 的 tls.ech 必须是 PEM，hysteria/xray 的 ECH 是 base64，混了就握手失败。" />
             <button className="btn-outline btn-sm" onClick={() => void load(reveal)} disabled={loading}>
               {loading ? <Spinner /> : <RefreshCw size={12} />} 重新导出
             </button>

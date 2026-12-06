@@ -1,7 +1,7 @@
 # HY2 单节点分享（配置导出 + 订阅链接）与中继服务端可写
 
-> 版本：PCC 2.1 · 对应内核 `hysteria2-core` 提交 `71f978a` / `45db27f`（`kctl server node export`、
-> `kctl server relay server set|show`）。
+> 版本：PCC 2.1 · 对应内核 `hysteria2-core` 提交 `71f978a` / `45db27f` / `464bef7`（`kctl server node export`、
+> `kctl server relay server set|show`；`464bef7` 是 **xray 导出** + 更正「xray 不支持 HY2」的错误结论）。
 >
 > 三件用户需求：① 单节点分享（M/SB/X 都能连）② ECH 闸门 ③ 中继向导第 1 步可编辑。
 
@@ -22,26 +22,31 @@
 
 `kctl server node export --name N --format <hysteria|mihomo|sing-box|xray|share-url|all> [--host H] [--reveal]`
 
+> `xray` 这一格以前被判成"不支持"——**那条结论已经作废**：它是把协议名写成 `hysteria2`
+> 得出的（Xray 侧协议名是 `hysteria`）。改对之后 CC 真机 xray 26.3.27 直接 204。
+> 逐条字段契约与否定实验见内核 `docs/XRAY-HY2-EXPORT.md`。
+
 | 格式 | 产物 | 备注 |
 |---|---|---|
 | `hysteria` | 原生客户端 yaml | `tls.ech` 是 **base64 字符串**；端口跳跃体现在 `server: host:起-止` + `transport.udp.hopInterval` |
 | `mihomo` | `proxies:` 片段 | `ports` + `hop-interval` + `ech-opts.config`(base64) |
 | `sing-box` | `outbounds` JSON | `server_ports:["起:止"]`（**冒号**）+ `hop_interval` + `tls.ech.config`(**PEM**) |
-| `xray` | ❌ 恒 `supported:false` | xray 没有 hysteria2 出站（实测 `unknown config id: hysteria2`） |
+| `xray` | **整份客户端配置** | 协议名是 `hysteria`（`version:2`，**不是** hysteria2）；`network/method="hysteria"`；auth 只在 `hysteriaSettings.auth`；带宽 `finalmask.quicParams.brutalUp/brutalDown`（带单位）；端口跳跃 `finalmask.quicParams.udpHop{ports,interval(秒,必填≥5)}`；混淆 `finalmask.udp[{type:salamander}]`；ECH `tlsSettings.echConfigList`。需 xray **≥26.3.27**（CC 真机实测 204） |
 | `share-url` | `hysteria2://` URI | 含 `insecure`/`sni`/`alpn`/`obfs`/`upmbps`/`downmbps`/`mport`/`ech` |
 
 PCC **不生成任何片段**：`formats[].config` 是内核原样输出，PCC 只做排序/补标签/脱敏标记透传。
 
 ## 3. ECH 闸门（实测口径，不是猜的）
 
-内核实测（v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7 / xray 26.11.9，证据见内核 `docs/ECH-GATE.md`）：
+内核实测（v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7 / xray 26.3.27，证据见内核
+`docs/ECH-GATE.md` 与 `docs/XRAY-HY2-EXPORT.md`）：
 
-* 节点开 ECH **不是访问控制**：不配 `tls.ech` 的 hysteria/mihomo/sing-box **照样连上**（SNI 明文）；
-* 三家都能**真的**用上 ECH（给错的 ECH 配置 → `CRYPTO_ERROR 0x150 (remote): tls: internal error`）；
-* xray 没有 hysteria2 出站 → 与 ECH 无关地不可用。
+* 节点开 ECH **不是访问控制**：不配 `tls.ech` 的 hysteria/mihomo/sing-box/xray **照样连上**（SNI 明文）；
+* 四家都能**真的**用上 ECH（给错的 ECH 配置 → `CRYPTO_ERROR 0x150`）；
+* **xray 也支持 ECH**（字段 `tlsSettings.echConfigList`）：填假值 → `CRYPTO_ERROR 0x150 malformed ECHConfigList`，填真值 → 204。
 
-所以 UI 不是"非 hysteria 全灰"，而是：**能带 `tls.ech` 的三张卡给配置 + 打「ECH 已下发」徽标**，
-xray 那张置灰并写明原因。这个选择写死在 `Hy2ShareDrawer.tsx`，并用 `tests/test_hy2_share.py`
+所以 UI 不是"非 hysteria 全灰"，而是：**能带 `tls.ech` 的卡都给配置 + 打「ECH 已下发」徽标**
+（当前四张都能）。这个选择写死在 `Hy2ShareDrawer.tsx`，并用 `tests/test_hy2_share.py`
 的 `ExportContractTest.test_ech_clients_surface_per_client_support` 盯住契约。
 
 ## 4. 订阅链接（走用户自己的分享服务）
@@ -51,8 +56,8 @@ xray 那张置灰并写明原因。这个选择写死在 `Hy2ShareDrawer.tsx`，
 * `scope` 恒为 `single-node`（内容就是这一个节点）；
 * **幂等**：同节点同格式已发布 → 复用原链接（`created:false`），不重复建；
 * 可单独撤销：复用既有 `share.manage` / `/api/shares/live/action`（`revoke`/`regenerate`/`ttl`/`max_uses`）；
-* `xray` / `hysteria` 原生：`supported:false` + reason（前者没有 HY2 出站，后者没有订阅机制）——
-  **不给假链接**；
+* `xray` / `hysteria` 原生：`supported:false` + reason（xray 核心没有订阅/URL 拉取机制，
+  hysteria 原生只认配置文件/链接）——**不给假链接**；
 * 分享服务不可用（没装 / health 非 200）→ `available:false` + 每个格式一条 reason。
 
 **不要把两种订阅混用**：PCC 的四合一 `/sub/<token>/<内核>` 里，

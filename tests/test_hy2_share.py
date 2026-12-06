@@ -8,7 +8,10 @@
 这一组测试盯的是**契约与唯一路径**，不是实现细节：
   * 四类片段只来自 `kctl server node export`（argv 逐字断言）；PCC 不拼配置、不写文件。
   * 脱敏默认开：不带 `--reveal` 时内核给脱敏值；`reveal:true` 才加这个 flag。
-  * ECH 闸门：xray 恒 `supported:false`（没有 hysteria2 出站），mihomo/sing-box 带各自 ech 字段。
+  * ECH 闸门：四家都能带各自的 ech 字段（hysteria `tls.ech` / mihomo `ech-opts.config` /
+    sing-box `tls.ech.config`(PEM) / xray `tlsSettings.echConfigList`）——**xray 也支持**。
+  * xray 导出：协议名是 `hysteria`（不是 hysteria2），带宽/端口跳跃/混淆都在 finalmask 里，
+    形状由内核决定，PCC 只透传（本文件断言"透传后仍是这个形状"，防某天被谁在 PCC 里手改成假配置）。
   * 订阅链接走用户自己的分享服务：内容 = 单节点配置，`scope=single-node`，可单独 revoke；
     同节点同格式已存在时**复用**（不重复创建）；分享服务不可用 → 明确 reason，不给假链接。
   * 中继服务端写：`kctl server relay server set`（argv 逐字断言，`--auth` 在回显里打码），
@@ -39,6 +42,33 @@ WEB = os.path.join(ROOT, "web", "src")
 # ------------------------------------------------------------------ fixture: kctl 导出
 ECH_CLIENT_LIST = "ADv+DQA34wAgACAAB4umOUvLm3gNmivWAozgTTxzpNBNsBhgyL5s0eXregAEAAEAAQAIYmluZy5jb20AAA=="
 
+# 内核 `kctl server node export --format xray` 的真实输出（凭据脱敏后）。
+# 这里刻意写成**字面量**而不是"由测试拼一份"：断言的是"内核给什么就透传什么"。
+XRAY_CONFIG = json.dumps({
+    "log": {"loglevel": "warning"},
+    "inbounds": [
+        {"tag": "socks-in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks",
+         "settings": {"udp": True}},
+        {"tag": "http-in", "listen": "127.0.0.1", "port": 8080, "protocol": "http"},
+    ],
+    "outbounds": [
+        {"tag": "hy2-rnhy2-1", "protocol": "hysteria",
+         "settings": {"version": 2, "address": "198.51.100.10", "port": 59860},
+         "streamSettings": {
+             "network": "hysteria", "method": "hysteria", "security": "tls",
+             "tlsSettings": {"serverName": "node-a.example.org", "alpn": ["h3"],
+                             "echConfigList": ECH_CLIENT_LIST},
+             "hysteriaSettings": {"version": 2, "auth": "GuTXue…"},
+             "finalmask": {
+                 "quicParams": {"brutalUp": "50mbps", "brutalDown": "200mbps",
+                                "udpHop": {"ports": "59860-59875", "interval": 30}},
+                 "udp": [{"type": "salamander", "settings": {"password": "dea5df…"}}],
+             },
+         }},
+        {"tag": "direct", "protocol": "freedom"},
+    ],
+}, ensure_ascii=False, indent=2) + "\n"
+
 EXPORT = {
     "name": "rnhy2-1", "file": "/etc/hysteria/rnhy2-1.yaml",
     "host": "198.51.100.10", "port": 59860, "port_spec": "59860-59875",
@@ -62,8 +92,8 @@ EXPORT = {
                             "mihomo": {"supported": True, "field": "ech-opts.config(base64)"},
                             "sing-box": {"supported": True,
                                          "field": "tls.ech.config(ECH CONFIGS pem)"},
-                            "xray": {"supported": False, "field": "",
-                                     "reason": "xray 没有 hysteria2 出站协议"},
+                            "xray": {"supported": True,
+                                     "field": "tlsSettings.echConfigList(base64)"},
                         },
                         "unsupported_reason": "节点已启用 ECH：需要客户端提供 tls.ech 配置列表",
                     }}},
@@ -86,10 +116,13 @@ EXPORT = {
                      "ech": {"supported": True, "embedded": True, "field": "tls.ech.config",
                              "value": "-----BEGIN ECH CONFIGS-----\nx\n-----END ECH CONFIGS-----\n"},
                      "credentials_masked": False, "reason": ""},
-        "xray": {"supported": False, "label": "xray", "config": None, "share_url": None,
-                 "lang": "", "download_name": "",
-                 "ech": {"supported": False, "embedded": False, "field": "", "value": None},
-                 "reason": "xray 没有 hysteria2 出站协议：实测 Xray 26.11.9 报 unknown config id: hysteria2"},
+        "xray": {"supported": True, "label": "xray（≥26.x；协议名是 hysteria）",
+                 "config": XRAY_CONFIG, "share_url": None,
+                 "lang": "json", "download_name": "rnhy2-1.xray.json",
+                 "ech": {"supported": True, "embedded": True,
+                         "field": "tlsSettings.echConfigList", "value": ECH_CLIENT_LIST},
+                 "credentials_masked": False, "reason": "",
+                 "note": "给的是整份客户端配置：outbounds[0] 就是本节点"},
     },
     "share_url": "hysteria2://GuTXue@1.2.3.4:59860/?sni=node-a.example.org&mport=59860-59875",
     "contains_credentials": True, "masked": False,
@@ -391,13 +424,67 @@ class ExportContractTest(_Base):
         self.assertEqual(body["formats"][0]["lang"], "yaml")
         self.assertEqual(body["formats"][2]["lang"], "json")
 
-    def test_xray_is_unsupported_with_reason(self):
+    def test_xray_export_is_full_hysteria_config(self):
+        """xray 卡必须给**整份**配置，且协议名是 hysteria（不是 hysteria2）。
+
+        HTTP 侧只能断言"透传的形状"；"这份配置真能连"由内核仓 docs/XRAY-HY2-EXPORT.md 的
+        CC 真机证据（204 + 出口 IP）负责 —— PCC 不生成配置，也不假装验证过连通性。
+        """
         _, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
                             query={"node": "rnhy2-1"})
         xray = [f for f in body["formats"] if f["id"] == "xray"][0]
-        self.assertFalse(xray["supported"])
-        self.assertIn("hysteria2", xray["reason"])
-        self.assertEqual(xray["config"], "")
+        self.assertTrue(xray["supported"])
+        self.assertEqual(xray["lang"], "json")
+        self.assertTrue(xray["download_name"].endswith(".xray.json"))
+        cfg = json.loads(xray["config"])
+        ob = cfg["outbounds"][0]
+        self.assertEqual(ob["protocol"], "hysteria")          # 不是 hysteria2
+        self.assertEqual(ob["settings"]["version"], 2)
+        self.assertEqual(ob["settings"]["port"], 59860)       # 跳跃区间用首端口
+        ss = ob["streamSettings"]
+        self.assertEqual(ss["network"], "hysteria")
+        self.assertEqual(ss["method"], "hysteria")
+        self.assertEqual(ss["security"], "tls")
+        self.assertEqual(ss["tlsSettings"]["serverName"], "node-a.example.org")
+        self.assertEqual(ss["tlsSettings"]["alpn"], ["h3"])
+        # auth 只认 hysteriaSettings.auth（放 settings.auth 会 auth failed）
+        self.assertEqual(ss["hysteriaSettings"]["auth"], "GuTXue…")
+        self.assertNotIn("auth", ob["settings"])
+
+    def test_xray_hop_and_bandwidth_live_in_finalmask(self):
+        """端口跳跃/带宽/混淆都在 finalmask 里（不在 hysteriaSettings）。
+
+        这三个字段是内核实测出来的位置：写错位置不报错、静默失效 —— 所以这里钉死形状。
+        """
+        _, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                            query={"node": "rnhy2-1"})
+        cfg = json.loads([f for f in body["formats"] if f["id"] == "xray"][0]["config"])
+        ss = cfg["outbounds"][0]["streamSettings"]
+        self.assertNotIn("up", ss["hysteriaSettings"])
+        self.assertNotIn("udphop", ss["hysteriaSettings"])
+        fm = ss["finalmask"]
+        qp = fm["quicParams"]
+        self.assertEqual(qp["udpHop"]["ports"], "59860-59875")
+        # interval 是数字秒且必填：漏写时 -test 仍 OK，但客户端一拨号就 panic
+        self.assertIsInstance(qp["udpHop"]["interval"], int)
+        self.assertGreaterEqual(qp["udpHop"]["interval"], 5)
+        # 带宽是带单位的字符串（裸数字会被内核整份拒收）
+        self.assertRegex(qp["brutalUp"], r"^[0-9.]+mbps$")
+        self.assertRegex(qp["brutalDown"], r"^[0-9.]+mbps$")
+        # 节点开了 salamander 就必须带，否则握手失败
+        self.assertEqual(fm["udp"][0]["type"], "salamander")
+        self.assertTrue(fm["udp"][0]["settings"]["password"])
+
+    def test_xray_ech_field_is_ech_config_list(self):
+        """xray 的 ECH 字段是 tlsSettings.echConfigList（std base64），不是 tls.ech。"""
+        _, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                            query={"node": "rnhy2-1"})
+        xray = [f for f in body["formats"] if f["id"] == "xray"][0]
+        self.assertTrue(xray["ech"]["supported"])
+        self.assertEqual(xray["ech"]["field"], "tlsSettings.echConfigList")
+        cfg = json.loads(xray["config"])
+        self.assertEqual(cfg["outbounds"][0]["streamSettings"]["tlsSettings"]["echConfigList"],
+                         ECH_CLIENT_LIST)
 
     def test_ech_clients_surface_per_client_support(self):
         _, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
@@ -406,7 +493,12 @@ class ExportContractTest(_Base):
         self.assertTrue(ech["enabled"])
         self.assertEqual(ech["public_name"], "www.microsoft.com")
         self.assertTrue(ech["clients"]["mihomo"]["supported"])
-        self.assertFalse(ech["clients"]["xray"]["supported"])
+        # xray 也能带 ECH（tlsSettings.echConfigList）——旧结论"xray 不支持"已作废
+        self.assertTrue(ech["clients"]["xray"]["supported"])
+        self.assertIn("echConfigList", ech["clients"]["xray"]["field"])
+        for client in ("hysteria", "mihomo", "sing-box", "xray"):
+            self.assertTrue(ech["clients"][client]["supported"], client)
+            self.assertTrue(ech["clients"][client]["field"], client)
 
     def test_bad_node_name_is_400_and_no_kctl_call(self):
         status, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
@@ -447,7 +539,9 @@ class SubscriptionTest(_Base):
         self.assertTrue(fm["mihomo"]["url"].startswith("/share/"))
         self.assertTrue(fm["sing-box"]["supported"])
         self.assertFalse(fm["xray"]["supported"])
-        self.assertIn("hysteria2", fm["xray"]["reason"])
+        # 理由是"xray 核心没有订阅/URL 拉取机制"，不是"不支持 HY2"（后者已作废）
+        self.assertIn("订阅", fm["xray"]["reason"])
+        self.assertNotIn("hysteria2", fm["xray"]["reason"])
         self.assertFalse(fm["hysteria"]["supported"])
         self.assertIn("订阅", fm["hysteria"]["reason"])
         # 只给 mihomo/sing-box 各建一条（xray/hysteria 不给假链接）
@@ -617,6 +711,42 @@ class ShareUiContractTest(unittest.TestCase):
     def test_drawer_explains_ech_is_not_access_control(self):
         self.assertIn("不是\"访问控制\"", self.drawer.replace("**", ""))
         self.assertIn("ECH", self.drawer)
+
+    def test_xray_card_is_not_greyed(self):
+        """xray 卡不许再置灰：徽标写版本要求，且不再有"恒不可用/不支持"的说法。"""
+        self.assertIn("xray ≥26.x（协议名 hysteria）", self.drawer)
+        self.assertNotIn("不支持 HY2", self.drawer)
+        self.assertNotIn("恒不可用", self.drawer)
+        # 「节点配置」模式对四张卡都开放（置灰只由 supported 决定，xray 现在 supported=true）
+        self.assertIn("const supported = !!f?.supported", self.drawer)
+
+    def test_drawer_explains_xray_has_no_subscription_mechanism(self):
+        """xray 卡不给订阅链接的理由必须是"核心没有订阅机制"，不是"不支持 HY2"。"""
+        self.assertIn("xray 核心本身没有订阅", self.drawer)
+        self.assertNotIn("xray 没有 hysteria2", self.drawer)
+
+    def test_docs_and_ui_have_no_stale_xray_claim(self):
+        """全局扫一遍：UI/文档/后端里不许再留"xray 没有 hysteria2 出站"这类错误说法。"""
+        stale = ("没有 hysteria2 出站", "不支持 hysteria2", "恒 supported:false",
+                 "xray（不支持", "unknown config id")
+        roots = [os.path.join(ROOT, "web", "src"), os.path.join(ROOT, "docs"),
+                 os.path.join(ROOT, "server", "pcc")]
+        hits = []
+        for root in roots:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in ("node_modules", "dist")]
+                for fn in filenames:
+                    if not fn.endswith((".tsx", ".ts", ".md", ".py")):
+                        continue
+                    path = os.path.join(dirpath, fn)
+                    try:
+                        text = _read(path)
+                    except OSError:
+                        continue
+                    for bad in stale:
+                        if bad in text:
+                            hits.append(f"{os.path.relpath(path, ROOT)}: {bad}")
+        self.assertEqual(hits, [], "残留的错误说法：" + "; ".join(hits))
 
     def test_node_row_has_share_button(self):
         self.assertIn("Hy2ShareDrawer", self.workspace)
