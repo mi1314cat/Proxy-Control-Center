@@ -164,11 +164,15 @@ class NodeCreateDispatchTest(unittest.TestCase):
             self.assertFalse(self.rows[i]["form"], self.rows[i])
 
     def test_form_tab_id_matches_the_workspace_tab(self):
-        # KernelWorkspace 的 TabId 与这个常量必须是同一个值，否则切不过去
-        self.assertEqual(self.tab["tab"], "hy2nodes")
+        # KernelWorkspace 的 TabId 与这个常量必须是同一个值，否则切不过去。
+        # PCC 2.1：建节点表单从「节点与中继」搬到了「节点」Tab —— 那本来就是节点该在的地方
+        # （用户："我发现节点里面没有，而是在『节点与中继』里面有这个东西"）。
+        self.assertEqual(self.tab["tab"], "nodes")
         src = _read(WEB, "pages", "KernelWorkspace.tsx")
-        self.assertIn("'hy2nodes'", src)
+        self.assertIn("'nodes'", src)
         self.assertIn("HY2_NODE_FORM_TAB", src)
+        # 中继页的旧 id 仍在（现在叫「中继与分流」，只放中继/分流，不再有节点表）
+        self.assertIn("'hy2nodes'", src)
 
 
 @unittest.skipUnless(NODE, "本机没有 node，跳过纯函数真值测试（源码自查仍在跑）")

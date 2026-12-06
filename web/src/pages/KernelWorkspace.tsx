@@ -22,7 +22,7 @@ import {
 } from '../components/ui'
 import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
 import {
-  Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2ShuntTab,
+  Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2NodesTab, Hy2ShuntTab,
 } from '../components/Hy2Workspace'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
@@ -64,11 +64,15 @@ interface PanelInfo {
 const STRUCTURE_TAB: { id: TabId; label: string; icon: LucideIcon } =
   { id: 'structure', label: '来源与分组', icon: Layers }
 
-/** 只在 hysteria2 出现的 Tab：节点 / 中继 / 分流的只读聚合（kctl 三条只读命令）。
- *  为什么单独一个 Tab 而不是塞进「节点」：HY2 的节点、中继、分流是三份不同的产物，
- *  而且都是只读，混进通用节点表会让人以为能在 Web 里增删。 */
+/** 只在 hysteria2 出现的 Tab：**中继与分流**。
+ *
+ *  以前这里叫「节点与中继」并且渲染了第二张节点表 —— 用户直接问
+ *  "我发现节点里面没有，而是在『节点与中继』里面有这个东西，这两个到底有什么区别？"
+ *  答案就是：它们本来就是同一批磁盘节点，只是被放错了地方。
+ *  PCC 2.1 起节点（含未启动的）只在「节点」Tab 出现一次，这里只剩
+ *  中继产物（客户端 tcpForwarding/udpForwarding）与分流的指路。 */
 const HY2_TAB: { id: TabId; label: string; icon: LucideIcon } =
-  { id: 'hy2nodes', label: '节点与中继', icon: Network }
+  { id: 'hy2nodes', label: '中继与分流', icon: Network }
 
 /** 只在 hysteria2 出现的 Tab：出站（outbounds）+ ACL 分流规则。
  *  单独一个 Tab 是因为它是用户真正会问的那件事 —— "我 gpt.com 能不能从指定出口出"：
@@ -354,9 +358,11 @@ export default function KernelWorkspace() {
           </div>
         )}
         {activeTab === 'nodes' && (
-          <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
-            onAdd={() => openNodeCreate()}
-            onTask={setTaskId} />
+          isHy2 ? <Hy2NodesTab /> : (
+            <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
+              onAdd={() => openNodeCreate()}
+              onTask={setTaskId} />
+          )
         )}
         {activeTab === 'hy2nodes' && isHy2 && <Hy2NodesRelayTab />}
         {activeTab === 'hy2shunt' && isHy2 && <Hy2ShuntTab />}

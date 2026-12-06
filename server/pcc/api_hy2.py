@@ -16,6 +16,13 @@
            check = 端口范围 / 与本机已有节点区间冲突 / 与真实占用冲突 / 跳跃起点联动。
            不写文件、不启停服务；写路径仍然只有 POST .../node 一个。
 
+节点启停 / 删除（PCC 2.1 追加，admin + nodes.manage；client 角色 403）：
+    POST   /api/client/hysteria2/node/action    {node, action: start|stop|restart}
+    POST   /api/client/hysteria2/node/delete    {node, confirm: "DELETE"}
+         → 唯一路径是 `kctl server node start|stop|restart|delete`；PCC 不碰 systemd。
+           启停三态：OK（带 final_state）/ *_FAILED（带 kernel_error 原文 + log_tail）/
+           ROLLED_BACK（共用状态机的回滚态，目前内核不会发）。**建完不自动启动**。
+
 出站与分流（PCC 2.1 追加，全部 admin + nodes.manage；client 角色 403）：
     POST   /api/client/hysteria2/shunt/outbound   {node, tag, type, addr, port, user?, pass?}
     POST   /api/client/hysteria2/shunt/rule       {node, match, value, outbound}
@@ -81,6 +88,36 @@ SHUNT_STATUS = {
 #: apply 会走到的那几个 code（这几种失败要把 payload 里的三态字段全带上）
 _APPLY_CODES = ("VALIDATION_FAILED", "PREFLIGHT_FAILED", "RESTART_FAILED",
                 "ROLLED_BACK", "ROLLBACK_FAILED")
+
+#: 节点启停的 code → HTTP（内核 node_ctl_core 的状态机）
+#:   START_FAILED/RESTART_FAILED/STOP_FAILED = 请求没错，是这台机器上的服务没起来/没停下
+#:   → 500（带 kernel_error 原文与 final_state，用户照着修）；
+#:   ROLLED_BACK → 409（已恢复旧状态，属于"冲突：你要的结果没达成，但环境是好的"）。
+NODE_STATUS = {
+    **KCTL_STATUS,
+    "MISSING_DEPENDENCY": 503,
+    "PERMISSION": 403,
+    "START_FAILED": 500,
+    "RESTART_FAILED": 500,
+    "STOP_FAILED": 500,
+    "ROLLED_BACK": 409,
+    "ROLLBACK_FAILED": 500,
+}
+
+
+def _node_api_error(e, action: str, node: str) -> ApiError:
+    """启停失败的 ApiError：detail 里带上**完整**三态现场（前端只画，不再猜）。"""
+    data = e.detail if isinstance(e.detail, dict) else {}
+    payload = hy2._node_action_payload({**data}, action, node)
+    # 内核 payload 里的 code 有时在 data.code，有时只有外层 code —— 以外层为准更可靠
+    payload["state"] = str(e.code)
+    payload["kctl"] = {"code": str(e.code), "message": e.message}
+    label = hy2.NODE_ACTION_LABELS.get(action, action)
+    msg = f"内核拒绝{label}节点 {node}（{e.code}）：{e.message or '没有给出原因'}"
+    err = payload.get("kernel_error") or ""
+    if err and err not in msg:
+        msg += f"｜内核原文：{err}"
+    return ApiError(NODE_STATUS.get(e.code, 500), str(e.code).lower(), msg, payload)
 
 
 def _kctl_api_error(e, what: str) -> ApiError:
@@ -281,6 +318,90 @@ def _register_shunt(router, ctx: Ctx) -> None:
                target=f"hysteria2/{values['node']}",
                detail={"ok": True, "state": result["state"], "unit": result["unit"],
                        "preflight": result["preflight"], "command": result["command"]})
+        return result
+
+
+def _register_node_ops(router, ctx: Ctx) -> None:
+    """节点启停 / 删除（三条写命令的**唯一**路径都是 `kctl server node ...`）。
+
+    为什么这三条要在 Web 里做：用户原话
+      "我尝试创建了一个，创建成功了，但它是停止的状态，为什么？"
+      "期望：建完能直接启动，并且一目了然。"
+    所以：建完提示"未启动" + 一键启动（本文件 `.../node/action`），
+    以及节点表上的 启动/停止/重启/删除 按钮。
+    **但默认不自动启动** —— 仍然是"先看再动"（建完先看配置/端口，再手点启动）。
+    """
+
+    @router.post("/api/client/hysteria2/node/action", auth="admin")
+    def hysteria2_node_action(req: Request):
+        """启动 / 停止 / 重启某个节点（`kctl server node start|stop|restart --name N`）。
+
+        返回三态（`state` 字段）：
+          * `OK`            → 200，`final_state` 是内核亲眼看到的单元状态（active/inactive）
+          * `START_FAILED` / `RESTART_FAILED` / `STOP_FAILED`
+                           → 500，带 `kernel_error` 原文 + `log_tail` + `final_state`
+          * `ROLLED_BACK`  → 409（共用状态机里"失败已回滚"那一态；节点启停不改配置，
+                             目前不会出现，但一旦内核加了自动回滚就必须如实呈现）
+        """
+        role_mod.require_capability("nodes.manage")
+        body = req.json({})
+        values, errors = hy2.validate_node_action(body if isinstance(body, dict) else {})
+        if errors:
+            # 参数问题**一次 kctl 都不调**
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors, "values": values})
+        action, node = values["action"], values["node"]
+        from . import kernelcli
+        try:
+            result = hy2.node_action(values)
+        except kernelcli.CliError as e:
+            err = _node_api_error(e, action, node)
+            _audit(ctx, req, f"hysteria2.node.{action}",
+                   target=f"hysteria2/{node}",
+                   detail={"ok": False, "code": e.code,
+                           "kernel_error": (err.detail or {}).get("kernel_error", ""),
+                           "final_state": (err.detail or {}).get("final_state", "")})
+            raise err from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"{hy2.NODE_ACTION_LABELS.get(action, action)}节点失败："
+                           f"{type(e).__name__}: {e}") from None
+        _audit(ctx, req, f"hysteria2.node.{action}",
+               target=f"hysteria2/{node}",
+               detail={"ok": True, "state": result["state"],
+                       "final_state": result["final_state"],
+                       "changed": result["changed"],
+                       "unit": result["unit"], "command": result["command"]})
+        return result
+
+    @router.post("/api/client/hysteria2/node/delete", auth="admin")
+    def hysteria2_node_delete(req: Request):
+        """删除节点（`kctl server node delete --name N`；内核先备份再删，幂等）。
+
+        为什么单独一条而不是复用 `.../node/action`：删除是**不可逆**的破坏性操作，
+        护栏参数（`confirm: "DELETE"`）与前端的影响预览只挂在它身上，混进启停里
+        容易让"手滑点一下"变成删节点。
+        """
+        role_mod.require_capability("nodes.manage")
+        body = req.json({})
+        values, errors = hy2.validate_node_delete(body if isinstance(body, dict) else {})
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors, "values": values})
+        node = values["node"]
+        from . import kernelcli
+        try:
+            result = hy2.node_delete(values)
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "删除节点") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"删除节点失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.node.delete",
+               target=f"hysteria2/{node}",
+               detail={"removed": result["removed"], "backup": result["backup"],
+                       "removed_paths": result["removed_paths"][:10],
+                       "command": result["command"]})
         return result
 
 
@@ -496,5 +617,6 @@ def register(router, ctx: Ctx) -> None:
         return view
 
     _register_create(router, ctx)
+    _register_node_ops(router, ctx)
     _register_ports(router, ctx)
     _register_shunt(router, ctx)

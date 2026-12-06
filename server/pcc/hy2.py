@@ -502,6 +502,13 @@ def _empty_view(role: str | None) -> dict:
             "constraints": constraints_for(create_option_fields(None)),
             "notes": [],
         },
+        # 防火墙只读探测（只为回答"首端口放行了吗 / 为什么连不上"）
+        "firewall": {
+            "available": False, "reason": "尚未探测", "backend": "",
+            "active": None, "notes": [], "ports_open_count": 0,
+        },
+        # 节点启停/删除的写能力（真源 = kctl capabilities，缺能力就灰按钮 + 原因）
+        "node_ops": node_ops_availability(),
         "partial": False,
         "partial_fields": [],
         "notes": [],
@@ -532,6 +539,20 @@ def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
         "active": bool(raw.get("active")),
         "unit": _str(raw.get("unit")),
         "protocol": _str(raw.get("protocol")) or "hysteria2",
+        # enabled: 「停着」的两种区别（PCC 的状态徽标靠它）——
+        #   inactive + enabled  = 已停止（曾经起来过，跟着机器自启）
+        #   inactive + disabled = 未启用（建完从没启动过，开机也不会起来）
+        # 老 kctl 没有这个字段 → "unknown"，前端按"未启用"显示但标注来源缺失。
+        "enabled": _str(raw.get("enabled")) or "unknown",
+        # 证书模式：copy（副本，不跟续期）/ link（直引，跟续期）/ selfsigned / in-place
+        "cert": _str(raw.get("cert")),
+        "cert_mode": _str(raw.get("cert_mode")),
+        "cert_source": _str(raw.get("cert_source")),
+        "cert_stale": raw.get("cert_stale"),
+        # 防火墙：`kctl server firewall` 的 first_port_open 合并进来（下面 firewall 段填），
+        # None = 没读到（PCC 不猜），True/False = 内核的判定
+        "first_port_open": None,
+        "hop_range_open": None,
         # 端口跳跃（kctl server nodes 的 hop{}）：enabled/range/first_port/range_length。
         # PCC 用它做"端口/区间冲突"校验，也用来在节点表里显示跳跃区间。
         "hop": {
@@ -835,6 +856,189 @@ SHUNT_OPS_CONSTRAINTS = {
     "port_min": 1,
     "port_max": 65535,
 }
+
+
+#: =========================================================================== 节点启停 / 删除
+#: 用户实测反馈的原话：
+#:   1. "我尝试创建了一个，创建成功了，但它是停止的状态，为什么？"
+#:      → 建节点**故意不启动**（先看再动：端口/证书有问题时能先看配置，而不是一建就炸），
+#:        所以刚建完一定是「未启用」；要它跑起来必须显式启动。
+#:   2. "节点里面没有，而是在『节点与中继』里面有这个东西" → 本模块的节点列表就是磁盘真相，
+#:        现在「节点」Tab 直接渲染它（不再两处各一张表）。
+#: 写入口只有一条：`kctl server node start|stop|restart|delete`，PCC 不碰 systemd、不写 yaml。
+NODE_ACTIONS = ("start", "stop", "restart")
+NODE_ACTION_LABELS = {"start": "启动", "stop": "停止", "restart": "重启", "delete": "删除"}
+
+#: 内核启停状态机的 code → 三态展示（与 shunt apply 的 `SHUNT_APPLY_STATES` 同一套口吻）。
+#: 前两态是内核现在真的会回的；`ROLLED_BACK`/`ROLLBACK_FAILED` 是**共用状态机**里
+#: 回滚分支的码（节点启停不改配置、没有可回滚的东西，所以目前不会出现，但一旦内核
+#: 加了"失败自动回滚"就必须能被如实呈现，不能默认按"失败"糊过去）。
+NODE_ACTION_STATES = {
+    "OK": {"tone": "ok", "label": "已生效", "rollback": False,
+           "what": "内核已执行并确认到目标状态（final_state 是它亲眼看到的）"},
+    "START_FAILED": {"tone": "bad", "label": "启动失败", "rollback": False,
+                     "what": "启动后没稳定在 active；内核原文（kernel_error）就是根因"},
+    "RESTART_FAILED": {"tone": "bad", "label": "重启失败", "rollback": False,
+                       "what": "重启后没稳定在 active；看 kernel_error / log_tail"},
+    "STOP_FAILED": {"tone": "bad", "label": "停止失败", "rollback": False,
+                    "what": "停止后仍是 active；多半有别的进程/单元在抢"},
+    "ROLLED_BACK": {"tone": "warn", "label": "已回滚", "rollback": True,
+                    "what": "操作失败后内核已回滚到操作前状态并确认可用"},
+    "ROLLBACK_FAILED": {"tone": "bad", "label": "回滚失败", "rollback": True,
+                        "what": "回滚后仍未恢复可用 → 按 message 里的手工命令处理"},
+}
+
+def node_ops_availability() -> dict:
+    """启停/重启/删除能不能在 Web 里点，以及为什么不能。
+
+    真源是 kctl 的 `capabilities`（`server.node.start|stop|restart|delete`），
+    **不是**我们猜"应该支持"。老 kctl 没有这几条命令 → supported=false + reason，
+    前端把按钮置灰并显示原因（用户明确要求：缺能力时按钮灰掉 + 说清为什么）。
+    """
+    caps = kernelcli.capabilities(KERNEL) or {}
+    cmds = caps.get("commands") or {}
+    out: dict[str, dict] = {}
+    for action, label in (("start", "启动"), ("stop", "停止"),
+                          ("restart", "重启"), ("delete", "删除")):
+        key = f"server.node.{action}"
+        cmd = cmds.get(key) if isinstance(cmds, dict) else None
+        item = cmd if isinstance(cmd, dict) else {}
+        ok = bool(item.get("supported"))
+        reason = ""
+        if not ok:
+            reason = _str(item.get("reason")) or (
+                f"这台机器上的 kctl.sh 没有 `{key}`（内核版本旧，升级 hysteria2-core 后才有）")
+        out[action] = {
+            "supported": ok, "key": key, "label": label,
+            "root_required": bool(item.get("root_required", True)),
+            "restarts_service": action in ("start", "stop", "restart"),
+            "reason": reason,
+            "note": _str(item.get("note")),
+        }
+    supported_actions = [a for a in NODE_ACTIONS if out[a]["supported"]]
+    all_ok = len(supported_actions) == len(NODE_ACTIONS)
+    return {
+        "available": all_ok,
+        "reason": "" if all_ok else (
+            "这台机器上的 kctl.sh 缺少启停能力："
+            + "；".join(f"{out[a]['label']}：{out[a]['reason']}" for a in NODE_ACTIONS if not out[a]["supported"])),
+        "actions": out,
+        "supported_actions": supported_actions,
+        "states": {k: dict(v) for k, v in NODE_ACTION_STATES.items()},
+        "kctl": kernelcli.find_kctl(KERNEL),
+        "notes": [
+            "启停是 systemd 操作（kctl 转交面板 node_ctl_core）：success 判据是轮询 is-active，"
+            "不是 systemctl 的返回码 —— 进程起来就死也能被抓住。",
+            "停止会立刻断掉该节点上的所有在线连接；删除会同时删掉配置/证书/ECH 密钥"
+            "（先备份到 /tmp/hy2-node-del-bak）。",
+        ],
+    }
+
+
+def validate_node_action(body: dict) -> tuple[dict, list[str]]:
+    """启停请求的参数校验（不通过就**不调 kctl**）。"""
+    errors: list[str] = []
+    action = _str(body.get("action")).strip().lower()
+    node = _str(body.get("node")).strip().lower()
+    if action not in NODE_ACTIONS:
+        errors.append(f"action 只能是 {'/'.join(NODE_ACTIONS)}（收到 {action or '空'}）")
+    if not node:
+        errors.append("缺少 node（节点名）")
+    elif not NODE_NAME_RE.match(node):
+        errors.append(f"节点名不合法（要求 {NODE_NAME_RE.pattern}）：{node!r}")
+    return {"action": action, "node": node}, errors
+
+
+def _node_action_payload(data: dict, action: str, node: str) -> dict:
+    """把内核启停 payload 收敛成前端要的结构（**只搬运，不改写**）。"""
+    code = _str(data.get("code")) or ("OK" if data.get("ok") else "INTERNAL")
+    state = NODE_ACTION_STATES.get(code) or (
+        NODE_ACTION_STATES["OK"] if data.get("ok") else
+        {"tone": "bad", "label": "失败", "rollback": False, "what": "内核返回了未知 code"})
+    log_tail = data.get("log_tail") if isinstance(data.get("log_tail"), list) else []
+    return {
+        "ok": bool(data.get("ok")),
+        "action": action or _str(data.get("action")),
+        "action_label": NODE_ACTION_LABELS.get(action, action),
+        "state": code,
+        "state_label": state["label"],
+        "state_tone": state["tone"],
+        "rollback": bool(state["rollback"]),
+        "state_what": state["what"],
+        "node": node or _str(data.get("name")),
+        "unit": _str(data.get("unit")),
+        "file": _str(data.get("file")),
+        "changed": bool(data.get("changed")),
+        "previous_state": _str(data.get("previous_state")),
+        "final_state": _str(data.get("final_state")),
+        "enabled": _str(data.get("enabled")),
+        "kernel_error": _str(data.get("kernel_error")),
+        "message": _str(data.get("message")),
+        "log_tail": [str(x) for x in log_tail][-20:],
+        # 三态判定给前端直接用，省得它在那边再猜一遍
+        "is_ok": bool(data.get("ok")),
+        "is_rolled_back": code in ("ROLLED_BACK", "ROLLBACK_FAILED"),
+        "is_failed": (not bool(data.get("ok"))) and code not in ("ROLLED_BACK", "ROLLBACK_FAILED"),
+    }
+
+
+def node_action(values: dict) -> dict:
+    """调 `kctl server node start|stop|restart --name N`（唯一写路径）。
+
+    成功/失败都返回同一结构（失败由 api 层翻成 HTTP 状态 + 原样透出 kernel_error），
+    这样前端"三态"只用一套字段。
+    """
+    action = values["action"]
+    node = values["node"]
+    doc = kernelcli.call(KERNEL, "server", "node", action, "--name", node, timeout=90)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    payload = _node_action_payload(data, action, node)
+    payload["kctl"] = {"code": _str(doc.get("code")) or "OK",
+                       "message": _str(doc.get("message")),
+                       "duration_ms": _int(doc.get("_duration_ms"))}
+    payload["command"] = ["server", "node", action, "--name", node]
+    return payload
+
+
+def validate_node_delete(body: dict) -> tuple[dict, list[str]]:
+    """删节点的参数校验（`confirm: "DELETE"` 是护栏，缺了不发请求）。"""
+    errors: list[str] = []
+    node = _str(body.get("node")).strip().lower()
+    confirm = _str(body.get("confirm")).strip()
+    if not node:
+        errors.append("缺少 node（节点名）")
+    elif not NODE_NAME_RE.match(node):
+        errors.append(f"节点名不合法（要求 {NODE_NAME_RE.pattern}）：{node!r}")
+    elif node == "default":
+        errors.append("default 节点不通过 PCC 删除（它是整机默认节点，走内核卸载流程）")
+    if confirm != "DELETE":
+        errors.append('删除是不可逆操作，必须带 confirm="DELETE"')
+    return {"node": node, "confirm": confirm}, errors
+
+
+def node_delete(values: dict) -> dict:
+    """调 `kctl server node delete --name N`（幂等；内核先备份再删）。"""
+    node = values["node"]
+    doc = kernelcli.call(KERNEL, "server", "node", "delete", "--name", node, timeout=90)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    removed = bool(data.get("removed"))
+    backup = _str(data.get("backup"))
+    return {
+        "ok": True,
+        "node": node,
+        "removed": removed,
+        "already_gone": not removed,
+        "backup": backup,
+        "backup_dir": _str(data.get("backup_dir")) or "/tmp/hy2-node-del-bak",
+        "removed_paths": [str(x) for x in (data.get("removed_paths") or [])],
+        "unit": _str(data.get("unit")),
+        "message": ("节点已删除（配置/证书/ECH 密钥已备份）" if removed
+                    else "节点本来就不存在（幂等，没做任何改动）"),
+        "kctl": {"code": _str(doc.get("code")) or "OK",
+                 "message": _str(doc.get("message")),
+                 "duration_ms": _int(doc.get("_duration_ms"))},
+        "command": ["server", "node", "delete", "--name", node],
+    }
 
 
 def _ops_unknown(reason: str = "尚未查询 kctl 能力") -> dict:
@@ -1453,8 +1657,9 @@ def create_availability() -> dict:
         "ports_free": ports_free_availability(None),
         # 下面两条是"点了之后会发生什么"的预告，直接显示在表单里
         "notes": [
-            "创建后**不会自动启动**（kctl 明确 started:false）；要它跑起来请进内核原生菜单 "
-            "「服务端 → 1 多节点管理 → 3 启停」里启动。",
+            "创建后**不会自动启动**（kctl 明确 started:false）：先让你核对端口/证书/ECH，"
+            "再在「节点」Tab 点「启动」（或创建结果卡上的「立即启动」），"
+            "也可以进内核原生菜单「服务端 → 1 多节点管理 → 3 启停」。",
             "kctl.sh 的写命令需要 root；PCC 以什么身份运行就要有对应权限，否则内核会回 PERMISSION_DENIED。",
         ],
     }
@@ -2219,12 +2424,47 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
             view["shunt"]["node"] = wanted
             view["shunt"]["reason"] = _clearly(e, f"节点 {wanted} 的分流")
 
+    # ---- 防火墙：只为了回答"这个节点的首端口放行了吗"
+    #      （端口跳跃时宿主侧只需首端口，云安全组要整段 —— 内核的 notes 会讲）
+    try:
+        fw = kernelcli.data(KERNEL, "server", "firewall", timeout=30)
+        got_any = True
+        by_node: dict[str, dict] = {}
+        for raw in (fw.get("nodes") or []):
+            if isinstance(raw, dict) and _str(raw.get("name")):
+                by_node[_str(raw["name"])] = raw
+        for n in view["nodes"]:
+            hit = by_node.get(n["name"])
+            if isinstance(hit, dict):
+                n["first_port_open"] = bool(hit.get("first_port_open"))
+                hr = hit.get("hop_range_open")
+                n["hop_range_open"] = (None if hr is None else bool(hr))
+        view["firewall"] = {
+            "available": True,
+            "reason": "",
+            "backend": _str(fw.get("backend")),
+            "active": fw.get("active"),
+            "notes": [str(x) for x in (fw.get("notes") or [])][:10],
+            "ports_open_count": _int(fw.get("ports_open_count")),
+        }
+    except kernelcli.CliError as e:
+        # 读不到防火墙 ≠ 端口没放行：把 None 留着，前端显示"—（没读到）"。
+        # 老 kctl 没有这条命令（UNSUPPORTED / INVALID_ARGUMENT）属于"这台机器没这个能力"，
+        # 不算 partial —— 否则每个老部署一进页面就顶一条黄条，真正的字段缺失反而看不见。
+        view["firewall"]["available"] = False
+        view["firewall"]["reason"] = _clearly(e, "防火墙状态")
+        if e.code not in ("UNSUPPORTED", "INVALID_ARGUMENT"):
+            partial_fields.append(f"firewall: {e.code}")
+
     # ---- 统计 / 状态收敛
     view["counts"] = {
         "nodes": len(view["nodes"]),
         "nodes_active": sum(1 for n in view["nodes"] if n["active"]),
+        "nodes_never_started": sum(1 for n in view["nodes"]
+                                   if not n["active"] and n["enabled"] not in ("enabled", "enabled-runtime")),
         "relay_mappings": len(view["relay"]["mappings"]),
     }
+    view["node_ops"] = node_ops_availability()
     # 「出站与分流」的展示模型：由上面读到的 shunt 原始结构**纯函数**收敛而来，
     # 不额外调 kctl、不做第二次解析（前端只画，不在前端再算一遍"条件 → 出口"）。
     # 写能力（加出站/加规则/删规则/应用）单独查一次 kctl capabilities：它决定前端

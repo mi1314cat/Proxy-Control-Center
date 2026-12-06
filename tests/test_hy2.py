@@ -175,6 +175,9 @@ class KctlAvailableTest(_KctlBase):
         self.assertFalse(view["nodes"][1]["active"])
         self.assertEqual(view["nodes"][1]["unit"], "hysteria-server@tokyo.service")
         self.assertEqual(view["counts"], {"nodes": 2, "nodes_active": 1,
+                                          # PCC 2.1：多一个"从未启动过"的计数
+                                          # （「已停止」与「未启用」是两回事，徽标要用）
+                                          "nodes_never_started": 1,
                                           "relay_mappings": 2})
 
     def test_relay_ready_and_files(self):

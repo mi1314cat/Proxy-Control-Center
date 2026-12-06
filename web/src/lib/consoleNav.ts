@@ -55,7 +55,7 @@ export function isNodeCreateAction(actionId: string | null | undefined): boolean
 /** 这个「创建」入口要不要改成**切到 Web 表单**（而不是开终端）。
  *
  *  - 只有 Hysteria2 会命中：它的建节点有一条非交互写入口（`kctl server node create`），
- *    Web 侧已有带默认值与校验的表单（`hy2nodes` Tab），比 PTY 菜单更好用。
+ *    Web 侧已有带默认值与校验的表单（「节点」Tab），比 PTY 菜单更好用。
  *    其它内核的创建动作仍然是原项目自己的交互菜单，必须进终端。
  *  - `actionId` 为空 = 调用方只知道"用户想加一个节点"，HY2 同样应该给表单。
  */
@@ -68,8 +68,13 @@ export function nodeCreateGoesToForm(
   return isNodeCreateAction(actionId)
 }
 
-/** Web 建节点表单所在的 Tab id（HY2 工作区）。 */
-export const HY2_NODE_FORM_TAB = 'hy2nodes'
+/** Web 建节点表单所在的 Tab id（HY2 工作区）。
+ *
+ *  PCC 2.1 起建节点表单跟节点表放在一起（「节点」Tab）：用户原话说
+ *  "我发现节点里面没有，而是在『节点与中继』里面有这个东西" —— 建节点属于节点，
+ *  不该藏在中继页里。`hy2nodes`（现名「中继与分流」）只剩中继与分流的指路。
+ */
+export const HY2_NODE_FORM_TAB = 'nodes'
 
 /** 工作区页头「进入原生菜单」的目标：不带 action，让 NodeConsole 选本角色的 `panel.open*`。 */
 export function menuTarget(hostId: string, projectId: string, role: ConsoleRole): ConsoleTarget {

@@ -1,11 +1,13 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import clsx from 'clsx'
 import {
-  AlertTriangle, ArrowRightLeft, CheckCircle2, Copy, Info, ListTree, Lock, Plus,
-  RefreshCw, Route, ShieldQuestion, Sparkles, XCircle,
+  AlertTriangle, ArrowRightLeft, CheckCircle2, Copy, Info, ListTree, Lock, Play, Plus,
+  RefreshCw, RotateCw, Route, ShieldQuestion, Sparkles, Square, Trash2, XCircle,
 } from 'lucide-react'
 import { api, ApiError, type Role } from '../lib/api'
-import { Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, Spinner } from './ui'
+import {
+  Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, RiskBadge, Spinner,
+} from './ui'
 import {
   explainDomainText, type Hy2Egress, type Hy2EgressRule, type Hy2ShuntOps,
 } from '../lib/hy2Egress'
@@ -357,6 +359,92 @@ export interface Hy2Node {
   state: string; active: boolean; unit: string; protocol: string
   /** 端口跳跃（kctl server nodes 的 hop{}）：PCC 用它做端口/区间冲突校验 */
   hop?: Hy2NodeHop
+  /** 单元是否开机自启（systemctl is-enabled）。三态徽标靠它区分
+   *  「已停止」= 停着但 enabled，「未启用」= 建完从没启动过（disabled）。 */
+  enabled?: string
+  /** 证书是怎么进来的：copy（副本，不跟续期）/ link（直引，续期自动跟随）/ selfsigned */
+  cert?: string
+  cert_mode?: string
+  cert_source?: string
+  cert_stale?: boolean | null
+  /** `kctl server firewall` 的判定合并进来的：首端口放行了吗。
+   *  **null = 没读到**（PCC 不猜），不是"没放行"。 */
+  first_port_open?: boolean | null
+  hop_range_open?: boolean | null
+}
+
+/** 防火墙只读探测（`kctl server firewall`）收敛后的展示块。 */
+export interface Hy2Firewall {
+  available: boolean
+  reason: string
+  backend: string
+  active: boolean | null
+  notes: string[]
+  ports_open_count: number
+}
+
+/** 一条启停/删除能力的可用性（真源 = kctl capabilities）。 */
+export interface Hy2NodeOpEntry {
+  supported: boolean
+  key: string
+  label: string
+  root_required: boolean
+  restarts_service: boolean
+  reason: string
+  note: string
+}
+
+/** 节点操作能力块：缺能力时按钮置灰 + 说明原因，不做"点了才知道"。 */
+export interface Hy2NodeOps {
+  available: boolean
+  reason: string
+  actions: Record<string, Hy2NodeOpEntry>
+  supported_actions: string[]
+  /** 内核启停状态机的 code → 中文三态（前端只画，不自己判定） */
+  states: Record<string, { tone: string; label: string; rollback: boolean; what: string }>
+  kctl: string
+  notes: string[]
+}
+
+/** `POST /api/client/hysteria2/node/action` 的返回（成功与失败同构）。 */
+export interface Hy2NodeActionResult {
+  ok: boolean
+  action: string
+  action_label: string
+  state: string
+  state_label: string
+  state_tone: 'ok' | 'warn' | 'bad'
+  rollback: boolean
+  state_what: string
+  node: string
+  unit: string
+  file: string
+  changed: boolean
+  previous_state: string
+  final_state: string
+  enabled: string
+  /** 内核 FATAL 原文（失败时唯一要看的根因） */
+  kernel_error: string
+  message: string
+  log_tail: string[]
+  is_ok: boolean
+  is_rolled_back: boolean
+  is_failed: boolean
+  kctl?: { code: string; message: string; duration_ms?: number }
+  command?: string[]
+}
+
+/** `POST /api/client/hysteria2/node/delete` 的返回。 */
+export interface Hy2NodeDeleteResult {
+  ok: boolean
+  node: string
+  removed: boolean
+  already_gone: boolean
+  backup: string
+  backup_dir: string
+  removed_paths: string[]
+  unit: string
+  message: string
 }
 export interface Hy2RelayMapping {
   index: number; line: number; proto: string; listen: string; remote: string; malformed: boolean
@@ -490,7 +578,8 @@ export interface Hy2Overview {
   reason: string | null
   kctl: string
   nodes: Hy2Node[]
-  counts: { nodes: number; nodes_active: number; relay_mappings: number }
+  counts: { nodes: number; nodes_active: number; nodes_never_started: number
+    relay_mappings: number }
   relay: {
     available: boolean; reason: string | null; ready: boolean; count: number
     mappings: Hy2RelayMapping[]
@@ -514,11 +603,10 @@ export interface Hy2Overview {
   requested_node?: string
   /** 建节点能不能用 + 表单默认值/校验规则（后端唯一真源） */
   create: Hy2CreateView
-}
-
-const STATE_TEXT: Record<string, string> = {
-  active: '运行中', inactive: '已停止', failed: '失败',
-  activating: '启动中', deactivating: '停止中', unknown: '未知',
+  /** 防火墙只读探测（`kctl server firewall`）：只为了回答"首端口放行了吗" */
+  firewall: Hy2Firewall
+  /** 启停/删除的写能力（kctl capabilities 的真值；缺能力就灰按钮 + 原因） */
+  node_ops: Hy2NodeOps
 }
 
 const FILE_LABEL: Record<string, string> = {
@@ -691,6 +779,10 @@ export function Hy2CreateNode({ view, onCreated }:
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<Hy2CreateResult | null>(null)
   const [failure, setFailure] = useState<{ code: string; message: string; errors: string[] } | null>(null)
+  /** 「建完问一句」：创建成功之后**不自动启动**，而是给一个明确的「立即启动」按钮。
+   *  启动结果按内核的三态呈现（成功带 final_state / 失败带 kernel_error 原文 / 已回滚）。 */
+  const [startBusy, setStartBusy] = useState(false)
+  const [startOutcome, setStartOutcome] = useState<Hy2NodeActionResult | null>(null)
   /** 自动挑选端口/区间时的忙闲与错误（按钮上的 Spinner 与说明） */
   const [pickBusy, setPickBusy] = useState<'' | 'port' | 'hop'>('')
   const [pickErr, setPickErr] = useState('')
@@ -828,6 +920,7 @@ export function Hy2CreateNode({ view, onCreated }:
   const openModal = useCallback(() => {
     setForm(emptyForm(d, view.nodes.map((n) => n.name), certs, fields))
     setErrs([]); setResult(null); setFailure(null)
+    setStartOutcome(null); setStartBusy(false)
     setPortInfo(null); setHopPreview(null); setPickErr(''); setAdvancedHop(false)
     setOpen(true)
     // 「默认就建议一个」：打开表单就先让内核挑一个空闲端口（只读，不写任何文件）。
@@ -919,6 +1012,40 @@ export function Hy2CreateNode({ view, onCreated }:
       setBusy(false)
     }
   }, [c, fields, form, onCreated])
+
+  /** 「立即启动」：调后端 → `kctl server node start --name N`（与「节点」Tab 的按钮同一条路）。 */
+  const startCreated = useCallback(async () => {
+    if (!result) return
+    setStartBusy(true); setStartOutcome(null)
+    const node = result.node.name
+    try {
+      const r = await api.post<Hy2NodeActionResult>('/api/client/hysteria2/node/action',
+        { node, action: 'start' })
+      setStartOutcome(r)
+      onCreated()
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      const d = (ae?.detail ?? {}) as Partial<Hy2NodeActionResult>
+      setStartOutcome({
+        ok: false, action: 'start', action_label: '启动',
+        state: (d.state as string) ?? ae?.code ?? 'error',
+        state_label: (d.state_label as string) ?? '启动失败',
+        state_tone: 'bad', rollback: !!d.rollback,
+        state_what: (d.state_what as string) ?? '',
+        node, unit: (d.unit as string) ?? result.node.unit,
+        file: (d.file as string) ?? result.node.file, changed: !!d.changed,
+        previous_state: (d.previous_state as string) ?? '',
+        final_state: (d.final_state as string) ?? '',
+        enabled: (d.enabled as string) ?? '',
+        kernel_error: (d.kernel_error as string) ?? '',
+        message: ae?.message ?? (e instanceof Error ? e.message : String(e)),
+        log_tail: (d.log_tail as string[]) ?? [],
+        is_ok: false, is_rolled_back: !!d.is_rolled_back, is_failed: d.is_failed !== false,
+      })
+    } finally {
+      setStartBusy(false)
+    }
+  }, [onCreated, result])
 
   const disabled = !view.create.available
   const unsupported = new Set(c.unsupported_fields ?? [])
@@ -1605,6 +1732,31 @@ export function Hy2CreateNode({ view, onCreated }:
                 <div>启动：{result.node.started ? '已启动' : '未启动（要手动启动）'}</div>
                 <div>耗时：{result.kctl.duration_ms} ms</div>
               </div>
+
+              {/* 「建完问一句」：节点已创建但**没有启动** —— 这是故意的（先看再动），
+                  但用户实测的第一句话就是"创建成功了，但它是停止的状态，为什么？"
+                  所以这里把原因和下一步（一键启动）直接摆在结果卡上。 */}
+              {!result.node.started && (
+                <div className="mt-1.5 rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
+                  <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                    <Info size={12} /> 节点已创建，但<b>没有启动</b>
+                    <button type="button" className="btn-outline btn-sm ml-auto"
+                      disabled={startBusy} onClick={() => void startCreated()}
+                      title="kctl server node start --name N（与「节点」Tab 的启动按钮同一条路）">
+                      {startBusy ? <Spinner className="h-3 w-3" /> : <Play size={11} />} 立即启动
+                    </button>
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-muted">
+                    为什么是停止的：建节点只写配置、不碰服务（先看再动 —— 端口/证书/ECH 配错了
+                    应该先看见再决定）。点「立即启动」等价于 <span className="font-mono">systemctl enable --now</span>
+                     那个单元；启动成功会回 <span className="font-mono">final_state=active</span>，
+                    失败则把内核 FATAL 原文贴在下面。
+                  </div>
+                </div>
+              )}
+              {startOutcome && (
+                <div className="mt-1.5"><Hy2NodeActionOutcome outcome={startOutcome} /></div>
+              )}
               {result.node.ech_config_list ? (
                 <div className="mt-1 rounded-lg border border-accent/30 bg-accent-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-accent-ink">
                   <div className="mb-0.5 flex items-center gap-1 font-medium text-[11px]">
@@ -1650,20 +1802,430 @@ export function Hy2CreateNode({ view, onCreated }:
   )
 }
 
-/* ------------------------------------------------------------------ 节点与中继 */
+/* ------------------------------------------------------------------ 节点 */
+/** 「节点」Tab：**数据源是磁盘真相**（`kctl server nodes`），不是 PCC 的数据库。
+ *
+ *  用户的三个问题就是这一页要回答的：
+ *    1. "创建成功了，但它是停止的状态，为什么？" → 每行都有状态徽标 + 「说明」里讲清楚
+ *       建节点**故意不启动**（先看再动）；「未启用」= 从没启动过，「已停止」= 曾经跑过。
+ *    2. "节点里面没有，而是在『节点与中继』里有这个东西" → 那本来就是同一批节点，
+ *       以前放在两个地方。现在这里一张表就是全部（含未启动的）。
+ *    3. "期望建完能直接启动，并且一目了然" → 建完结果卡上直接给「立即启动」，
+ *       启动结果按三态显示：成功（final_state）/ 失败（kernel_error 原文）/ 已回滚。
+ *
+ *  一条硬边界不变：PCC 不碰 systemd、不写 /etc/hysteria。每个按钮都是一次
+ *  `kctl server node start|stop|restart|delete`（后端透传）。
+ */
+type NodeActionKey = 'start' | 'stop' | 'restart'
+
+/** 内核「enabled + active」→ 三态徽标。**不编**：读不到 enabled 就标「未启用（未读到）」。 */
+function nodeStateView(n: Hy2Node): { tone: 'ok' | 'warn' | 'neutral'; label: string; hint: string } {
+  const enabled = (n.enabled || '').toLowerCase()
+  if (n.active) {
+    return { tone: 'ok', label: '运行中', hint: `单元 ${n.unit} 正在跑（is-active=active）` }
+  }
+  if (enabled === 'enabled' || enabled === 'enabled-runtime') {
+    return {
+      tone: 'warn', label: '已停止',
+      hint: `单元停着但 **已启用**（enabled）：机器重启后它会自己起来。状态=${n.state}`,
+    }
+  }
+  if (enabled === 'unknown' || !enabled) {
+    return {
+      tone: 'neutral', label: '未启用',
+      hint: `没读到单元的开机自启状态（老 kctl 没有 enabled 字段）。状态=${n.state}`,
+    }
+  }
+  return {
+    tone: 'neutral', label: '未启用',
+    hint: `单元从未启动过（enabled=${enabled}）：建节点不启服务，要跑起来点「启动」。状态=${n.state}`,
+  }
+}
+
+/** 启停结果的三态卡：成功 / 失败（带内核原文）/ 已回滚。
+ *  与「出站与分流」的应用结果卡同一套口吻 —— 失败绝不只说"失败了"，
+ *  一定把 `kernel_error` 原文 + `final_state` + `log_tail` 摆出来。 */
+export function Hy2NodeActionOutcome({ outcome, onClose }:
+  { outcome: Hy2NodeActionResult; onClose?: () => void }) {
+  const tone = outcome.state_tone === 'ok' ? 'ok' : outcome.state_tone === 'warn' ? 'warn' : 'bad'
+  const box = tone === 'ok' ? 'border-ok/30 bg-ok-soft text-ok'
+    : tone === 'warn' ? 'border-warn/30 bg-warn-soft text-warn'
+      : 'border-danger/30 bg-danger-soft text-danger'
+  const Icon = tone === 'ok' ? CheckCircle2 : tone === 'warn' ? AlertTriangle : XCircle
+  return (
+    <div className={`rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed ${box}`}>
+      <div className="mb-1 flex flex-wrap items-center gap-1.5 font-medium">
+        <Icon size={12} />
+        {outcome.node} · {outcome.action_label}：{outcome.state_label}
+        <Badge tone={tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : 'bad'}>
+          {outcome.changed ? '已改变状态' : '未改动'}
+        </Badge>
+        {outcome.state === 'ROLLED_BACK' || outcome.state === 'ROLLBACK_FAILED'
+          ? <Badge tone="warn">回滚分支</Badge> : null}
+        {onClose ? (
+          <button type="button" className="ml-auto text-[10.5px] text-muted hover:text-ink"
+            onClick={onClose}>收起</button>
+        ) : null}
+      </div>
+      <div className="grid gap-x-4 gap-y-0.5 sm:grid-cols-2">
+        <div>单元：<span className="font-mono">{outcome.unit || '—'}</span></div>
+        <div>最终状态：<span className="font-mono">{outcome.final_state || '—'}</span>
+          {outcome.enabled ? <span className="text-[10.5px]"> （enabled={outcome.enabled}）</span> : null}
+        </div>
+        <div>之前状态：<span className="font-mono">{outcome.previous_state || '—'}</span></div>
+        {outcome.kctl?.duration_ms != null
+          ? <div>耗时：<span className="tabular-nums">{outcome.kctl.duration_ms}</span> ms</div> : null}
+      </div>
+      {outcome.kernel_error ? (
+        <div className="mt-1 rounded-lg border border-danger/25 bg-danger-soft px-2 py-1 font-mono text-[10.5px] text-danger">
+          内核原文：{outcome.kernel_error}
+        </div>
+      ) : null}
+      {outcome.log_tail?.length ? (
+        <details className="mt-1">
+          <summary className="cursor-pointer text-[10.5px] text-muted">
+            内核日志尾（{outcome.log_tail.length} 行，journalctl -u {outcome.unit} -n 20）
+          </summary>
+          <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded border border-line bg-elevated p-1.5 font-mono text-[10px] text-muted">
+            {outcome.log_tail.join('\n')}
+          </pre>
+        </details>
+      ) : null}
+      <div className="mt-1 text-[10.5px] text-muted">{outcome.message || outcome.state_what}</div>
+    </div>
+  )
+}
+
+export function Hy2NodesTab() {
+  const [view, setView] = useState<Hy2Overview | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  /** `${action}:${node}` —— 只锁住正在动的那一行，其它行仍可看 */
+  const [busy, setBusy] = useState('')
+  const [outcome, setOutcome] = useState<Hy2NodeActionResult | null>(null)
+  const [delNode, setDelNode] = useState<Hy2Node | null>(null)
+  const [delErr, setDelErr] = useState('')
+  const [delBusy, setDelBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const v = await api.get<Hy2Overview>('/api/client/hysteria2/overview')
+      setView(v)
+      setErr('')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  const runAction = useCallback(async (node: string, action: NodeActionKey) => {
+    setBusy(`${action}:${node}`)
+    setOutcome(null)
+    try {
+      const r = await api.post<Hy2NodeActionResult>('/api/client/hysteria2/node/action',
+        { node, action })
+      setOutcome(r)
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      const d = (ae?.detail ?? {}) as Partial<Hy2NodeActionResult>
+      // 失败也要按同一张卡呈现（内核的 state/kernel_error/log_tail 都在 detail 里）
+      setOutcome({
+        ok: false, action, action_label: (d.action_label as string) ?? action,
+        state: (d.state as string) ?? ae?.code ?? 'error',
+        state_label: (d.state_label as string) ?? '失败',
+        state_tone: (d.state_tone as 'ok' | 'warn' | 'bad') ?? 'bad',
+        rollback: !!d.rollback, state_what: (d.state_what as string) ?? '',
+        node, unit: (d.unit as string) ?? '', file: (d.file as string) ?? '',
+        changed: !!d.changed,
+        previous_state: (d.previous_state as string) ?? '',
+        final_state: (d.final_state as string) ?? '',
+        enabled: (d.enabled as string) ?? '',
+        kernel_error: (d.kernel_error as string) ?? '',
+        message: ae?.message ?? (e instanceof Error ? e.message : String(e)),
+        log_tail: (d.log_tail as string[]) ?? [],
+        is_ok: false, is_rolled_back: !!d.is_rolled_back,
+        is_failed: d.is_failed !== false,
+      })
+    } finally {
+      setBusy('')
+      void load()
+    }
+  }, [load])
+
+  const doDelete = useCallback(async () => {
+    if (!delNode) return
+    setDelBusy(true); setDelErr('')
+    try {
+      const r = await api.post<Hy2NodeDeleteResult>('/api/client/hysteria2/node/delete',
+        { node: delNode.name, confirm: 'DELETE' })
+      setDelNode(null)
+      setOutcome({
+        ok: true, action: 'delete', action_label: '删除', state: 'OK',
+        state_label: r.removed ? '已删除' : '本来就不存在',
+        state_tone: 'ok', rollback: false,
+        state_what: '内核先备份再删（幂等：本来不存在也算成功）',
+        node: delNode.name, unit: r.unit, file: '', changed: r.removed,
+        previous_state: '', final_state: r.removed ? 'removed' : 'absent',
+        enabled: '', kernel_error: '',
+        message: r.removed
+          ? `配置/证书/ECH 密钥已删；备份在 ${r.backup || r.backup_dir}`
+          : '节点本来就不存在（幂等，没做任何改动）',
+        log_tail: [], is_ok: true, is_rolled_back: false, is_failed: false,
+      })
+      void load()
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      setDelErr(ae?.message ?? (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setDelBusy(false)
+    }
+  }, [delNode, load])
+
+  if (loading && !view) {
+    return <div className="flex h-40 items-center justify-center gap-2 text-[12px] text-muted">
+      <Spinner /> 正在通过 kctl 读磁盘上的真实节点…
+    </div>
+  }
+  if (err && !view) {
+    return <Card className="p-4">
+      <div className="text-[12.5px] font-medium text-danger">读取失败</div>
+      <div className="mt-1 text-[11.5px] leading-relaxed text-muted">{err}</div>
+      <button className="btn-outline btn-sm mt-3" onClick={() => void load()}><RefreshCw size={12} /> 重试</button>
+    </Card>
+  }
+  if (!view) return null
+  if (!view.available) {
+    return <Card>
+      <EmptyState icon={<AlertTriangle size={18} />} title="这台机器上读不到 HY2 节点"
+        hint={view.reason || 'kctl 不可用：节点列表来自 `kctl server nodes`，PCC 不自己去解析 /etc/hysteria。'}
+        action={<button className="btn-outline btn-sm" onClick={() => void load()}>
+          <RefreshCw size={12} /> 再试一次</button>} />
+    </Card>
+  }
+
+  const ops = view.node_ops
+  const fw = view.firewall
+  const opOf = (a: string) => ops?.actions?.[a]
+  const opsDisabled = (a: string) => !opOf(a)?.supported
+  const opsReason = (a: string) => opOf(a)?.reason || '这台机器上不能做这个操作'
+
+  return (
+    <div className="space-y-3">
+      {view.partial && (
+        <div className="rounded-lg border border-warn/25 bg-warn-soft px-3 py-2 text-[11.5px] leading-relaxed text-warn">
+          有字段没读到（PCC 不做推断，缺的显示为 —）：{view.partial_fields.slice(0, 6).join('；')}
+          {view.partial_fields.length > 6 ? ` 等 ${view.partial_fields.length} 项` : ''}
+        </div>
+      )}
+
+      {outcome && <Hy2NodeActionOutcome outcome={outcome} onClose={() => setOutcome(null)} />}
+
+      <Card>
+        <CardHeader title="节点" icon={<ListTree size={13} />} dense
+          subtitle={`来自 kctl server nodes --json（磁盘真相，含未启动的）· ${view.counts.nodes} 个 · `
+            + `${view.counts.nodes_active} 运行中 · ${view.counts.nodes_never_started ?? 0} 未启用`}
+          right={<div className="flex flex-wrap items-center gap-1.5">
+            {view.create ? <Hy2CreateNode view={view} onCreated={() => void load()} /> : null}
+            <Help name="节点状态：运行中 / 已停止 / 未启用（为什么建完是停止的）"
+              what="「运行中」= 单元 is-active=active；「已停止」= 单元停着但 enabled（机器重启后还会自己起来）；「未启用」= 这个单元从没启动过（disabled），开机也不会起来。**建节点故意不启动**：先让你看清端口/证书/ECH 配得对不对，再手点启动 —— 一建就炸的节点比建完停着更糟。"
+              when="别把「未启用」当成坏了：它就是等你点「启动」。真正的坏是「已停止」还起不来（点启动看内核原文）。"
+              risk="启动会立刻占用配置里的 UDP 端口；端口被占/证书没权限时内核会 FATAL 退出，界面上会原样显示那段原文。"
+              source="kctl server nodes 的 state/enabled + kctl server node start 的 final_state（hysteria2-core/docs/FEATURES.zh.md §3.17 / §3.22）" />
+            <Help name="首端口放行（为什么需要放行首端口）"
+              what="Hysteria 走 UDP。开了端口跳跃时，宿主机防火墙**只需放行区间首端口**（内核在 PREROUTING 就把其它端口 REDIRECT 到首端口）；但**云厂商安全组在宿主机之外，必须放行整段 UDP**。这里显示的是 `kctl server firewall` 对首端口的真实判定。"
+              when="「—」表示没读到（不是没放行）；看到 ✗ 就先放行端口，再点「启动」，否则客户端表现为 QUIC 握手超时。"
+              risk="放行端口属于防火墙改动，PCC 只显示判定，不替你改规则。"
+              source="kctl server firewall 的 first_port_open / notes（hysteria2-core/docs/FEATURES.zh.md §3.21）" />
+            <button className="btn-ghost btn-sm" onClick={() => void load()}>
+              <RefreshCw size={12} /> 刷新
+            </button>
+          </div>} />
+
+        {view.nodes.length === 0 ? (
+          <EmptyState compact icon={<ListTree size={18} />} title="还没有节点"
+            hint={view.reason || '点右上角「新建节点」直接在这建一个（走 kctl，PCC 不自己写配置）。'} />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>监听<span className="ml-1 text-[10px] font-normal text-faint">端口 / 跳跃区间</span></th>
+                  <th>状态<span className="ml-1 text-[10px] font-normal text-faint">运行中·已停止·未启用</span></th>
+                  <th>单元</th>
+                  <th>证书模式<span className="ml-1 text-[10px] font-normal text-faint">copy/link</span></th>
+                  <th>首端口<span className="ml-1 text-[10px] font-normal text-faint">已放行？</span></th>
+                  <th className="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {view.nodes.map((n) => {
+                  const st = nodeStateView(n)
+                  const startBusy = busy === `start:${n.name}`
+                  const stopBusy = busy === `stop:${n.name}`
+                  const restartBusy = busy === `restart:${n.name}`
+                  return (
+                    <tr key={n.name}>
+                      <td className="font-medium">
+                        {n.name}
+                        {n.name === 'default'
+                          ? <span className="ml-1 text-[10px] text-faint">（默认节点）</span> : null}
+                      </td>
+                      <td className="font-mono text-[11px]">
+                        {n.listen || '—'}
+                        {n.hop?.enabled
+                          ? <div className="text-[10px] text-faint">跳跃 {n.hop.range}（{n.hop.range_length} 个端口）</div>
+                          : null}
+                      </td>
+                      <td>
+                        <span title={st.hint}>
+                          <Badge tone={st.tone === 'ok' ? 'ok' : st.tone === 'warn' ? 'warn' : 'neutral'} dot>
+                            {st.label}
+                          </Badge>
+                        </span>
+                        <div className="mt-0.5 text-[10px] text-faint" title={st.hint}>
+                          {n.state}{n.enabled && n.enabled !== 'unknown' ? ` · ${n.enabled}` : ''}
+                        </div>
+                      </td>
+                      <td className="max-w-[200px] truncate font-mono text-[10.5px] text-faint" title={n.unit}>
+                        {n.unit || '—'}
+                      </td>
+                      <td className="text-[11px]">
+                        {n.cert_mode
+                          ? <span className="tag" title={n.cert_source
+                            ? `${n.cert_mode}：${n.cert_source}${n.cert_stale ? '（副本已落后于源证书）' : ''}`
+                            : n.cert_mode}>{n.cert_mode}</span>
+                          : <span className="text-faint">—</span>}
+                        {n.cert_stale
+                          ? <div className="mt-0.5 text-[10px] text-warn">副本落后于源</div> : null}
+                      </td>
+                      <td>
+                        {n.first_port_open === true
+                          ? <Badge tone="ok">已放行</Badge>
+                          : n.first_port_open === false
+                            ? <Badge tone="bad">未放行</Badge>
+                            : <span className="text-faint" title={fw?.reason || '防火墙状态没读到（PCC 不猜）'}>—</span>}
+                        {n.hop?.enabled && n.hop_range_open === false
+                          ? <div className="mt-0.5 text-[10px] text-warn" title="宿主侧靠 REDIRECT 仍可用；云安全组要整段放行">区间未整段</div>
+                          : null}
+                      </td>
+                      <td>
+                        <div className="flex flex-wrap items-center justify-end gap-1">
+                          <button className="btn-ghost btn-sm" disabled={startBusy || n.active || opsDisabled('start')}
+                            title={opsDisabled('start') ? opsReason('start')
+                              : n.active ? '已经在运行' : '启动这个节点（kctl server node start）'}
+                            onClick={() => void runAction(n.name, 'start')}>
+                            {startBusy ? <Spinner className="h-3 w-3" /> : <Play size={11} />} 启动
+                          </button>
+                          <button className="btn-ghost btn-sm" disabled={stopBusy || !n.active || opsDisabled('stop')}
+                            title={opsDisabled('stop') ? opsReason('stop')
+                              : !n.active ? '本来就没在运行' : '停止会断掉该节点上所有在线连接'}
+                            onClick={() => void runAction(n.name, 'stop')}>
+                            {stopBusy ? <Spinner className="h-3 w-3" /> : <Square size={11} />} 停止
+                          </button>
+                          <button className="btn-ghost btn-sm" disabled={restartBusy || opsDisabled('restart')}
+                            title={opsDisabled('restart') ? opsReason('restart') : '重启（会断流几秒）'}
+                            onClick={() => void runAction(n.name, 'restart')}>
+                            {restartBusy ? <Spinner className="h-3 w-3" /> : <RotateCw size={11} />} 重启
+                          </button>
+                          <button className="btn-ghost btn-sm text-danger" disabled={opsDisabled('delete')}
+                            title={opsDisabled('delete') ? opsReason('delete')
+                              : '删除节点（会删掉配置/证书/ECH 密钥，先备份）'}
+                            onClick={() => { setDelErr(''); setDelNode(n) }}>
+                            <Trash2 size={11} /> 删除
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-faint">
+          {ops?.available
+            ? <>启停走 <span className="font-mono">kctl server node start|stop|restart --name N</span>：
+                成功判据是内核轮询 <span className="font-mono">is-active</span>（还要稳得住），
+                <b className="text-ink">不是</b> systemctl 的返回码。</>
+            : <><Lock size={10} className="mr-1 inline align-[-1px]" />{ops?.reason || '启停能力不可用'}（按钮已置灰）</>}
+          {fw?.available
+            ? <> · 防火墙后端：<span className="font-mono">{fw.backend || '—'}</span>
+                {fw.active === false ? '（未启用）' : ''} · 已放行条目 {fw.ports_open_count}</>
+            : <> · 防火墙状态：<span className="font-mono">没读到</span>（{fw?.reason || '—'}）</>}
+        </div>
+        {fw?.notes?.length ? (
+          <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-muted">
+            {fw.notes.slice(0, 3).map((x, i) => <div key={i}>· {x}</div>)}
+          </div>
+        ) : null}
+      </Card>
+
+      {/* 删除：影响预览 + 风险标注（复用同一套「先看再动」） */}
+      <Modal open={!!delNode} onClose={() => { if (!delBusy) setDelNode(null) }}
+        title={<span className="flex items-center gap-2"><Trash2 size={13} className="text-danger" />
+          删除节点 {delNode?.name}</span>}
+        footer={<div className="flex w-full items-center justify-end gap-2">
+          <button className="btn-outline btn-sm" disabled={delBusy} onClick={() => setDelNode(null)}>取消</button>
+          <button className="btn-danger btn-sm" disabled={delBusy} onClick={() => void doDelete()}>
+            {delBusy ? <Spinner className="h-3 w-3" /> : <Trash2 size={12} />} 确认删除
+          </button>
+        </div>}>
+        <div className="space-y-2 text-[12px] leading-relaxed">
+          <div className="flex items-center gap-2">
+            <RiskBadge risk="critical" />
+            <span className="text-[11.5px] text-muted">删除会删配置（不可逆；内核会先备份）</span>
+          </div>
+          <div className="rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-2">
+            <div className="mb-1 text-[11px] font-semibold text-danger">会删除</div>
+            <ul className="space-y-0.5 text-[11.5px] text-muted">
+              <li>· 节点配置 <span className="font-mono">{delNode?.file || `/etc/hysteria/${delNode?.name}.yaml`}</span></li>
+              <li>· 该节点引用的证书/私钥副本与 ECH 密钥（若在本机 /etc/hysteria 下）</li>
+              <li>· systemd 单元 <span className="font-mono">{delNode?.unit || '—'}</span> 会先停再 disable</li>
+              <li>· 导出目录 <span className="font-mono">/root/catmi/hy2/nodes/{delNode?.name}</span></li>
+            </ul>
+          </div>
+          <div className="rounded-lg border border-line bg-elevated px-2.5 py-2">
+            <div className="mb-1 text-[11px] font-semibold text-ok">会保留</div>
+            <ul className="space-y-0.5 text-[11.5px] text-muted">
+              <li>· 其它节点的配置与服务不受影响</li>
+              <li>· 删除前自动打包到 <span className="font-mono">/tmp/hy2-node-del-bak/</span>（实测路径会随结果返回）</li>
+              <li>· 中继映射（relay.conf）不随节点删除，它属于客户端方向</li>
+            </ul>
+          </div>
+          {delErr && (
+            <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px] text-danger">
+              <div className="mb-1 flex items-center gap-1.5 font-medium"><XCircle size={12} /> 内核拒绝了这次删除</div>
+              <div className="break-words">{delErr}</div>
+            </div>
+          )}
+        </div>
+      </Modal>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 中继与分流 */
+/** 「中继与分流」：**只**讲中继（客户端 tcpForwarding/udpForwarding）与分流。
+ *
+ *  节点表已经搬到「节点」Tab（同一批磁盘节点，以前重复渲染两张表，用户直接问
+ *  "这两个到底有什么区别"）。这里保留的是**客户端方向**的中继产物，与节点表无关。
+ */
 export function Hy2NodesRelayTab() {
   const [view, setView] = useState<Hy2Overview | null>(null)
-  const [node, setNode] = useState('')
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
 
-  const load = useCallback(async (nodeName?: string) => {
+  const load = useCallback(async () => {
     setLoading(true)
     try {
-      const q = nodeName ? `?node=${encodeURIComponent(nodeName)}` : ''
-      const v = await api.get<Hy2Overview>(`/api/client/hysteria2/overview${q}`)
+      const v = await api.get<Hy2Overview>('/api/client/hysteria2/overview')
       setView(v)
-      setNode(v.shunt?.node || v.nodes[0]?.name || '')
       setErr('')
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -1678,10 +2240,10 @@ export function Hy2NodesRelayTab() {
 
   if (loading && !view) {
     return <div className="flex h-40 items-center justify-center gap-2 text-[12px] text-muted">
-      <Spinner /> 正在通过 kctl 只读读取节点 / 中继 / 分流…
+      <Spinner /> 正在通过 kctl 只读读取中继 / 分流…
     </div>
   }
-  if (err) {
+  if (err && !view) {
     return <Card className="p-4">
       <div className="text-[12.5px] font-medium text-danger">读取失败</div>
       <div className="mt-1 text-[11.5px] leading-relaxed text-muted">{err}</div>
@@ -1699,13 +2261,11 @@ export function Hy2NodesRelayTab() {
             action={<button className="btn-outline btn-sm" onClick={() => void load()}>
               <RefreshCw size={12} /> 再试一次</button>} />
           <div className="border-t border-line px-4 py-3 text-[11px] leading-relaxed text-muted">
-            为什么不去直接读配置：HY2 的节点、中继、分流分散在
-            <span className="font-mono"> /etc/hysteria/*.yaml</span>、
-            <span className="font-mono"> relay.conf</span>、
+            为什么不去直接读配置：HY2 的中继产物分散在 <span className="font-mono">relay.conf</span>、
             <span className="font-mono"> client-relay.yaml</span> 和 systemd 单元里，
             PCC 自己去解析等于制造第二套真相。所以这里只认内核自己的
-            <span className="kbd mx-1">kctl.sh</span> 只读命令：
-            <span className="font-mono"> server nodes / relay list / shunt show</span>。
+            <span className="kbd mx-1">kctl.sh</span> 只读命令
+            <span className="font-mono"> server relay list</span>。
             {view.kctl ? <div className="mt-1 font-mono text-[10.5px] text-faint">kctl: {view.kctl}</div> : null}
           </div>
         </Card>
@@ -1722,162 +2282,105 @@ export function Hy2NodesRelayTab() {
         </div>
       )}
 
-      {/* ---------------- 节点 */}
       <Card>
-        <CardHeader title="节点" icon={<ListTree size={13} />} dense
-          subtitle={`来自 kctl server nodes --json · ${view.counts.nodes} 个（${view.counts.nodes_active} 运行中）`}
-          right={<div className="flex flex-wrap items-center gap-1.5">
-            {/* 后端老版本没有 create 块时直接不渲染，不要抛错整页白屏 */}
-            {view.create ? <Hy2CreateNode view={view} onCreated={() => void load(node)} /> : null}
-            <Hy2Help featureKey="port-hopping" />
-            <button className="btn-ghost btn-sm" onClick={() => void load(node)}>
+        <CardHeader title="中继（客户端 tcpForwarding / udpForwarding）"
+          icon={<ArrowRightLeft size={13} />} dense
+          subtitle="来自 kctl server relay list --json · 只读"
+          right={<div className="flex items-center gap-1.5">
+            <Hy2Help featureKey="forwarding" />
+            <Hy2Help featureKey="relay" />
+            <button className="btn-ghost btn-sm" onClick={() => void load()}>
               <RefreshCw size={12} /> 刷新
             </button>
           </div>} />
-        {view.nodes.length === 0 ? (
-          <EmptyState compact icon={<ListTree size={18} />} title="还没有节点"
-            hint={view.reason || '点右上角「新建节点」直接在这建一个（走 kctl，PCC 不自己写配置）；'
-              + '也可以进内核原生菜单「服务端 → 1 多节点管理 → 2 新增节点」。'} />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>监听<span className="ml-1 text-[10px] font-normal text-faint">端口 / 端口跳跃</span></th>
-                  <th>SNI</th>
-                  <th>状态</th>
-                  <th>单元</th>
-                </tr>
-              </thead>
-              <tbody>
-                {view.nodes.map((n) => (
-                  /* 点一行 = 选中该节点（「出站与分流」Tab 用的是同一个选中口径） */
-                  <tr key={n.name}
-                    className={clsx('cursor-pointer', node === n.name && 'bg-accent/5')}
-                    title="点这一行可切换到该节点查看"
-                    onClick={() => { if (node !== n.name) { setNode(n.name); void load(n.name) } }}>
-                    <td className="font-medium">
-                      {n.name}
-                      {n.name === 'default'
-                        ? <span className="ml-1 text-[10px] text-faint">（默认节点）</span> : null}
-                    </td>
-                    <td className="font-mono text-[11px]">{n.listen || '—'}</td>
-                    <td className="font-mono text-[11px] text-muted">{n.sni || '—'}</td>
-                    <td>
-                      <Badge tone={n.active ? 'ok' : n.state === 'failed' ? 'bad' : 'warn'} dot>
-                        {STATE_TEXT[n.state] ?? n.state}
-                      </Badge>
-                    </td>
-                    <td className="max-w-[220px] truncate font-mono text-[10.5px] text-faint" title={n.unit}>
-                      {n.unit || '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        <div className="space-y-2 p-3">
+          <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+            <span className="text-muted">中继状态</span>
+            {relay?.ready ? <Badge tone="ok" dot>就绪</Badge>
+              : <Badge tone="warn" dot>未就绪</Badge>}
+            <span className="text-faint">·</span>
+            <span className="text-muted">映射 <b className="text-ink">{relay?.mappings.length ?? 0}</b> 条</span>
+            {relay?.server.addr && (
+              <span className="font-mono text-[10.5px] text-faint">{relay.server.addr}</span>
+            )}
+            {relay?.server.auth_set ? <Badge tone="neutral">认证已设置</Badge>
+              : <Badge tone="warn">认证未设置</Badge>}
           </div>
-        )}
-      </Card>
 
-      <div className="space-y-3">
-        {/* ---------------- 中继 */}
-        <Card>
-          <CardHeader title="中继（客户端 tcpForwarding / udpForwarding）"
-            icon={<ArrowRightLeft size={13} />} dense
-            subtitle="来自 kctl server relay list --json · 只读"
-            right={<div className="flex items-center gap-1.5">
-              <Hy2Help featureKey="forwarding" />
-              <Hy2Help featureKey="relay" />
-            </div>} />
-          <div className="space-y-2 p-3">
-            <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
-              <span className="text-muted">中继状态</span>
-              {relay?.ready ? <Badge tone="ok" dot>就绪</Badge>
-                : <Badge tone="warn" dot>未就绪</Badge>}
-              <span className="text-faint">·</span>
-              <span className="text-muted">映射 <b className="text-ink">{relay?.mappings.length ?? 0}</b> 条</span>
-              {relay?.server.addr && (
-                <span className="font-mono text-[10.5px] text-faint">{relay.server.addr}</span>
-              )}
-              {relay?.server.auth_set ? <Badge tone="neutral">认证已设置</Badge>
-                : <Badge tone="warn">认证未设置</Badge>}
+          {relay?.reason && (
+            <div className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
+              {relay.reason}
             </div>
+          )}
 
-            {relay?.reason && (
-              <div className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
-                {relay.reason}
-              </div>
-            )}
+          {relay && relay.mappings.length > 0 && (
+            <div className="overflow-x-auto rounded-lg border border-line">
+              <table className="table">
+                <thead>
+                  <tr><th className="w-10">#</th><th>协议</th><th>本地监听</th><th>远端（从服务器看）</th></tr>
+                </thead>
+                <tbody>
+                  {relay.mappings.map((m) => (
+                    <tr key={`${m.index}-${m.line}`}>
+                      <td className="tabular-nums text-faint">{m.index}</td>
+                      <td><span className="tag">{m.proto || '—'}</span></td>
+                      <td className="font-mono text-[11px]">{m.listen || '—'}</td>
+                      <td className={clsx('font-mono text-[11px]',
+                        m.malformed ? 'text-warn' : 'text-muted')}
+                        title={m.malformed ? '这一行少于 3 段，面板会静默跳过' : ''}>
+                        {m.remote || (m.malformed ? '（这一行格式不完整）' : '—')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
-            {relay && relay.mappings.length > 0 && (
-              <div className="overflow-x-auto rounded-lg border border-line">
-                <table className="table">
-                  <thead>
-                    <tr><th className="w-10">#</th><th>协议</th><th>本地监听</th><th>远端（从服务器看）</th></tr>
-                  </thead>
-                  <tbody>
-                    {relay.mappings.map((m) => (
-                      <tr key={`${m.index}-${m.line}`}>
-                        <td className="tabular-nums text-faint">{m.index}</td>
-                        <td><span className="tag">{m.proto || '—'}</span></td>
-                        <td className="font-mono text-[11px]">{m.listen || '—'}</td>
-                        <td className={clsx('font-mono text-[11px]',
-                          m.malformed ? 'text-warn' : 'text-muted')}
-                          title={m.malformed ? '这一行少于 3 段，面板会静默跳过' : ''}>
-                          {m.remote || (m.malformed ? '（这一行格式不完整）' : '—')}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            <div className="rounded-lg border border-line">
-              <div className="border-b border-line px-2.5 py-1.5 text-[10.5px] uppercase tracking-wide text-faint">
-                相关文件 / 单元
-              </div>
-              <div className="divide-y divide-line/60">
-                {relay && Object.entries(relay.files).map(([key, f]) => (
-                  <div key={key} className="flex items-start justify-between gap-2 px-2.5 py-1.5">
-                    <div className="min-w-0">
-                      <div className="text-[11.5px]">{FILE_LABEL[key] ?? key}</div>
-                      <div className="truncate font-mono text-[10px] text-faint" title={f.path}>
-                        {f.path || '—'}
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      {f.present ? <Badge tone="ok">存在</Badge> : <Badge tone="neutral">不存在</Badge>}
-                      {f.active ? (
-                        <Badge tone={f.active === 'active' ? 'ok' : 'warn'}>{f.active}</Badge>
-                      ) : null}
+          <div className="rounded-lg border border-line">
+            <div className="border-b border-line px-2.5 py-1.5 text-[10.5px] uppercase tracking-wide text-faint">
+              相关文件 / 单元
+            </div>
+            <div className="divide-y divide-line/60">
+              {relay && Object.entries(relay.files).map(([key, f]) => (
+                <div key={key} className="flex items-start justify-between gap-2 px-2.5 py-1.5">
+                  <div className="min-w-0">
+                    <div className="text-[11.5px]">{FILE_LABEL[key] ?? key}</div>
+                    <div className="truncate font-mono text-[10px] text-faint" title={f.path}>
+                      {f.path || '—'}
                     </div>
                   </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="text-[10.5px] leading-relaxed text-faint">
-              这条链路是"客户端 → 服务器方向"：本机开端口，经隧道送到服务器网络里的地址。
-              增删映射仍要进内核原生菜单（客户端 → 9 中继管理），Web 侧只读。
+                  <div className="flex shrink-0 items-center gap-1">
+                    {f.present ? <Badge tone="ok">存在</Badge> : <Badge tone="neutral">不存在</Badge>}
+                    {f.active ? (
+                      <Badge tone={f.active === 'active' ? 'ok' : 'warn'}>{f.active}</Badge>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
-        </Card>
 
-        {/* 「出站与分流」已独立成一个 Tab（规则多、要看"条件 → 出口"的对应关系，
-            塞在中继旁边只会被折叠掉）。这里只留一行指路，不重复渲染两份。 */}
-        <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11px] leading-relaxed text-muted">
-          <Info size={11} className="mr-1 inline align-[-1px] text-accent" />
-          出站（socks5 / http）与 ACL 分流规则在
-          <b className="text-ink">「出站与分流」Tab</b>
-          ：那里把每条规则渲染成「条件 → 出口」的表格，也能查某个域名当前落到哪个出口。
-          {view.egress?.counts && (
-            <span className="ml-1 text-faint">
-              （当前 {view.egress.counts.outbounds} 个出站 · {view.egress.counts.rules} 条规则）
-            </span>
-          )}
+          <div className="text-[10.5px] leading-relaxed text-faint">
+            这条链路是"客户端 → 服务器方向"：本机开端口，经隧道送到服务器网络里的地址。
+            增删映射仍要进内核原生菜单（客户端 → 9 中继管理），Web 侧只读。
+          </div>
         </div>
+      </Card>
+
+      {/* 节点表已搬到「节点」Tab，这里只留一句指路，避免两张表各说各话 */}
+      <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11px] leading-relaxed text-muted">
+        <Info size={11} className="mr-1 inline align-[-1px] text-accent" />
+        节点（含未启动的）与启停都在
+        <b className="text-ink">「节点」Tab</b>
+        ：那里是磁盘上的真实节点，每行能启动/停止/重启/删除。
+        出站与 ACL 分流在
+        <b className="text-ink">「出站与分流」Tab</b>
+        {view.egress?.counts && (
+          <span className="ml-1 text-faint">
+            （当前 {view.egress.counts.outbounds} 个出站 · {view.egress.counts.rules} 条规则）
+          </span>
+        )}。
       </div>
 
       {view.notes.length > 0 && (
@@ -1885,7 +2388,6 @@ export function Hy2NodesRelayTab() {
           {view.notes.map((n, i) => <div key={i}>· {n}</div>)}
         </div>
       )}
-
     </div>
   )
 }

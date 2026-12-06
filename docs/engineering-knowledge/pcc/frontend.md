@@ -53,6 +53,7 @@ web/src/
 | `Dashboard.tsx` | 总览：资源、四核状态卡、最近活动 | 双 |
 | `Cores.tsx` | 四内核状态卡（按角色只显示本角色内核） | 双 |
 | `KernelWorkspace.tsx` | 单内核工作区：动作、日志、原生面板直达 | 双 |
+| `Hy2Workspace.tsx` | HY2 的三块专属 UI：**节点**（磁盘真相 + 启停/删除 + 建节点表单）、**中继与分流**、**出站与分流** | 双 |
 | `Deploy.tsx` | 一键全协议部署（端口规划/证书/逐步执行） | server |
 | `Subscription.tsx` | server=签发管理；client=订阅消费（同路由双形态） | 双 |
 | `Sharing.tsx` | 分享管理（直连 Share-Service） | server |
@@ -64,6 +65,31 @@ web/src/
 | `Login.tsx` / `ChangePassword.tsx` | 认证 | — |
 | `NodeConsole.tsx` | 节点控制台（终端式） | 双 |
 | `ClientSubPanel.tsx` | 客户端订阅面板组件页 | client |
+
+## 3.1 HY2 工作区：节点只有一张表（PCC 2.1）
+
+用户实测的三句话决定了这一页的形状：
+
+> "我尝试创建了一个，创建成功了，但它是停止的状态，为什么？"
+> "我发现节点里面没有，而是在『节点与中继』里面有这个东西，这两个到底有什么区别？"
+> "期望：建完能直接启动，并且一目了然。"
+
+| 位置 | 以前 | 现在 |
+|---|---|---|
+| 「节点」Tab | 渲染 PCC 数据库里的 `NodeRow`（HY2 的磁盘节点不在里面 → **空的**） | 渲染 `kctl server nodes` 的**磁盘真相**：名称 / 监听（含跳跃区间）/ 状态徽标 / 单元 / 证书模式 / 首端口放行 / 启停·删除 |
+| 「节点与中继」Tab | 又渲染一张节点表（与「节点」重复，且只读） | 改名「中继与分流」，**只**保留中继产物与分流的指路 |
+| 建节点 | 表单在中继页里，建完只回一句 `started:false` | 表单搬到「节点」页；建完结果卡直接给「节点已创建，但**没有启动**」+ 一键启动 |
+
+三条判定口径（都在后端，前端只画）：
+
+1. **三态徽标** = `active` + `enabled`：`active` → 运行中；`inactive` 且 `enabled` → 已停止；
+   其余（`disabled`/`not-found`）→ 未启用（= 建完从没启动过）。老 kctl 没有 `enabled`
+   字段时标成"未启用（未读到）"，不假装确定。
+2. **首端口放行** = `kctl server firewall` 的 `first_port_open`。`null` = 没读到（显示"—"），
+   **不是**"没放行"；端口跳跃时另标 `hop_range_open`（宿主侧靠 REDIRECT 够用，云安全组要整段）。
+3. **启停三态** = 内核 `node_ctl_core` 的 `code`：`OK`（带 `final_state`）/ `START_FAILED`
+   ·`RESTART_FAILED`·`STOP_FAILED`（带 `kernel_error` 原文 + `log_tail`）/ `ROLLED_BACK`
+   ·`ROLLBACK_FAILED`（共用状态机的回滚态）。**不自动启动**：默认仍是"先看再动"。
 
 ## 4. 与后端的契约
 
@@ -77,5 +103,5 @@ web/src/
 | 项 | 说明 |
 |---|---|
 | 浏览器视觉验收未完成 | 环境浏览器受策略限制（`ERR_BLOCKED_BY_ADMINISTRATOR`），替代验证为 `vite build` + `tsc` + curl 实测 200 |
-| 无前端单测 | 测试全部在 Python 侧（409 项） |
+| 无浏览器单测 | 前端交互仍靠 Python 侧源码/纯函数测试（当前 918 项）+ `tsc` + `vite build` 兜底 |
 | 构建产物 | `web/dist` 由后端静态服务（`web.py` 带 CSP + SPA fallback） |
