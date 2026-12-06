@@ -1,7 +1,8 @@
 """Client 角色专属接口：四合一订阅消费 + Agent Egress。"""
 from __future__ import annotations
 
-from . import client_sub, egress, kernel_sources, providers, role, util
+from . import (client_sub, egress, kernel_sources, lan, providers, role,
+               system_egress, util)
 from .context import Ctx
 from .util import ApiError, bad_request, not_found
 
@@ -237,6 +238,165 @@ def register(router, ctx: Ctx) -> None:
                              "source_id": body.get("source_id") or "",
                              "ok": out.get("ok")})
         return out
+
+    # ------------------------------------------------------------ 内核结构
+    @router.get("/api/client/mihomo/structure")
+    def mihomo_structure(req: Request):
+        """Mihomo 客户端的 Provider / 策略组结构（**只读**）。
+
+        数据源是内核自己的产物：`conf/config.yaml`（proxy-providers /
+        proxy-groups / 顶层 proxies）、`conf/providers/*.yaml`、
+        `subscriptions.json`（仅用于可读来源名）。PCC 不生成配置、不写任何
+        文件，也不提供"在 Web 里选节点"的入口（D-004 / D-010）。
+
+        读不到内核产物时 `available=false` + `reason`；部分解析时
+        `partial=true` + `partial_fields`。`groups[].selected` 恒为 `null`：
+        当前选中项只在内核运行期 API 里，本阶段不调用，也不按名字猜。
+        """
+        _require_client(req)
+        return providers.collect()
+
+    # ------------------------------------------------------------ Egress
+    def _egress_payload(st) -> dict:
+        """页面一次拿全：PCC 出口状态 + 整机代理文件状态 + 局域网入口。"""
+        return {
+            "state": st.to_dict(),
+            "system": egress.system_status(),
+            "lan": lan.view(),
+            **egress.status(),
+        }
+
+    @router.get("/api/client/egress")
+    def get_egress(req: Request):
+        _require_client(req)
+        st = egress.load_state(ctx.db)
+        return _egress_payload(st)
+
+    @router.post("/api/client/egress")
+    def set_egress(req: Request):
+        """切换出口。整机作用域必须带 ``consent: true``（页面上的安全开关）。
+
+        拒绝（先验证不过 / 要求确认 / 协议不支持）都返回 409 + stage，
+        **不会有任何文件被写**；写入后自检失败则 200 + ``rolled_back: true``。
+        """
+        _require_client(req)
+        body = req.json()
+        choice = (body.get("choice") or "").strip().lower()
+        cand = None
+        if body.get("kernel") or body.get("port"):
+            from .egress import Candidate
+            cand = Candidate(
+                kernel=(body.get("kernel") or "").strip(),
+                host=(body.get("host") or "127.0.0.1").strip(),
+                port=int(body.get("port") or 0),
+                scheme=(body.get("scheme") or "http").strip(),
+                source="manual",
+            )
+        scope = (body.get("scope") or "").strip().lower() or None
+        consent = bool(body.get("consent"))
+        try:
+            st = egress.set_choice(ctx.db, choice, cand, scope=scope, consent=consent)
+        except system_egress.EgressRefused as e:
+            ctx.db.audit(req.ctx["user"]["username"], "client.egress.refused",
+                         ip=req.client_ip,
+                         detail={"choice": choice, "scope": scope, "stage": e.stage,
+                                 "detail": e.detail[:300]})
+            raise ApiError(409, "egress_refused", e.detail, e.to_dict())
+        except (ValueError, RuntimeError) as e:
+            raise ApiError(400, "egress_failed", str(e))
+        ctx.db.audit(req.ctx["user"]["username"], "client.egress.set",
+                     ip=req.client_ip,
+                     detail={"choice": choice, "scope": st.scope,
+                             "ok": st.verified_ok,
+                             "rolled_back": bool((st.last_apply or {}).get("rolled_back"))})
+        payload = _egress_payload(st)
+        last = st.last_apply or {}
+        payload.update({
+            "applied": bool(last.get("applied")),
+            "rolled_back": bool(last.get("rolled_back")),
+            "reason": last.get("detail") or st.detail,
+        })
+        return payload
+
+    @router.post("/api/client/egress/off")
+    def force_direct(req: Request):
+        """救命按钮：一键恢复直连（清文件 + 撤 systemd 环境 + 回 PCC 直连）。"""
+        _require_client(req)
+        st = egress.set_choice(ctx.db, "direct")
+        ctx.db.audit(req.ctx["user"]["username"], "client.egress.off",
+                     ip=req.client_ip, detail={"detail": st.detail[:200]})
+        return _egress_payload(st)
+
+    @router.post("/api/client/egress/test")
+    def test_egress(req: Request):
+        """真连测试：通过该端口请求 GitHub（返回逐目标明细 + 卡在哪一步）。"""
+        _require_client(req)
+        body = req.json()
+        host = (body.get("host") or "127.0.0.1").strip()
+        try:
+            port = int(body.get("port") or 0)
+        except (TypeError, ValueError):
+            raise bad_request("port 必须是整数")
+        scheme = (body.get("scheme") or "http").strip()
+        from .egress import Candidate
+        return egress.verify(Candidate(kernel=body.get("kernel") or "manual",
+                                       host=host, port=port, scheme=scheme))
+
+    @router.post("/api/client/egress/test-all")
+    def test_all_egress(req: Request):
+        """proxy-panel 式"逐个真连"：对所有候选并发测一遍。"""
+        _require_client(req)
+        body = req.json()
+        timeout = float(body.get("timeout") or 6.0)
+        from concurrent.futures import ThreadPoolExecutor
+        usable, excluded = egress.discover()
+        items = [c for c in usable if c.port]
+
+        def one(c):
+            from .egress import Candidate
+            res = egress.verify(Candidate(kernel=c.kernel, host=c.host, port=c.port,
+                                          scheme=c.scheme, source=c.source),
+                                timeout=timeout)
+            return {**c.to_dict(), "test": res}
+
+        out = []
+        if items:
+            with ThreadPoolExecutor(max_workers=min(4, len(items))) as ex:
+                out = list(ex.map(one, items))
+        return {"results": out,
+                "excluded": [c.to_dict() for c in excluded],
+                "ok_count": sum(1 for r in out if (r.get("test") or {}).get("ok")),
+                "total": len(out)}
+
+    @router.post("/api/client/egress/doctor")
+    def egress_doctor(req: Request):
+        """体检。``online=true`` 时才打网络（直连 github + 当前系统代理）。"""
+        _require_client(req)
+        body = req.json()
+        return egress.doctor(online=bool(body.get("online")))
+
+    # ------------------------------------------------------------ 局域网入口
+    @router.get("/api/client/lan")
+    def get_lan(req: Request):
+        """各内核的局域网接入入口（**只读**，含 HY2）。"""
+        _require_client(req)
+        return lan.view()
+
+    @router.post("/api/client/lan/open")
+    def open_lan(req: Request):
+        """「开放到局域网」：只调内核能力；内核没 capability 就如实说要补什么。"""
+        _require_client(req)
+        body = req.json()
+        kernel = (body.get("kernel") or "").strip().lower()
+        try:
+            res = lan.open_to_lan(kernel)
+        except ValueError as e:
+            raise bad_request(str(e))
+        ctx.db.audit(req.ctx["user"]["username"], "client.lan.open",
+                     ip=req.client_ip,
+                     detail={"kernel": kernel, "ok": bool(res.get("ok")),
+                             "unsupported": bool(res.get("unsupported"))})
+        return res
 
     # ------------------------------------------------------------ 内核结构
     @router.get("/api/client/mihomo/structure")

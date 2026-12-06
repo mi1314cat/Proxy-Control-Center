@@ -56,7 +56,7 @@ web/src/
 | `Deploy.tsx` | 一键全协议部署（端口规划/证书/逐步执行） | server |
 | `Subscription.tsx` | server=签发管理；client=订阅消费（同路由双形态） | 双 |
 | `Sharing.tsx` | 分享管理（直连 Share-Service） | server |
-| `Egress.tsx` | 本机代理出口开关与连通性测试 | client |
+| `Egress.tsx` | 三块整合：①系统出网（安全开关/自检/回滚记录/体检/一键恢复直连）②局域网接入（四内核含 HY2，显示 `socks5://<LAN IP>:<port>`，缺能力给建议命令）③proxy-panel 式真连测试表（通不通/延迟/卡在哪一步/选为出口） | client |
 | `Setup.tsx` | 客户端一键安装引导 | client |
 | `Operations.tsx` | 活动与日志（任务、SSE 实时） | 双 |
 | `Settings.tsx` | 站点标题、账户、内核路径等 | 双 |

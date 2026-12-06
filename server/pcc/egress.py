@@ -7,6 +7,9 @@
   * 切换后必须真实验证（TCP + 一次 HTTP CONNECT / SOCKS5 握手），
     验证失败**不回退直连**，而是让调用方明确失败。
   * 提供 SSH 侧 `proxyctl egress off` 兜底恢复。
+  * **系统级**（整机）切换另有三道护栏，实现在 `pcc.system_egress`：先真连验证 →
+    写文件 → 自检 → 失败自动回滚；只允许写 environment.d / profile.d，
+    绝不碰 sshd / hosts / 路由 / DNS / 防火墙。见本文件 §"整机出口"。
 
 实现为进程内 `urllib.request.build_opener(ProxyHandler(...))`，
 因此不会污染任何子进程环境。
@@ -26,6 +29,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from . import readers
+from . import system_egress as sys_egress
 from .config import CONFIG
 
 SETTINGS_KEY = "client.egress"
@@ -58,12 +62,16 @@ class EgressState:
     verified_at: float | None = None
     verified_ok: bool = False
     detail: str = ""
+    #: 最近一次"应用动作"的结果（含 rolled_back / stage / snapshot 时间戳），
+    #: 页面上的"回滚记录"就是它 + history 里 action=rollback 的条目。
+    last_apply: dict | None = None
     history: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {"choice": self.choice, "scope": self.scope, "candidate": self.candidate,
                 "verified_at": self.verified_at, "verified_ok": self.verified_ok,
-                "detail": self.detail, "history": self.history[-10:]}
+                "detail": self.detail, "last_apply": self.last_apply,
+                "history": self.history[-12:]}
 
 
 # --------------------------------------------------------------------------- 整机出口
@@ -71,104 +79,48 @@ class EgressState:
 #  - 覆盖：systemd 新启动的服务（manager environment）、登录 shell（profile.d）、
 #          PAM 会话（environment.d）
 #  - 不覆盖：不读环境变量的程序、已有进程（需重启才生效）
-#  - 不碰：iptables / TUN / 路由表
+#  - 不碰：iptables / TUN / 路由表 / sshd / /etc/hosts / DNS 解析器
+#
+# 真正的护栏实现搬到了 `pcc.system_egress`（真连验证 + 应用后自检 + 快照回滚 +
+# 写入白名单）。这里保留旧名字，调用方（api_client / main.py / proxyctl）无需改签名。
 SCOPES = ("pcc", "system")
+
+#: 旧引用兼容（真实值随 PCC_ETC_DIR 动态解析，见 sys_egress.paths()）
 ENV_DIR = "/etc/environment.d"
-ENV_FILE = os.path.join(ENV_DIR, "90-pcc-proxy.conf")
+ENV_FILE = "/etc/environment.d/90-pcc-proxy.conf"
 PROFILE_FILE = "/etc/profile.d/90-pcc-proxy.sh"
-_SYS_KEYS = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY",
-             "ALL_PROXY", "no_proxy", "NO_PROXY")
 
 
-def _no_proxy() -> str:
-    return "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.0.2.0/16"
+def _paths() -> dict:
+    return sys_egress.paths()
 
 
 def system_status() -> dict:
     """整机代理当前状态（以磁盘文件为准，不靠内存猜测）。"""
-    url = ""
-    if os.path.isfile(ENV_FILE):
-        try:
-            with open(ENV_FILE, encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    raw = line[len("export "):] if line.startswith("export ") else line
-                    for key in ("https_proxy=", "HTTPS_PROXY="):
-                        if raw.startswith(key):
-                            url = raw.split("=", 1)[1].strip().strip('"')
-        except OSError:
-            pass
-    return {
-        "enabled": bool(url),
-        "url": url,
-        "env_file": ENV_FILE,
-        "profile_file": PROFILE_FILE,
-        "env_file_exists": os.path.isfile(ENV_FILE),
-        "profile_file_exists": os.path.isfile(PROFILE_FILE),
-    }
+    return sys_egress.status()
 
 
-def apply_system(proxy_url: str) -> dict:
-    """把代理写进整机环境（幂等）。"""
-    if not proxy_url:
-        raise ValueError("缺少代理地址")
-    keys = ("http_proxy", "https_proxy", "all_proxy",
-            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
-    # /etc/environment.d 用的是 systemd 环境文件格式：**不能带 export**
-    env_lines = [f"{k}={proxy_url}" for k in keys]
-    env_lines.append(f'no_proxy="{_no_proxy()}"')
-    env_lines.append(f'NO_PROXY="{_no_proxy()}"')
-    # /etc/profile.d 是 shell 脚本：必须带 export
-    prof_lines = [f"export {k}={proxy_url}" for k in keys]
-    prof_lines.append(f'export no_proxy="{_no_proxy()}"')
-    prof_lines.append(f'export NO_PROXY="{_no_proxy()}"')
-    try:
-        os.makedirs(ENV_DIR, mode=0o755, exist_ok=True)
-        env_body = ("# 由 Proxy-Control-Center 写入：整机代理（删除本文件即可关闭）\n"
-                    + "\n".join(env_lines) + "\n")
-        prof_body = ("# 由 Proxy-Control-Center 写入：整机代理（删除本文件即可关闭）\n"
-                     + "\n".join(prof_lines) + "\n")
-        with open(ENV_FILE, "w", encoding="utf-8") as fh:
-            fh.write(env_body)
-        os.chmod(ENV_FILE, 0o644)
-        with open(PROFILE_FILE, "w", encoding="utf-8") as fh:
-            fh.write(prof_body)
-        os.chmod(PROFILE_FILE, 0o644)
-    except OSError as e:
-        raise RuntimeError(f"写入系统代理文件失败: {e}")
-    _systemctl_env(set_env=True, proxy_url=proxy_url)
-    return system_status()
+def apply_system(proxy_url: str, **kw) -> dict:
+    """把代理写进整机环境：**先真连验证 → 写文件 → 自检 → 失败自动回滚**。"""
+    return sys_egress.apply(proxy_url, **kw)
 
 
-def clear_system() -> dict:
-    """移除整机代理（幂等）。"""
-    for p in (ENV_FILE, PROFILE_FILE):
-        try:
-            if os.path.exists(p):
-                os.unlink(p)
-        except OSError:
-            pass
-    _systemctl_env(set_env=False)
-    return system_status()
+def clear_system(**kw) -> dict:
+    """移除整机代理（幂等；文件被写坏也删得掉）。"""
+    return sys_egress.clear(**kw)
 
 
-def _systemctl_env(*, set_env: bool, proxy_url: str = "") -> None:
-    """同步 systemd manager 环境：新启动的服务才会继承。"""
-    if not shutil.which("systemctl"):
-        return
-    try:
-        if set_env:
-            args = ["systemctl", "set-environment"]
-            args += [f"{k}={proxy_url}" for k in
-                     ("http_proxy", "https_proxy", "all_proxy",
-                      "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")]
-            args.append(f"no_proxy={_no_proxy()}")
-            subprocess.run(args, capture_output=True, timeout=10)
-        else:
-            subprocess.run(["systemctl", "unset-environment", *_SYS_KEYS],
-                           capture_output=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        pass
+def restore_direct(*, online: bool = False, rescue_git: bool = False, **kw) -> dict:
+    """救命通道：一键恢复直连（不依赖 Web、不依赖数据库）。
+
+    ``rescue_git=True`` 时顺带检查 git 里配的代理：已失效就清掉（它不走环境变量，
+    不处理的话 clone github 还是挂）。
+    """
+    return sys_egress.clear(verify_direct=online, rescue_git=rescue_git, **kw)
+
+
+def doctor(*, online: bool = False) -> dict:
+    return sys_egress.doctor(online=online)
 
 
 # --------------------------------------------------------------------------- 配置目录
@@ -180,12 +132,37 @@ _DIRS = {
 }
 
 
+def first_existing(paths: list[str]) -> str:
+    """公开版：返回第一个存在（目录或文件）的路径。"""
+    return _first_existing(paths)
+
+
 def _first_existing(paths: list[str]) -> str:
     """返回第一个存在（目录或文件）的路径。"""
     for p in paths:
         if p and (os.path.isdir(p) or os.path.isfile(p)):
             return p
     return ""
+
+
+def kernel_dir(kernel: str) -> str:
+    """公开版：某个内核客户端的目录（找不到返回空串）。"""
+    return _first_dir(kernel)
+
+
+def read_text(path: str) -> str:
+    """公开版：读文本（失败返回空串）。"""
+    return _read(path)
+
+
+def json_files(path: str) -> list[str]:
+    """公开版：目录/文件统一成 json 文件列表。"""
+    return _json_files(path)
+
+
+def unit_config_path(units: list[str], flags: tuple[str, ...]) -> str:
+    """公开版：从 systemd 单元/进程 cmdline 推导配置路径。"""
+    return _unit_config_path(units, flags)
 
 
 def _first_dir(kernel: str) -> str:
@@ -453,55 +430,23 @@ def _tcp_ok(host: str, port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-#: 校验目标：国内外各取一个，任一成功即认为出口可用
-#: （只用 gstatic 会把「节点能上网但访问不了 Google」误判成代理不可用）
-VERIFY_TARGETS = (
-    "http://connectivitycheck.gstatic.com/generate_204",
-    "http://www.baidu.com/",
-    "http://www.cloudflare.com/cdn-cgi/trace",
-    "https://www.gstatic.com/generate_204",
-)
+#: 校验目标：用户点名要"能上 GitHub"。两个都过才算可用。
+#: （proxy-panel 的教训：不要拿 api.github.com 做健康检查，出口 IP 限流会 403。）
+#: 保留旧名字给外部引用，真实值在 system_egress.DEFAULT_TARGETS。
+VERIFY_TARGETS = sys_egress.DEFAULT_TARGETS
 
 
-def verify(c: Candidate, *, test_url: str = "", timeout: float = 12.0,
-           attempts: int = 2) -> dict:
-    """真实验证：TCP + 通过该代理发起 HTTPS 请求。
+def verify(c: Candidate, *, test_url: str = "", timeout: float = 8.0,
+           targets=None, attempts: int = 1) -> dict:
+    """真实验证：**通过该代理请求 GitHub**，不是 TCP 通就算。
 
-    实测：客户端出口链路抖动明显（TLS 握手偶发超时），单次判定会把可用代理误报为不可用。
-    这里做有限重试，并且 TCP 通了就至少认为「代理端口本身可用」。
+    返回 ``stage``（dns / tcp / proxy / tls / http）说明卡在哪一步；
+    ``results[]`` 是逐目标明细，前端"真连测试"表格直接画这一份。
     """
-    if not _tcp_ok(c.host, c.port):
-        return {"ok": False, "stage": "tcp", "detail": f"无法连接 {c.host}:{c.port}"}
-    if c.scheme == "socks5":
-        return {"ok": False, "stage": "scheme",
-                "detail": "SOCKS5 需要额外实现；请选择该内核的 HTTP 入站作为 PCC 出口"}
-    proxy = f"http://{c.host}:{c.port}"
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-    targets = (test_url,) if test_url else VERIFY_TARGETS
-    last = ""
-    for target in targets:
-        for i in range(max(1, attempts)):
-            try:
-                req = urllib.request.Request(target, method="GET")
-                with opener.open(req, timeout=timeout) as r:
-                    code = getattr(r, "status", None) or r.getcode()
-                    if 200 <= int(code) < 400:
-                        return {"ok": True, "stage": "http",
-                                "detail": f"HTTP {code} via {proxy}（{target}）"}
-                    last = f"HTTP {code} {target}"
-            except urllib.error.HTTPError as e:
-                if 200 <= e.code < 400:
-                    return {"ok": True, "stage": "http",
-                            "detail": f"HTTP {e.code} via {proxy}（{target}）"}
-                last = f"HTTP {e.code} {target}"
-            except Exception as e:  # noqa: BLE001
-                last = f"{type(e).__name__}: {e}"
-            if i + 1 < attempts:
-                time.sleep(0.6 * (i + 1))
-    return {"ok": False, "stage": "http",
-            "detail": f"经 {proxy} 全部目标失败: {last}"}
+    tgt = (test_url,) if test_url else tuple(targets or VERIFY_TARGETS)
+    return sys_egress.probe_targets(c.host, c.port, c.scheme or "http",
+                                    targets=tgt, timeout=timeout,
+                                    attempts=attempts)
 
 
 # --------------------------------------------------------------------------- 状态
@@ -517,6 +462,7 @@ def load_state(db) -> EgressState:
             st.verified_at = d.get("verified_at")
             st.verified_ok = bool(d.get("verified_ok"))
             st.detail = d.get("detail", "")
+            st.last_apply = d.get("last_apply")
             st.history = d.get("history") or []
         except ValueError:
             pass
@@ -527,7 +473,8 @@ def save_state(db, st: EgressState) -> None:
     payload = json.dumps({
         "choice": st.choice, "scope": st.scope, "candidate": st.candidate,
         "verified_at": st.verified_at, "verified_ok": st.verified_ok,
-        "detail": st.detail, "history": st.history[-10:],
+        "detail": st.detail, "last_apply": st.last_apply,
+        "history": st.history[-12:],
     }, ensure_ascii=False)
     if db.q1("SELECT 1 FROM settings WHERE key=?", (SETTINGS_KEY,)):
         db.execute("UPDATE settings SET value=? WHERE key=?", (payload, SETTINGS_KEY))
@@ -535,56 +482,146 @@ def save_state(db, st: EgressState) -> None:
         db.insert("settings", {"key": SETTINGS_KEY, "value": payload})
 
 
+def _trim(st: EgressState, keep: int = 20) -> None:
+    st.history = (st.history or [])[-keep:]
+
+
+def _stopped_system_files() -> int:
+    """有多少个"我们的"系统代理文件还在（用于"切回仅 PCC"时判断是否真的清过）。"""
+    return sum(1 for p in (_paths()["env_file"], _paths()["profile_file"])
+               if os.path.isfile(p))
+
+
 def set_choice(db, choice: str, candidate: Candidate | None = None,
-               scope: str | None = None) -> EgressState:
+               scope: str | None = None, *, consent: bool = False,
+               root: str | None = None, clients: dict | None = None) -> EgressState:
+    """切换出口。**任何一步验证不过就不切换**（并说明卡在哪一步）。
+
+    三步顺序（安全红线）：
+      1. 解析候选 → **先真连验证**（通过它请求 github.com + raw.githubusercontent.com）；
+         失败 → 抛 :class:`pcc.system_egress.EgressRefused`，状态原样不动。
+      2. 仅 PCC 作用域：清掉可能残留的整机代理文件（防"上次写了一半"的漂移）。
+      3. 整机作用域：要求 ``consent=True``（页面上的安全开关），然后带护栏写入：
+         写入后自检失败 → 自动回滚，``last_apply.rolled_back = True``。
+    """
     choice = (choice or "").strip().lower()
     if choice not in CHOICES:
         raise ValueError(f"未知出口: {choice}（可选 {', '.join(CHOICES)}）")
     st = load_state(db)
-    st.history.append({"ts": time.time(), "from": st.choice, "to": choice})
-    st.choice = choice
-    if choice == "direct":
-        st.candidate = None
-        st.verified_ok = True
-        st.verified_at = time.time()
-        st.detail = "直连"
-    else:
-        if candidate is None:
-            usable, _ = discover()
-            cands = [c for c in usable if c.kernel == choice]
-            if not cands:
-                st.verified_ok = False
-                st.detail = f"{choice} 没有发现可用的 HTTP 入站"
-                save_state(db, st)
-                raise ValueError(st.detail)
-            candidate = cands[0]
-        st.candidate = candidate.to_dict()
-        res = verify(candidate)
-        st.verified_ok = bool(res["ok"])
-        st.verified_at = time.time()
-        st.detail = res["detail"]
     if scope is not None:
         want = (scope or "pcc").strip().lower()
         if want not in SCOPES:
             raise ValueError(f"未知作用域: {scope}（可选 {', '.join(SCOPES)}）")
-        st.scope = want
-    # 整机作用域时把代理写进系统环境；否则确保系统环境已清空
-    if st.scope == "system" and st.choice != "direct":
-        cand = st.candidate or {}
-        host, port = cand.get("host"), cand.get("port")
-        scheme = cand.get("scheme") or "http"
-        if host and port:
-            try:
-                info = apply_system(f"{scheme}://{host}:{port}")
-                st.detail = f"{st.detail}；已写入整机代理 {info['url']}"
-            except (RuntimeError, ValueError) as e:
-                st.detail = f"{st.detail}；整机代理写入失败：{e}"
-                st.verified_ok = False
+        want_scope = want
     else:
-        clear_system()
-        if st.scope == "pcc":
-            st.detail = re.sub(r"；已写入整机代理.*$", "", st.detail or "")
-            st.detail = f"{st.detail}（仅 PCC 自身）"
+        want_scope = st.scope or "pcc"
+
+    # ---- 直连：一键恢复（清系统文件，作用域归位）----
+    if choice == "direct":
+        info = sys_egress.clear(root=root, clients=clients)
+        st.history.append({"ts": time.time(), "action": "direct",
+                           "removed": info.get("removed") or [],
+                           "errors": info.get("errors") or []})
+        _trim(st)
+        st.choice = "direct"
+        st.candidate = None
+        st.scope = "pcc"
+        st.verified_ok = True
+        st.verified_at = time.time()
+        removed = info.get("removed") or []
+        st.detail = "直连" + (f"（已删除 {len(removed)} 个系统代理文件）" if removed else "")
+        st.last_apply = {"ts": time.time(), "action": "direct", "applied": True,
+                         "rolled_back": False, "detail": st.detail}
+        save_state(db, st)
+        return st
+
+    # ---- 整机作用域必须先拿到显式确认（确认之前不动任何状态）----
+    if want_scope == "system" and not consent:
+        raise ValueError("整机出网需要显式确认（consent=true）：它会写入系统代理文件，"
+                         "影响本机之后新启动的、读取环境变量的所有程序")
+
+    # ---- 解析候选 ----
+    if candidate is None:
+        usable, _ = discover()
+        cands = [c for c in usable if c.kernel == choice]
+        if not cands:
+            st.verified_ok = False
+            st.detail = f"{choice} 没有发现可用的 HTTP 入站"
+            st.history.append({"ts": time.time(), "action": "refused", "to": choice,
+                               "stage": "discover", "detail": st.detail})
+            _trim(st)
+            save_state(db, st)
+            raise ValueError(st.detail)
+        candidate = cands[0]
+
+    # ---- 护栏 1：先真连验证（PCC 自身出口与整机出口共用同一套标准）----
+    res = verify(candidate)
+    if not res.get("ok"):
+        st.history.append({"ts": time.time(), "action": "refused", "to": choice,
+                           "stage": res.get("stage"),
+                           "detail": res.get("detail")})
+        _trim(st)
+        save_state(db, st)
+        raise sys_egress.EgressRefused(
+            res.get("stage") or "http",
+            f"{choice}（{candidate.host}:{candidate.port}）未通过真连验证：{res.get('detail')}",
+            probe=res,
+            extra={"applied": False, "rolled_back": False})
+
+    st.history.append({"ts": time.time(), "action": "select", "from": st.choice,
+                       "to": choice, "verified": True,
+                       "latency_ms": res.get("latency_ms")})
+    _trim(st)
+    st.choice = choice
+    st.candidate = candidate.to_dict()
+    st.verified_ok = True
+    st.verified_at = time.time()
+    st.detail = res.get("detail") or ""
+
+    if want_scope == "system":
+        scheme = (candidate.scheme or "http").lower()
+        if scheme != "http":
+            # SOCKS5 不能当 http_proxy；宁可拒绝，也不要写出一份"看似开了其实全挂"的配置
+            save_state(db, st)
+            raise sys_egress.EgressRefused(
+                "scheme",
+                f"{choice} 的 {candidate.host}:{candidate.port} 是 {scheme.upper()} 入站，"
+                "整机代理（http_proxy/https_proxy）只接受 HTTP/mixed 端口；"
+                "SOCKS5 端口是给局域网设备用的，不写进系统环境",
+                extra={"applied": False, "rolled_back": False})
+        out = sys_egress.apply(f"http://{candidate.host}:{candidate.port}",
+                               root=root, clients=clients, precheck=res)
+        st.last_apply = {
+            "ts": time.time(), "action": "system-on",
+            "url": out.get("proxy") or f"http://{candidate.host}:{candidate.port}",
+            "applied": bool(out.get("applied")),
+            "rolled_back": bool(out.get("rolled_back")),
+            "stage": out.get("stage"), "detail": out.get("detail"),
+            "self_test": (out.get("self_test") or {}).get("detail"),
+            "env_file": out.get("env_file"), "profile_file": out.get("profile_file"),
+        }
+        if out.get("applied"):
+            st.scope = "system"
+            st.detail = (f"{st.detail}；整机代理已写入并通过自检"
+                         f"（{out.get('env_file')}）")
+        else:
+            st.scope = "pcc"
+            st.detail = out.get("detail") or "整机代理写入后自检失败，已回滚"
+            st.history.append({"ts": time.time(), "action": "rollback",
+                               "stage": out.get("stage"),
+                               "detail": st.detail})
+            _trim(st)
+    else:
+        info = sys_egress.clear(root=root, clients=clients)
+        removed = info.get("removed") or []
+        st.scope = "pcc"
+        st.detail = f"{st.detail}（仅 PCC 自身"
+        if removed:
+            st.detail += f"；顺带清掉了 {len(removed)} 个残留系统代理文件"
+        st.detail += "）"
+        st.last_apply = {"ts": time.time(), "action": "system-off",
+                         "applied": True, "rolled_back": False,
+                         "detail": "已确保系统代理关闭（仅 PCC 自身）"}
     save_state(db, st)
     return st
 

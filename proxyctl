@@ -293,10 +293,12 @@ proxyctl - Proxy Control Center 管理入口
   proxyctl port                     查看端口
   proxyctl port set <PORT>          改端口（bind 验证 + 健康检查 + 失败回滚）
   proxyctl port pick <START>        从 START 起找可用端口
-  proxyctl egress status            查看 PCC 自身出口与候选
-  proxyctl egress off               强制恢复直连（Web 挂了的兜底）
-  proxyctl egress set <kernel>      设为某个内核的本地入站
-  proxyctl egress system on|off     整机代理（写入 /etc/environment.d，影响所有新进程）
+  proxyctl egress status            查看 PCC 自身出口、整机代理与候选
+  proxyctl egress off               一键恢复直连（删系统代理文件 + 撤 systemd 环境；
+                                    Web 挂了、文件写坏了都能跑；会顺带测一次直连 github）
+  proxyctl egress doctor            出口体检（environment.d 的 export 坑 / profile.d / 直连）
+  proxyctl egress set <kernel>      设为某个内核的本地入站（先真连验证，不通就不切）
+  proxyctl egress system on|off     整机代理（写前验证 → 写后自检 → 失败自动回滚）
   proxyctl logs [N]                 查看日志
   proxyctl restart                  重启 Web
   proxyctl backup                   备份数据库与配置

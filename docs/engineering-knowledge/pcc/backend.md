@@ -32,7 +32,7 @@
 | `api_hosts.py` | 184 | `/api/hosts*`、`/api/hosts/{id}/metrics`、`/certs`、`/check` |
 | `api_pty.py` | 391 | `/api/pty/sessions*`（网页终端） |
 | `api_clients.py` | 320 | `/api/hosts/{id}/clients*`、`/lan` |
-| `api_client.py` | 280 | `/api/client/subscription*`（Client 角色订阅消费）、`/api/client/egress*`；`GET /api/client/subscriptions` 另带 `kernel_sources`（内核侧来源实况） |
+| `api_client.py` | 460 | `/api/client/subscription*`（Client 角色订阅消费）、`/api/client/egress*`（含 `off` 救命、`test-all`、`doctor`）、`/api/client/lan*`；`GET /api/client/subscriptions` 另带 `kernel_sources`（内核侧来源实况） |
 | `api_deploy.py` | 153 | `/api/deploy/{status,plan,run,verify}`（Server 角色一键部署） |
 | `api_sub.py` | 91 | `GET /sub/{token}`、`GET /sub/{token}/{kernel}`（public） |
 | `api_sub_admin.py` | 238 | `/api/subscriptions*`（签发/撤销/日志） |
@@ -67,7 +67,9 @@
 | `sub_content.py` | 386 | 订阅内容源：读内核产物，标注 `format`，找不到就 `available=false + reason` |
 | `client_sub.py` | 1429 | 客户端消费：拉取 → 格式校验 → 原项目校验器 → 备份 → 原子替换 → 重启 → 失败回滚；导入三通道 kctl / 片段 / native-cli |
 | `client_apply.py` | 499 | 四内核客户端配置应用引擎（导入/校验/原子替换/回滚） |
-| `egress.py` | 626 | PCC 自身出站（进程内 ProxyHandler，不污染子进程、不改系统代理） |
+| `egress.py` | 640 | 出口候选发现 + PCC 自身出站（进程内 ProxyHandler）+ `set_choice` 护栏（先真连验证，整机作用域要 consent） |
+| `system_egress.py` | 900 | **整机代理**：真连探测（dns/tcp/proxy/tls/http 五阶段）+ 写后自检 + 快照回滚 + 写入白名单（只许 environment.d/profile.d）+ `clear()` 救命通道 |
+| `lan.py` | 520 | 各内核**局域网接入**入口只读视图（HY2/mihomo/sing-box/xray）+ `open_to_lan`（只调内核 `client.lan`，缺能力如实说） |
 | `certs.py` | 501 | 证书只读扫描（SAN、指纹比对、自签/可信/Reality 判定），不写证书 |
 | `ports.py` | 301 | 统一端口规划（每内核连续块，块间 GAP=8，TCP/UDP 分开核查） |
 | `configs.py` | 210 | **2.1 新增**：只读配置查看引擎（白名单 + realpath 越界防护 + 默认脱敏 + 执行器读取） |

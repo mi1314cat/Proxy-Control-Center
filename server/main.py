@@ -324,10 +324,50 @@ def cmd_admin(args) -> int:
 
 
 def cmd_egress(args) -> int:
-    """SSH 侧出口管理：Web 不可用时的兜底恢复（proxyctl egress off）。"""
-    ctx = build()
+    """SSH 侧出口管理：Web 不可用时的兜底恢复（proxyctl egress off）。
+
+    ``off`` / ``direct`` 是**救命通道**：先做系统文件层（不依赖数据库、不依赖 Web），
+    再尽力把状态写回库。即使 environment.d 被写坏、systemd 环境里残留代理变量，
+    这条命令也必须把机器拉回直连。
+    """
     from pcc import egress as eg
-    action = args.action or "status"
+    action = (args.action or "status").strip().lower()
+
+    if action in ("off", "direct"):
+        info = eg.restore_direct(online=True, rescue_git=True)
+        removed = info.get("removed") or []
+        print(f"[pcc] 已删除系统代理文件 {len(removed)} 个")
+        for path in removed:
+            print(f"  - {path}")
+        for err in info.get("errors") or []:
+            print(f"  ! {err}", file=sys.stderr)
+        print(f"[pcc] systemd manager 环境已清理（new services 不会再继承代理变量）")
+        clients = info.get("clients") or {}
+        git = clients.get("git") or {}
+        if git.get("present"):
+            if git.get("cleared"):
+                print(f"[pcc] git 里配的代理已失效（{git.get('url')}），已清除")
+            else:
+                print(f"[pcc] git 里配的代理仍然可用，保留：{git.get('url')}"
+                      "（要清：git config --global --unset-all http.proxy）")
+        direct = info.get("direct") or {}
+        print(f"[pcc] 直连 github.com：{'通' if direct.get('ok') else '不通'}"
+              f"（{direct.get('detail', '')}，{direct.get('latency_ms', 0)}ms）")
+        try:
+            ctx = build()
+            eg.set_choice(ctx.db, "direct")
+            print("[pcc] 出口状态已置为 direct")
+        except Exception as e:  # noqa: BLE001  库挂了也不能影响救命
+            print(f"[pcc] 注意：数据库状态未更新（{e}）；文件层面已经是直连", file=sys.stderr)
+        return 0
+
+    if action == "doctor":
+        res = eg.doctor(online=True)
+        for c in res["checks"]:
+            print(f"  [{c['level']:<4}] {c['title']}：{c['detail']}")
+        return 0 if res["ok"] else 1
+
+    ctx = build()
     if action == "status":
         st = eg.load_state(ctx.db)
         info = eg.status()
@@ -339,6 +379,16 @@ def cmd_egress(args) -> int:
         sysinfo = eg.system_status()
         print(f"scope       : {st.scope}")
         print(f"system proxy: {'ON ' + sysinfo['url'] if sysinfo['enabled'] else 'off'}")
+        print(f"files       : {sysinfo['env_file']} exists={sysinfo['env_file_exists']}")
+        print(f"              {sysinfo['profile_file']} exists={sysinfo['profile_file_exists']}")
+        if sysinfo.get("problems"):
+            print("problems    :")
+            for prob in sysinfo["problems"]:
+                print(f"  ! {prob}")
+        last = st.last_apply or {}
+        if last:
+            print(f"last apply  : {last.get('action')} applied={last.get('applied')} "
+                  f"rolled_back={last.get('rolled_back')} {last.get('detail') or ''}")
         print("candidates  :")
         for c in info["candidates"]:
             print(f"  - {c['kernel']:<9} {c['url']:<28} {c['source']}")
@@ -347,10 +397,6 @@ def cmd_egress(args) -> int:
             for c in info["excluded"]:
                 print(f"  - {c['kernel']:<9} {c['host']}:{c['port']}  {c['note'] or c['source']}")
         return 0
-    if action == "off":
-        st = eg.set_choice(ctx.db, "direct")
-        print(f"[pcc] egress -> direct (verified={st.verified_ok})")
-        return 0
     if action == "system":
         # proxyctl egress system [on|off]
         sub = (getattr(args, "value", "") or "").strip().lower()
@@ -358,10 +404,14 @@ def cmd_egress(args) -> int:
             info = eg.clear_system()
             st = eg.load_state(ctx.db)
             st.scope = "pcc"
-            # 清掉"已写入整机代理"这类过期描述，避免和当前状态矛盾
             st.detail = re.sub(r"；已写入整机代理.*$", "", st.detail or "")
+            st.last_apply = {"ts": time.time(), "action": "system-off",
+                             "applied": True, "rolled_back": False,
+                             "detail": "proxyctl 关闭整机代理"}
             eg.save_state(ctx.db, st)
-            print(f"整机代理已关闭（已删除 {info['env_file']}）")
+            print(f"整机代理已关闭（已删除 {len(info.get('removed') or [])} 个文件）")
+            for path in info.get("removed") or []:
+                print(f"  - {path}")
             return 0
         if sub in ("on", "enable", "1"):
             st = eg.load_state(ctx.db)
@@ -370,12 +420,23 @@ def cmd_egress(args) -> int:
                 print("当前是直连，没有可写入的代理；请先 proxyctl egress set <kernel>", file=sys.stderr)
                 return 2
             url = f"{cand.get('scheme') or 'http'}://{cand.get('host')}:{cand.get('port')}"
-            info = eg.apply_system(url)
+            try:
+                info = eg.apply_system(url)
+            except Exception as e:  # noqa: BLE001  被护栏拒绝（含卡在哪一步）
+                print(f"整机代理未启用：{e}", file=sys.stderr)
+                return 1
+            if info.get("rolled_back"):
+                print(f"整机代理写入后自检失败，已自动回滚：{info.get('detail')}", file=sys.stderr)
+                return 1
             st.scope = "system"
+            st.last_apply = {"ts": time.time(), "action": "system-on", "url": url,
+                             "applied": bool(info.get("applied")), "rolled_back": False,
+                             "detail": info.get("detail")}
             eg.save_state(ctx.db, st)
-            print(f"整机代理已启用：{info['url']}")
-            print(f"  写入 {info['env_file']} 与 {info['profile_file']}")
+            print(f"整机代理已启用：{info.get('proxy') or url}")
+            print(f"  写入 {info.get('env_file')} 与 {info.get('profile_file')}")
             print("  只对**新启动**且读取环境变量的程序生效；已运行进程需重启")
+            print("  关闭：proxyctl egress off")
             return 0
         info = eg.system_status()
         print(f"整机代理：{'ON ' + info['url'] if info['enabled'] else 'off'}")
@@ -383,9 +444,14 @@ def cmd_egress(args) -> int:
         return 0
     if action == "set":
         choice = (args.value or "").strip().lower()
+        cur = eg.load_state(ctx.db)
+        if (cur.scope or "pcc") == "system":
+            print("当前是整机作用域：先 proxyctl egress system off（或 proxyctl egress off），"
+                  "再切 PCC 自身出口", file=sys.stderr)
+            return 2
         try:
             st = eg.set_choice(ctx.db, choice)
-        except (ValueError, RuntimeError) as e:
+        except Exception as e:  # noqa: BLE001
             print(f"[pcc] {e}", file=sys.stderr)
             return 1
         print(f"[pcc] egress -> {st.choice} verified={st.verified_ok} ({st.detail})")
@@ -549,7 +615,8 @@ def main(argv: list[str]) -> int:
     ad.set_defaults(func=cmd_admin)
 
     eg = sub.add_parser("egress", help="client egress (outbound proxy) control")
-    eg.add_argument("action", nargs="?", choices=["status", "off", "set", "system"])
+    eg.add_argument("action", nargs="?",
+                    choices=["status", "off", "set", "system", "doctor", "direct"])
     eg.add_argument("value", nargs="?")
     eg.set_defaults(func=cmd_egress)
 

@@ -76,6 +76,7 @@
 | `architecture/subscription-flow.md` | 四合一订阅从内核产物到客户端应用的完整链路 |
 | `architecture/deployment-flow.md` | 一键部署四阶段 + 各家限制 |
 | `architecture/service-management.md` | systemd 单元名、重载语义、状态判定的坑 |
+| `architecture/egress-and-lan.md` | `proxy-panel` 语义清单、系统出网三道护栏与失败/回滚矩阵、四内核局域网入口（含 HY2 缺什么） |
 
 ### PCC 自身
 
