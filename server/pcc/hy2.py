@@ -114,9 +114,66 @@ CREATE_CONSTRAINTS = {
     "domain_re": DOMAIN_RE.pattern,
     "obfs_re": OBFS_RE.pattern,
     "bandwidth_field_re": BANDWIDTH_FIELD_RE.pattern,
-    # kctl `server node create` 不接受这些参数（见 kctl.sh:30 与 FEATURES.zh.md §3.2/§3.4/§3.8）
-    "unsupported_fields": ["port_hopping", "ech", "congestion"],
+    # 这些字段**不是所有 kctl 都支持**：这里只是"旧 kctl 的基线"（它确实一个都不认，
+    # 见 kctl.sh:31-34 的旧用法行与 FEATURES.zh.md §3.2/§3.4/§3.8）。
+    # 运行期真值由 `create_availability()` 按 capabilities 过滤：新 kctl 声明了
+    # `--hop / --ech / --congestion / --bbr-profile` 时，对应项从这里被移除。
+    "unsupported_fields": ["port_hopping", "ech", "congestion", "bbr_profile"],
 }
+
+#: 建节点表单里四个「内核可选能力」的声明式规格。
+#:
+#: 问题 1 的根因：这四项以前是**写死在表单里的静态文案**（"不可设置"），
+#: 而内核侧 `kctl.sh server node create` 早就支持 `--hop / --ech / --ech-domain /
+#: --congestion / --bbr-profile`（kctl.sh:31-34、:190-191）了。
+#: 现在判定口径**只看 kctl 自己的 capabilities**：
+#:   * `commands["server.node.create"]["options"]` 里出现某个 flag → 该字段可设置；
+#:   * 不出现 → 这台机器的 kctl 是旧版，表单保持"不可设置 + 说明原因"（不假设都升级了）。
+#: 默认值与约束同样从 capabilities 读：`defaults` 是结构化的（kctl.sh:192-195），
+#: 枚举/区间/版本闸门目前只写在 `note` 文字里（kctl.sh:196-203），所以这里解析它；
+#: 解析不到才退回 `_FLAG_FALLBACK`（兜底值逐条标了 kctl.sh 出处，不是自己发明）。
+CREATE_OPTION_SPECS = {
+    "--hop": {
+        "field": "hop",
+        "label": "端口跳跃区间",
+        "unsupported_key": "port_hopping",
+        "kctl_ref": "kctl.sh:1332-1344",
+    },
+    "--ech": {
+        "field": "ech",
+        "label": "ECH（加密 SNI）",
+        "unsupported_key": "ech",
+        "kctl_ref": "kctl.sh:1349-1357",
+    },
+    "--congestion": {
+        "field": "congestion",
+        "label": "拥塞控制（congestion.type）",
+        "unsupported_key": "congestion",
+        "kctl_ref": "kctl.sh:1360-1372",
+    },
+    "--bbr-profile": {
+        "field": "bbr_profile",
+        "label": "BBR profile（bbrProfile）",
+        "unsupported_key": "bbr_profile",
+        "kctl_ref": "kctl.sh:1364-1370",
+    },
+}
+
+#: capabilities 里没有结构化描述时的兜底（**逐条抄自 kctl.sh**，不是我发明的规则）：
+#:   * `--hop` 范围/跨度：kctl.sh:1337-1340；
+#:   * `--congestion` / `--bbr-profile` / `--ech` 枚举：kctl.sh:32-34 的用法行；
+#:   * ECH 版本闸门 ≥2.12.3：kctl.sh:198 的 note（面板侧 `ech_version_ok`）。
+_FLAG_FALLBACK = {
+    "--hop": {"min": 1024, "max": 65535, "span_max": 10000},
+    "--ech": {"values": ["on", "off"], "min_engine_version": "2.12.3"},
+    "--congestion": {"values": ["bbr", "reno"]},
+    "--bbr-profile": {"values": ["standard", "aggressive", "conservative"]},
+}
+
+#: 旧 kctl 上这些字段的人话原因（说明"为什么不能填、要怎么办"）
+_OLD_KCTL_FIELD = ("这台机器上的 kctl.sh 没有 `server node create {flag}`"
+                   "（它的 capabilities.options 里没有这个开关）；"
+                   "要在这里填这一项，请把内核侧的 kctl.sh 升级到支持 {flag} 的版本后刷新")
 
 #: 需要"中继/分流只读命令"的 kctl 版本说明（写进 reason，便于用户判断要不要升级）
 _KCTL_OLD = ("这台机器上的 kctl.sh 版本较旧，没有这个只读命令"
@@ -136,6 +193,147 @@ def _int(v) -> int:
         return int(v)
     except (TypeError, ValueError):
         return 0
+
+
+# =========================================================================== 可选能力（capabilities → 表单）
+def _create_cmd(caps: dict | None) -> dict:
+    """capabilities 里 `server.node.create` 那一段（拿不到就是空 dict）。"""
+    cmds = (caps or {}).get("commands") or {}
+    cmd = cmds.get("server.node.create") or {}
+    return cmd if isinstance(cmd, dict) else {}
+
+
+def _declared_flags(cmd: dict) -> set[str]:
+    """kctl 自己声明的开关集合（`options` 里的 `--hop` 这种）。
+
+    只在 `supported:true` 时才有意义；这里不管 supported，调用方先判。
+    """
+    raw = cmd.get("options") or []
+    return {_str(x) for x in raw if _str(x).startswith("--")}
+
+
+def _enum_from_note(note: str, flag: str) -> list[str]:
+    """从 capabilities 的 note 文字里解析枚举：`--congestion bbr|reno` → [bbr, reno]。
+
+    capabilities 目前只把枚举写在 note 里（没有结构化字段），所以只能解析；
+    解析不出来就返回 []，调用方退回 `_FLAG_FALLBACK`。
+    """
+    m = re.search(re.escape(flag) + r"\s+([a-z][a-z0-9]*(?:\|[a-z][a-z0-9]*)+)", note)
+    return m.group(1).split("|") if m else []
+
+
+def _hop_limits_from_note(note: str) -> dict:
+    """从 note 里解析 `--hop` 的区间约束：`1024≤起≤止≤65535 且跨度≤10000`。
+
+    解析不到的部分留空，由 `_FLAG_FALLBACK` 补（两处同源：kctl.sh:1337-1340）。
+    """
+    out: dict = {}
+    m = re.search(r"(\d+)\s*≤\s*起\s*≤\s*止\s*≤\s*(\d+)", note)
+    if m:
+        out["min"], out["max"] = int(m.group(1)), int(m.group(2))
+    m = re.search(r"跨度\s*≤\s*(\d+)", note)
+    if m:
+        out["span_max"] = int(m.group(1))
+    return out
+
+
+def _ech_gate_from_note(note: str) -> str:
+    """ECH 的内核版本闸门（面板 `ech_version_ok`：≥2.12.3），解析不到返回兜底值。"""
+    m = re.search(r"≥\s*(\d+\.\d+\.\d+)", note)
+    return m.group(1) if m else _FLAG_FALLBACK["--ech"]["min_engine_version"]
+
+
+def create_option_fields(cmd: dict | None = None, reason: str = "") -> dict:
+    """四个可选字段的完整形状（**唯一**给前端的地方）。
+
+    返回 `{field: {...}}`，每个字段都带 `supported`：
+      * True  → 前端画控件，默认值/约束从这里取（不自己写死）；
+      * False → 前端保持"不可设置"，并把 `reason` 原样显示出来。
+
+    `cmd` 为空/不支持时全部 False，`reason` 用调用方给的那一句
+    （例如"读不到 kctl 能力清单"）；单字段的原因始终写清是哪个开关缺了。
+    """
+    cmd = cmd if isinstance(cmd, dict) else {}
+    note = _str(cmd.get("note"))
+    caps_defaults = cmd.get("defaults") if isinstance(cmd.get("defaults"), dict) else {}
+    flags = _declared_flags(cmd) if cmd.get("supported") else set()
+
+    fields: dict = {}
+    for flag, spec in CREATE_OPTION_SPECS.items():
+        field = spec["field"]
+        supported = flag in flags
+        item = {
+            "field": field,
+            "flag": flag,
+            "label": spec["label"],
+            "supported": supported,
+            "unsupported_key": spec["unsupported_key"],
+            "source": f"capabilities.server.node.create.options[{flag}]",
+            # 这条规则在内核里的出处（支持/排障时能直接翻到）
+            "kctl_ref": spec["kctl_ref"],
+            "reason": "" if supported else (
+                reason and f"{reason}（更不能填 {flag}：这台机器的 kctl 没声明它）"
+                or _OLD_KCTL_FIELD.format(flag=flag)),
+            "default": "",
+            "default_on": False,
+            "values": [],
+            "constraints": {},
+        }
+        if field == "hop":
+            limits = dict(_FLAG_FALLBACK["--hop"])
+            limits.update(_hop_limits_from_note(note))
+            item["default"] = _str(caps_defaults.get("hop")) or "未开启（单端口）"
+            item["default_on"] = False
+            item["constraints"] = {
+                **limits,
+                # 起点即主监听端口：kctl.sh:1341-1344（不一致 → INVALID_ARGUMENT/exit 2）
+                "start_equals_port": True,
+                # 面板建议区间（hy2-panel-b.sh:540 的默认），仅用于预填
+                "range_hint": CREATE_DEFAULTS["hop_range"],
+            }
+        elif field == "ech":
+            values = _enum_from_note(note, flag) or _FLAG_FALLBACK["--ech"]["values"]
+            item["default"] = _str(caps_defaults.get("ech")) or "off"
+            item["default_on"] = item["default"] == "on"
+            item["values"] = values
+            item["constraints"] = {
+                "values": values,
+                "domain_flag": "--ech-domain",
+                "domain_re": DOMAIN_RE.pattern,
+                # 版本闸门在面板侧用真内核版本判（kctl.sh:198），PCC 只如实展示
+                "min_engine_version": _ech_gate_from_note(note),
+            }
+        elif field == "congestion":
+            values = _enum_from_note(note, flag) or _FLAG_FALLBACK["--congestion"]["values"]
+            item["default"] = _str(caps_defaults.get("congestion")) or "未设置（内核默认/自动）"
+            item["values"] = values
+            item["constraints"] = {"values": values, "profile_flag": "--bbr-profile"}
+        elif field == "bbr_profile":
+            values = (_enum_from_note(note, flag)
+                      or _FLAG_FALLBACK["--bbr-profile"]["values"])
+            item["default"] = (_str(caps_defaults.get("bbr_profile"))
+                               or "未设置（内核按 standard）")
+            item["values"] = values
+            # 内核只认 bbr + profile：reno 带 profile → exit 2（kctl.sh:1364-1369）
+            item["constraints"] = {"values": values,
+                                   "requires": {"congestion": ["bbr"]}}
+        fields[field] = item
+    return fields
+
+
+def constraints_for(fields: dict) -> dict:
+    """把静态基线 `CREATE_CONSTRAINTS` 按 capabilities 过滤成运行期真值。
+
+    `unsupported_fields` 是前端唯一用来画"不可设置"标记的东西：新 kctl 支持哪个，
+    就把它从名单里去掉（旧 kctl 保持原样，不能因为 PCC 升级就假装能填）。
+    """
+    out = dict(CREATE_CONSTRAINTS)
+    out["unsupported_fields"] = [
+        key for key in CREATE_CONSTRAINTS["unsupported_fields"]
+        if not any(f.get("supported") and f.get("unsupported_key") == key
+                   for f in fields.values())
+    ]
+    return out
 
 
 def _empty_view(role: str | None) -> dict:
@@ -175,7 +373,9 @@ def _empty_view(role: str | None) -> dict:
             "available": False, "reason": "尚未查询 kctl 能力",
             "requires_root": True,
             "defaults": CREATE_DEFAULTS,
-            "constraints": CREATE_CONSTRAINTS,
+            # 未查到能力时四个可选字段一律"不可设置"（真值由 create_availability 覆盖）
+            "fields": create_option_fields(None),
+            "constraints": constraints_for(create_option_fields(None)),
             "notes": [],
         },
         "partial": False,
@@ -1111,7 +1311,10 @@ def create_availability() -> dict:
         "reason": "",
         "requires_root": True,
         "defaults": CREATE_DEFAULTS,
-        "constraints": CREATE_CONSTRAINTS,
+        # 四个可选字段（端口跳跃 / ECH / 拥塞控制 / BBR profile）：先按"旧 kctl"
+        # 填，等 capabilities 读到后按它覆盖（见函数末尾）。
+        "fields": {},
+        "constraints": constraints_for({}),
         # 下面两条是"点了之后会发生什么"的预告，直接显示在表单里
         "notes": [
             "创建后**不会自动启动**（kctl 明确 started:false）；要它跑起来请进内核原生菜单 "
@@ -1119,6 +1322,13 @@ def create_availability() -> dict:
             "kctl.sh 的写命令需要 root；PCC 以什么身份运行就要有对应权限，否则内核会回 PERMISSION_DENIED。",
         ],
     }
+
+    def _set_fields(cmd: dict | None, why: str = "") -> None:
+        """把 capabilities 里这一段翻成字段/约束（唯一出口，防止前后两套口径）。"""
+        fields = create_option_fields(cmd, reason=why)
+        out["fields"] = fields
+        out["constraints"] = constraints_for(fields)
+
     kctl = kernelcli.find_kctl(KERNEL)
     out["kctl"] = kctl
     # 角色闸门先判：client 角色的机器上建节点没有意义（那边只有 /root/catmi/hy2_client），
@@ -1130,26 +1340,33 @@ def create_availability() -> dict:
     if current == role_mod.CLIENT:
         out["reason"] = ("这台机器是 client 角色：建节点只在服务端（server）角色下有意义，"
                          "客户端节点请用「导入订阅 / 粘贴链接」")
+        _set_fields(None, "client 角色下不建节点，这些选项也用不上")
         return out
     if not kctl:
         out["reason"] = ("未找到 hysteria2 的 kctl.sh（可用 PCC_KERNEL_HYSTERIA2_KCTL 指定路径）；"
                          "没有它 PCC 不会自己去写 /etc/hysteria，所以这台机器上没法在 Web 里建节点")
+        _set_fields(None, "没有 kctl.sh，读不到它支持哪些建节点选项")
         return out
     caps = kernelcli.capabilities(KERNEL)
     if caps is None:
         out["reason"] = ("读不到 kctl.sh 的能力清单：要么这台机器的 kctl.sh 太旧（不认 `--json`），"
                          "要么它没有 `server node create` 子命令。为了不瞎写配置，这里先禁用建节点"
                          "（升级到带节点写能力的 kctl.sh 后刷新即可）")
+        _set_fields(None, "读不到 kctl 的能力清单")
         return out
-    cmd = ((caps.get("commands") or {}).get("server.node.create") or {})
+    cmd = _create_cmd(caps)
     if not cmd.get("supported"):
         out["reason"] = (cmd.get("reason")
                          or "这台机器上的 kctl.sh 没有 `server node create` 子命令"
                             "（它的 capabilities 里 server.node.create 不是 supported）；"
                             "升级内核侧的 kctl.sh 后刷新即可，PCC 不会绕开它自己写配置")
+        _set_fields(None, "这台机器的 kctl 没有 `server node create`")
         return out
     out["available"] = True
     out["options"] = list(cmd.get("options") or [])
+    # 内核自己声明的默认值（kctl.sh:192-195）；老 kctl 没有这一段就是 {}
+    out["caps_defaults"] = dict(cmd.get("defaults") or {})
+    _set_fields(cmd)
     return out
 
 
@@ -1254,14 +1471,128 @@ def validate_create(body: dict) -> tuple[dict, list[str]]:
         "name": name, "port": port, "domain": domain,
         "cert": cert, "key": key, "obfs": obfs, "bandwidth": bandwidth,
     }
+    values.update(_validate_create_options(body, port, errors))
     return values, errors
+
+
+def _validate_create_options(body: dict, port: int, errors: list[str]) -> dict:
+    """四个可选字段的校验（端口跳跃 / ECH / 拥塞控制 / BBR profile）。
+
+    **纯函数、零 kctl 调用**：规则逐条抄自 kctl 的参数校验，所以"填错了"在
+    PCC 这里就被拦住、错误信息是中文人话（内核报的是同样的规则，但消息偏机器）。
+      * `--hop`：kctl.sh:1333-1345（格式/`1024≤起≤止≤65535`/跨度≤10000/起点=端口）；
+      * `--ech on|off` + `--ech-domain`：kctl.sh:1349-1357；
+      * `--congestion bbr|reno` + `--bbr-profile`（仅 bbr）：kctl.sh:1360-1372。
+    """
+    out = {"hop": "", "hop_start": 0, "hop_end": 0,
+           "ech": "", "ech_domain": "", "congestion": "", "bbr_profile": ""}
+
+    # ---- 端口跳跃：三种入参形式（hop 字符串 / hop_start+hop_end）都收，统一成 "起-止"
+    raw_hop = _str(body.get("hop")).strip()
+    hop_start_raw = body.get("hop_start")
+    hop_end_raw = body.get("hop_end")
+    if not raw_hop and (hop_start_raw not in (None, "") or hop_end_raw not in (None, "")):
+        raw_hop = f"{_str(hop_start_raw).strip()}-{_str(hop_end_raw).strip()}"
+    if raw_hop:
+        m = re.match(r"^(\d+)\s*[-:：]\s*(\d+)$", raw_hop)
+        if not m:
+            errors.append(f"端口跳跃区间要写成「起点-终点」（例如 30000-31000），收到 {raw_hop!r}")
+        else:
+            hop_start, hop_end = int(m.group(1)), int(m.group(2))
+            limits = _FLAG_FALLBACK["--hop"]
+            if hop_start < limits["min"]:
+                errors.append(f"端口跳跃起点要 ≥{limits['min']}（低于它的低位端口是系统保留/需要特权，"
+                              f"内核会 exit 2）：{hop_start}")
+            if hop_start > hop_end:
+                errors.append(f"端口跳跃区间起点大于终点：{hop_start}-{hop_end}"
+                              "（起点才是主监听端口）")
+            if hop_end > limits["max"]:
+                errors.append(f"端口跳跃结束端口要 ≤{limits['max']}：{hop_end}")
+            if hop_end - hop_start > limits["span_max"]:
+                errors.append(f"端口跳跃跨度最多 {limits['span_max']} 个端口，现在是 "
+                              f"{hop_end - hop_start} 个（整段都要在安全组/防火墙放行，太大撑不住）")
+            if port and hop_start != port:
+                errors.append(
+                    f"端口跳跃的起点必须等于监听端口：内核规定跳跃时主监听端口恒为区间起点。"
+                    f"现在端口是 {port}、跳跃起点是 {hop_start} —— 把区间起点改成 {port}，"
+                    f"或把端口改成 {hop_start}（否则内核会 exit 2 拒绝创建）")
+            out.update({"hop": f"{hop_start}-{hop_end}",
+                        "hop_start": hop_start, "hop_end": hop_end})
+
+    # ---- ECH：on/off（也收布尔）+ 可选外层域名
+    raw_ech = body.get("ech")
+    ech = ""
+    if isinstance(raw_ech, bool):
+        ech = "on" if raw_ech else "off"
+    elif raw_ech not in (None, ""):
+        ech = _str(raw_ech).strip().lower()
+        if ech not in ("on", "off"):
+            errors.append(f"ECH 只能是开或关（kctl 的 --ech on|off），收到 {raw_ech!r}")
+            ech = ""
+    ech_domain = _str(body.get("ech_domain")).strip()
+    if ech_domain:
+        if ech != "on":
+            errors.append("填了 ECH 外层域名就要把 ECH 打开（kctl 的 --ech-domain 只与 --ech on 一起用）")
+        elif not DOMAIN_RE.match(ech_domain):
+            errors.append(f"ECH 外层域名不合法：{ech_domain!r}（只允许字母/数字/点/短横线，"
+                          "首尾必须是字母或数字，例如 cloudflare.com）")
+    out.update({"ech": ech, "ech_domain": ech_domain})
+
+    # ---- 拥塞控制 + BBR profile（profile 只能配 bbr，配 reno 内核 exit 2）
+    congestion = _str(body.get("congestion")).strip().lower()
+    if congestion and congestion not in _FLAG_FALLBACK["--congestion"]["values"]:
+        errors.append(f"拥塞控制只允许 {' / '.join(_FLAG_FALLBACK['--congestion']['values'])}"
+                      f"（留空＝不设置，走内核默认），收到 {congestion!r}")
+        congestion = ""
+    profile = _str(body.get("bbr_profile")).strip().lower()
+    profiles = _FLAG_FALLBACK["--bbr-profile"]["values"]
+    if profile and profile not in profiles:
+        errors.append(f"BBR profile 只允许 {' / '.join(profiles)}，收到 {profile!r}")
+        profile = ""
+    if profile and congestion != "bbr":
+        errors.append("BBR profile 只能和拥塞控制 bbr 一起用（内核只认 bbr+profile；"
+                      f"现在拥塞控制是{'未设置' if not congestion else congestion}，"
+                      "reno 带 profile 会被内核 exit 2 拒绝）")
+        profile = ""
+    out.update({"congestion": congestion, "bbr_profile": profile})
+    return out
+
+
+def unsupported_requested(values: dict, avail: dict) -> list[dict]:
+    """用户填了、但这台机器的 kctl 不认的选项（旧 kctl 的降级路径）。
+
+    为什么单独一步：`validate_create` 必须零 kctl 调用（填错要立刻 400），
+    所以"这台机器的 kctl 到底认不认这个开关"只能在 `create_availability()`
+    之后判。判出来就**明说并拒绝**（409），绝不把用户填的值悄悄丢掉 ——
+    否则用户以为开了端口跳跃，实际建出来是单端口。
+    """
+    fields = (avail or {}).get("fields") or {}
+    out: list[dict] = []
+    for field, flag in (("hop", "--hop"), ("ech", "--ech"),
+                        ("congestion", "--congestion"), ("bbr_profile", "--bbr-profile")):
+        if field == "ech":
+            # 只有"开"才算请求了这一项；off / 空 = 用内核默认（旧 kctl 也不传这个开关）
+            requested = bool(values.get("ech") == "on" or values.get("ech_domain"))
+        else:
+            requested = bool(values.get(field))
+        if not requested:
+            continue
+        info = fields.get(field) or {}
+        if info.get("supported"):
+            continue
+        out.append({"field": field, "flag": flag,
+                    "label": info.get("label") or field,
+                    "reason": info.get("reason") or _OLD_KCTL_FIELD.format(flag=flag)})
+    return out
 
 
 def create_args(values: dict) -> list[str]:
     """把归一化参数翻成 kctl 的 argv（留空的字段**一个都不传**，让内核走默认）。
 
-    只认 kctl `server node create` 真实支持的 7 个开关（kctl.sh:30、:912-）：多了就是
-    PCC 在发明契约，少了就是吞掉用户填的值。
+    只认 kctl `server node create` 真实支持的开关（kctl.sh:31-34 的用法行）；
+    多了就是 PCC 在发明契约，少了就是吞掉用户填的值。
+    `--hop / --ech / --ech-domain / --congestion / --bbr-profile` 只在用户真的填了
+    才出现（顺序也与用法行一致），所以旧 kctl 收到的命令与升级前完全一样。
     """
     args = ["server", "node", "create",
             "--name", values["name"], "--port", str(values["port"])]
@@ -1273,6 +1604,16 @@ def create_args(values: dict) -> list[str]:
         args += ["--obfs", values["obfs"]]
     if values.get("bandwidth"):
         args += ["--bandwidth", values["bandwidth"]]
+    if values.get("hop"):
+        args += ["--hop", values["hop"]]
+    if values.get("ech"):
+        args += ["--ech", values["ech"]]
+    if values.get("ech_domain"):
+        args += ["--ech-domain", values["ech_domain"]]
+    if values.get("congestion"):
+        args += ["--congestion", values["congestion"]]
+    if values.get("bbr_profile"):
+        args += ["--bbr-profile", values["bbr_profile"]]
     return args
 
 
@@ -1319,6 +1660,17 @@ def create_node(values: dict) -> dict:
             "unit_template": bool(data.get("unit_template")),
             "started": bool(data.get("started")),
             "client_yaml": _str(data.get("client_yaml")),
+            # 四个可选能力：内核的面板 payload 里通常不回这几项（它只回
+            # created/name/file/cert/key/sni/port/obfs/bandwidth/unit/...），
+            # 所以这里优先用内核回的，回不了就回显"PCC 实际请求的值"，
+            # 绝不用一个漂亮的默认值糊弄（用户要能核对到底生效了什么）。
+            "hop": _str(data.get("hop")) or values.get("hop", ""),
+            "ech": _str(data.get("ech")) or values.get("ech", ""),
+            "ech_domain": (_str(data.get("ech_domain")) or values.get("ech_domain", "")),
+            "congestion": (_str(data.get("congestion"))
+                           or values.get("congestion", "")),
+            "bbr_profile": (_str(data.get("bbr_profile"))
+                            or values.get("bbr_profile", "")),
         },
         "kctl": {
             "code": _str(doc.get("code")) or "OK",

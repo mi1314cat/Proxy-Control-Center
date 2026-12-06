@@ -142,7 +142,11 @@ class Hub:
         if row is None:
             raise util.not_found("unknown task")
         if row["state"] in TERMINAL_STATES:
-            raise util.conflict("task already finished")
+            # 真并发保护（幂等边界）：已经结束的任务再取消没有意义。
+            # 这不是"服务在跑"的告警，所以文案只说清"它已经结束了，不用管"。
+            raise util.conflict(
+                f"这个任务已经结束了（当前状态：{row['state']}），不用再取消",
+                {"task_id": task_id, "state": row["state"]})
         self.db.update("tasks", "id", task_id, {
             "state": "cancelled", "ended_at": util.now(),
             "error": "cancelled by operator",

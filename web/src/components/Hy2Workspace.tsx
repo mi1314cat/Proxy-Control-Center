@@ -10,6 +10,11 @@ import {
   explainDomainText, type Hy2Egress, type Hy2EgressRule, type Hy2ShuntOps,
 } from '../lib/hy2Egress'
 import {
+  buildExtrasBody, checkCreateExtras, defaultHop, type CreateExtras,
+  type CreateExtraFields,
+  BBR_PROFILE_FALLBACK, CONGESTION_FALLBACK,
+} from '../lib/hy2CreateForm'
+import {
   buildRuleText, checkOutboundForm, checkRuleForm, checkTag, matchHelp,
   outboundOptions, outboundWarnings, RULE_MATCH_HELP,
   type OutboundForm, type RuleForm,
@@ -40,7 +45,8 @@ export const HY2_FEATURES: Hy2Feature[] = [
       + '客户端在这些端口之间定时切换、每次重连换一个口。'
       + '解决的是"单个端口被 QoS／封锁打点"的问题：换端口不用改配置，封锁方很难持续命中。',
     when: '端口经常被墙、UDP 被限速时值得开。别用在：云厂商安全组只能放行少量端口的机器'
-      + '（整段都要放行），或者端口跨度开得过大（几万个端口＝上万条防火墙规则）。',
+      + '（整段都要放行），或者端口跨度开得过大（几万个端口＝上万条防火墙规则）。'
+      + '建节点表单里能直接填（起点必须等于监听端口），前提是这台机器的 kctl 支持 --hop。',
     risk: '安全组只放行首个端口时，跳跃等于没开——客户端连其它端口会全部失败。',
   },
   {
@@ -83,7 +89,9 @@ export const HY2_FEATURES: Hy2Feature[] = [
     oneLine: '没走 Brutal 的方向用哪个拥塞控制算法',
     what: '选拥塞控制算法，决定"遇到拥塞时怎么退让"。注意它只在**该方向没走 Brutal** 时起作用：'
       + '填了带宽的方向永远是 Brutal，congestion 管不到。',
-    when: '别指望用它给已经填了带宽的方向调优；官方建议两端设成一致，只改一端效果打折。',
+    when: '别指望用它给已经填了带宽的方向调优；官方建议两端设成一致，只改一端效果打折。'
+      + '建节点表单里能直接选 bbr / reno 和 BBR profile（profile 只能配 bbr），'
+      + '前提是这台机器的 kctl 支持 --congestion / --bbr-profile。',
     risk: '老配置里写成 profile: 的其实是无效字段（内核只认 bbrProfile），选了也等于没生效。',
   },
   {
@@ -214,23 +222,51 @@ const CREATE_HELP: Record<string, FieldHelp> = {
       + '要不填就上下一块留空（面板默认就是不设置）。单位可写 100mbps / 2 gbps，只写数字按 mbps。',
     risk: '方向最容易填反：服务端 up 是"客户端上传"的方向，填反等于上传按下载带宽跑，体验极差。',
   },
+  ech: {
+    name: 'ECH（加密 SNI）',
+    section: '§3.4',
+    what: '正常 TLS 握手时你访问的域名（SNI）是明文，middlebox 能看到并据此封锁；'
+      + 'ECH 把内层 SNI 也加密，外面只露出一个外层伪装域名（public-name，留空＝用伪装域名）。'
+      + '服务端写 ech.keyPath，客户端拿到的是 tls.ech 的 configList。',
+    when: '域名/SNI 被精准封锁时用。**别用**：① 客户端不是官方 hysteria 内核（mihomo/v2rayN 不认 ech）；'
+      + '② 内核 < 2.12.3（面板用真内核版本判闸，低于它会直接 exit 2）；③ 排障阶段（它让"连不上"更难查）。'
+      + '能不能填取决于这台机器的 kctl 支不支持 `--ech`（旧版 kctl 会显示"不可设置"）。',
+    risk: '客户端不认 ech 时会"看起来配了却连不上"，报错很难懂——最容易被误判成线路问题；'
+      + '换 ECH 密钥 = 所有客户端都要重新导入链接。',
+  },
+  bbr: {
+    name: 'BBR profile（bbrProfile）',
+    section: '§3.8',
+    what: 'BBR 的调优风格：standard（默认）/ aggressive（激进）/ conservative（稳妥）。'
+      + '只在拥塞控制选了 bbr 时才有意义——内核字段名是 bbrProfile，老的 profile: 是无效字段。',
+    when: '**必须先把拥塞控制选成 bbr**（reno 带 profile 会被内核 exit 2 拒绝），所以没选 bbr 时这一格是灰的。'
+      + '线路质量差、越调越糟时先退回 standard 再看。',
+    risk: '官方建议两端设成一致，只改一端效果打折；换成不认的值内核会直接拒绝。',
+  },
   hop: {
     name: '端口跳跃（port hopping）',
     section: '§3.2',
-    what: '服务端监听一整段 UDP 端口（如 30000-31000），客户端在这些端口间定时切换，封锁方很难持续命中。',
-    when: '面板建节点时会问（默认关闭，默认区间 30000-31000）。**但 kctl 的 `server node create` '
-      + '不接受跳跃参数**（FEATURES.zh.md §3.2 明确写了「kctl：不支持」），所以这一项在 Web 里只展示、不能填。'
-      + '要开跳跃请进内核原生菜单建节点。',
-    risk: '安全组只放行首个端口时跳跃等于没开；没有 nft/iptables 时内核起不来或只有首端口可用。',
+    what: '服务端监听一整段 UDP 端口（如 30000-31000），内核自己把整段重定向到第一个端口，'
+      + '客户端在这些端口间定时切换，封锁方很难持续命中。写进 yaml 是 listen: ":30000-31000"。',
+    when: '面板建节点时会问（默认关闭，默认区间 30000-31000）。**起点必须等于监听端口**'
+      + '（内核硬要求：跳跃时主监听端口恒为区间起点，不一致会 exit 2），所以这里改端口会同时改起点。'
+      + '要求 1024 ≤ 起点 ≤ 终点 ≤ 65535、跨度 ≤ 10000 个端口。'
+      + '能不能填取决于这台机器的 kctl 支不支持 `--hop`（旧版 kctl 会显示"不可设置"）。',
+    risk: '安全组只放行首个端口时跳跃等于没开；没有 nft/iptables 时内核起不来或只有首端口可用；'
+      + '跳跃开着时客户端 hopInterval 固定 30s，不能随机区间。',
   },
   congestion: {
     name: '拥塞控制（congestion / BBR profile）',
     section: '§3.8',
     what: '只在"该方向没走 Brutal"时起作用。面板建节点时的默认是选项 1「默认/自动」'
-      + '（有 bandwidth=Brutal，没有=BBR），BBR 调优风格默认 standard。',
-    when: '**kctl 没有 --congestion 参数**，所以这一项在 Web 里也只展示：实际值由内核默认值决定。'
-      + '要选 reno / BBR profile 请进内核原生菜单。',
-    risk: '老配置里写成 profile: 的字段是无效的（内核只认 bbrProfile），选了也等于没生效。',
+      + '（有 bandwidth=Brutal，没有=BBR），BBR 调优风格默认 standard。'
+      + '内核字段名是 bbrProfile（老的 profile: 写法是无效字段）。',
+    when: '能不能填取决于这台机器的 kctl 支不支持 `--congestion` / `--bbr-profile`'
+      + '（旧版 kctl 会显示"不可设置"，那时实际值由内核默认决定）。'
+      + 'BBR profile 只能配 congestion=bbr（reno 带 profile 会被内核 exit 2 拒绝），'
+      + '所以没选 bbr 时那一格是灰的。',
+    risk: '老配置里写成 profile: 的字段是无效的（内核只认 bbrProfile），选了也等于没生效；'
+      + '官方建议两端设成一致，只改一端效果打折。',
   },
 }
 
@@ -347,11 +383,20 @@ export interface Hy2CreateView {
   notes: string[]
   kctl?: string
   options?: string[]
+  /** 内核自己声明的默认值（capabilities.defaults；老 kctl 没有这一段） */
+  caps_defaults?: Record<string, string>
+  /** 四个可选能力：端口跳跃 / ECH / 拥塞控制 / BBR profile。
+   *  **这台机器的 kctl 认不认、默认值是多少，全看这里** —— 前端不写死。
+   *  老后端没有这个字段时按"都不支持"渲染（降级，不白屏）。 */
+  fields?: CreateExtraFields
 }
 export interface Hy2CreatedNode {
   name: string; file: string; cert: string; key: string; sni: string
   port: number; obfs: boolean; bandwidth: string; unit: string
   unit_template: boolean; started: boolean; client_yaml: string
+  /** 这四个是 PCC 实际请求的值（内核 payload 不回时就回显请求值） */
+  hop?: string; ech?: string; ech_domain?: string
+  congestion?: string; bbr_profile?: string
 }
 export interface Hy2CreateResult {
   ok: boolean
@@ -436,6 +481,19 @@ interface CreateForm {
   certMode: CertMode; cert: string; key: string
   certPick: string
   obfs: string; bwUp: string; bwDown: string
+  /** 四个可选能力（kctl 的 --hop / --ech / --congestion / --bbr-profile） */
+  hopOn: boolean; hopStart: string; hopEnd: string
+  echOn: boolean; echDomain: string
+  congestion: string; bbrProfile: string
+}
+
+/** 把表单里这四项的取值收成一个纯对象，交给 `lib/hy2CreateForm.ts` 校验。 */
+function extrasOf(f: CreateForm): CreateExtras {
+  return {
+    hopOn: f.hopOn, hopStart: f.hopStart, hopEnd: f.hopEnd,
+    echOn: f.echOn, echDomain: f.echDomain,
+    congestion: f.congestion, bbrProfile: f.bbrProfile,
+  }
 }
 
 function _pad2(n: number) { return String(n).padStart(2, '0') }
@@ -463,11 +521,14 @@ function randomDomain(d: Hy2CreateDefaults): string {
   return list.length ? list[Math.floor(Math.random() * list.length)] : ''
 }
 
-function emptyForm(d: Hy2CreateDefaults, taken: string[], certs: Hy2CertCandidate[]): CreateForm {
+function emptyForm(d: Hy2CreateDefaults, taken: string[], certs: Hy2CertCandidate[],
+  fields?: CreateExtraFields): CreateForm {
   const usable = certs.length > 0
+  const port = randomPort(d)
+  const hop = defaultHop(port, fields?.hop)
   return {
     name: defaultNodeName(d, taken),
-    port: randomPort(d),
+    port,
     domain: randomDomain(d),
     // 打开表单时先按面板 ask_cert 的默认（选项 1 = 自签）；证书候选拉回来之后，
     // 如果本机有可用的正式证书，openModal 会把默认切成「本机已有证书」并预选第一个。
@@ -478,10 +539,20 @@ function emptyForm(d: Hy2CreateDefaults, taken: string[], certs: Hy2CertCandidat
     obfs: '',
     bwUp: '',
     bwDown: '',
+    // 这四项的默认值来自内核（capabilities.defaults）：默认全关/不设置，
+    // 端口跳跃的起点永远等于端口（内核硬要求）。
+    hopOn: false,
+    hopStart: hop.hopStart,
+    hopEnd: hop.hopEnd,
+    echOn: fields?.ech?.default_on ?? false,
+    echDomain: '',
+    congestion: '',
+    bbrProfile: '',
   }
 }
 
-function validateForm(f: CreateForm, c: Hy2CreateConstraints): string[] {
+function validateForm(f: CreateForm, c: Hy2CreateConstraints,
+  fields?: CreateExtraFields): string[] {
   const errs: string[] = []
   // 名字：正则 + 保留名（与后端 hy2.validate_create 同一套，后端会再拒一次）
   if (!f.name.trim()) errs.push('节点名不能为空')
@@ -523,6 +594,10 @@ function validateForm(f: CreateForm, c: Hy2CreateConstraints): string[] {
       errs.push(`${label}带宽格式不对：数字 + bps/kbps/mbps/gbps，或只写数字（按 mbps）`)
     }
   }
+  // 四个可选能力（端口跳跃 / ECH / 拥塞控制 / BBR profile）：
+  // 规则在 lib/hy2CreateForm.ts（纯函数，后端再用同一套拒一次）。
+  // `--hop` 起点 ≠ 端口 就是这里拦下来的（内核那边会 exit 2）。
+  errs.push(...checkCreateExtras(extrasOf(f), f.port, fields))
   return errs
 }
 
@@ -542,14 +617,38 @@ export function Hy2CreateNode({ view, onCreated }:
 
   const c = view.create.constraints
   const d = view.create.defaults
+  // 四个可选能力的真值（这台机器的 kctl 认不认、默认多少、约束是什么）全在这里
+  const fields = view.create.fields ?? {}
+  const fHop = fields.hop
+  const fEch = fields.ech
+  const fCong = fields.congestion
+  const fBbr = fields.bbr_profile
   const set = useCallback(<K extends keyof CreateForm>(k: K, v: CreateForm[K]) => {
     setForm((f) => ({ ...f, [k]: v }))
     setErrs([])
   }, [])
 
+  /** 端口一改，端口跳跃的起点**跟着改**：内核规定「跳跃时主监听端口恒为区间起点」，
+   *  起点 ≠ 端口 会被内核 exit 2 拒绝。这里联动是首要防线，validateForm 里的
+   *  `checkHop` 是第二道（状态被改坏时仍然拦得住并说清怎么改）。 */
+  const setPort = useCallback((v: string) => {
+    setForm((f) => {
+      if (!f.hopOn) return { ...f, port: v }
+      const hop = defaultHop(v, fHop)
+      return { ...f, port: v, hopStart: hop.hopStart, hopEnd: hop.hopEnd }
+    })
+    setErrs([])
+  }, [fHop])
+
+  const toggleHop = useCallback((on: boolean) => {
+    setForm((f) => (on ? { ...f, hopOn: true, ...defaultHop(f.port, fHop) }
+      : { ...f, hopOn: false }))
+    setErrs([])
+  }, [fHop])
+
   /* 打开时重新摇默认值 + 拉一次本机证书候选（只有打开表单才扫，避免每次进页面都扫盘） */
   const openModal = useCallback(() => {
-    setForm(emptyForm(d, view.nodes.map((n) => n.name), certs))
+    setForm(emptyForm(d, view.nodes.map((n) => n.name), certs, fields))
     setErrs([]); setResult(null); setFailure(null)
     setOpen(true)
     api.get<{ candidates: Hy2CertCandidate[]; blocked?: Hy2CertBlocked[]
@@ -570,10 +669,10 @@ export function Hy2CreateNode({ view, onCreated }:
         }
       })
       .catch((e) => setCertNote(e instanceof Error ? e.message : String(e)))
-  }, [certs, d, view.nodes])
+  }, [certs, d, fields, view.nodes])
 
   const submit = useCallback(async () => {
-    const found = validateForm(form, c)
+    const found = validateForm(form, c, fields)
     if (found.length) { setErrs(found); return }   // 校验失败**不发请求**
     setBusy(true); setFailure(null); setResult(null)
     const body: Record<string, unknown> = {
@@ -587,6 +686,8 @@ export function Hy2CreateNode({ view, onCreated }:
       body.bandwidth_up = form.bwUp.trim()
       body.bandwidth_down = form.bwDown.trim()
     }
+    // 四项可选能力：只带"这台机器的 kctl 支持 + 用户真填了"的（见 buildExtrasBody）
+    Object.assign(body, buildExtrasBody(extrasOf(form), fields))
     try {
       const r = await api.post<Hy2CreateResult>('/api/client/hysteria2/node', body)
       setResult(r)
@@ -602,10 +703,21 @@ export function Hy2CreateNode({ view, onCreated }:
     } finally {
       setBusy(false)
     }
-  }, [c, form, onCreated])
+  }, [c, fields, form, onCreated])
 
   const disabled = !view.create.available
   const unsupported = new Set(c.unsupported_fields ?? [])
+  /** 这台机器的 kctl 不支持的选项（旧 kctl 的降级清单）：只有这些才显示"不可设置"。
+   *  优先读 capabilities 派生的 `create.fields`；老后端没有 fields 时退回
+   *  `constraints.unsupported_fields`（与升级前的行为一致）。 */
+  const extraUnsupported = ([
+    ['port_hopping', 'hop', '端口跳跃'],
+    ['ech', 'ech', 'ECH（加密 SNI）'],
+    ['congestion', 'congestion', '拥塞控制'],
+    ['bbr_profile', 'bbr_profile', 'BBR profile'],
+  ] as const).filter(([key, field]) => (fields[field]
+    ? !fields[field]!.supported
+    : unsupported.has(key)))
 
   return (
     <>
@@ -664,9 +776,9 @@ export function Hy2CreateNode({ view, onCreated }:
             <div className="flex items-center gap-1.5">
               <input className="input h-8 w-32 font-mono text-[12px]" value={form.port}
                 inputMode="numeric" placeholder={`${d.port_min}-${d.port_max} 随机`}
-                onChange={(e) => set('port', e.target.value)} />
+                onChange={(e) => setPort(e.target.value)} />
               <button type="button" className="btn-outline btn-sm"
-                onClick={() => set('port', randomPort(d))}>
+                onClick={() => setPort(randomPort(d))}>
                 <RefreshCw size={11} /> 换一个
               </button>
               <CreateHelp field="port" />
@@ -676,6 +788,15 @@ export function Hy2CreateNode({ view, onCreated }:
               kctl 的 <span className="font-mono">--port</span> 是必填、没有内核默认值，
               所以这里先摇好填在框里；端口冲突由内核的配置预检兜底（失败会原样报回来）
             </DefaultLine>
+            {form.hopOn && (
+              <div className="mt-1 flex items-start gap-1 rounded-lg border border-accent/25 bg-accent-soft px-2 py-1 text-[10.5px] leading-relaxed text-accent-ink">
+                <Info size={10} className="mt-[2px] shrink-0" />
+                <span>
+                  端口跳跃开着：主监听端口恒为跳跃区间的**起点**，所以改这个端口会同时把起点改过去
+                  （起点 ≠ 端口 会被内核 exit 2 拒绝）
+                </span>
+              </div>
+            )}
           </Field>
 
           {/* ---------------- 证书方案 */}
@@ -843,35 +964,184 @@ export function Hy2CreateNode({ view, onCreated }:
             </DefaultLine>
           </Field>
 
-          {/* ---------------- kctl 不支持的项：如实展示，不假装能填 */}
-          <div className="rounded-lg border border-line bg-elevated/60 px-2.5 py-2">
-            <div className="mb-1 flex items-center gap-1.5 text-[11.5px] font-medium">
-              <Lock size={11} className="text-muted" />
-              这三项 kctl 的 <span className="font-mono">server node create</span> 不接受，所以只展示、不能填
-            </div>
-            <div className="space-y-1 text-[10.5px] leading-relaxed text-muted">
+          {/* ---------------- 端口跳跃（kctl --hop） */}
+          {fHop?.supported && (
+            <Field label="端口跳跃区间（可选）"
+              hint="整段 UDP 端口一起监听，客户端在这些端口间切换；起点就是主监听端口">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span>端口跳跃：</span>
-                <Badge tone="neutral">默认关闭</Badge>
-                <span className="font-mono">区间默认 {d.hop_range}</span>
-                {unsupported.has('port_hopping') && <Badge tone="neutral">不可设置</Badge>}
+                <div className="flex items-center gap-1">
+                  <button type="button"
+                    className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
+                      form.hopOn
+                        ? 'border-accent bg-accent-soft text-accent-ink'
+                        : 'border-line bg-elevated text-muted')}
+                    onClick={() => toggleHop(true)}>开启</button>
+                  <button type="button"
+                    className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
+                      !form.hopOn
+                        ? 'border-accent bg-accent-soft text-accent-ink'
+                        : 'border-line bg-elevated text-muted')}
+                    onClick={() => toggleHop(false)}>关闭</button>
+                </div>
+                <input className="input h-8 w-28 font-mono text-[12px]" value={form.hopStart}
+                  disabled={!form.hopOn} inputMode="numeric" placeholder="起点"
+                  title="跳跃起点必须等于监听端口（改端口会同时改这里）"
+                  onChange={(e) => set('hopStart', e.target.value)} />
+                <span className="text-faint">-</span>
+                <input className="input h-8 w-28 font-mono text-[12px]" value={form.hopEnd}
+                  disabled={!form.hopOn} inputMode="numeric" placeholder="终点"
+                  onChange={(e) => set('hopEnd', e.target.value)} />
                 <CreateHelp field="hop" />
               </div>
+              {form.hopOn && form.hopStart.trim() !== form.port.trim() && (
+                <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+                  起点（{form.hopStart || '空'}）和监听端口（{form.port || '空'}）不一致：
+                  内核规定跳跃时主监听端口恒为区间起点，不一致会被 exit 2 拒绝。
+                  把起点改成端口，或点上面「换一个」重摇端口。
+                </div>
+              )}
+              <DefaultLine>
+                默认：{fHop.default}（面板建节点时的默认是「否」）。
+                区间格式「起点-终点」，要求 1024 ≤ 起点 ≤ 终点 ≤ 65535、跨度 ≤{' '}
+                {fHop.constraints?.span_max ?? 10000} 个端口，面板建议区间{' '}
+                <span className="font-mono">{fHop.constraints?.range_hint ?? d.hop_range}</span>；
+                <b className="text-ink">起点必须等于端口</b>（内核硬要求，改了端口会同步改起点）
+              </DefaultLine>
+            </Field>
+          )}
+
+          {/* ---------------- ECH（kctl --ech / --ech-domain） */}
+          {fEch?.supported && (
+            <Field label="ECH（加密 SNI，可选）"
+              hint="把 SNI 也加密，外面只露出一个外层伪装域名">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span>ECH（加密 SNI）：</span>
-                <Badge tone="neutral">默认关闭</Badge>
-                {unsupported.has('ech') && <Badge tone="neutral">不可设置</Badge>}
-                <span>要开请进内核原生菜单</span>
+                <div className="flex items-center gap-1">
+                  <button type="button"
+                    className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
+                      form.echOn
+                        ? 'border-accent bg-accent-soft text-accent-ink'
+                        : 'border-line bg-elevated text-muted')}
+                    onClick={() => set('echOn', true)}>开启</button>
+                  <button type="button"
+                    className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
+                      !form.echOn
+                        ? 'border-accent bg-accent-soft text-accent-ink'
+                        : 'border-line bg-elevated text-muted')}
+                    onClick={() => setForm((f) => ({ ...f, echOn: false, echDomain: '' }))}>
+                    关闭</button>
+                </div>
+                <input className="input h-8 w-52 font-mono text-[12px]" value={form.echDomain}
+                  disabled={!form.echOn} placeholder="外层伪装域名（可留空）"
+                  onChange={(e) => set('echDomain', e.target.value)} />
+                <CreateHelp field="ech" />
               </div>
+              <DefaultLine>
+                默认：{fEch.default === 'off' ? '关闭' : fEch.default}；外层域名留空＝用伪装域名。
+                要求内核 ≥ <span className="font-mono">
+                  {fEch.constraints?.min_engine_version ?? '2.12.3'}</span>
+                （低于这个版本内核会直接 exit 2 拒绝），而且客户端必须是官方 hysteria 内核
+              </DefaultLine>
+            </Field>
+          )}
+
+          {/* ---------------- 拥塞控制 + BBR profile（kctl --congestion / --bbr-profile） */}
+          {fCong?.supported && (
+            <Field label="拥塞控制（可选）"
+              hint="只在该方向没有填带宽（没走 Brutal）时才起作用">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span>拥塞控制：</span>
-                <Badge tone="neutral">默认 {d.congestion === 'default' ? '默认/自动' : d.congestion}</Badge>
-                <span className="font-mono">BBR profile 默认 {d.bbr_profile}</span>
-                {unsupported.has('congestion') && <Badge tone="neutral">不可设置</Badge>}
+                <select className="input h-8 w-52 text-[11.5px]" value={form.congestion}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    // reno/不设置 时把 profile 清掉：内核只认 bbr+profile（否则 exit 2）
+                    setForm((f) => ({
+                      ...f, congestion: v,
+                      bbrProfile: v === 'bbr' ? f.bbrProfile : '',
+                    }))
+                    setErrs([])
+                  }}>
+                  <option value="">不设置（内核默认/自动）</option>
+                  {(fCong.values?.length ? fCong.values : CONGESTION_FALLBACK)
+                    .map((v) => <option key={v} value={v}>{v}</option>)}
+                </select>
                 <CreateHelp field="congestion" />
               </div>
+              <DefaultLine>
+                默认：{fCong.default}（有带宽＝Brutal，没有＝BBR）。
+                官方建议两端设成一致，只改一端效果打折
+              </DefaultLine>
+            </Field>
+          )}
+
+          {fBbr?.supported && (
+            <Field label="BBR profile（可选）"
+              hint="只在拥塞控制选了 bbr 时可填；选「稳妥/激进」影响 BBR 的调优风格">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select className="input h-8 w-52 text-[11.5px]" value={form.bbrProfile}
+                  disabled={form.congestion !== 'bbr'}
+                  onChange={(e) => set('bbrProfile', e.target.value)}>
+                  <option value="">不设置（内核按 standard）</option>
+                  {(fBbr.values?.length ? fBbr.values : BBR_PROFILE_FALLBACK)
+                    .map((v) => <option key={v} value={v}>{v}</option>)}
+                </select>
+                <CreateHelp field="bbr" />
+              </div>
+              <DefaultLine>
+                默认：{fBbr.default}（内核字段名是 bbrProfile，不是老的 profile）。
+                必须先把上面的拥塞控制选成 <span className="font-mono">bbr</span>，
+                否则内核会 exit 2 拒绝
+              </DefaultLine>
+            </Field>
+          )}
+
+          {/* ---------------- 这台机器的 kctl 不支持的项：如实展示，不假装能填
+               （只有旧版 kctl 才会走到这里；新 kctl 的对应控件在上面） */}
+          {extraUnsupported.length > 0 && (
+            <div className="rounded-lg border border-line bg-elevated/60 px-2.5 py-2">
+              <div className="mb-1 flex items-center gap-1.5 text-[11.5px] font-medium">
+                <Lock size={11} className="text-muted" />
+                这台机器上的 kctl 不支持这 {extraUnsupported.length} 项，所以只展示、不能填
+              </div>
+              <div className="space-y-1 text-[10.5px] leading-relaxed text-muted">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span>端口跳跃：</span>
+                  <Badge tone="neutral">默认关闭</Badge>
+                  <span className="font-mono">区间默认 {d.hop_range}</span>
+                  {extraUnsupported.some(([k]) => k === 'port_hopping') && (
+                    <Badge tone="neutral">不可设置</Badge>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span>ECH（加密 SNI）：</span>
+                  <Badge tone="neutral">默认关闭</Badge>
+                  {extraUnsupported.some(([k]) => k === 'ech') && (
+                    <Badge tone="neutral">不可设置</Badge>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span>拥塞控制：</span>
+                  <Badge tone="neutral">
+                    默认 {d.congestion === 'default' ? '默认/自动' : d.congestion}
+                  </Badge>
+                  <span className="font-mono">BBR profile 默认 {d.bbr_profile}</span>
+                  {extraUnsupported.some(([k]) => k === 'congestion') && (
+                    <Badge tone="neutral">不可设置</Badge>
+                  )}
+                </div>
+                <ul className="space-y-0.5 border-t border-line pt-1 text-faint">
+                  {extraUnsupported.map(([key, field, label]) => (
+                    <li key={key} className="break-words">
+                      · <b className="text-muted">{label}</b>：
+                      {fields[field]?.reason
+                        || `这台机器的 kctl.sh 没有这个开关（capabilities 里没声明），要填请先升级内核侧的 kctl.sh`}
+                    </li>
+                  ))}
+                </ul>
+                <div className="text-faint">
+                  临时要开这几项：进内核原生菜单建节点（服务端 → 1 多节点管理 → 2 新增节点）。
+                </div>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* ---------------- 校验错误 / 结果 */}
           {errs.length > 0 && (
@@ -914,6 +1184,16 @@ export function Hy2CreateNode({ view, onCreated }:
                 <div>SNI：<span className="font-mono">{result.node.sni || '—'}</span></div>
                 <div>混淆：{result.node.obfs ? '已开启' : '未开启'}</div>
                 <div>带宽：<span className="font-mono">{result.node.bandwidth || '未设置'}</span></div>
+                <div>端口跳跃：<span className="font-mono">{result.node.hop || '未开启（单端口）'}</span></div>
+                <div>
+                  ECH：{result.node.ech === 'on' ? '已开启' : '未开启'}
+                  {result.node.ech === 'on' && result.node.ech_domain
+                    ? `（外层域名 ${result.node.ech_domain}）` : ''}
+                </div>
+                <div>
+                  拥塞控制：<span className="font-mono">{result.node.congestion || '内核默认'}</span>
+                  {' · '}BBR profile：<span className="font-mono">{result.node.bbr_profile || '内核默认'}</span>
+                </div>
                 <div>启动：{result.node.started ? '已启动' : '未启动（要手动启动）'}</div>
                 <div>耗时：{result.kctl.duration_ms} ms</div>
               </div>

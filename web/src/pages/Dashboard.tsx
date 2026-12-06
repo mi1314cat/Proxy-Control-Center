@@ -311,7 +311,11 @@ function SingleProtocolKernelCard({ core }: { core?: DashboardCore }) {
           : <Badge tone="neutral" dot>未知</Badge>}
       </div>
       <div className="mt-3 text-[11px] leading-relaxed text-muted">
-        {known ? (running ? '服务正在运行' : '服务未运行') : '状态未知'}
+        {/* 这是**状态读数**，不是提示/报错：写成「服务状态：运行中」，
+            免得用户把一句状态读数当成一条要他处理的告警（用户反馈过）。 */}
+        <span title="这一行只是本机服务状态的读数，不需要处理">
+          服务状态：{known ? (running ? '运行中（正常）' : '未运行') : '未知'}
+        </span>
         <span className="text-faint"> · 只有一种协议，节点需手工导入</span>
       </div>
       <Link to="/cores/hysteria2"

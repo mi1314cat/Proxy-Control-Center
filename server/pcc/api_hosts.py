@@ -144,11 +144,22 @@ def register(router, ctx: Ctx) -> None:
             raise not_found("unknown host")
         if row["kind"] == "local":
             raise ApiError(409, "local_host", "the local host record cannot be deleted")
-        active = ctx.db.scalar(
-            "SELECT COUNT(*) FROM tasks WHERE host_id=? AND state IN "
-            "('queued','dispatched','running')", (host_id,), 0)
+        active = ctx.db.q(
+            "SELECT id, title, state FROM tasks WHERE host_id=? AND state IN "
+            "('queued','dispatched','running') ORDER BY created_at", (host_id,))
         if active:
-            raise conflict("host has tasks in flight; wait for them to finish")
+            # 真并发保护：还有任务在这台机器上跑的时候删主机，会让任务永远停在"执行中"。
+            # 文案里带任务 id，用户能在「活动与日志」里找到并取消。
+            first = active[0]
+            raise conflict(
+                f"这台主机上还有 {len(active)} 个任务没结束（排队中/执行中），"
+                f"现在删主机会让它们永远停在「执行中」。"
+                f"第一个是「{first['title'] or first['id']}」（任务 id {first['id']}）："
+                f"等它跑完，或到「活动与日志」里取消后再删。",
+                {"active": [r["id"] for r in active],
+                 "active_tasks": [{"id": r["id"], "title": r["title"],
+                                   "state": r["state"]} for r in active],
+                 "hint": "在「活动与日志」页按任务 id 找到任务并取消，然后再删主机"})
         ctx.db.execute("DELETE FROM hosts WHERE id=?", (host_id,))
         ctx.db.audit(req.ctx["user"]["username"], "host.delete", target=host_id,
                      ip=req.client_ip, detail={"name": row["name"]})

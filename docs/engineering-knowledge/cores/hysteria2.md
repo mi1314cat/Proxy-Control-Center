@@ -276,8 +276,17 @@
 > 仍然成立，但 **建节点**早就有一条非交互写入口了 —— `kctl.sh server node create`
 > （`kctl.sh:912-` → 机器入口 `hy2-panel-b.sh __node_create` → `node_add_noninteractive`，
 > 复用面板的 `create_server_config`）。它**要 root**、要 `--name`/`--port` 以及
-> `--domain` 或 `--cert/--key` 二选一，可选 `--obfs` / `--bandwidth up:down`；
-> **不接受**端口跳跃、ECH、congestion（这三项仍只能在面板交互菜单里做）。
+> `--domain` 或 `--cert/--key` 二选一，可选 `--obfs` / `--bandwidth up:down`。
+> **2.1 追加（PCC 建节点表单跟着 capabilities 走）**：内核 `kctl.sh` 后来补了
+> `--hop 起-止` / `--ech on|off [--ech-domain D]` / `--congestion bbr|reno` /
+> `--bbr-profile standard|aggressive|conservative` / `--cert-mode copy|link|auto`
+> （`kctl.sh:31-34`、`:190-191`、`:1332-1372`）。PCC 的判定口径是**只看 capabilities**：
+> `options` 里出现某个开关 → 对应字段可设置；默认值读
+> `capabilities.server.node.create.defaults`；枚举、`--hop` 的区间/跨度、ECH 的版本闸门
+> （≥2.12.3）从同一段的 `note` 解析（解析不到才用 `server/pcc/hy2.py` 里标注了 kctl.sh
+> 出处的兜底值）。**旧 kctl（options 里一个都没有）仍显示"不可设置 + 原因"**；请求里带了
+> 新选项时 PCC 回 409 明确拒绝，绝不静默丢弃。`--hop` 的起点必须等于 `--port`
+> （内核 exit 2 拒绝），前端联动 + 校验、后端再拦一次（400，零 kctl 调用）。
 > PCC 现在把这条路接成 `POST /api/client/hysteria2/node`（`server/pcc/api_hy2.py`）：
 > PCC **不生成 yaml、不写 `/etc/hysteria`**，只做参数校验 + 透传 + 把内核的
 > code/message 原样显示；表单默认值取自面板"回车即用"的值（`server/pcc/hy2.py`

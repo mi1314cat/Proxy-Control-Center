@@ -344,6 +344,19 @@ def _register_create(router, ctx: Ctx) -> None:
                            "create_unavailable", avail["reason"],
                            {"kctl": avail.get("kctl") or ""})
 
+        # 旧 kctl 的降级路径：用户填了这台机器的 kctl 不认的开关（--hop / --ech /
+        # --congestion / --bbr-profile）→ 明确拒绝并说清要升级什么，
+        # **不静默丢弃**（否则用户以为开了端口跳跃，实际是单端口）。
+        missing = hy2.unsupported_requested(values, avail)
+        if missing:
+            labels = "、".join(f"{m['label']}（{m['flag']}）" for m in missing)
+            raise ApiError(409, "option_unsupported",
+                           f"这台机器上的 kctl.sh 不支持这些建节点选项：{labels}。"
+                           f"{missing[0]['reason']}",
+                           {"unsupported": missing,
+                            "kctl": avail.get("kctl") or "",
+                            "kctl_options": avail.get("options") or []})
+
         try:
             result = hy2.create_node(values)
         except Exception as e:                   # noqa: BLE001 - 统一收敛成结构化错误
@@ -369,6 +382,13 @@ def _register_create(router, ctx: Ctx) -> None:
                      detail={"port": values["port"], "domain": values["domain"],
                              "cert": values["cert"], "obfs": bool(values["obfs"]),
                              "bandwidth": values["bandwidth"],
+                             # 四个可选能力也进审计：端口跳跃/ECH 改的是内核侧防火墙与证书，
+                             # 事后要能查"谁在什么时候开的"
+                             "hop": values.get("hop", ""),
+                             "ech": values.get("ech", ""),
+                             "ech_domain": values.get("ech_domain", ""),
+                             "congestion": values.get("congestion", ""),
+                             "bbr_profile": values.get("bbr_profile", ""),
                              "command": result["command"]})
         # 建完立刻刷新能力缓存之外的东西没有；但节点列表会在前端下一次 overview 里更新
         return result

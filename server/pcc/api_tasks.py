@@ -94,11 +94,24 @@ def register(router, ctx: Ctx) -> None:
         # one destructive action at a time per host
         if action.risk in ("high", "critical") and not is_dry:
             active = ctx.db.q(
-                "SELECT id FROM tasks WHERE host_id=? AND state IN "
-                "('queued','dispatched','running')", (host_id,))
+                "SELECT id, title, state FROM tasks WHERE host_id=? AND state IN "
+                "('queued','dispatched','running') ORDER BY created_at", (host_id,))
             if active:
-                raise conflict("another task is already running on this host",
-                               {"active": [r["id"] for r in active]})
+                # 真并发保护：同一台主机上同时只允许一个高/极高危动作（两个会互相踩配置）。
+                # 文案要能让用户**动手**：谁在跑、跑到哪一步、去哪儿取消、然后再试。
+                # 所以带上任务标题 + id，「活动与日志」页能按 id 找到并取消。
+                first = active[0]
+                state_cn = {"queued": "排队中", "dispatched": "已下发",
+                            "running": "执行中"}.get(str(first["state"]), str(first["state"]))
+                more = (f"（另外还有 {len(active) - 1} 个在跑）" if len(active) > 1 else "")
+                raise conflict(
+                    f"这台机器上还有一个任务在跑：「{first['title'] or first['id']}」"
+                    f"（任务 id {first['id']}，{state_cn}）{more}。"
+                    f"等它结束，或到「活动与日志」里按这个 id 找到它并取消后再试。",
+                    {"active": [r["id"] for r in active],
+                     "active_tasks": [{"id": r["id"], "title": r["title"],
+                                       "state": r["state"]} for r in active],
+                     "hint": "在「活动与日志」页可以按任务 id 找到该任务并取消，取消后重试即可"})
 
         # ★ 真备份（D2）：清单标了 requires_backup 的动作，PCC 在**派发前**自己打一次
         #   配置快照；快照失败就不派发，而不是"提示一句然后照删"。

@@ -185,7 +185,11 @@ export default function Cores() {
             </div>
 
             <div className="mt-2 text-[11px] leading-relaxed text-muted">
-              只有一个协议，节点只能一条条导入；{running ? '服务正在运行' : '服务未运行'}。
+              只有一个协议，节点只能一条条导入；
+              {/* 中性状态读数（不是告警）：写成「服务状态：运行中」，别像一条提示/错误 */}
+              <span title="这一行只是本机服务状态的读数，不需要处理">
+                服务状态：{running ? '运行中（正常）' : '未运行'}
+              </span>。
             </div>
             <div className="mt-2 flex items-center justify-between border-t border-line pt-2.5 text-[11px]">
               <span className="flex items-center gap-1.5 text-faint">
