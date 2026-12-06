@@ -89,9 +89,26 @@ CREATE_DEFAULTS = {
     "port_max": 20000,
     # hy2-panel-b.sh:540   `跳跃范围 (默认: 30000-31000, 起始端口将作为主监听端口)`
     "hop_range": "30000-31000",
+    # ⭐ 端口跳跃"填个数"（kctl --hop-count）：默认 10 个端口，由内核在 10000 以上
+    #    只读挑连续空闲区间。这是 PCC 表单的主输入（用户原话："我填个数，比如 10，
+    #    它能帮我随机找这 10 个连续空档的端口，最好是五位数以上"）。
+    "hop_count": 10,
+    "hop_count_min": 1,
+    "hop_count_max": 100,
+    # 自动挑端口/区间时的扫描窗口默认（`kctl server ports free` 的默认也是它）：
+    #   min=10000 → "五位数以上"；max=65000 → 不碰 65535 边界
+    "free_port_min": 10000,
+    "free_port_max": 65000,
+    # ⭐ ECH 默认模式（PCC 表单默认值）：own = 由内核 `hysteria ech --public-name <幌子>`
+    #    现生成密钥对。实测 v2.12.3 的 `hysteria ech` 唯一必填是 --public-name（幌子域名），
+    #    不需要先有 pem → "默认 own + 预填幌子域名"是能直接用的默认值，不是坑。
+    #    老 kctl 没有 --ech-mode/--ech-public-name 时前端退回"不可设置 + 原因"。
+    "ech_mode": "own",
     # hy2-panel-b.sh:558   `是否开启 salamander 流量混淆? (默认: 否, y/N)` → 默认不开
     "obfs": False,
-    # hy2-panel-b.sh:587   `是否开启 ECH (加密 SNI)? (默认: 否, y/N)` → 默认不开
+    # hy2-panel-b.sh:587   `是否开启 ECH (加密 SNI)? (默认: 否, y/N)` → 面板侧默认不开
+    #   （PCC 把表单默认升级成"own"，见上面的 ech_mode；这里保留面板真值，
+    #    旧 kctl 的"不可设置"文案仍然照它说"面板默认关闭"）
     "ech": False,
     # hy2-panel-b.sh:690-694  `设置服务端 bandwidth (up/down)? (默认: 否, y/N)` → 默认不写
     #   （45/150 是**客户端** bw.env 的默认值，不是服务端建节点的默认值）
@@ -138,12 +155,19 @@ CREATE_OPTION_SPECS = {
         "label": "端口跳跃区间",
         "unsupported_key": "port_hopping",
         "kctl_ref": "kctl.sh:1332-1344",
+        # "填个数自动挑"用的开关与只读探测命令（老 kctl 没有 → 表单只留手工区间）
+        "count_flag": "--hop-count",
+        "free_command": "server.ports.free",
     },
     "--ech": {
         "field": "ech",
         "label": "ECH（加密 SNI）",
         "unsupported_key": "ech",
         "kctl_ref": "kctl.sh:1349-1357",
+        # 三模式（off|own|public）：`--ech-mode` + 幌子域名 `--ech-public-name`
+        "mode_flag": "--ech-mode",
+        "public_name_flag": "--ech-public-name",
+        "modes": ["off", "own", "public"],
     },
     "--congestion": {
         "field": "congestion",
@@ -243,7 +267,46 @@ def _ech_gate_from_note(note: str) -> str:
     return m.group(1) if m else _FLAG_FALLBACK["--ech"]["min_engine_version"]
 
 
-def create_option_fields(cmd: dict | None = None, reason: str = "") -> dict:
+#: 某个**子开关**缺失时的人话（同一个字段可能有多半：例如 --hop 有、--hop-count 没有）
+_OLD_KCTL_SPECIFIC = ("这台机器上的 kctl 没有 `server node create {flag}`"
+                      "（capabilities.options 里没有它）；要用这个能力请先把内核侧 "
+                      "kctl.sh 升级到带 {flag} 的版本后刷新")
+_OLD_KCTL_SPECIFIC_NO_CMD = ("这台机器上的 kctl 没有只读命令 `{cmd}`"
+                             "（capabilities.commands 里没声明 supported）；"
+                             "自动挑选要靠它探测空闲端口，请先把内核侧 kctl.sh 升级后刷新")
+
+
+def ports_free_availability(caps: dict | None = None) -> dict:
+    """只读探测命令 `kctl server ports free` 在这台机器上能不能用（前端据此置灰按钮）。
+
+    **不假装支持**：老 kctl 的 capabilities 里没有 `server.ports.free` → supported=false
+    + reason；前端把「自动挑选」按钮置灰并显示这句话，而不是点下去吃 `UNSUPPORTED`。
+    """
+    caps = caps if isinstance(caps, dict) else (kernelcli.capabilities(KERNEL) or {})
+    cmds = caps.get("commands") if isinstance(caps.get("commands"), dict) else {}
+    cmd = cmds.get("server.ports.free") if isinstance(cmds.get("server.ports.free"), dict) else {}
+    supported = bool(cmd.get("supported"))
+    defaults = cmd.get("defaults") if isinstance(cmd.get("defaults"), dict) else {}
+    return {
+        "supported": supported,
+        "command": "server.ports.free",
+        "kctl_command": "kctl.sh server ports free --count N --min M [--max X] [--proto P]",
+        "min": _int(defaults.get("min")) or CREATE_DEFAULTS["free_port_min"],
+        "max": _int(defaults.get("max")) or CREATE_DEFAULTS["free_port_max"],
+        "proto": _str(defaults.get("proto")) or "both",
+        "count_min": CREATE_DEFAULTS["hop_count_min"],
+        "count_max": CREATE_DEFAULTS["hop_count_max"],
+        "root_required": bool(cmd.get("root_required")),
+        "reason": "" if supported else _OLD_KCTL_SPECIFIC_NO_CMD.format(cmd="server ports free"),
+    }
+
+
+def has_ports_free(caps: dict | None) -> bool:
+    return bool(ports_free_availability(caps).get("supported"))
+
+
+def create_option_fields(cmd: dict | None = None, reason: str = "",
+                         caps: dict | None = None) -> dict:
     """四个可选字段的完整形状（**唯一**给前端的地方）。
 
     返回 `{field: {...}}`，每个字段都带 `supported`：
@@ -252,6 +315,11 @@ def create_option_fields(cmd: dict | None = None, reason: str = "") -> dict:
 
     `cmd` 为空/不支持时全部 False，`reason` 用调用方给的那一句
     （例如"读不到 kctl 能力清单"）；单字段的原因始终写清是哪个开关缺了。
+
+    字段内部还可能带**子能力**（老 kctl 只有一半开关时，粒度要到开关级）：
+      * `hop.count`   —— 「填个数自动挑区间」需要 `--hop-count` **且** `server ports free`；
+      * `ech.default_mode` / `modes` / `public_name_flag` —— 三模式需要 `--ech-mode`
+        **且** `--ech-public-name`。
     """
     cmd = cmd if isinstance(cmd, dict) else {}
     note = _str(cmd.get("note"))
@@ -291,6 +359,28 @@ def create_option_fields(cmd: dict | None = None, reason: str = "") -> dict:
                 # 面板建议区间（hy2-panel-b.sh:540 的默认），仅用于预填
                 "range_hint": CREATE_DEFAULTS["hop_range"],
             }
+            # 「填个数自动挑」：只有 kctl 声明了 --hop-count **且** 有只读探测命令
+            # `server ports free` 才可用；否则前端把按钮置灰并显示原因（不假装能填）。
+            count_flag = "--hop-count"
+            has_count = count_flag in flags
+            free_ok = has_ports_free(caps)
+            count_reason = ""
+            if not has_count:
+                count_reason = _OLD_KCTL_SPECIFIC.format(flag=count_flag)
+            elif not free_ok:
+                count_reason = _OLD_KCTL_SPECIFIC_NO_CMD.format(cmd="server ports free")
+            item["count"] = {
+                "supported": bool(has_count and free_ok),
+                "flag": count_flag,
+                "min": CREATE_DEFAULTS["hop_count_min"],
+                "max": CREATE_DEFAULTS["hop_count_max"],
+                "default": CREATE_DEFAULTS["hop_count"],
+                "reason": count_reason,
+                "free_command": "server.ports.free",
+                "free_min": CREATE_DEFAULTS["free_port_min"],
+                "free_max": CREATE_DEFAULTS["free_port_max"],
+                "source": "capabilities.server.node.create.options[--hop-count] + capabilities.server.ports.free",
+            }
         elif field == "ech":
             values = _enum_from_note(note, flag) or _FLAG_FALLBACK["--ech"]["values"]
             item["default"] = _str(caps_defaults.get("ech")) or "off"
@@ -303,6 +393,40 @@ def create_option_fields(cmd: dict | None = None, reason: str = "") -> dict:
                 # 版本闸门在面板侧用真内核版本判（kctl.sh:198），PCC 只如实展示
                 "min_engine_version": _ech_gate_from_note(note),
             }
+            # 三模式：--ech-mode off|own|public + --ech-public-name <幌子>
+            mode_flag = "--ech-mode"
+            pn_flag = "--ech-public-name"
+            has_mode = mode_flag in flags
+            has_pn = pn_flag in flags
+            modes = (list(CREATE_OPTION_SPECS[flag]["modes"]) if has_mode
+                     else (["off", "on"] if flag in flags else []))
+            item["mode_flag"] = mode_flag
+            item["mode_supported"] = bool(has_mode)
+            item["public_name_flag"] = pn_flag
+            item["public_name_supported"] = bool(has_pn)
+            item["modes"] = modes
+            # PCC 表单默认：能 own 就 own（内核现生成密钥 + 幌子域名预填），
+            # 否则退回内核默认（off）并把 reason 说清（旧 kctl 的降级路径）。
+            want_own = bool(has_mode and has_pn)
+            item["default_mode"] = (CREATE_DEFAULTS["ech_mode"] if want_own else "off")
+            # 幌子域名默认 = 当前伪装域名（前端用 form.domain 覆盖；这里给兜底）
+            item["default_public_name"] = (CREATE_DEFAULTS["masq_domains"][0]
+                                           if want_own else "")
+            item["mode_note"] = (
+                "own = 内核现生成密钥对（`hysteria ech --public-name <幌子域名>`；"
+                "实测 v2.12.3 唯一必填就是幌子域名，不需要先有 pem）；"
+                "建完把 pem 里的 ECH CONFIGS 作为 configList 给客户端（PCC 会显示并可一键复制）。"
+                "不开 ECH 也能连；开了自有 ECH 也不改变 SNI 用途——内层 SNI 仍是真实证书域名、"
+                "仍决定证书校验，只是对中间设备不可见。"
+                if want_own else
+                "这台机器的 kctl 没有 `--ech-mode`/`--ech-public-name`，只能 on|off；"
+                "升级内核侧 kctl.sh 后才能选 own/public")
+            if not has_mode:
+                item["mode_reason"] = _OLD_KCTL_SPECIFIC.format(flag=mode_flag)
+            elif not has_pn:
+                item["mode_reason"] = _OLD_KCTL_SPECIFIC.format(flag=pn_flag)
+            else:
+                item["mode_reason"] = ""
         elif field == "congestion":
             values = _enum_from_note(note, flag) or _FLAG_FALLBACK["--congestion"]["values"]
             item["default"] = _str(caps_defaults.get("congestion")) or "未设置（内核默认/自动）"
@@ -398,6 +522,7 @@ def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
     if not name:
         return None, ["nodes[].name: 缺失（这条记录无法指认，已跳过）"]
     missing = [k for k in ("listen", "sni", "state", "unit") if k not in raw]
+    hop = raw.get("hop") if isinstance(raw.get("hop"), dict) else {}
     node = {
         "name": name,
         "file": _str(raw.get("file")),
@@ -407,6 +532,14 @@ def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
         "active": bool(raw.get("active")),
         "unit": _str(raw.get("unit")),
         "protocol": _str(raw.get("protocol")) or "hysteria2",
+        # 端口跳跃（kctl server nodes 的 hop{}）：enabled/range/first_port/range_length。
+        # PCC 用它做"端口/区间冲突"校验，也用来在节点表里显示跳跃区间。
+        "hop": {
+            "enabled": bool(hop.get("enabled")),
+            "range": _str(hop.get("range")),
+            "first_port": _int(hop.get("first_port")),
+            "range_length": _int(hop.get("range_length")),
+        },
     }
     return node, [f"nodes[{name}].{k}: 缺失" for k in missing]
 
@@ -1315,6 +1448,9 @@ def create_availability() -> dict:
         # 填，等 capabilities 读到后按它覆盖（见函数末尾）。
         "fields": {},
         "constraints": constraints_for({}),
+        # `kctl server ports free`（只读探测）在这台机器上能不能用：
+        # 「自动挑选」按钮 / 「自动挑一个空闲端口」按钮都看它，老 kctl 显示置灰 + reason
+        "ports_free": ports_free_availability(None),
         # 下面两条是"点了之后会发生什么"的预告，直接显示在表单里
         "notes": [
             "创建后**不会自动启动**（kctl 明确 started:false）；要它跑起来请进内核原生菜单 "
@@ -1323,11 +1459,12 @@ def create_availability() -> dict:
         ],
     }
 
-    def _set_fields(cmd: dict | None, why: str = "") -> None:
+    def _set_fields(cmd: dict | None, why: str = "", caps: dict | None = None) -> None:
         """把 capabilities 里这一段翻成字段/约束（唯一出口，防止前后两套口径）。"""
-        fields = create_option_fields(cmd, reason=why)
+        fields = create_option_fields(cmd, reason=why, caps=caps)
         out["fields"] = fields
         out["constraints"] = constraints_for(fields)
+        out["ports_free"] = ports_free_availability(caps)
 
     kctl = kernelcli.find_kctl(KERNEL)
     out["kctl"] = kctl
@@ -1366,7 +1503,7 @@ def create_availability() -> dict:
     out["options"] = list(cmd.get("options") or [])
     # 内核自己声明的默认值（kctl.sh:192-195）；老 kctl 没有这一段就是 {}
     out["caps_defaults"] = dict(cmd.get("defaults") or {})
-    _set_fields(cmd)
+    _set_fields(cmd, caps=caps)
     return out
 
 
@@ -1471,7 +1608,14 @@ def validate_create(body: dict) -> tuple[dict, list[str]]:
         "name": name, "port": port, "domain": domain,
         "cert": cert, "key": key, "obfs": obfs, "bandwidth": bandwidth,
     }
-    values.update(_validate_create_options(body, port, errors))
+    opts = _validate_create_options(body, port, errors)
+    # ECH own/public 的幌子域名：用户没填就补一个能直接用的默认值 ——
+    #   自签时用伪装域名（form.domain），否则用面板的伪装域名候选第一个（如 bing.com）。
+    #   这不是"编一个值"：`hysteria ech --public-name` 必填，且外层幌子只是给中间设备看的
+    #   明文 SNI，任何可解析域名都行；写死一个空值反而会让 own 模式建不出来。
+    if opts.get("ech_mode") in ("own", "public") and not opts.get("ech_public_name"):
+        opts["ech_public_name"] = domain or CREATE_DEFAULTS["masq_domains"][0]
+    values.update(opts)
     return values, errors
 
 
@@ -1484,8 +1628,9 @@ def _validate_create_options(body: dict, port: int, errors: list[str]) -> dict:
       * `--ech on|off` + `--ech-domain`：kctl.sh:1349-1357；
       * `--congestion bbr|reno` + `--bbr-profile`（仅 bbr）：kctl.sh:1360-1372。
     """
-    out = {"hop": "", "hop_start": 0, "hop_end": 0,
-           "ech": "", "ech_domain": "", "congestion": "", "bbr_profile": ""}
+    out = {"hop": "", "hop_start": 0, "hop_end": 0, "hop_count": 0,
+           "ech": "", "ech_mode": "", "ech_public_name": "", "ech_domain": "",
+           "congestion": "", "bbr_profile": ""}
 
     # ---- 端口跳跃：三种入参形式（hop 字符串 / hop_start+hop_end）都收，统一成 "起-止"
     raw_hop = _str(body.get("hop")).strip()
@@ -1519,7 +1664,34 @@ def _validate_create_options(body: dict, port: int, errors: list[str]) -> dict:
             out.update({"hop": f"{hop_start}-{hop_end}",
                         "hop_start": hop_start, "hop_end": hop_end})
 
-    # ---- ECH：on/off（也收布尔）+ 可选外层域名
+    # ---- 端口跳跃「填个数」（kctl --hop-count N，1-100）：与手工区间互斥 ----
+    #   提交时**优先传 --hop-count**（用户只填个数，内核自己挑空闲区间）；
+    #   手工高级区间的用户才传 --hop —— 两者同时给内核会 exit 2，这里先拦。
+    raw_count = body.get("hop_count")
+    hop_count = 0
+    if raw_count not in (None, ""):
+        if isinstance(raw_count, bool):
+            errors.append("端口跳跃个数要是数字（例如 10），不是 true/false")
+        else:
+            try:
+                hop_count = int(str(raw_count).strip())
+            except (TypeError, ValueError):
+                hop_count = -1
+            if hop_count < 1 or hop_count > 100:
+                errors.append(f"端口跳跃个数要是 1-100 的整数（内核 --hop-count 的上限就是 100），"
+                              f"收到 {raw_count!r}")
+                hop_count = 0
+            elif raw_hop:
+                errors.append("端口跳跃只能选一种填法，二选一：填「要几个端口」（自动挑，--hop-count）"
+                              "或「手工指定区间」（--hop）；同时给内核会 exit 2 拒绝")
+                hop_count = 0
+    out["hop_count"] = hop_count
+
+    # ---- ECH：三模式 off|own|public（+ 旧 on|off 兼容）+ 外层幌子域名/发布域名
+    #   off   = 不写 ech 块（不开也能连）
+    #   own   = 内核 `hysteria ech --public-name <幌子域名>` 现生成密钥对（实测必填幌子域名，
+    #           不需要先有 pem）；建完把 pem 里的 ECH CONFIGS 当 configList 给客户端
+    #   public= 自有密钥 + 校验发布域名 HTTPS 记录里的 ech= 就是本节点这把
     raw_ech = body.get("ech")
     ech = ""
     if isinstance(raw_ech, bool):
@@ -1529,14 +1701,35 @@ def _validate_create_options(body: dict, port: int, errors: list[str]) -> dict:
         if ech not in ("on", "off"):
             errors.append(f"ECH 只能是开或关（kctl 的 --ech on|off），收到 {raw_ech!r}")
             ech = ""
+    raw_mode = body.get("ech_mode")
+    ech_mode = "" if raw_mode in (None, "") else _str(raw_mode).strip().lower()
+    if ech_mode and ech_mode not in ("off", "own", "public"):
+        errors.append(f"ECH 模式只允许 off / own / public，收到 {raw_mode!r}")
+        ech_mode = ""
+    if ech_mode == "off" and ech == "on":
+        errors.append("ECH 模式选了 off，却又要求开启：二选一（要开就选 own 或 public）")
+        ech_mode = ""
+    if ech_mode in ("own", "public"):
+        ech = "on"          # 三模式里除 off 外都等于开启，交给 create_args 决定发哪个开关
     ech_domain = _str(body.get("ech_domain")).strip()
     if ech_domain:
         if ech != "on":
-            errors.append("填了 ECH 外层域名就要把 ECH 打开（kctl 的 --ech-domain 只与 --ech on 一起用）")
+            errors.append("填了 ECH 外层域名就要把 ECH 打开（kctl 的 --ech-domain 只与开启一起用）")
         elif not DOMAIN_RE.match(ech_domain):
             errors.append(f"ECH 外层域名不合法：{ech_domain!r}（只允许字母/数字/点/短横线，"
                           "首尾必须是字母或数字，例如 cloudflare.com）")
-    out.update({"ech": ech, "ech_domain": ech_domain})
+    if ech_mode == "public" and not ech_domain:
+        errors.append("ECH 的 public 模式必须填「发布域名」（就是你要连的那个域名，"
+                      "它的 HTTPS/SVCB 记录里要有本节点的 ech=），否则内核无法校验")
+    ech_public_name = _str(body.get("ech_public_name")).strip().lower()
+    if ech_public_name:
+        if ech != "on":
+            errors.append("填了 ECH 幌子域名就要开启 ECH（own/public）")
+        elif not DOMAIN_RE.match(ech_public_name):
+            errors.append(f"ECH 幌子域名不合法：{ech_public_name!r}（外层 public-name，"
+                          "只允许字母/数字/点/短横线，首尾必须是字母或数字，例如 bing.com）")
+    out.update({"ech": ech, "ech_mode": ech_mode,
+                "ech_public_name": ech_public_name, "ech_domain": ech_domain})
 
     # ---- 拥塞控制 + BBR profile（profile 只能配 bbr，配 reno 内核 exit 2）
     congestion = _str(body.get("congestion")).strip().lower()
@@ -1568,32 +1761,57 @@ def unsupported_requested(values: dict, avail: dict) -> list[dict]:
     """
     fields = (avail or {}).get("fields") or {}
     out: list[dict] = []
-    for field, flag in (("hop", "--hop"), ("ech", "--ech"),
-                        ("congestion", "--congestion"), ("bbr_profile", "--bbr-profile")):
-        if field == "ech":
-            # 只有"开"才算请求了这一项；off / 空 = 用内核默认（旧 kctl 也不传这个开关）
-            requested = bool(values.get("ech") == "on" or values.get("ech_domain"))
-        else:
-            requested = bool(values.get(field))
-        if not requested:
-            continue
+
+    def _add(field: str, flag: str, reason: str = "") -> None:
         info = fields.get(field) or {}
-        if info.get("supported"):
-            continue
         out.append({"field": field, "flag": flag,
                     "label": info.get("label") or field,
-                    "reason": info.get("reason") or _OLD_KCTL_FIELD.format(flag=flag)})
+                    "reason": reason or info.get("reason")
+                    or _OLD_KCTL_FIELD.format(flag=flag)})
+
+    # 端口跳跃：手工区间要 --hop；填个数要 --hop-count（且要只读探测命令才能自动挑）
+    if values.get("hop") and not (fields.get("hop") or {}).get("supported"):
+        _add("hop", "--hop")
+    if values.get("hop_count"):
+        count = (fields.get("hop") or {}).get("count") or {}
+        if not count.get("supported"):
+            _add("hop", "--hop-count", count.get("reason") or "")
+    # ECH：own/public 要 --ech-mode（+幌子域名要 --ech-public-name）；旧 on|off 只要 --ech
+    ech_req = bool(values.get("ech") == "on" or values.get("ech_domain"))
+    if ech_req:
+        info = fields.get("ech") or {}
+        mode = values.get("ech_mode") or ""
+        if mode in ("own", "public"):
+            if not info.get("mode_supported"):
+                _add("ech", "--ech-mode", info.get("mode_reason") or "")
+            elif values.get("ech_public_name") and not info.get("public_name_supported"):
+                _add("ech", "--ech-public-name", info.get("mode_reason") or "")
+        elif not info.get("supported"):
+            _add("ech", "--ech")
+    for field, flag in (("congestion", "--congestion"), ("bbr_profile", "--bbr-profile")):
+        if values.get(field) and not (fields.get(field) or {}).get("supported"):
+            _add(field, flag)
     return out
 
 
-def create_args(values: dict) -> list[str]:
+def create_args(values: dict, supported: set[str] | None = None) -> list[str]:
     """把归一化参数翻成 kctl 的 argv（留空的字段**一个都不传**，让内核走默认）。
 
-    只认 kctl `server node create` 真实支持的开关（kctl.sh:31-34 的用法行）；
+    只认 kctl `server node create` 真实支持的开关（kctl.sh 的用法行）；
     多了就是 PCC 在发明契约，少了就是吞掉用户填的值。
-    `--hop / --ech / --ech-domain / --congestion / --bbr-profile` 只在用户真的填了
-    才出现（顺序也与用法行一致），所以旧 kctl 收到的命令与升级前完全一样。
+    顺序与内核用法行一致。
+
+    两条优先级规则（用户明确要求）：
+      * **端口跳跃优先 `--hop-count`**：用户填了"要几个端口"就传 `--hop-count N`
+        （内核自动挑连续空闲区间），只有"高级：手工指定区间"才传 `--hop 起-止`。
+        二者互斥，validate 阶段已经拦过，这里再保证只出现一个。
+      * ECH：这台 kctl 认 `--ech-mode` 且用户选了 own/public → 传
+        `--ech-mode own|public [--ech-public-name 幌子]`；否则退回旧契约
+        `--ech on|off`（旧 kctl 上行为与升级前完全一样）。
+    `supported=None` 表示"按新契约发"（测试/直调用途），生产一律传 capabilities.options。
     """
+    flags = set(supported or ())
+    assume_new = supported is None
     args = ["server", "node", "create",
             "--name", values["name"], "--port", str(values["port"])]
     if values.get("domain"):
@@ -1604,10 +1822,19 @@ def create_args(values: dict) -> list[str]:
         args += ["--obfs", values["obfs"]]
     if values.get("bandwidth"):
         args += ["--bandwidth", values["bandwidth"]]
-    if values.get("hop"):
+    if values.get("hop_count"):
+        args += ["--hop-count", str(values["hop_count"])]
+    elif values.get("hop"):
         args += ["--hop", values["hop"]]
-    if values.get("ech"):
-        args += ["--ech", values["ech"]]
+    mode = _str(values.get("ech_mode"))
+    if mode in ("own", "public") and (assume_new or "--ech-mode" in flags):
+        args += ["--ech-mode", mode]
+        if values.get("ech_public_name"):
+            args += ["--ech-public-name", values["ech_public_name"]]
+    elif mode == "off" and (assume_new or "--ech-mode" in flags):
+        args += ["--ech-mode", "off"]
+    elif values.get("ech") == "on":
+        args += ["--ech", "on"]
     if values.get("ech_domain"):
         args += ["--ech-domain", values["ech_domain"]]
     if values.get("congestion"):
@@ -1636,13 +1863,220 @@ def redact_args(args: list[str], secret_flags: tuple[str, ...] = ("--obfs",)) ->
     return out
 
 
+# =========================================================================== 端口自动挑选
+def _range_of(raw: dict) -> tuple[int, int, str]:
+    """一条 `server nodes` 记录 → 它占用的端口区间 (start, end, why)。
+
+    优先用 kctl 新给的 `hop{enabled,range,first_port,range_length}`；老 kctl 没有
+    `hop` 就从 `listen` 自己解析（`:30000-30009` / `[::]:32112` / `0.0.0.0:443`）。
+    区间是**整段占用**：内核的 nft REDIRECT 会把整段收走，不只是首端口。
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    hop = raw.get("hop") if isinstance(raw.get("hop"), dict) else {}
+    name = _str(raw.get("name")) or "?"
+    if hop:
+        try:
+            first = _int(hop.get("first_port"))
+            length = _int(hop.get("range_length")) or 1
+            if hop.get("enabled") and _str(hop.get("range")):
+                m = re.match(r"^(\d+)-(\d+)$", _str(hop.get("range")))
+                if m:
+                    return int(m.group(1)), int(m.group(2)), name
+            if first:
+                return first, first + max(length, 1) - 1, name
+        except Exception:                        # noqa: BLE001 - 字段坏了就退回 listen
+            pass
+    m = re.search(r":(\d+)(?:-(\d+))?$", _str(raw.get("listen")))
+    if not m:
+        return 0, 0, name
+    first = int(m.group(1))
+    return first, (int(m.group(2)) if m.group(2) else first), name
+
+
+def _server_node_ranges() -> list[dict]:
+    """本机所有节点已占用的端口区间（只读 `server nodes`；读不到返回空 + 不假装）。"""
+    try:
+        data = kernelcli.data(KERNEL, "server", "nodes", timeout=30)
+    except kernelcli.CliError:
+        return []
+    out: list[dict] = []
+    for raw in (data.get("nodes") or []):
+        start, end, name = _range_of(raw)
+        if start and end:
+            out.append({"node": name, "start": start, "end": end,
+                        "range": f"{start}-{end}"})
+    return out
+
+
+def _overlaps(start: int, end: int, ranges: list[dict]) -> dict | None:
+    for r in ranges:
+        if start <= r["end"] and end >= r["start"]:
+            return r
+    return None
+
+
+def find_free_ports(count: int, min_port: int | None = None,
+                    max_port: int | None = None, proto: str = "both") -> dict:
+    """调 `kctl server ports free` 找连续空闲端口（PCC 不自己探测，只消费内核结果）。
+
+    * 内核没有这条命令（老 kctl）→ 抛 `UNSUPPORTED`（前端按钮本来就置灰，这是兜底）；
+    * 内核回 CONFLICT（找不到连续窗口）→ 原样透传（带 skipped / suggestion）；
+    * **再避开本机已有节点占用的区间**：`server ports free` 只看正在监听的端口，
+      已停止节点的 yaml 区间不在它的 bind 探测里，所以这里用 `server nodes` 的
+      `hop{}` 做二次过滤，撞上就把 `--min` 抬到该区间之后重试（最多 6 次）。
+    """
+    if not (1 <= _int(count) <= 100):
+        raise kernelcli.CliError(KERNEL, "INVALID_ARGUMENT",
+                                 f"要几个端口要是 1-100 的整数，收到 {count!r}")
+    avail = ports_free_availability()
+    if not avail["supported"]:
+        raise kernelcli.CliError(KERNEL, "UNSUPPORTED", avail["reason"])
+    proto = _str(proto) or avail.get("proto") or "both"
+    if proto not in ("udp", "tcp", "both"):
+        raise kernelcli.CliError(KERNEL, "INVALID_ARGUMENT",
+                                 "探测协议只允许 udp / tcp / both")
+    lo = _int(min_port) or avail["min"]
+    hi = _int(max_port) or avail["max"]
+    if lo < 1024 or hi > 65535 or lo > hi:
+        raise kernelcli.CliError(KERNEL, "INVALID_ARGUMENT",
+                                 f"端口窗口非法：{lo}-{hi}（要求 1024 ≤ min ≤ max ≤ 65535）")
+    avoid = _server_node_ranges()
+    avoided: list[dict] = []
+    data: dict = {}
+    for attempt in range(1, 7):
+        doc = kernelcli.call(KERNEL, "server", "ports", "free",
+                             "--count", str(int(count)), "--min", str(lo),
+                             "--max", str(hi), "--proto", proto, timeout=60)
+        data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+        try:
+            start = int(data.get("start"))
+            end = int(data.get("end"))
+        except (TypeError, ValueError):
+            raise kernelcli.CliError(KERNEL, "INTERNAL",
+                                     "kctl server ports free 返回里没有 start/end")
+        clash = _overlaps(start, end, avoid)
+        if clash is None:
+            data = dict(data)
+            data["avoided_node_ranges"] = avoided
+            data["attempts"] = attempt
+            data["requested"] = {"count": int(count), "min": lo, "max": hi, "proto": proto}
+            return data
+        avoided.append(clash)
+        lo = clash["end"] + 1
+        if lo + int(count) - 1 > hi:
+            raise kernelcli.CliError(
+                KERNEL, "CONFLICT",
+                f"内核能挑到的空闲区间都落在已有节点的端口上（如 {clash['node']} "
+                f"的 {clash['range']}）；换个扫描窗口或先改/删那个节点", data)
+    raise kernelcli.CliError(KERNEL, "CONFLICT",
+                             "连续撞上已有节点占用的端口区间，换个扫描窗口再试", data)
+
+
+def check_port(port: int, hop_start: int | None = None,
+               hop_end: int | None = None) -> dict:
+    """校验"我想用的端口能不能用"（端口字段的「自动挑一个」旁边的实时校验）。
+
+    三类冲突，全部给**人话原因 + 建议值**（用户原话："我自己手动填写端口，
+    它也会有各种问题"）：
+      1. 本机已有节点的监听/跳跃区间（整段都算占用，含**已停止**节点的 yaml）；
+      2. 当前机器上真被别的程序占着的端口（`kctl server ports free --count 1` 探测）；
+      3. 端口与跳跃区间不联动（起点必须等于端口，内核硬要求）。
+    """
+    p = _int(port)
+    reasons: list[dict] = []
+    suggestion = None
+    ranges = _server_node_ranges()
+    if p < 1 or p > 65535:
+        reasons.append({"kind": "range",
+                        "message": f"端口要在 1-65535 之间（收到 {port!r}）"})
+    else:
+        if p < 1024:
+            reasons.append({"kind": "privileged",
+                            "message": f"端口 {p} < 1024 是系统保留端口，内核/服务用户一般绑不上，"
+                                       "建议用 10000 以上"})
+        clash = _overlaps(p, p, ranges)
+        if clash:
+            reasons.append({"kind": "node_range",
+                            "node": clash["node"], "range": clash["range"],
+                            "message": f"端口 {p} 落在节点 {clash['node']} 的监听/跳跃区间 "
+                                       f"{clash['range']} 内：内核会把整段端口收走，换个区间外的端口"})
+        # 真占用探测：从 p 起找第一个空闲端口；等于 p 就是空闲
+        avail = ports_free_availability()
+        if avail["supported"]:
+            try:
+                doc = kernelcli.call(KERNEL, "server", "ports", "free",
+                                     "--count", "1", "--min", str(max(p, 1024)),
+                                     "--max", "65535", "--proto", "both", timeout=60)
+                data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+                got = _int(data.get("start"))
+                if got and got != p:
+                    why = ""
+                    for sk in (data.get("skipped") or []):
+                        for b in (sk.get("blocked") or []):
+                            if _int(b.get("port")) == p:
+                                why = _str(b.get("why"))
+                    suggestion = got
+                    reasons.append({
+                        "kind": "occupied",
+                        "message": f"端口 {p} 当前不可用：{why or '已被别的程序监听/绑定'}"
+                                   f"；最近的空闲端口是 {got}"})
+            except kernelcli.CliError as e:
+                if e.code == "CONFLICT":
+                    reasons.append({"kind": "occupied",
+                                    "message": f"端口 {p} 当前不可用：{e.message or '被占用'}"})
+                # 其它错误（超时/依赖）不臆断端口好坏，跳过这条
+        # 跳跃区间联动：起点必须等于端口
+        if hop_start not in (None, "", 0) or hop_end not in (None, "", 0):
+            try:
+                hs, he = int(hop_start or 0), int(hop_end or 0)
+            except (TypeError, ValueError):
+                hs = he = -1
+            if hs < 1024 or he > 65535 or hs > he:
+                reasons.append({"kind": "hop_range",
+                                "message": f"跳跃区间 {hop_start}-{hop_end} 不合法"
+                                           "（1024 ≤ 起点 ≤ 终点 ≤ 65535）"})
+            elif hs != p:
+                reasons.append({"kind": "hop_start",
+                                "message": f"跳跃起点（{hs}）必须等于监听端口（{p}）："
+                                           "内核规定跳跃时主监听端口恒为区间起点，不一致会 exit 2 拒绝"})
+            elif he - hs > 10000:
+                reasons.append({"kind": "hop_span",
+                                "message": f"跳跃跨度 {he - hs} 个端口超过 10000 上限"})
+            else:
+                clash = _overlaps(hs, he, ranges)
+                if clash:
+                    reasons.append({"kind": "node_range",
+                                    "node": clash["node"], "range": clash["range"],
+                                    "message": f"跳跃区间 {hs}-{he} 与节点 {clash['node']} 的 "
+                                               f"{clash['range']} 重叠"})
+    return {
+        "port": p,
+        "ok": not reasons,
+        "free": not any(r["kind"] == "occupied" for r in reasons),
+        "reasons": reasons,
+        "suggestion": suggestion,
+        "checked_against": [f"{r['node']} {r['range']}" for r in ranges],
+        "ports_free_supported": bool(ports_free_availability()["supported"]),
+    }
+
+
 def create_node(values: dict) -> dict:
     """调用 `kctl server node create`（唯一写路径），把结果原样收敛回来。
 
     失败一律抛 `kernelcli.CliError`：调用方（api_hy2）据此把内核的原始 code/message
     映射成 HTTP 状态，**不吞掉内核的报错**（用户要知道是"已存在"还是"端口冲突"）。
     """
-    args = create_args(values)
+    flags = None
+    try:
+        from . import kernelcli as _kc
+        caps = _kc.capabilities(KERNEL) or {}
+        cmd = ((caps.get("commands") or {}).get("server.node.create") or {})
+        raw = cmd.get("options") if isinstance(cmd.get("options"), list) else None
+        if raw is not None:
+            flags = {_str(x) for x in raw if _str(x).startswith("--")}
+    except Exception:                            # noqa: BLE001 - 能力清单读不到就按新契约发
+        flags = None
+    args = create_args(values, flags)
     doc = kernelcli.call(KERNEL, *args, timeout=180)
     data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
     return {
@@ -1665,7 +2099,18 @@ def create_node(values: dict) -> dict:
             # 所以这里优先用内核回的，回不了就回显"PCC 实际请求的值"，
             # 绝不用一个漂亮的默认值糊弄（用户要能核对到底生效了什么）。
             "hop": _str(data.get("hop")) or values.get("hop", ""),
+            # 填个数自动挑到的区间（内核回的是 hop=区间；hop_count 是用户填的个数）
+            "hop_count": _int(values.get("hop_count")),
+            "hop_pick": (data.get("hop_pick")
+                         if isinstance(data.get("hop_pick"), dict) else None),
             "ech": _str(data.get("ech")) or values.get("ech", ""),
+            "ech_mode": (_str(data.get("ech_mode")) or values.get("ech_mode", "")),
+            "ech_public_name": (_str(data.get("ech_public_name"))
+                                or values.get("ech_public_name", "")),
+            # ⭐ 客户端要的 configList（base64，来自 pem 的 ECH CONFIGS 块）：
+            #    内核 create payload 直接带回来，前端"一键复制"用它，不需要再查一次。
+            "ech_config_list": _str(data.get("ech_config_list")),
+            "ech_dns_verified": data.get("ech_dns_verified"),
             "ech_domain": (_str(data.get("ech_domain")) or values.get("ech_domain", "")),
             "congestion": (_str(data.get("congestion"))
                            or values.get("congestion", "")),

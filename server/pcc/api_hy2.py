@@ -9,6 +9,12 @@
     POST   /api/client/hysteria2/node
          → 建节点。**唯一写路径**是 `kctl server node create`（非交互），
            PCC 不生成 yaml、不碰 /etc/hysteria。
+    POST   /api/client/hysteria2/ports/free    {count, min?, max?, proto?}
+    POST   /api/client/hysteria2/ports/check   {port, hop_start?, hop_end?}
+         → 建节点表单的两个**只读辅助**端点：
+           free  = `kctl server ports free --count N`（"填个数自动挑选"，内核唯一实现）；
+           check = 端口范围 / 与本机已有节点区间冲突 / 与真实占用冲突 / 跳跃起点联动。
+           不写文件、不启停服务；写路径仍然只有 POST .../node 一个。
 
 出站与分流（PCC 2.1 追加，全部 admin + nodes.manage；client 角色 403）：
     POST   /api/client/hysteria2/shunt/outbound   {node, tag, type, addr, port, user?, pass?}
@@ -278,6 +284,81 @@ def _register_shunt(router, ctx: Ctx) -> None:
         return result
 
 
+def _register_ports(router, ctx: Ctx) -> None:
+    """端口自动挑选 / 端口校验（建节点表单的两个只读辅助端点）。
+
+    为什么由**后端**探测而不是前端猜：端口占用是"这台机器此刻的事实"
+    （ss 口径 + 已有节点的 yaml 区间 + 真 bind 一次），只有跑在目标机器上的
+    PCC 后端看得到；前端做的只是把结果画出来。两个端点都**只读**、都不写文件，
+    真正写 /etc/hysteria 的仍然只有 `POST /api/client/hysteria2/node`。
+    """
+
+    @router.post("/api/client/hysteria2/ports/free", auth="admin")
+    def hysteria2_ports_free(req: Request):
+        """「填个数 → 自动挑选」：`kctl server ports free --count N`（内核唯一实现）。"""
+        role_mod.require_capability("nodes.manage")
+        body = req.json({})
+        body = body if isinstance(body, dict) else {}
+        count = hy2._int(body.get("count"))
+        if not (1 <= count <= 100):
+            raise ApiError(400, "bad_request",
+                           f"「要几个端口」要是 1-100 的整数（内核 --hop-count 的上限就是 100），"
+                           f"收到 {body.get('count')!r}")
+        min_port = body.get("min")
+        max_port = body.get("max")
+        proto = hy2._str(body.get("proto")) or "both"
+        try:
+            data = hy2.find_free_ports(count, min_port or None, max_port or None, proto)
+        except Exception as e:                   # noqa: BLE001 - 统一收敛成结构化错误
+            from . import kernelcli
+            if isinstance(e, kernelcli.CliError):
+                status = KCTL_STATUS.get(e.code, 500)
+                detail = {"kctl_code": e.code, "kctl_message": e.message}
+                if isinstance(e.detail, dict):
+                    detail.update({k: e.detail[k] for k in
+                                   ("skipped", "skipped_count", "suggestion",
+                                    "base", "count") if k in e.detail})
+                msg = (e.message if e.code == "CONFLICT"
+                       else f"自动挑选端口失败（{e.code}）：{e.message or '没有给出原因'}")
+                if e.code == "UNSUPPORTED":
+                    status = 409
+                raise ApiError(status, e.code.lower(), msg, detail) from None
+            raise ApiError(500, "internal",
+                           f"自动挑选端口失败：{type(e).__name__}: {e}") from None
+        return {
+            "ok": True,
+            "range": hy2._str(data.get("range")),
+            "start": hy2._int(data.get("start")),
+            "end": hy2._int(data.get("end")),
+            "count": hy2._int(data.get("count")) or count,
+            "scanned_ms": data.get("scanned_ms"),
+            "skipped": data.get("skipped") or [],
+            "skipped_count": data.get("skipped_count", 0),
+            "methods": data.get("methods") or [],
+            "proto": hy2._str(data.get("proto")) or proto,
+            "base": data.get("base") or [],
+            "avoided_node_ranges": data.get("avoided_node_ranges") or [],
+            "attempts": data.get("attempts"),
+            "requested": data.get("requested") or {"count": count},
+        }
+
+    @router.post("/api/client/hysteria2/ports/check", auth="admin")
+    def hysteria2_ports_check(req: Request):
+        """端口校验：范围、与本机已有节点的区间冲突、与真实占用冲突、与跳跃起点联动。"""
+        role_mod.require_capability("nodes.manage")
+        body = req.json({})
+        body = body if isinstance(body, dict) else {}
+        raw = body.get("port")
+        if raw in (None, ""):
+            raise ApiError(400, "bad_request", "缺少 port（要校验的端口）")
+        try:
+            port = int(str(raw).strip())
+        except (TypeError, ValueError):
+            raise ApiError(400, "bad_request", f"端口要是整数，收到 {raw!r}") from None
+        result = hy2.check_port(port, body.get("hop_start"), body.get("hop_end"))
+        return result
+
+
 def _register_create(router, ctx: Ctx) -> None:
 
     @router.get("/api/client/hysteria2/node/certificates")
@@ -385,7 +466,10 @@ def _register_create(router, ctx: Ctx) -> None:
                              # 四个可选能力也进审计：端口跳跃/ECH 改的是内核侧防火墙与证书，
                              # 事后要能查"谁在什么时候开的"
                              "hop": values.get("hop", ""),
+                             "hop_count": values.get("hop_count", 0),
                              "ech": values.get("ech", ""),
+                             "ech_mode": values.get("ech_mode", ""),
+                             "ech_public_name": values.get("ech_public_name", ""),
                              "ech_domain": values.get("ech_domain", ""),
                              "congestion": values.get("congestion", ""),
                              "bbr_profile": values.get("bbr_profile", ""),
@@ -412,4 +496,5 @@ def register(router, ctx: Ctx) -> None:
         return view
 
     _register_create(router, ctx)
+    _register_ports(router, ctx)
     _register_shunt(router, ctx)

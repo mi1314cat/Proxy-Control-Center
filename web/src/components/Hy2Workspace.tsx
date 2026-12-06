@@ -10,9 +10,9 @@ import {
   explainDomainText, type Hy2Egress, type Hy2EgressRule, type Hy2ShuntOps,
 } from '../lib/hy2Egress'
 import {
-  buildExtrasBody, checkCreateExtras, defaultHop, type CreateExtras,
-  type CreateExtraFields,
-  BBR_PROFILE_FALLBACK, CONGESTION_FALLBACK,
+  buildExtrasBody, checkCreateExtras, defaultHop, hopCountSupported, parseRange,
+  type CreateExtras, type CreateExtraFields, type HopMode,
+  BBR_PROFILE_FALLBACK, CONGESTION_FALLBACK, ECH_MODES_FALLBACK, HOP_COUNT_FALLBACK,
 } from '../lib/hy2CreateForm'
 import {
   buildRuleText, checkOutboundForm, checkRuleForm, checkTag, matchHelp,
@@ -182,9 +182,12 @@ const CREATE_HELP: Record<string, FieldHelp> = {
   port: {
     name: '监听端口（UDP）',
     section: '§3.1',
-    what: '服务端在这台机器的哪个 UDP 端口等人来连。HY2 走 QUIC，也就是 UDP——不是 TCP。',
-    when: '必填，范围 1-65535。面板会随机挑一个 10000-20000 之间、ss 显示没被占用的端口；'
-      + '这里先替你摇一个同区间的数字填在框里，不满意可以点「换一个」或直接改。',
+    what: '服务端在这台机器的哪个 UDP 端口等人来连。HY2 走 QUIC，也就是 UDP——不是 TCP。'
+      + 'PCC 会先用只读命令 kctl server ports free --count 1 --min 10000 帮你挑一个**当前确实空闲**的端口'
+      + '（10000 以上＝五位数，避开系统保留段与已有节点占用的区间），也可以点「自动挑一个空闲端口」重挑。',
+    when: '必填，范围 1-65535。填完离开输入框会当场校验：不和已有节点的监听/跳跃区间冲突、'
+      + '不被本机别的程序占着；冲突时给"为什么不行 + 建议值"，一键改用建议端口。'
+      + '点「随机」只是按面板 generate_port 同区间摇号（不探测占用）。',
     risk: '换端口 = 所有客户端都要重新导入；云厂商安全组/防火墙要放行 UDP，只放行 TCP 等于没开。',
   },
   domain: {
@@ -226,13 +229,17 @@ const CREATE_HELP: Record<string, FieldHelp> = {
     name: 'ECH（加密 SNI）',
     section: '§3.4',
     what: '正常 TLS 握手时你访问的域名（SNI）是明文，middlebox 能看到并据此封锁；'
-      + 'ECH 把内层 SNI 也加密，外面只露出一个外层伪装域名（public-name，留空＝用伪装域名）。'
-      + '服务端写 ech.keyPath，客户端拿到的是 tls.ech 的 configList。',
-    when: '域名/SNI 被精准封锁时用。**别用**：① 客户端不是官方 hysteria 内核（mihomo/v2rayN 不认 ech）；'
-      + '② 内核 < 2.12.3（面板用真内核版本判闸，低于它会直接 exit 2）；③ 排障阶段（它让"连不上"更难查）。'
-      + '能不能填取决于这台机器的 kctl 支不支持 `--ech`（旧版 kctl 会显示"不可设置"）。',
-    risk: '客户端不认 ech 时会"看起来配了却连不上"，报错很难懂——最容易被误判成线路问题；'
-      + '换 ECH 密钥 = 所有客户端都要重新导入链接。',
+      + 'ECH 把内层 SNI 也加密，外面只露出一个外层幌子域名（public-name）。'
+      + '三种模式：off（不写 ech 块）/ own（内核现生成自有密钥，推荐）/ public（自有密钥 + '
+      + '校验你域名 DNS 里发布的 ech= 就是本节点这把）。**不开 ECH 也能连；自有 ECH 也不改变 SNI 的用途**'
+      + '——内层 SNI 仍是真实证书域名、仍决定证书校验，只是对中间设备不可见。',
+    when: '域名/SNI 被精准封锁时用。own 由内核现生成密钥（`hysteria ech --public-name <幌子域名>`，'
+      + '实测唯一必填就是幌子域名，不需要先有 pem），所以 PCC 把它做成默认：幌子域名预填当前伪装域名，'
+      + '建完直接把 pem 里的 configList 显示出来可一键复制。**别用**：① 客户端不是官方 hysteria 内核'
+      + '（mihomo/v2rayN 不认 ech）；② 内核 < 2.12.3；③ 排障阶段（让"连不上"更难查）。'
+      + '老 kctl 只有 on|off 时，表单只提供开关并显示原因。',
+    risk: '客户端配了 ECH 而服务端不认会 fail-closed（连不上）；客户端不认 ech 时"看起来配了却连不上"，'
+      + '报错很难懂——最容易被误判成线路问题；换 ECH 密钥 = 所有客户端都要重新导入链接。',
   },
   bbr: {
     name: 'BBR profile（bbrProfile）',
@@ -246,12 +253,13 @@ const CREATE_HELP: Record<string, FieldHelp> = {
   hop: {
     name: '端口跳跃（port hopping）',
     section: '§3.2',
-    what: '服务端监听一整段 UDP 端口（如 30000-31000），内核自己把整段重定向到第一个端口，'
-      + '客户端在这些端口间定时切换，封锁方很难持续命中。写进 yaml 是 listen: ":30000-31000"。',
-    when: '面板建节点时会问（默认关闭，默认区间 30000-31000）。**起点必须等于监听端口**'
-      + '（内核硬要求：跳跃时主监听端口恒为区间起点，不一致会 exit 2），所以这里改端口会同时改起点。'
-      + '要求 1024 ≤ 起点 ≤ 终点 ≤ 65535、跨度 ≤ 10000 个端口。'
-      + '能不能填取决于这台机器的 kctl 支不支持 `--hop`（旧版 kctl 会显示"不可设置"）。',
+    what: '服务端监听一整段 UDP 端口（如 30000-31009），内核自己把整段重定向到第一个端口，'
+      + '客户端在这些端口间定时切换，封锁方很难持续命中。**主用法是"填个数"**：'
+      + '填 10 就由内核只读探测、自动挑连续 10 个空闲端口（起点 10000 以上），不用你自己想区间；'
+      + '「高级：手工指定区间」给需要固定区间的人（那时提交的是 --hop 起-止）。',
+    when: '面板建节点时会问（默认关闭）。**起点必须等于监听端口**（内核硬要求，不一致会 exit 2）：'
+      + '填个数模式会自动把端口设成挑出来的区间起点；手工区间模式改端口会同步改起点。'
+      + '自动挑选依赖这台机器的 kctl 有 `--hop-count` 和 `server ports free`（缺任意一个按钮就置灰并说明原因）。',
     risk: '安全组只放行首个端口时跳跃等于没开；没有 nft/iptables 时内核起不来或只有首端口可用；'
       + '跳跃开着时客户端 hopInterval 固定 30s，不能随机区间。',
   },
@@ -341,9 +349,14 @@ export function Hy2FeaturesCard() {
 }
 
 /* ------------------------------------------------------------------ 后端契约 */
+export interface Hy2NodeHop {
+  enabled: boolean; range: string; first_port: number; range_length: number
+}
 export interface Hy2Node {
   name: string; file: string; listen: string; sni: string
   state: string; active: boolean; unit: string; protocol: string
+  /** 端口跳跃（kctl server nodes 的 hop{}）：PCC 用它做端口/区间冲突校验 */
+  hop?: Hy2NodeHop
 }
 export interface Hy2RelayMapping {
   index: number; line: number; proto: string; listen: string; remote: string; malformed: boolean
@@ -356,6 +369,15 @@ export interface Hy2CreateDefaults {
   port_min: number
   port_max: number
   hop_range: string
+  /** 端口跳跃「填个数」的默认（kctl --hop-count）与其上下限 */
+  hop_count: number
+  hop_count_min: number
+  hop_count_max: number
+  /** 自动挑端口/区间的扫描窗口（kctl server ports free 的默认：10000-65000） */
+  free_port_min: number
+  free_port_max: number
+  /** ECH 表单默认模式（own = 内核现生成；老 kctl 会退回 off） */
+  ech_mode: string
   obfs: boolean
   ech: boolean
   bandwidth: string
@@ -389,13 +411,58 @@ export interface Hy2CreateView {
    *  **这台机器的 kctl 认不认、默认值是多少，全看这里** —— 前端不写死。
    *  老后端没有这个字段时按"都不支持"渲染（降级，不白屏）。 */
   fields?: CreateExtraFields
+  /** `kctl server ports free` 在这台机器上能不能用（「自动挑选」按钮的依据）。
+   *  老 kctl 没有这条只读命令 → supported=false + reason，按钮置灰并说明原因。 */
+  ports_free?: Hy2PortsFree
+}
+/** 只读探测命令的可用性（后端 `ports_free_availability()` 的产物）。 */
+export interface Hy2PortsFree {
+  supported: boolean
+  command: string
+  kctl_command: string
+  min: number
+  max: number
+  proto: string
+  count_min: number
+  count_max: number
+  root_required: boolean
+  reason: string
+}
+/** `POST /api/client/hysteria2/ports/free` 的返回。 */
+export interface Hy2FreePorts {
+  ok: boolean
+  range: string; start: number; end: number; count: number
+  scanned_ms?: number
+  skipped: { start: number; range: string; blocked_count: number
+    blocked: { port: number; why: string }[] }[]
+  skipped_count: number
+  methods: string[]
+  proto: string
+  base: number[] | string
+  avoided_node_ranges: { node: string; start: number; end: number; range: string }[]
+  attempts?: number
+}
+/** `POST /api/client/hysteria2/ports/check` 的返回。 */
+export interface Hy2PortCheck {
+  port: number
+  ok: boolean
+  free: boolean
+  reasons: { kind: string; message: string; node?: string; range?: string }[]
+  suggestion: number | null
+  checked_against: string[]
+  ports_free_supported: boolean
 }
 export interface Hy2CreatedNode {
   name: string; file: string; cert: string; key: string; sni: string
   port: number; obfs: boolean; bandwidth: string; unit: string
   unit_template: boolean; started: boolean; client_yaml: string
-  /** 这四个是 PCC 实际请求的值（内核 payload 不回时就回显请求值） */
-  hop?: string; ech?: string; ech_domain?: string
+  /** 这几项是 PCC 实际请求的值（内核 payload 不回时就回显请求值） */
+  hop?: string; hop_count?: number
+  hop_pick?: { range?: string; scanned_ms?: number; skipped_count?: number } | null
+  ech?: string; ech_mode?: string; ech_public_name?: string; ech_domain?: string
+  /** ⭐ 客户端要的 configList（base64，来自 pem 的 ECH CONFIGS 块） */
+  ech_config_list?: string
+  ech_dns_verified?: boolean | null
   congestion?: string; bbr_profile?: string
 }
 export interface Hy2CreateResult {
@@ -481,17 +548,22 @@ interface CreateForm {
   certMode: CertMode; cert: string; key: string
   certPick: string
   obfs: string; bwUp: string; bwDown: string
-  /** 四个可选能力（kctl 的 --hop / --ech / --congestion / --bbr-profile） */
-  hopOn: boolean; hopStart: string; hopEnd: string
-  echOn: boolean; echDomain: string
+  /** 四个可选能力（kctl 的 --hop/--hop-count / --ech-mode / --congestion / --bbr-profile） */
+  hopOn: boolean
+  /** 主路径 = count（只填个数，内核挑）；高级 = manual（手工区间） */
+  hopMode: HopMode
+  hopCount: string
+  hopStart: string; hopEnd: string
+  echMode: string; echPublicName: string; echDomain: string
   congestion: string; bbrProfile: string
 }
 
 /** 把表单里这四项的取值收成一个纯对象，交给 `lib/hy2CreateForm.ts` 校验。 */
 function extrasOf(f: CreateForm): CreateExtras {
   return {
-    hopOn: f.hopOn, hopStart: f.hopStart, hopEnd: f.hopEnd,
-    echOn: f.echOn, echDomain: f.echDomain,
+    hopOn: f.hopOn, hopMode: f.hopMode, hopCount: f.hopCount,
+    hopStart: f.hopStart, hopEnd: f.hopEnd,
+    echMode: f.echMode, echPublicName: f.echPublicName, echDomain: f.echDomain,
     congestion: f.congestion, bbrProfile: f.bbrProfile,
   }
 }
@@ -539,12 +611,17 @@ function emptyForm(d: Hy2CreateDefaults, taken: string[], certs: Hy2CertCandidat
     obfs: '',
     bwUp: '',
     bwDown: '',
-    // 这四项的默认值来自内核（capabilities.defaults）：默认全关/不设置，
-    // 端口跳跃的起点永远等于端口（内核硬要求）。
+    // 这四项的默认值来自内核 capabilities（后端 create.fields）：前端不写死。
+    // 端口跳跃默认关；打开后主路径是「填个数」（默认 10，内核自动挑区间）。
     hopOn: false,
+    hopMode: 'count',
+    hopCount: String(fields?.hop?.count?.default ?? HOP_COUNT_FALLBACK.default),
     hopStart: hop.hopStart,
     hopEnd: hop.hopEnd,
-    echOn: fields?.ech?.default_on ?? false,
+    // ECH 默认 = 后端给的 default_mode（own：内核现生成密钥 + 幌子域名预填伪装域名）；
+    // 老 kctl 只有 on|off → default_mode='off'，表单照旧关闭。
+    echMode: fields?.ech?.default_mode ?? 'off',
+    echPublicName: fields?.ech?.default_public_name ?? '',
     echDomain: '',
     congestion: '',
     bbrProfile: '',
@@ -614,6 +691,15 @@ export function Hy2CreateNode({ view, onCreated }:
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<Hy2CreateResult | null>(null)
   const [failure, setFailure] = useState<{ code: string; message: string; errors: string[] } | null>(null)
+  /** 自动挑选端口/区间时的忙闲与错误（按钮上的 Spinner 与说明） */
+  const [pickBusy, setPickBusy] = useState<'' | 'port' | 'hop'>('')
+  const [pickErr, setPickErr] = useState('')
+  /** 「自动挑一个空闲端口」的结果（显示"已检测空闲 / 扫描 xx ms"） */
+  const [portInfo, setPortInfo] = useState<Hy2PortCheck | null>(null)
+  /** 「自动挑选」挑出来的跳跃区间预览：将使用 30000-30009（已检测空闲） */
+  const [hopPreview, setHopPreview] = useState<Hy2FreePorts | null>(null)
+  /** 高级：手工指定区间（折叠区） */
+  const [advancedHop, setAdvancedHop] = useState(false)
 
   const c = view.create.constraints
   const d = view.create.defaults
@@ -623,6 +709,18 @@ export function Hy2CreateNode({ view, onCreated }:
   const fEch = fields.ech
   const fCong = fields.congestion
   const fBbr = fields.bbr_profile
+  // `kctl server ports free` 的可用性：老 kctl 没有这条命令 → 按钮置灰 + 说明原因
+  const pf: Hy2PortsFree = view.create.ports_free ?? {
+    supported: false, command: 'server.ports.free', kctl_command: '',
+    min: d.free_port_min ?? 10000, max: d.free_port_max ?? 65000, proto: 'both',
+    count_min: 1, count_max: 100, root_required: false,
+    reason: '这台机器的后端没有返回 ports_free 信息（PCC 版本较旧，或 kctl 不可用）',
+  }
+  const freeMin = pf.min || d.free_port_min || 10000
+  const freeMax = pf.max || d.free_port_max || 65000
+  const countOk = hopCountSupported(fHop) && pf.supported
+  const countMin = fHop?.count?.min ?? 1
+  const countMax = fHop?.count?.max ?? 100
   const set = useCallback(<K extends keyof CreateForm>(k: K, v: CreateForm[K]) => {
     setForm((f) => ({ ...f, [k]: v }))
     setErrs([])
@@ -630,27 +728,126 @@ export function Hy2CreateNode({ view, onCreated }:
 
   /** 端口一改，端口跳跃的起点**跟着改**：内核规定「跳跃时主监听端口恒为区间起点」，
    *  起点 ≠ 端口 会被内核 exit 2 拒绝。这里联动是首要防线，validateForm 里的
-   *  `checkHop` 是第二道（状态被改坏时仍然拦得住并说清怎么改）。 */
+   *  `checkHop` 是第二道（状态被改坏时仍然拦得住并说清怎么改）。
+   *  「填个数」模式下预先挑好的区间会作废（因为起点变了），提示重新挑选。 */
   const setPort = useCallback((v: string) => {
     setForm((f) => {
       if (!f.hopOn) return { ...f, port: v }
-      const hop = defaultHop(v, fHop)
-      return { ...f, port: v, hopStart: hop.hopStart, hopEnd: hop.hopEnd }
+      if (f.hopMode === 'manual') {
+        const hop = defaultHop(v, fHop)
+        return { ...f, port: v, hopStart: hop.hopStart, hopEnd: hop.hopEnd }
+      }
+      // count 模式：区间是自动挑的，端口改了 → 预览作废，等用户再点「自动挑选」
+      return { ...f, port: v }
     })
+    setHopPreview(null)
+    setPortInfo(null)
+    setPickErr('')
     setErrs([])
   }, [fHop])
 
   const toggleHop = useCallback((on: boolean) => {
     setForm((f) => (on ? { ...f, hopOn: true, ...defaultHop(f.port, fHop) }
       : { ...f, hopOn: false }))
+    setHopPreview(null)
+    setPickErr('')
     setErrs([])
   }, [fHop])
+
+  /** 「自动挑一个空闲端口」：后端 → `kctl server ports free --count 1 --min 10000`。
+   *  用户明确要求："默认就建议一个"——打开表单时也会自动跑一次（见 openModal）。 */
+  const pickPort = useCallback(async () => {
+    if (!pf.supported) return
+    setPickBusy('port'); setPickErr('')
+    try {
+      const r = await api.post<Hy2FreePorts>('/api/client/hysteria2/ports/free', {
+        count: 1, min: freeMin, max: freeMax, proto: pf.proto,
+      })
+      setForm((f) => ({ ...f, port: String(r.start) }))
+      setHopPreview(null)
+      setPortInfo({
+        port: r.start, ok: true, free: true, reasons: [], suggestion: null,
+        checked_against: [], ports_free_supported: true,
+      })
+    } catch (e) {
+      setPortInfo(null)
+      const ae = e instanceof ApiError ? e : null
+      setPickErr(ae?.message ?? (e instanceof Error ? e.message : String(e)))
+    } finally { setPickBusy('') }
+  }, [freeMax, freeMin, pf.proto, pf.supported])
+
+  /** 端口校验（走后端：已有节点区间 + 真实占用 + 跳跃起点联动）。
+   *  失败**不阻断**输入，只把"为什么不行 + 建议值"显示出来（用户报"手动填端口各种问题"）。 */
+  const checkPortNow = useCallback(async (port: string, hopOn: boolean,
+    hopStart?: string, hopEnd?: string) => {
+    if (!/^\d+$/.test(port.trim())) { setPortInfo(null); return }
+    try {
+      const body: Record<string, unknown> = { port: Number(port.trim()) }
+      if (hopOn) {
+        if (/^\d+$/.test((hopStart ?? '').trim())) body.hop_start = Number((hopStart ?? '').trim())
+        if (/^\d+$/.test((hopEnd ?? '').trim())) body.hop_end = Number((hopEnd ?? '').trim())
+      }
+      const r = await api.post<Hy2PortCheck>('/api/client/hysteria2/ports/check', body)
+      setPortInfo(r)
+    } catch {
+      setPortInfo(null)     // 校验本身失败不冒充"端口有问题"
+    }
+  }, [])
+
+  /** 「自动挑选」跳跃区间：后端 → `kctl server ports free --count N`，
+   *  回填区间并把端口设成区间起点（内核硬要求：起点 = 主监听端口）。 */
+  const pickHopRange = useCallback(async () => {
+    if (!countOk) return
+    const n = Number(form.hopCount.trim())
+    if (!/^\d+$/.test(form.hopCount.trim()) || n < countMin || n > countMax) {
+      setPickErr(`「要几个端口」要在 ${countMin}-${countMax} 之间（现在是 ${form.hopCount || '空'}）`)
+      return
+    }
+    setPickBusy('hop'); setPickErr('')
+    try {
+      const r = await api.post<Hy2FreePorts>('/api/client/hysteria2/ports/free', {
+        count: n, min: freeMin, max: freeMax, proto: pf.proto,
+      })
+      setHopPreview(r)
+      setForm((f) => ({
+        ...f, hopMode: 'count',
+        port: String(r.start), hopStart: String(r.start), hopEnd: String(r.end),
+      }))
+      setPortInfo({
+        port: r.start, ok: true, free: true, reasons: [], suggestion: null,
+        checked_against: [], ports_free_supported: true,
+      })
+    } catch (e) {
+      setHopPreview(null)
+      const ae = e instanceof ApiError ? e : null
+      setPickErr(ae?.message ?? (e instanceof Error ? e.message : String(e)))
+    } finally { setPickBusy('') }
+  }, [countMax, countMin, countOk, form.hopCount, freeMax, freeMin, pf.proto])
 
   /* 打开时重新摇默认值 + 拉一次本机证书候选（只有打开表单才扫，避免每次进页面都扫盘） */
   const openModal = useCallback(() => {
     setForm(emptyForm(d, view.nodes.map((n) => n.name), certs, fields))
     setErrs([]); setResult(null); setFailure(null)
+    setPortInfo(null); setHopPreview(null); setPickErr(''); setAdvancedHop(false)
     setOpen(true)
+    // 「默认就建议一个」：打开表单就先让内核挑一个空闲端口（只读，不写任何文件）。
+    // 老 kctl 没有 server ports free → 保持面板同区间的随机值，并显示原因。
+    if (pf.supported) {
+      api.post<Hy2FreePorts>('/api/client/hysteria2/ports/free', {
+        count: 1, min: freeMin, max: freeMax, proto: pf.proto,
+      })
+        .then((r) => {
+          setForm((f) => ({ ...f, port: String(r.start) }))
+          setPortInfo({
+            port: r.start, ok: true, free: true, reasons: [], suggestion: null,
+            checked_against: [], ports_free_supported: true,
+          })
+        })
+        .catch((e) => {
+          setPickErr(e instanceof ApiError ? e.message
+            : (e instanceof Error ? e.message : String(e)))
+        })
+    }
     api.get<{ candidates: Hy2CertCandidate[]; blocked?: Hy2CertBlocked[]
       reason: string }>(
       '/api/client/hysteria2/node/certificates')
@@ -669,12 +866,30 @@ export function Hy2CreateNode({ view, onCreated }:
         }
       })
       .catch((e) => setCertNote(e instanceof Error ? e.message : String(e)))
-  }, [certs, d, fields, view.nodes])
+  }, [certs, d, fields, freeMax, freeMin, pf.proto, pf.supported, view.nodes])
 
   const submit = useCallback(async () => {
     const found = validateForm(form, c, fields)
     if (found.length) { setErrs(found); return }   // 校验失败**不发请求**
     setBusy(true); setFailure(null); setResult(null)
+    // 提交前用后端再核一次端口（已有节点区间 + 真实占用 + 跳跃起点联动）：
+    // 这一步失败就**不建**，把"为什么不行 + 建议值"直接摆在表单上。
+    try {
+      const chk = await api.post<Hy2PortCheck>('/api/client/hysteria2/ports/check', {
+        port: Number(form.port.trim()),
+        ...(form.hopOn && form.hopStart.trim() && form.hopEnd.trim()
+          ? { hop_start: Number(form.hopStart.trim()), hop_end: Number(form.hopEnd.trim()) }
+          : {}),
+      })
+      setPortInfo(chk)
+      if (!chk.ok) {
+        setErrs(chk.reasons.map((r) => r.message))
+        setBusy(false)
+        return
+      }
+    } catch {
+      // 校验服务本身失败（超时/老后端没有这个端点）不拦创建：内核建节点时还会再校验一次
+    }
     const body: Record<string, unknown> = {
       name: form.name.trim(),
       port: Number(form.port.trim()),
@@ -770,30 +985,71 @@ export function Hy2CreateNode({ view, onCreated }:
             </DefaultLine>
           </Field>
 
-          {/* ---------------- 端口 */}
+          {/* ---------------- 端口（自动挑一个空闲端口 + 冲突校验） */}
           <Field label="监听端口（UDP）" required
             hint={`范围 ${c.port_min}-${c.port_max}；HY2 走 QUIC/UDP，安全组要放行 UDP`}>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <input className="input h-8 w-32 font-mono text-[12px]" value={form.port}
-                inputMode="numeric" placeholder={`${d.port_min}-${d.port_max} 随机`}
-                onChange={(e) => setPort(e.target.value)} />
+                inputMode="numeric" placeholder={`${freeMin}-${freeMax} 自动挑`}
+                onChange={(e) => setPort(e.target.value)}
+                onBlur={() => void checkPortNow(form.port, form.hopOn, form.hopStart, form.hopEnd)} />
               <button type="button" className="btn-outline btn-sm"
-                onClick={() => setPort(randomPort(d))}>
-                <RefreshCw size={11} /> 换一个
+                onClick={() => void pickPort()}
+                disabled={!pf.supported || pickBusy !== ''}
+                title={pf.supported
+                  ? pf.kctl_command
+                  : `这台机器上的 kctl 没有只读探测命令（server ports free），没法自动挑空闲端口：${pf.reason}`}>
+                {pickBusy === 'port' ? <Spinner className="h-3 w-3" /> : <Sparkles size={11} />} 自动挑一个空闲端口
+              </button>
+              <button type="button" className="btn-ghost btn-sm"
+                onClick={() => setPort(randomPort(d))}
+                title="按面板 generate_port 同区间随机（不探测占用）">
+                <RefreshCw size={11} /> 随机
               </button>
               <CreateHelp field="port" />
             </div>
             <DefaultLine>
-              默认：{d.port_min}-{d.port_max} 之间随机（与面板 generate_port 同区间）。
-              kctl 的 <span className="font-mono">--port</span> 是必填、没有内核默认值，
-              所以这里先摇好填在框里；端口冲突由内核的配置预检兜底（失败会原样报回来）
+              默认：打开表单时用 <span className="font-mono">kctl server ports free --count 1 --min {freeMin}</span>
+              {' '}先挑一个<b className="text-ink">当前空闲</b>的端口（{freeMin} 以上＝五位数；
+              老 kctl 没有这条命令时退回 {d.port_min}-{d.port_max} 随机，按钮置灰并说明原因）。
+              kctl 的 <span className="font-mono">--port</span> 是必填、没有内核默认值
             </DefaultLine>
+            {portInfo && portInfo.ok && (
+              <div className="mt-1 flex items-start gap-1 rounded-lg border border-ok/30 bg-ok-soft px-2 py-1 text-[10.5px] leading-relaxed text-ok">
+                <CheckCircle2 size={10} className="mt-[2px] shrink-0" />
+                <span>
+                  端口 {portInfo.port} 已检测：本机没有程序占着它、也不落在任何已有节点的监听/跳跃区间里
+                  {portInfo.checked_against.length > 0 ? `（已比对 ${portInfo.checked_against.length} 个节点）` : ''}
+                </span>
+              </div>
+            )}
+            {portInfo && !portInfo.ok && (
+              <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+                <div className="flex items-center gap-1 font-medium">
+                  <AlertTriangle size={10} /> 这个端口有问题（还没发请求）
+                </div>
+                <ul className="mt-0.5 space-y-0.5">
+                  {portInfo.reasons.map((r, i) => <li key={i}>· {r.message}</li>)}
+                </ul>
+                {portInfo.suggestion && (
+                  <button type="button" className="btn-outline btn-sm mt-1"
+                    onClick={() => { setPort(String(portInfo.suggestion)); setPortInfo(null) }}>
+                    <Sparkles size={10} /> 改用建议的空闲端口 {portInfo.suggestion}
+                  </button>
+                )}
+              </div>
+            )}
+            {pickErr && (
+              <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+                <AlertTriangle size={10} className="mr-1 inline" />{pickErr}
+              </div>
+            )}
             {form.hopOn && (
               <div className="mt-1 flex items-start gap-1 rounded-lg border border-accent/25 bg-accent-soft px-2 py-1 text-[10.5px] leading-relaxed text-accent-ink">
                 <Info size={10} className="mt-[2px] shrink-0" />
                 <span>
-                  端口跳跃开着：主监听端口恒为跳跃区间的**起点**，所以改这个端口会同时把起点改过去
-                  （起点 ≠ 端口 会被内核 exit 2 拒绝）
+                  端口跳跃开着：<b>起点必须等于端口</b>（内核强制，起点 ≠ 端口 会 exit 2 拒绝）。
+                  「填个数」模式下端口会被设成自动挑选出来的区间起点；你手改端口 → 请重新点「自动挑选」
                 </span>
               </div>
             )}
@@ -964,10 +1220,10 @@ export function Hy2CreateNode({ view, onCreated }:
             </DefaultLine>
           </Field>
 
-          {/* ---------------- 端口跳跃（kctl --hop） */}
+          {/* ---------------- 端口跳跃（主：填个数自动挑；高级：手工区间） */}
           {fHop?.supported && (
-            <Field label="端口跳跃区间（可选）"
-              hint="整段 UDP 端口一起监听，客户端在这些端口间切换；起点就是主监听端口">
+            <Field label="端口跳跃（可选）"
+              hint="一次开一整段 UDP 端口，客户端在这些端口间切换；起点就是主监听端口">
               <div className="flex flex-wrap items-center gap-1.5">
                 <div className="flex items-center gap-1">
                   <button type="button"
@@ -983,63 +1239,208 @@ export function Hy2CreateNode({ view, onCreated }:
                         : 'border-line bg-elevated text-muted')}
                     onClick={() => toggleHop(false)}>关闭</button>
                 </div>
-                <input className="input h-8 w-28 font-mono text-[12px]" value={form.hopStart}
-                  disabled={!form.hopOn} inputMode="numeric" placeholder="起点"
-                  title="跳跃起点必须等于监听端口（改端口会同时改这里）"
-                  onChange={(e) => set('hopStart', e.target.value)} />
-                <span className="text-faint">-</span>
-                <input className="input h-8 w-28 font-mono text-[12px]" value={form.hopEnd}
-                  disabled={!form.hopOn} inputMode="numeric" placeholder="终点"
-                  onChange={(e) => set('hopEnd', e.target.value)} />
                 <CreateHelp field="hop" />
               </div>
-              {form.hopOn && form.hopStart.trim() !== form.port.trim() && (
-                <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
-                  起点（{form.hopStart || '空'}）和监听端口（{form.port || '空'}）不一致：
-                  内核规定跳跃时主监听端口恒为区间起点，不一致会被 exit 2 拒绝。
-                  把起点改成端口，或点上面「换一个」重摇端口。
+
+              {form.hopOn && (
+                <div className="mt-2 space-y-1.5">
+                  {/* 主输入：要几个端口 */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11.5px] text-muted">要几个端口</span>
+                    <input className="input h-8 w-20 font-mono text-[12px]"
+                      value={form.hopCount} inputMode="numeric"
+                      min={countMin} max={countMax}
+                      title={`1-${countMax}；填个数，内核自动挑连续这么多空闲端口`}
+                      onChange={(e) => {
+                        set('hopCount', e.target.value)
+                        setHopPreview(null)
+                      }} />
+                    <button type="button" className="btn-outline btn-sm"
+                      onClick={() => void pickHopRange()}
+                      disabled={!countOk || pickBusy !== ''}
+                      title={countOk
+                        ? 'kctl server ports free --count N：只读探测，返回连续 N 个空闲端口'
+                        : (fHop?.count?.reason
+                          || '这台机器的 kctl 不支持 --hop-count 或没有 server ports free 只读命令')}>
+                      {pickBusy === 'hop' ? <Spinner className="h-3 w-3" /> : <Sparkles size={11} />} 自动挑选
+                    </button>
+                    {!countOk && (
+                      <Badge tone="neutral">自动挑选不可用</Badge>
+                    )}
+                  </div>
+                  {!countOk && (
+                    <div className="rounded-lg border border-line bg-elevated px-2 py-1 text-[10.5px] leading-relaxed text-muted">
+                      {fHop?.count?.reason
+                        || '这台机器的 kctl 没有 `--hop-count` 或 `server ports free`，'
+                           + '只能用下面的「高级：手工指定区间」'}
+                    </div>
+                  )}
+                  {hopPreview && (
+                    <div className="rounded-lg border border-ok/30 bg-ok-soft px-2 py-1 text-[11px] leading-relaxed text-ok">
+                      将使用 <span className="font-mono font-medium">{hopPreview.range}</span>
+                      （已检测空闲：{hopPreview.count} 个连续端口，扫描 {hopPreview.scanned_ms ?? '?'} ms
+                      {hopPreview.skipped_count > 0 ? `，跳过 ${hopPreview.skipped_count} 个含占用端口的候选` : ''}
+                      {hopPreview.avoided_node_ranges.length > 0
+                        ? `，并避开了 ${hopPreview.avoided_node_ranges.map((r) => r.node).join('/')} 的区间` : ''}）
+                    </div>
+                  )}
+                  {!hopPreview && countOk && (
+                    <div className="text-[10.5px] leading-relaxed text-faint">
+                      还没挑选：点「自动挑选」让内核挑一段连续空闲端口（只读探测，不占端口）。
+                      不点也能建，但区间由内核从端口起现挑，冲突会明确报回来
+                    </div>
+                  )}
+
+                  {/* 高级：手工指定区间 */}
+                  <div>
+                    <button type="button"
+                      className="flex items-center gap-1 text-[11px] text-muted hover:text-ink"
+                      onClick={() => setAdvancedHop((v) => !v)}>
+                      {advancedHop ? '▾' : '▸'} 高级：手工指定区间（给需要固定区间的人）
+                    </button>
+                    {advancedHop && (
+                      <div className="mt-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input className="input h-8 w-28 font-mono text-[12px]" value={form.hopStart}
+                            inputMode="numeric" placeholder="起点"
+                            title="跳跃起点必须等于监听端口（改端口会同时改这里）"
+                            onChange={(e) => { set('hopStart', e.target.value); setHopPreview(null) }} />
+                          <span className="text-faint">-</span>
+                          <input className="input h-8 w-28 font-mono text-[12px]" value={form.hopEnd}
+                            inputMode="numeric" placeholder="终点"
+                            onChange={(e) => { set('hopEnd', e.target.value); setHopPreview(null) }} />
+                          <button type="button" className="btn-ghost btn-sm"
+                            onClick={() => setForm((f) => ({ ...f, hopStart: f.port, hopEnd: f.port }))}
+                            title="起点必须等于端口（内核强制），点一下自动对齐">
+                            起点=端口
+                          </button>
+                          <button type="button"
+                            className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
+                              form.hopMode === 'manual'
+                                ? 'border-accent bg-accent-soft text-accent-ink'
+                                : 'border-line bg-elevated text-muted')}
+                            onClick={() => { set('hopMode', 'manual'); setHopPreview(null) }}>
+                            {form.hopMode === 'manual' ? '已用手工区间' : '改用手工区间'}
+                          </button>
+                          {form.hopMode === 'count' && countOk && (
+                            <span className="text-[10.5px] text-faint">
+                              （现在提交会按「填个数」走 --hop-count；点左边按钮才改用手工 --hop）
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] leading-relaxed text-faint">
+                          格式「起点-终点」，要求 1024 ≤ 起点 ≤ 终点 ≤ 65535、跨度 ≤{' '}
+                          {fHop.constraints?.span_max ?? 10000} 个端口（整段都要在安全组放行）
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {form.hopStart.trim() !== form.port.trim() && (
+                    <div className="rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+                      起点（{form.hopStart || '空'}）和监听端口（{form.port || '空'}）不一致：
+                      <b>起点必须等于端口（内核强制）</b>，不一致会被 exit 2 拒绝。
+                      点「自动挑选」重选区间，或把端口改成 {form.hopStart || '起点'}。
+                    </div>
+                  )}
                 </div>
               )}
+
               <DefaultLine>
-                默认：{fHop.default}（面板建节点时的默认是「否」）。
-                区间格式「起点-终点」，要求 1024 ≤ 起点 ≤ 终点 ≤ 65535、跨度 ≤{' '}
-                {fHop.constraints?.span_max ?? 10000} 个端口，面板建议区间{' '}
-                <span className="font-mono">{fHop.constraints?.range_hint ?? d.hop_range}</span>；
-                <b className="text-ink">起点必须等于端口</b>（内核硬要求，改了端口会同步改起点）
+                默认：{fHop.default}（面板建节点时的默认是「否」）；打开后默认「要 {fHop?.count?.default ?? 10} 个端口」，
+                由内核在 {freeMin} 以上只读挑连续空闲区间。
+                面板建议区间 <span className="font-mono">{fHop.constraints?.range_hint ?? d.hop_range}</span>；
+                <b className="text-ink">起点必须等于端口</b>（内核硬要求）
               </DefaultLine>
             </Field>
           )}
 
-          {/* ---------------- ECH（kctl --ech / --ech-domain） */}
+          {/* ---------------- ECH（kctl --ech-mode off|own|public） */}
           {fEch?.supported && (
-            <Field label="ECH（加密 SNI，可选）"
-              hint="把 SNI 也加密，外面只露出一个外层伪装域名">
+            <Field label="ECH（加密 SNI）"
+              hint="把内层 SNI 加密，中间设备只看到外层幌子域名">
               <div className="flex flex-wrap items-center gap-1.5">
                 <div className="flex items-center gap-1">
-                  <button type="button"
-                    className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
-                      form.echOn
-                        ? 'border-accent bg-accent-soft text-accent-ink'
-                        : 'border-line bg-elevated text-muted')}
-                    onClick={() => set('echOn', true)}>开启</button>
-                  <button type="button"
-                    className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
-                      !form.echOn
-                        ? 'border-accent bg-accent-soft text-accent-ink'
-                        : 'border-line bg-elevated text-muted')}
-                    onClick={() => setForm((f) => ({ ...f, echOn: false, echDomain: '' }))}>
-                    关闭</button>
+                  {(fEch?.modes?.length ? fEch.modes : ECH_MODES_FALLBACK).map((mode) => {
+                    const on = ((form.echMode || 'off') === mode)
+                    const label = mode === 'off' ? '关闭（off）'
+                      : mode === 'own' ? '自有 ECH（own）'
+                        : mode === 'public' ? '已发布（public）' : mode
+                    return (
+                      <button key={mode} type="button"
+                        className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
+                          on ? 'border-accent bg-accent-soft text-accent-ink'
+                            : 'border-line bg-elevated text-muted')}
+                        title={mode === 'own' ? '内核现生成密钥对（hysteria ech --public-name <幌子域名>）'
+                          : mode === 'public' ? '自有密钥 + 校验发布域名 DNS 里的 ech= 就是本节点这把'
+                            : '不写 ech 块（不开也能连）'}
+                        onClick={() => {
+                          setForm((f) => ({
+                            ...f, echMode: mode,
+                            // 打开 own 时幌子域名留空 → 下面 DefaultLine 说明会取伪装域名
+                            echDomain: mode === 'public' ? f.echDomain : f.echDomain,
+                          }))
+                        }}>
+                        {label}
+                      </button>
+                    )
+                  })}
                 </div>
-                <input className="input h-8 w-52 font-mono text-[12px]" value={form.echDomain}
-                  disabled={!form.echOn} placeholder="外层伪装域名（可留空）"
-                  onChange={(e) => set('echDomain', e.target.value)} />
                 <CreateHelp field="ech" />
+                {!fEch?.mode_supported && <Badge tone="neutral">这台 kctl 只有 on/off</Badge>}
               </div>
+
+              {(form.echMode === 'own' || form.echMode === 'public' || form.echMode === 'on') && (
+                <div className="mt-2 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="w-24 shrink-0 text-[11px] text-muted">幌子域名</span>
+                    <input className="input h-8 w-52 font-mono text-[12px]" value={form.echPublicName}
+                      placeholder={form.domain || 'bing.com'}
+                      onChange={(e) => set('echPublicName', e.target.value)} />
+                    <span className="text-[10.5px] text-faint">
+                      外层明文的 public-name；留空＝用伪装域名（{form.domain || 'bing.com'}）
+                    </span>
+                  </div>
+                  {form.echMode === 'public' && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="w-24 shrink-0 text-[11px] text-muted">发布域名</span>
+                      <input className="input h-8 w-52 font-mono text-[12px]" value={form.echDomain}
+                        placeholder="你实际连的域名"
+                        onChange={(e) => set('echDomain', e.target.value.trim())} />
+                      <span className="text-[10.5px] text-faint">
+                        它的 HTTPS/SVCB 记录里必须有本节点 configList 的 ech=
+                        （借用 Cloudflare 的公开 ECH 会被内核 exit 5 拒绝）
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-1 rounded-lg border border-line bg-elevated px-2 py-1.5 text-[10.5px] leading-relaxed text-muted">
+                <div className="flex items-center gap-1 font-medium text-[11px]">
+                  <Info size={10} /> ECH 怎么理解（三条就够）
+                </div>
+                <ul className="mt-0.5 space-y-0.5">
+                  <li>· <b className="text-ink">不开 ECH 也能连</b>：服务端照样接受不开 ECH 的客户端，关掉不影响可用性。</li>
+                  <li>· <b className="text-ink">自有 ECH 不改变 SNI 的用途</b>：内层 SNI 仍是真实证书域名，
+                    仍然决定证书校验（写错照样 0x150），只是对中间设备不可见。</li>
+                  <li>· 选了 own 会让内核现生成密钥（<span className="font-mono">hysteria ech --public-name</span>），
+                    建完这里会给出<b className="text-ink">客户端要填的 configList</b>，可一键复制；
+                    客户端必须是官方 hysteria 内核（mihomo/v2rayN 不认 ech）。</li>
+                  {fEch?.mode_note && <li>· {fEch.mode_note}</li>}
+                </ul>
+                {!fEch?.mode_supported && fEch?.mode_reason && (
+                  <div className="mt-1 text-warn">{fEch.mode_reason}</div>
+                )}
+              </div>
+
               <DefaultLine>
-                默认：{fEch.default === 'off' ? '关闭' : fEch.default}；外层域名留空＝用伪装域名。
+                默认：{fEch?.default_mode === 'own'
+                  ? '自有 ECH（own）+ 幌子域名预填伪装域名（可改）'
+                  : '关闭（off，内核/面板的默认）'}。
                 要求内核 ≥ <span className="font-mono">
                   {fEch.constraints?.min_engine_version ?? '2.12.3'}</span>
-                （低于这个版本内核会直接 exit 2 拒绝），而且客户端必须是官方 hysteria 内核
+                （低于它内核直接 exit 2 拒绝）；外层的「发布域名」只有 public 模式才需要
               </DefaultLine>
             </Field>
           )}
@@ -1184,11 +1585,18 @@ export function Hy2CreateNode({ view, onCreated }:
                 <div>SNI：<span className="font-mono">{result.node.sni || '—'}</span></div>
                 <div>混淆：{result.node.obfs ? '已开启' : '未开启'}</div>
                 <div>带宽：<span className="font-mono">{result.node.bandwidth || '未设置'}</span></div>
-                <div>端口跳跃：<span className="font-mono">{result.node.hop || '未开启（单端口）'}</span></div>
                 <div>
-                  ECH：{result.node.ech === 'on' ? '已开启' : '未开启'}
-                  {result.node.ech === 'on' && result.node.ech_domain
-                    ? `（外层域名 ${result.node.ech_domain}）` : ''}
+                  端口跳跃：<span className="font-mono">{result.node.hop || '未开启（单端口）'}</span>
+                  {result.node.hop_count ? `（填了 ${result.node.hop_count} 个）` : ''}
+                  {result.node.hop_pick?.scanned_ms != null
+                    ? ` · 探测 ${result.node.hop_pick.scanned_ms} ms` : ''}
+                </div>
+                <div>
+                  ECH：{result.node.ech === 'on' || result.node.ech_mode === 'own'
+                    || result.node.ech_mode === 'public'
+                    ? `已开启（${result.node.ech_mode || 'on'}）` : '未开启'}
+                  {result.node.ech_public_name
+                    ? `（幌子域名 ${result.node.ech_public_name}）` : ''}
                 </div>
                 <div>
                   拥塞控制：<span className="font-mono">{result.node.congestion || '内核默认'}</span>
@@ -1197,6 +1605,26 @@ export function Hy2CreateNode({ view, onCreated }:
                 <div>启动：{result.node.started ? '已启动' : '未启动（要手动启动）'}</div>
                 <div>耗时：{result.kctl.duration_ms} ms</div>
               </div>
+              {result.node.ech_config_list ? (
+                <div className="mt-1 rounded-lg border border-accent/30 bg-accent-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-accent-ink">
+                  <div className="mb-0.5 flex items-center gap-1 font-medium text-[11px]">
+                    <Lock size={10} /> 已自动生成 ECH 密钥；<b>客户端需要这个 configList</b>
+                    <button type="button" className="ml-auto flex items-center gap-1 text-muted hover:text-ink"
+                      title="复制 configList（填到客户端 tls.ech）"
+                      onClick={() => void navigator.clipboard?.writeText(result.node.ech_config_list ?? '')}>
+                      <Copy size={11} /> 复制
+                    </button>
+                  </div>
+                  <code className="block max-h-24 overflow-auto break-all font-mono text-[10px] text-ink">
+                    {result.node.ech_config_list}
+                  </code>
+                  <div className="mt-0.5 text-faint">
+                    来自本节点 ECH 密钥 pem 的 <span className="font-mono">ECH CONFIGS</span> 块；
+                    客户端填 <span className="font-mono">tls.ech</span>（官方 hysteria 才能用）。
+                    内层 SNI 仍然是 {result.node.sni || '证书域名'}，不因 ECH 而改变
+                  </div>
+                </div>
+              ) : null}
               <div className="mt-1 text-[10.5px] leading-relaxed">
                 客户端配置：<span className="font-mono">{result.node.client_yaml || '（内核没给路径）'}</span>
               </div>

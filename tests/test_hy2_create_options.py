@@ -527,7 +527,9 @@ class FrontendWiringTest(unittest.TestCase):
         for key in ("fHop?.supported", "fEch?.supported", "fCong?.supported",
                     "fBbr?.supported"):
             self.assertIn(key, src)
-        for label in ("端口跳跃区间", "ECH（加密 SNI", "拥塞控制", "BBR profile"):
+        # 端口跳跃的标签在「填个数自动挑」改造里从"区间"改成了「端口跳跃（可选）」；
+        # 这里同时接受两种写法（旧前端/新前端都算接上了 capabilities）
+        for label in ("端口跳跃", "ECH（加密 SNI", "拥塞控制", "BBR profile"):
             self.assertIn(label, src)
         # 每个控件都带说明（Help，来源 FEATURES.zh.md）与"默认：…"
         for field in ("hop", "ech", "congestion", "bbr"):
