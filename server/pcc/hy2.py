@@ -827,8 +827,8 @@ def relay_write_availability(caps: dict | None = None) -> dict:
         "「应用」会重启 hysteria-relayclient（断几秒中继流量）；重启后必须轮询到 active 才算成功，"
         "失败自动用写前备份回滚，并把内核 FATAL 原文（kernel_error）带回来。",
         "relay.conf 0 条映射时，「应用」的终态是**已停止**（停掉并 disable 中继客户端），这不是错误。",
-        "中继服务端（relay-server.conf：连哪台 HY2、认证、SNI）本版仍要在内核菜单里写一次；"
-        "本页第 1 段只做只读展示（含从节点导入的摘要）。",
+        "中继服务端（relay-server.conf：连哪台 HY2、认证、SNI）现在可以在向导第 1 步直接改："
+        "`kctl server relay server set`（备份 + 原子写 + 幂等），改完仍要第 3 步「应用」才生效。",
     ]
     if not out["kctl"]:
         out["reason"] = ("未找到 hysteria2 的 kctl.sh（可用 PCC_KERNEL_HYSTERIA2_KCTL 指定路径）；"
@@ -3637,3 +3637,555 @@ def summarize(view: dict) -> str:
             f"nodes={c.get('nodes', 0)}({c.get('nodes_active', 0)} active) "
             f"relay={c.get('relay_mappings', 0)} "
             f"shunt={((view.get('shunt') or {}).get('mode') or '-')}")
+
+# ================================================================ 单节点导出 / 分享
+# 用户需求（原话要点）：「单节点分享（仅 HY2 协议）：能给同一份节点配置生成不同客户端的配置/
+# 拉取链接 —— 我要在 M（mihomo）、SB（sing-box）、X（xray）里连这个 HY2 节点。界面上多几个按钮，
+# 点一下出拉取链接或客户端配置」。
+#
+# 两条硬边界照旧：
+#   * **PCC 不生成任何代理配置**：四类片段全部来自内核 `kctl server node export`（唯一实现）；
+#     PCC 只做参数校验、脱敏策略透传、把结果排成卡片要的形状。
+#   * **拿不到就说拿不到**：kctl 缺这条命令 → `available:false` + reason（前端置灰）。
+#
+# 订阅链接走**用户自己的分享服务**（proxy-share-service，9443）：`share.create` 把 kctl 导出的
+# 单节点内容发布成 `/share/<token>`，可单独 revoke（复用既有 share.manage），scope 恒为
+# single-node（内容就是这一个节点，不是四合一）。
+
+#: 导出格式（与 kctl 的 `--format` 同源）
+EXPORT_FORMATS = ("hysteria", "mihomo", "sing-box", "xray", "share-url")
+#: 卡片顺序（all 由前端按这个顺序展示）
+EXPORT_FORMAT_ORDER = ("hysteria", "mihomo", "sing-box", "xray")
+#: 订阅链接支持的内核格式（hysteria 原生没有订阅协议；xray 没有 hy2 出站）
+SUBSCRIPTION_FORMATS = ("mihomo", "sing-box", "xray", "hysteria")
+SUBSCRIPTION_UNSUPPORTED = {
+    "hysteria": ("hysteria 原生客户端没有订阅/URL 拉取机制（它只认配置文件或 hysteria2:// 链接），"
+                 "所以这一栏不给订阅链接——请用上面的「节点配置」或分享链接"),
+    "xray": ("xray 没有 hysteria2 出站协议，给它订阅链接也用不了（实测 xray run -test："
+             "infra/conf: unknown config id: hysteria2）"),
+}
+#: 订阅内容的媒体类型（分享服务按它回 Content-Type）
+_SUB_CONTENT_TYPES = {
+    "mihomo": "text/yaml; charset=utf-8",
+    "sing-box": "application/json; charset=utf-8",
+    "share-url": "text/plain; charset=utf-8",
+}
+#: 分享服务里用来认领"这条分享是不是这个节点的这一种格式"的 meta 标记
+SHARE_SOURCE = "kctl-node-export"
+
+
+def export_capability() -> str:
+    """导出/分享需要的角色能力：服务端角色 = `nodes.manage`（能看节点就能看它的导出）；客户端只读。"""
+    try:
+        current = role_mod.current()
+    except Exception:                            # noqa: BLE001
+        current = ""
+    return "cores.client.edit" if current == role_mod.CLIENT else "nodes.manage"
+
+
+def _export_ops_unknown(reason: str = "尚未查询 kctl 能力") -> dict:
+    return {
+        "available": False,
+        "reason": reason,
+        "kctl": "",
+        "capability": export_capability(),
+        "ops": {"export": False, "subscription": False},
+        "formats": [{"id": f, "label": EXPORT_FORMAT_LABELS[f]} for f in EXPORT_FORMAT_ORDER],
+        "notes": [],
+    }
+
+
+EXPORT_FORMAT_LABELS = {
+    "hysteria": "hysteria 原生（官方客户端，支持 ECH 与端口跳跃）",
+    "mihomo": "mihomo / Clash.Meta（proxies 片段）",
+    "sing-box": "sing-box（outbounds 片段）",
+    "xray": "xray（不支持 hysteria2）",
+    "share-url": "分享链接（hysteria2:// URI）",
+}
+
+
+def export_availability(caps: dict | None = None) -> dict:
+    """导出能力：真源 = kctl capabilities 的 `server.node.export`。
+
+    订阅链接额外依赖分享服务（PCC 只经它的管理 API，不自己托管 /share/）。
+    """
+    out = _export_ops_unknown("")
+    out["kctl"] = kernelcli.find_kctl(KERNEL)
+    out["notes"] = [
+        "四类片段都由内核 `kctl server node export` 生成（PCC 不自己拼配置）。",
+        "凭据：默认脱敏（只看得到前缀），点「显示完整凭据」才会带 `--reveal` 再问一次内核。",
+        "分享链接 / 订阅链接里含完整凭据（等价密码），页面上要按「请勿公开」处理。",
+    ]
+    if not out["kctl"]:
+        out["reason"] = ("未找到 hysteria2 的 kctl.sh（可用 PCC_KERNEL_HYSTERIA2_KCTL 指定路径）；"
+                         "没有它 PCC 不会自己拼客户端配置")
+        return out
+    if caps is None:
+        caps = kernelcli.capabilities(KERNEL)
+    if caps is None:
+        out["reason"] = ("读不到 kctl 能力清单：这台机器的 kctl.sh 可能太旧（不认 --json）。"
+                         "升级到带 `server node export` 的版本后刷新即可")
+        return out
+    cmds = caps.get("commands") or {}
+    out["ops"]["export"] = bool((cmds.get("server.node.export") or {}).get("supported"))
+    # 订阅链接：导出能力 + 分享服务可用 两者都要
+    share_state = share_service_state()
+    out["share_service"] = share_state
+    out["ops"]["subscription"] = out["ops"]["export"] and share_state["ok"]
+    if not out["ops"]["export"]:
+        cmd = cmds.get("server.node.export") or {}
+        out["reason"] = (cmd.get("reason")
+                         or "这台机器上的 kctl.sh 没有 `server node export`（capabilities 里不是 "
+                            "supported）；升级内核侧 kctl.sh 后刷新即可")
+        return out
+    out["available"] = True
+    if not share_state["ok"]:
+        out["notes"].append("订阅链接暂时不能生成：" + share_state["reason"])
+    return out
+
+
+def share_service_state() -> dict:
+    """分享服务（proxy-share-service）可用性 —— 只读探测，绝不假装可用。"""
+    try:
+        from . import builtins as bi
+    except Exception as e:                       # noqa: BLE001
+        return {"ok": False, "reason": f"读不到分享服务帮助模块：{e}", "port": ""}
+    try:
+        env = bi._share_env()
+    except Exception as e:                       # noqa: BLE001
+        return {"ok": False, "reason": f"读不到分享服务配置：{e}", "port": ""}
+    if not os.path.isfile("/etc/proxy-share-service/env"):
+        return {"ok": False, "port": env.get("port", ""),
+                "reason": "这台机器没装 proxy-share-service（/etc/proxy-share-service/env 不存在），"
+                          "所以没有可发布的订阅链接"}
+    try:
+        code, payload = bi._share_call("GET", "/api/v1/health", timeout=6)
+    except Exception as e:                       # noqa: BLE001
+        return {"ok": False, "port": env.get("port", ""),
+                "reason": f"分享服务探测失败：{e}"}
+    if code != 200:
+        return {"ok": False, "port": env.get("port", ""),
+                "reason": f"分享服务 health 返回 HTTP {code}"}
+    return {"ok": True, "port": env.get("port", ""), "reason": "",
+            "health": payload if isinstance(payload, dict) else {}}
+
+
+def validate_node_export(body: dict) -> tuple[dict, list[str]]:
+    """导出参数校验（零 kctl 调用）。"""
+    errors: list[str] = []
+    node = _str(body.get("node") or body.get("name"))
+    if not node:
+        errors.append("缺少节点名")
+    elif not NODE_NAME_RE.match(node):
+        errors.append("节点名非法（只允许小写字母/数字/下划线/短横线，1-24 位）")
+    fmt = _str(body.get("format")) or "all"
+    if fmt != "all" and fmt not in EXPORT_FORMATS:
+        errors.append(f"format 只支持 {'/'.join(EXPORT_FORMATS)}/all（收到 {fmt}）")
+    host = _str(body.get("host"))
+    if host and not re.match(r"^[A-Za-z0-9._:\[\]-]+$", host):
+        errors.append("host 只能是纯 IP/域名（不含 scheme 与空格）")
+    reveal = bool(body.get("reveal"))
+    return {"node": node, "format": fmt, "host": host, "reveal": reveal}, errors
+
+
+def node_export(values: dict, *, caps: dict | None = None) -> dict:
+    """一份节点配置 → 四类客户端片段 + 分享链接（**只透传 kctl**，只读）。"""
+    node = _str(values.get("node"))
+    fmt = _str(values.get("format")) or "all"
+    args = ["--name", node, "--format", fmt]
+    host = _str(values.get("host"))
+    if host:
+        args += ["--host", host]
+    reveal = bool(values.get("reveal"))
+    if reveal:
+        args.append("--reveal")
+    doc = kernelcli.call(KERNEL, "server", "node", "export", *args, timeout=60)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    return export_view(data, values, args, export_availability(caps))
+
+
+def export_view(data: dict, values: dict, args: list[str], ops: dict) -> dict:
+    """把 kctl 的 data 排成卡片要的形状；字段缺失就留空 + 记 note，绝不编。"""
+    notes: list[str] = []
+    raw_formats = data.get("formats") if isinstance(data.get("formats"), dict) else {}
+    formats: list[dict] = []
+    for key in EXPORT_FORMAT_ORDER:
+        item = raw_formats.get(key) if isinstance(raw_formats.get(key), dict) else None
+        if item is None:
+            formats.append({
+                "id": key, "label": EXPORT_FORMAT_LABELS[key],
+                "supported": False, "reason": "内核这次没有返回这个格式（kctl 版本旧？）",
+                "config": "", "share_url": "", "lang": "", "download_name": "",
+                "ech": {}, "credentials_masked": False,
+            })
+            continue
+        formats.append({
+            "id": key,
+            "label": item.get("label") or EXPORT_FORMAT_LABELS[key],
+            "supported": bool(item.get("supported")),
+            "reason": _str(item.get("reason")),
+            "config": _str(item.get("config")),
+            "share_url": _str(item.get("share_url")),
+            "lang": _str(item.get("lang")),
+            "download_name": _str(item.get("download_name")),
+            "ech": item.get("ech") if isinstance(item.get("ech"), dict) else {},
+            "credentials_masked": bool(item.get("credentials_masked")),
+            "note": _str(item.get("note")),
+        })
+    share = raw_formats.get("share_url") if isinstance(raw_formats.get("share_url"), dict) else {}
+    tls = data.get("tls") if isinstance(data.get("tls"), dict) else {}
+    ech = tls.get("ech") if isinstance(tls.get("ech"), dict) else {}
+    gate = ech.get("gate") if isinstance(ech.get("gate"), dict) else {}
+    hop = data.get("hop") if isinstance(data.get("hop"), dict) else {}
+    auth = data.get("auth") if isinstance(data.get("auth"), dict) else {}
+    obfs = data.get("obfs") if isinstance(data.get("obfs"), dict) else {}
+    if not formats:
+        notes.append("内核没有返回任何格式")
+    # 每种客户端能不能携带 tls.ech（真源 = 内核实测结论）
+    clients = gate.get("clients") if isinstance(gate.get("clients"), dict) else {}
+    ech_clients = {k: {"supported": bool((v or {}).get("supported")),
+                       "field": _str((v or {}).get("field")),
+                       "reason": _str((v or {}).get("reason"))}
+                   for k, v in clients.items()} if clients else {}
+    return {
+        "node": _str(data.get("name")) or _str(values.get("node")),
+        "file": _str(data.get("file")),
+        "host": _str(data.get("host")),
+        "port": _int(data.get("port")),
+        "port_spec": _str(data.get("port_spec")),
+        "hop": {
+            "enabled": bool(hop.get("enabled")),
+            "range": _str(hop.get("range")),
+            "first_port": _int(hop.get("first_port")),
+            "range_length": _int(hop.get("range_length")),
+        },
+        "auth": {"auth_type": _str(auth.get("auth_type")) or "password",
+                 "password_set": bool(auth.get("password_set")),
+                 "password_masked": _str(auth.get("password_masked")),
+                 "revealed": bool(auth.get("reveal"))},
+        "obfs": {"type": _str(obfs.get("type")) or "none",
+                 "enabled": bool(obfs.get("enabled")),
+                 "password_set": bool(obfs.get("password_set")),
+                 "password_masked": _str(obfs.get("password_masked"))},
+        "tls": {
+            "sni": _str(tls.get("sni")),
+            "insecure": bool(tls.get("insecure")),
+            "pin_sha256": _str(tls.get("pin_sha256")),
+            "cert_mode": _str(tls.get("cert_mode")),
+            "cert_trusted": bool(tls.get("cert_trusted")),
+            "ech": {
+                "enabled": bool(ech.get("enabled")),
+                "public_name": _str(ech.get("public_name")),
+                "gate_active": bool(gate.get("active")),
+                "policy": _str(gate.get("policy")),
+                "clients": ech_clients,
+                "unsupported_reason": _str(gate.get("unsupported_reason")),
+            },
+        },
+        "formats": formats,
+        "share_url": _str(data.get("share_url")),
+        "share_url_note": _str(share.get("reason")),
+        "contains_credentials": True,
+        "masked": bool(data.get("masked")),
+        "warnings": [w for w in (data.get("warnings") or []) if isinstance(w, str)],
+        "notes": [n for n in (data.get("notes") or []) if isinstance(n, str)] + notes,
+        "ops": {"export": bool((ops.get("ops") or {}).get("export")),
+                "subscription": bool((ops.get("ops") or {}).get("subscription")),
+                "reason": _str(ops.get("reason")),
+                "share_service": ops.get("share_service") or {}},
+        "kctl": {"args": args, "code": "OK"},
+    }
+
+
+# ---------------------------------------------------------------- 订阅链接（分享服务）
+def _share_list_hysteria2() -> tuple[list[dict], str]:
+    """列出分享服务里 provider=hysteria2 的分享；返回 (shares, 错误原因)。"""
+    try:
+        from . import builtins as bi
+    except Exception as e:                       # noqa: BLE001
+        return [], f"读不到分享服务帮助模块：{e}"
+    try:
+        code, payload = bi._share_call("GET", "/api/v1/shares?provider=hysteria2", timeout=15)
+    except Exception as e:                       # noqa: BLE001
+        return [], f"分享服务不可用：{e}"
+    if code != 200:
+        return [], f"分享服务列取失败（HTTP {code}）"
+    shares = payload.get("shares") if isinstance(payload, dict) else None
+    return (shares if isinstance(shares, list) else []), ""
+
+
+def _share_find(shares: list[dict], node: str, fmt: str) -> dict | None:
+    for s in shares:
+        meta = s.get("meta") if isinstance(s.get("meta"), dict) else {}
+        if (_str(meta.get("node")) == node and _str(meta.get("format")) == fmt
+                and _str(meta.get("source")) == SHARE_SOURCE and s.get("enabled", True)):
+            return s
+    return None
+
+
+def _share_create(node: str, fmt: str, content: str, *, ttl_hours: int = 0,
+                  max_uses: int = 0) -> tuple[dict | None, str]:
+    try:
+        from . import builtins as bi
+    except Exception as e:                       # noqa: BLE001
+        return None, f"读不到分享服务帮助模块：{e}"
+    body = {
+        "provider": "hysteria2",
+        "type": "node",
+        "content": content,
+        "content_encoding": "utf-8",
+        "content_type": _SUB_CONTENT_TYPES.get(fmt, "text/plain; charset=utf-8"),
+        "meta": {"kernel": KERNEL, "node": node, "format": fmt, "source": SHARE_SOURCE},
+        "ttl": int(ttl_hours) * 3600,
+        "max_uses": int(max_uses),
+    }
+    try:
+        code, payload = bi._share_call("POST", "/api/v1/shares", body, timeout=20)
+    except Exception as e:                       # noqa: BLE001
+        return None, f"分享服务不可用：{e}"
+    if code not in (200, 201):
+        return None, f"分享服务创建失败（HTTP {code}）：{payload}"
+    return (payload if isinstance(payload, dict) else {}), ""
+
+
+def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
+    """给单个节点生成**订阅/拉取链接**（每种内核一份，内容 = 该节点，scope=single-node）。
+
+    复用用户自己的分享服务：能单独 revoke（用既有 `share.manage` / `/api/shares/live/action`）。
+    幂等：同节点同格式已经发布过 → 直接返回原链接（不重复创建）。
+    """
+    node = _str(values.get("node"))
+    want = values.get("formats")
+    formats = [f for f in (want if isinstance(want, list) else SUBSCRIPTION_FORMATS)
+               if _str(f) in SUBSCRIPTION_FORMATS]
+    if not formats:
+        formats = list(SUBSCRIPTION_FORMATS)
+    ttl_hours = _int(values.get("ttl_hours"))
+    max_uses = _int(values.get("max_uses"))
+
+    ops = export_availability(caps)
+    state = share_service_state()
+    out_formats: dict[str, dict] = {}
+    notes: list[str] = []
+    created = 0
+
+    if not state["ok"]:
+        for fmt in formats:
+            out_formats[fmt] = {"supported": False, "url": "", "reason": state["reason"],
+                                "scope": "single-node"}
+        return {"node": node, "available": False, "reason": state["reason"],
+                "share_service": state, "formats": out_formats, "notes": notes}
+
+    # 先导出一次（内容源；只调一次内核，四种格式都从这里取）
+    exp = node_export({"node": node, "format": "all", "reveal": True}, caps=caps)
+    by_id = {f["id"]: f for f in exp.get("formats") or []}
+    shares, list_err = _share_list_hysteria2()
+    if list_err:
+        notes.append(list_err)
+
+    for fmt in formats:
+        if fmt in SUBSCRIPTION_UNSUPPORTED:
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "single-node",
+                                "reason": SUBSCRIPTION_UNSUPPORTED[fmt]}
+            continue
+        item = by_id.get(fmt) or {}
+        if not item.get("supported") or not item.get("config"):
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "single-node",
+                                "reason": item.get("reason") or "内核没有给出这一种格式的配置，"
+                                                                "所以没有可发布的内容"}
+            continue
+        existing = _share_find(shares, node, fmt)
+        if existing:
+            token = _str(existing.get("token"))
+            out_formats[fmt] = {
+                "supported": bool(token), "url": f"/share/{token}" if token else "",
+                "token": token, "scope": "single-node", "created": False,
+                "content_bytes": _int(existing.get("content_bytes")),
+                "expires_at": existing.get("expires_at"),
+                "max_uses": existing.get("max_uses"),
+                "used_count": existing.get("used_count"),
+                "reason": "" if token else "分享服务返回的 token 为空",
+                "revoke_hint": "用分享服务既有的撤销接口（PCC「分享」页 / share.manage revoke）单独撤销这一条",
+            }
+            continue
+        created_payload, create_err = _share_create(node, fmt, item["config"],
+                                                   ttl_hours=ttl_hours, max_uses=max_uses)
+        if create_err or not created_payload:
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "single-node",
+                                "reason": create_err or "分享服务没有返回 token"}
+            continue
+        token = _str(created_payload.get("token"))
+        created += 1
+        out_formats[fmt] = {
+            "supported": bool(token), "url": f"/share/{token}" if token else "",
+            "token": token, "scope": "single-node", "created": True,
+            "expires_at": created_payload.get("expires_at"),
+            "max_uses": max_uses or 0, "used_count": 0,
+            "reason": "" if token else "分享服务没有返回 token",
+            "revoke_hint": "用分享服务既有的撤销接口单独撤销这一条",
+        }
+
+    notes.append("订阅链接里的内容**只含这一个节点**（scope=single-node）："
+                 "mihomo 当 proxy-provider 用、sing-box 取其中的 outbounds。")
+    notes.append("PCC 的四合一订阅 `/sub/<token>/<内核>` 不含 hysteria2-core 建的 HY2 节点"
+                 "（xray 通道显式丢弃 hysteria2://，mihomo/sing-box 通道只读各自项目的产物），"
+                 "所以单节点分享必须走这里，别把两种链接混用。")
+    notes.append("分享服务地址：PCC 不托管 /share/，链接要拼在你分享服务的地址上"
+                 f"（端口 {state.get('port') or '9443'}）。")
+    return {"node": node, "available": any(v.get("supported") for v in out_formats.values()),
+            "reason": "", "share_service": state, "formats": out_formats,
+            "created": created, "notes": notes,
+            "contains_credentials": True}
+
+
+# ---------------------------------------------------------------- 中继服务端（relay-server.conf）
+RELAY_SERVER_OPS_KEYS = {
+    "show": "server.relay.server.show",
+    "set": "server.relay.server.set",
+}
+
+
+def _relay_server_ops_unknown(reason: str = "尚未查询 kctl 能力") -> dict:
+    return {
+        "available": False, "reason": reason, "kctl": "",
+        "capability": relay_write_capability(),
+        "ops": {k: False for k in RELAY_SERVER_OPS_KEYS},
+        "notes": [],
+    }
+
+
+def relay_server_availability(caps: dict | None = None) -> dict:
+    """中继服务端（relay-server.conf）能不能在 Web 里改，以及为什么不能。
+
+    这是「向导第 1 步一片空白」的根因修复点：以前内核只有 relay 的只读命令，
+    没有任何命令能写 relay-server.conf，所以 PCC 第 1 步只能显示空白。
+    """
+    out = _relay_server_ops_unknown("")
+    out["kctl"] = kernelcli.find_kctl(KERNEL)
+    out["notes"] = [
+        "写的是 $INSTALL_DIR/relay-server.conf（面板 relay_server_info 直接 source 的同一个文件）。",
+        "内核写前会备份到 /tmp/hy2-relay-server-bak，备份失败就拒绝写；写入是原子替换 + 幂等。",
+        "改完**不会自动生效**：还要点第 3 步「应用」（kctl server relay apply）重新生成 "
+        "client-relay.yaml 并重启中继客户端。",
+    ]
+    if not out["kctl"]:
+        out["reason"] = ("未找到 hysteria2 的 kctl.sh；没有它 PCC 不会自己写 relay-server.conf")
+        return out
+    if caps is None:
+        caps = kernelcli.capabilities(KERNEL)
+    if caps is None:
+        out["reason"] = ("读不到 kctl 能力清单（kctl.sh 可能太旧）；升级到带 "
+                         "`server relay server set|show` 的版本后刷新即可")
+        return out
+    cmds = caps.get("commands") or {}
+    missing: list[str] = []
+    for key, cap_key in RELAY_SERVER_OPS_KEYS.items():
+        supported = bool((cmds.get(cap_key) or {}).get("supported"))
+        out["ops"][key] = supported
+        if not supported:
+            missing.append(cap_key)
+    if missing:
+        first = cmds.get(missing[0]) or {}
+        out["reason"] = (first.get("reason")
+                         or f"这台机器上的 kctl.sh 缺少：{' / '.join(missing)}；"
+                            "升级内核侧 kctl.sh 后第 1 步才能编辑")
+        return out
+    out["available"] = True
+    return out
+
+
+def relay_server_view() -> dict:
+    """只读展示 relay-server.conf（认证只回 auth_set，内核不回明文）。"""
+    data = kernelcli.data(KERNEL, "server", "relay", "server", "show", timeout=30)
+    return relay_server_payload(data, relay_server_availability())
+
+
+def relay_server_payload(data: dict, ops: dict) -> dict:
+    assoc = data.get("association") if isinstance(data.get("association"), dict) else {}
+    svc = data.get("service") if isinstance(data.get("service"), dict) else {}
+    fb = data.get("fallback") if isinstance(data.get("fallback"), dict) else {}
+    return {
+        "conf_file": _str(data.get("conf_file")),
+        "present": bool(data.get("present")),
+        "addr": _str(data.get("addr")),
+        "sni": _str(data.get("sni")),
+        "auth_set": bool(data.get("auth_set")),
+        "node": _str(data.get("node")),
+        "fallback": {"used": bool(fb.get("used")), "source": _str(fb.get("source"))},
+        "association": {
+            "node": _str(assoc.get("node")),
+            "file": _str(assoc.get("file")),
+            "obfs": assoc.get("obfs") if isinstance(assoc.get("obfs"), dict) else {},
+            "ech": assoc.get("ech") if isinstance(assoc.get("ech"), dict) else {},
+            "hop": assoc.get("hop") if isinstance(assoc.get("hop"), dict) else {},
+        },
+        "client_config": data.get("client_config") if isinstance(data.get("client_config"), dict) else {},
+        "service": {"unit": _str(svc.get("unit")),
+                    "active": _str(svc.get("active")) or "unknown",
+                    "enabled": _str(svc.get("enabled")) or "unknown"},
+        "ready": bool(data.get("ready")),
+        "pending_apply": True,
+        "note": _str(data.get("note")),
+        "ops": ops,
+    }
+
+
+def validate_relay_server_set(body: dict) -> tuple[dict, list[str]]:
+    """校验中继服务端写入参数（零 kctl 调用）。"""
+    errors: list[str] = []
+    addr = _str(body.get("addr"))
+    auth = _str(body.get("auth"))
+    sni = _str(body.get("sni"))
+    node = _str(body.get("from_node") or body.get("node"))
+    if not (addr or auth or sni or node):
+        errors.append("至少填地址 / 认证 / SNI 之一，或选一个「从我的节点导入」")
+    if addr:
+        m = RELAY_ADDR_RE.match(addr)
+        if not m:
+            errors.append("地址必须是 host:port（例 1.2.3.4:443；IPv6 写 [::1]:443）")
+        else:
+            port = int(m.group(2))
+            if not (1 <= port <= 65535):
+                errors.append("地址里的端口超出 1-65535")
+    if sni and not DOMAIN_RE.match(sni):
+        errors.append("SNI 只能是域名（字母/数字/点/短横线）")
+    if node and not NODE_NAME_RE.match(node):
+        errors.append("节点名非法")
+    return {"addr": addr, "auth": auth, "sni": sni, "from_node": node}, errors
+
+
+def relay_server_set(values: dict) -> dict:
+    """写 relay-server.conf（**唯一写路径** = kctl `server relay server set`）。"""
+    args: list[str] = []
+    if _str(values.get("addr")):
+        args += ["--addr", _str(values.get("addr"))]
+    if _str(values.get("auth")):
+        args += ["--auth", _str(values.get("auth"))]
+    if _str(values.get("sni")):
+        args += ["--sni", _str(values.get("sni"))]
+    if _str(values.get("from_node")):
+        args += ["--from-node", _str(values.get("from_node"))]
+    doc = kernelcli.call(KERNEL, "server", "relay", "server", "set", *args, timeout=60)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    payload = relay_server_payload(data, relay_server_availability())
+    payload["changed"] = bool(data.get("changed"))
+    payload["backup"] = _str(data.get("backup"))
+    payload["message"] = _str(doc.get("message")) or _str(data.get("message"))
+    payload["kctl"] = {"args": _redact_args(args), "code": _str(doc.get("code")) or "OK",
+                       "duration_ms": _int(doc.get("_duration_ms"))}
+    return payload
+
+
+def _redact_args(args: list[str]) -> list[str]:
+    """argv 回显里给 `--auth` 打码（口令不进日志/审计里）。"""
+    out: list[str] = []
+    hide = False
+    for a in args:
+        if hide:
+            out.append("***")
+            hide = False
+            continue
+        out.append(a)
+        if a in ("--auth", "--pass", "--password"):
+            hide = True
+    return out

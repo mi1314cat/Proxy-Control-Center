@@ -1006,6 +1006,134 @@ def _register_create(router, ctx: Ctx) -> None:
         return result
 
 
+def _register_share(router, ctx: Ctx) -> None:
+    """单节点导出 / 订阅链接 / 中继服务端（**全部只透传 kctl**，PCC 不生成也不写配置）。
+
+    背景（用户原话）：
+      * 「能给同一份节点配置生成不同客户端的配置/拉取链接 —— 我要在 M/SB/X 里连这个 HY2 节点」
+      * 「开了 ECH 只能用它自己的客户端连」（实测不成立：不带 ECH 也连得上，只是 SNI 明文；
+        所以这里按"能不能携带 tls.ech"分卡片，而不是"非 hysteria 全灰"）
+      * 「中继服务端这边什么都没有」（根因：内核以前没有写 relay-server.conf 的命令，
+        PCC 第 1 步只能空白；现在有 `kctl server relay server set` 了）
+    """
+
+    @router.get("/api/client/hysteria2/node/export")
+    def hysteria2_node_export(req: Request):
+        """只读：一份节点配置 → hysteria/mihomo/sing-box/xray 片段 + 分享链接。
+
+        `?node=&format=&host=&reveal=1`。`reveal=1` 才会让内核给完整凭据（默认脱敏）。
+        能力缺失 → 409 + ops.reason（前端置灰并显示原因），不编造配置。
+        """
+        raw = {"node": req.q("node"), "format": req.q("format") or "all",
+               "host": req.q("host"), "reveal": (req.q("reveal") or "") in ("1", "true", "yes")}
+        values, errors = hy2.validate_node_export(raw)
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors), {"errors": errors})
+        ops = hy2.export_availability()
+        if not ops["ops"]["export"]:
+            raise ApiError(409, "unsupported", ops["reason"] or "这台机器的 kctl 不支持导出",
+                           {"ops": ops})
+        from . import kernelcli
+        try:
+            return hy2.node_export(values, caps=None)
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "导出节点配置") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"导出节点配置失败：{type(e).__name__}: {e}") from None
+
+    @router.post("/api/client/hysteria2/node/export", auth="admin")
+    def hysteria2_node_subscriptions(req: Request):
+        """写：给单节点生成**订阅/拉取链接**（每种内核一份，内容只含这一个节点）。
+
+        幂等：同节点同格式已发布过 → 返回原链接（`created:false`）。
+        内容 = 上面 GET 导出的该格式片段，发布到用户自己的分享服务（可单独 revoke）。
+        xray / hysteria 原生给 `supported:false + reason`（前者没有 hy2 出站，
+        后者没有订阅机制），**不给假链接**。
+        """
+        role_mod.require_capability(hy2.export_capability())
+        body = req.json({})
+        body = body if isinstance(body, dict) else {}
+        values, errors = hy2.validate_node_export(body)
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors), {"errors": errors})
+        ops = hy2.export_availability()
+        if not ops["ops"]["export"]:
+            raise ApiError(409, "unsupported", ops["reason"] or "这台机器的 kctl 不支持导出",
+                           {"ops": ops})
+        from . import kernelcli
+        try:
+            result = hy2.node_subscriptions(body, caps=None)
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "生成订阅链接") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"生成订阅链接失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.node.subscription",
+               target=f"hysteria2/node/{values['node']}",
+               detail={"ok": bool(result.get("available")),
+                       "created": result.get("created"),
+                       "formats": {k: {"supported": v.get("supported"),
+                                       "scope": v.get("scope"),
+                                       "token": (v.get("token") or "")[:6] + "…"
+                                       if v.get("token") else ""}
+                                   for k, v in (result.get("formats") or {}).items()}})
+        return result
+
+    @router.get("/api/client/hysteria2/relay/server")
+    def hysteria2_relay_server_show(req: Request):
+        """只读：中继服务端（relay-server.conf）+ 关联节点的 obfs/ECH/跳跃事实。"""
+        from . import kernelcli
+        try:
+            data = hy2.relay_server_view()
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "读取中继服务端") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"读取中继服务端失败：{type(e).__name__}: {e}") from None
+        return data
+
+    @router.post("/api/client/hysteria2/relay/server", auth="admin")
+    def hysteria2_relay_server_set(req: Request):
+        """写：中继服务端（`kctl server relay server set`）。
+
+        这是向导第 1 步从"只读展示"变成"可编辑表单"的后端：内核备份 + 原子写 + 幂等。
+        **不重启**：`pending_apply:true`，还要第 3 步「应用」才生效。
+        """
+        role_mod.require_capability(hy2.relay_write_capability())
+        body = req.json({})
+        body = body if isinstance(body, dict) else {}
+        values, errors = hy2.validate_relay_server_set(body)
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in ("addr", "sni", "from_node")}})
+        ops = hy2.relay_server_availability()
+        if not ops["ops"]["set"]:
+            raise ApiError(409, "unsupported", ops["reason"] or "这台机器的 kctl 不支持写中继服务端",
+                           {"ops": ops})
+        _require_relay_write("写中继服务端")
+        from . import kernelcli
+        try:
+            result = hy2.relay_server_set(values)
+        except kernelcli.CliError as e:
+            err = _kctl_api_error(e, "写中继服务端")
+            _audit(ctx, req, "hysteria2.relay.server.set", target="hysteria2/relay/server",
+                   detail={"ok": False, "code": e.code,
+                           "addr": values.get("addr"), "node": values.get("from_node")})
+            raise err from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"写中继服务端失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.relay.server.set", target="hysteria2/relay/server",
+               detail={"ok": True, "changed": result.get("changed"),
+                       "addr": result.get("addr"), "node": result.get("node"),
+                       "auth_set": result.get("auth_set"),
+                       "backup": result.get("backup"),
+                       "command": result.get("kctl")})
+        return result
+
+
 def register(router, ctx: Ctx) -> None:
 
     @router.get("/api/client/hysteria2/overview")
@@ -1029,3 +1157,4 @@ def register(router, ctx: Ctx) -> None:
     _register_ports(router, ctx)
     _register_shunt(router, ctx)
     _register_relay(router, ctx)
+    _register_share(router, ctx)

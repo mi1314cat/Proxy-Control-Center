@@ -2,12 +2,13 @@ import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import clsx from 'clsx'
 import {
   AlertTriangle, ArrowRightLeft, CheckCircle2, Copy, Info, ListTree, Lock, Play, Plus,
-  RefreshCw, RotateCw, Route, ShieldQuestion, Sparkles, Square, Trash2, XCircle,
+  RefreshCw, RotateCw, Route, Share2, ShieldQuestion, Sparkles, Square, Trash2, XCircle,
 } from 'lucide-react'
 import { api, ApiError, type Role } from '../lib/api'
 import {
   Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, RiskBadge, Spinner,
 } from './ui'
+import { Hy2ShareDrawer } from './Hy2ShareDrawer'
 import {
   explainDomainText, type Hy2Egress, type Hy2EgressRule, type Hy2ShuntOps,
 } from '../lib/hy2Egress'
@@ -309,8 +310,10 @@ export function Hy2IntroBar({ role }: { role: Role }) {
       </div>
       <ul className="mt-2 space-y-1 text-[11.5px] leading-relaxed text-muted">
         <li>
-          只有一种协议（<span className="font-mono">hysteria2</span>）：没有多协议可切，
-          <b className="text-ink">也没有客户端订阅／导入</b>——节点只能一条条粘贴链接或 yaml。
+          只有一种协议（<span className="font-mono">hysteria2</span>）：没有多协议可切。
+          <b className="text-ink">没有"四合一"订阅</b>（xray 通道会丢弃 hysteria2://，mihomo/sing-box 通道只读
+          各自项目的产物）；但节点行上的「分享」可以<b>按单个节点</b>导出 mihomo / sing-box / xray 片段，
+          并把那一份内容发布成订阅链接（scope=只含这个节点）。
         </li>
         <li>
           服务端在本机开 UDP 端口让别人连进来出网（一个节点＝一份
@@ -323,7 +326,8 @@ export function Hy2IntroBar({ role }: { role: Role }) {
           不适合需要多用户、配额、流量统计或订阅分发的场景（这些它都没有）。
         </li>
         <li>
-          与另外三家最大的区别：它是唯一「单协议」的内核，也是唯一没有客户端订阅的内核。
+          与另外三家最大的区别：它是唯一「单协议」的内核；它的"订阅"只能是**单节点分享**
+          （没有机场式的多节点四合一订阅，也不假装有）。
           节点／中继／分流的写操作都<b className="text-ink">能在这里做</b>，但都只透传内核的 kctl，
           而且一律「先写、再应用」两步——写不会重启，应用才重启。
         </li>
@@ -2378,6 +2382,8 @@ export function Hy2NodesTab() {
   const [delBusy, setDelBusy] = useState(false)
   /** 「放行端口 / 撤销放行」弹窗：先看影响预览再动手 */
   const [fwTarget, setFwTarget] = useState<{ node: Hy2Node; action: 'allow' | 'deny' } | null>(null)
+  /** 「分享」抽屉：单节点四类客户端片段 + 分享/订阅链接（内容全部由 kctl 导出） */
+  const [shareNode, setShareNode] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -2623,6 +2629,12 @@ export function Hy2NodesTab() {
                       </td>
                       <td>
                         <div className="flex flex-wrap items-center justify-end gap-1">
+                          <button className="btn-ghost btn-sm"
+                            title={'分享这个节点：生成 mihomo / sing-box / xray 配置片段 + 分享链接/订阅链接'
+                              + '（内容由内核 kctl server node export 生成）'}
+                            onClick={() => setShareNode(n.name)}>
+                            <Share2 size={11} /> 分享
+                          </button>
                           <button className="btn-ghost btn-sm" disabled={startBusy || n.active || opsDisabled('start')}
                             title={opsDisabled('start') ? opsReason('start')
                               : n.active ? '已经在运行' : '启动这个节点（kctl server node start）'}
@@ -2684,6 +2696,9 @@ export function Hy2NodesTab() {
           </div>
         ) : null}
       </Card>
+
+      {/* 分享抽屉：四类客户端片段 + 分享链接 + 订阅链接（只透传 kctl 导出结果） */}
+      <Hy2ShareDrawer node={shareNode} open={!!shareNode} onClose={() => setShareNode('')} />
 
       {/* 删除：影响预览 + 风险标注（复用同一套「先看再动」） */}
       <Modal open={!!delNode} onClose={() => { if (!delBusy) setDelNode(null) }}

@@ -3,7 +3,7 @@
  *  用户原话："中继这个功能我不知道怎么用，需要三台服务器吗？希望能在 Web 界面上直观使用。"
  *
  *  所以这里按**三步**组织，顺序就是内核做事的顺序，一步都不能跳：
- *    1. 中继服务端 —— 中继客户端连哪台 HY2、用什么认证/SNI（本页只读展示 + 从节点导入摘要）
+ *    1. 中继服务端 —— 中继客户端连哪台 HY2、用什么认证/SNI（**可直接编辑**，写 relay-server.conf）
  *    2. 映射表     —— 列已有映射，加/删一行，旁边可「探测可达性」
  *    3. 应用       —— 一键下发（生成配置 → 写单元 → 重启 → 确认 active；失败自动回滚）
  *
@@ -118,15 +118,15 @@ const RELAY_HELP: Record<string, { name: string; section: string
     name: '中继服务端（连接哪台 HY2）',
     section: '§3.14',
     what: '中继客户端要连的那台 Hysteria 服务端：地址 + 认证 + SNI。它决定"隧道打到哪去"。'
-      + '本页把它**只读**展示出来：来源是 relay-server.conf（面板菜单写过就有），'
-      + '没有这个文件时内核会回退到本机 default 节点的地址/认证/SNI。',
-    when: '中继客户端和 HY2 服务端不是同一台机器时必须先在内核菜单里配置；'
-      + '同一台机器（比如服务端自己也当中继客户端）用回退值就行。',
+      + '本页**可以直接编辑**，写的是 relay-server.conf（内核 `kctl server relay server set`：'
+      + '先备份、再原子替换、内容没变就幂等跳过）；没有这个文件时展示的是本机 default 节点的回退值。',
+    when: '中继客户端和 HY2 服务端不是同一台机器时必须自己配；'
+      + '同一台机器（服务端自己也当中继客户端）选「从我的节点导入」最省事（内核自动抄地址/认证/证书 SAN）。',
     risk: '填错地址/认证 → apply 后配置能写、进程能起，但连不上服务端（日志里没有 connected to server），'
-      + '映射看起来"配好了却不通"。本版 Web 端没有写 relay-server.conf 的端点。',
+      + '映射看起来"配好了却不通"。另外**改完不会立刻生效**，必须第 3 步「应用」。',
   },
   import: {
-    name: '从我的节点导入（只读摘要）',
+    name: '从我的节点导入',
     section: '§3.15',
     what: '把本机 HY2 节点的关键信息带出来给你核对：地址（127.0.0.1:首端口）、认证是否已设置、'
       + 'SNI、obfs 类型、ECH、端口跳跃区间。**只做展示**，不改任何文件；'
@@ -241,6 +241,49 @@ function fromOverview(relay: RelayData): RelayData {
   }
 }
 
+/** `GET/POST /api/client/hysteria2/relay/server` 的返回（后端只透传 kctl）。 */
+export interface RelayServerAvailability {
+  available: boolean
+  reason: string
+  kctl: string
+  capability: string
+  ops: { show: boolean; set: boolean }
+  notes: string[]
+}
+export interface RelayServerView {
+  conf_file: string
+  present: boolean
+  addr: string
+  sni: string
+  auth_set: boolean
+  node: string
+  fallback: { used: boolean; source: string }
+  association: {
+    node: string
+    file: string
+    obfs?: { enabled?: boolean; type?: string }
+    ech?: { enabled?: boolean; key_path?: string; config_list?: string | null }
+    hop?: { enabled?: boolean; range?: string }
+  }
+  client_config: { file?: string; present?: boolean }
+  service: { unit: string; active: string; enabled: string }
+  ready: boolean
+  pending_apply: boolean
+  note: string
+  ops: RelayServerAvailability
+  changed?: boolean
+  backup?: string
+  message?: string
+  kctl?: { args?: string[]; code?: string; duration_ms?: number }
+}
+
+/** 取节点的首端口（跳跃时用区间起点）。wizard 不 import Hy2Workspace，避免循环依赖。 */
+function firstPortOf(n: { hop?: { enabled?: boolean; first_port?: number }; listen?: string }): number {
+  if (n.hop?.enabled && n.hop.first_port) return n.hop.first_port
+  const m = /:(\d+)/.exec(n.listen || '')
+  return m ? Number(m[1]) : 0
+}
+
 /* ------------------------------------------------------------------ 主组件 */
 export function Hy2RelayWizard({ view, onChanged }: {
   view: RelayWizardView
@@ -251,10 +294,21 @@ export function Hy2RelayWizard({ view, onChanged }: {
   const [err, setErr] = useState('')
   const [step, setStep] = useState(1)
 
-  // 第 1 步：从节点导入 / 手工核对
+  // 第 1 步：中继服务端**可编辑表单**（原来只有只读展示，因为内核以前没有写命令）
   const [importNode, setImportNode] = useState('')
   const [manualAddr, setManualAddr] = useState('')
   const [serverProbe, setServerProbe] = useState<RelayProbeResult | null>(null)
+  /** `GET /api/client/hysteria2/relay/server`：relay-server.conf 真相 + 写能力 */
+  const [srv, setSrv] = useState<RelayServerView | null>(null)
+  const [srvErr, setSrvErr] = useState('')
+  const [srvBusy, setSrvBusy] = useState(false)
+  /** 表单（保存才写；打开页面时用现有值预填 addr/sni） */
+  const [fAddr, setFAddr] = useState('')
+  const [fAuth, setFAuth] = useState('')
+  const [fSni, setFSni] = useState('')
+  const [fNode, setFNode] = useState('')
+  const [srvResult, setSrvResult] = useState<RelayServerView | null>(null)
+  const [fErr, setFErr] = useState('')
 
   // 第 2 步：加映射表单 + 每行探测结果
   const [local, setLocal] = useState('')
@@ -282,6 +336,47 @@ export function Hy2RelayWizard({ view, onChanged }: {
       setLoading(false)
     }
   }, [])
+
+  /** 第 1 步的真相：relay-server.conf（`kctl server relay server show`，认证只回 auth_set）。 */
+  const loadServer = useCallback(async () => {
+    try {
+      const v = await api.get<RelayServerView>('/api/client/hysteria2/relay/server')
+      setSrv(v)
+      setSrvErr('')
+      setFAddr(v.addr || '')
+      setFSni(v.sni || '')
+      setFNode(v.node || '')
+      setFAuth('')
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      setSrvErr(ae?.message ?? errText(e))
+    }
+  }, [])
+
+  useEffect(() => { void loadServer() }, [loadServer])
+
+  /** 保存第 1 步：`POST /api/client/hysteria2/relay/server` → kctl server relay server set。
+   *  **只写文件**（内核备份 + 原子写 + 幂等），不重启；生效是第 3 步的事。 */
+  const saveServer = useCallback(async () => {
+    setSrvBusy(true); setFErr(''); setSrvResult(null)
+    try {
+      const body: Record<string, string> = {}
+      if (fAddr.trim()) body.addr = fAddr.trim()
+      if (fAuth) body.auth = fAuth
+      if (fSni.trim()) body.sni = fSni.trim()
+      if (fNode) body.from_node = fNode
+      const r = await api.post<RelayServerView>('/api/client/hysteria2/relay/server', body)
+      setSrvResult(r)
+      setSrv(r)
+      setFAuth('')
+      onChanged?.()
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      setFErr(ae?.message ?? errText(e))
+    } finally {
+      setSrvBusy(false)
+    }
+  }, [fAddr, fAuth, fSni, fNode, onChanged])
 
   useEffect(() => { void load() }, [load])  // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -522,30 +617,135 @@ export function Hy2RelayWizard({ view, onChanged }: {
         <Card>
           <CardHeader title="1. 中继服务端（连哪台 HY2）" dense
             icon={<ArrowRight size={13} />}
-            subtitle="只读展示：来源 = relay-server.conf（没有就回退本机 default 节点）"
+            subtitle="可直接编辑：写的是 relay-server.conf（kctl server relay server set，备份+原子写+幂等）"
             right={<div className="flex items-center gap-1.5">
               {relayHelp('server')}{relayHelp('import')}
             </div>} />
           <div className="space-y-2.5 p-3">
+            {/* ---------- 当前状态（真相 = relay-server.conf） ---------- */}
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <KV2 k="地址" v={server.addr || '—'} mono />
-              <KV2 k="认证" v={server.auth_set ? '已设置（不显示明文）' : '未设置'} />
-              <KV2 k="SNI" v={server.sni || '—'} mono />
-              <KV2 k="来源" v={server.source === 'local_default'
-                ? '回退：本机 default 节点' : (server.source || '—')} />
+              <KV2 k="地址" v={(srvResult || srv)?.addr || server.addr || '—'} mono />
+              <KV2 k="认证" v={((srvResult || srv)?.auth_set ?? server.auth_set)
+                ? '已设置（不显示明文）' : '未设置'} />
+              <KV2 k="SNI" v={(srvResult || srv)?.sni || server.sni || '—'} mono />
+              <KV2 k="relay-server.conf" v={(srvResult || srv)?.present
+                ? '已存在' : '不存在（还没写过）'} />
             </div>
-            {(!server.addr || !server.auth_set) && (
-              <div className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
-                中继服务端信息不完整 → 「应用」会被内核拒绝（VALIDATION_FAILED）。
-                先在内核菜单『2 客户端 → 9 中继管理 → 5 配置中继服务端』里设置一次
-                （从本机节点导入，或手填 IP:端口 + 认证 + SNI），写进 relay-server.conf 后回到本页刷新。
+            {((srvResult || srv)?.fallback?.used ?? false) && (
+              <div className="rounded-lg border border-line bg-elevated/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+                现在没有 relay-server.conf，展示的是<b>回退值</b>（本机 default 节点）：
+                <span className="ml-1 font-mono">{(srvResult || srv)?.fallback?.source || '—'}</span>
+                —— 这正是以前第 1 步"一片空白"的根因（内核那时没有写 relay-server.conf 的命令）。
               </div>
             )}
+
+            {/* ---------- 编辑表单（保存 = kctl server relay server set） ---------- */}
+            <div className="rounded-xl border border-line bg-elevated/30 p-2.5">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
+                <div className="text-[11.5px] font-semibold">编辑中继服务端</div>
+                <div className="flex items-center gap-1.5">
+                  {(srvResult || srv)?.ops?.ops?.set === false && (
+                    <Badge tone="warn" dot>{(srvResult || srv)?.ops?.reason || '这台机器的 kctl 不支持写'}</Badge>
+                  )}
+                  {srvResult && (
+                    <Badge tone={srvResult.changed ? 'ok' : 'neutral'} dot>
+                      {srvResult.changed ? '已写入（有变更）' : '内容未变（幂等）'}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <Field label={<span className="flex items-center gap-1">服务端地址（IP:端口）{relayHelp('server')}</span>}>
+                  <input className="input h-8 w-full font-mono text-[11.5px]" value={fAddr}
+                    placeholder="127.0.0.1:443（中继客户端连的对端）"
+                    onChange={(e) => setFAddr(e.target.value)} />
+                </Field>
+                <Field label="认证密码" hint="留空 = 不改（内核会保留原值）">
+                  <input className="input h-8 w-full font-mono text-[11.5px]" value={fAuth}
+                    type="password" autoComplete="new-password"
+                    placeholder={((srvResult || srv)?.auth_set) ? '已设置：留空保持不变' : 'HY2 节点的 auth 密码'}
+                    onChange={(e) => setFAuth(e.target.value)} />
+                </Field>
+                <Field label="SNI（伪装域名）" hint="留空 = 不改">
+                  <input className="input h-8 w-full font-mono text-[11.5px]" value={fSni}
+                    placeholder="example.com"
+                    onChange={(e) => setFSni(e.target.value)} />
+                </Field>
+              </div>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                <Field label={<span className="flex items-center gap-1">
+                  从我的节点导入 {relayHelp('import')}</span>}
+                  hint="选节点 = 让内核自己抄 127.0.0.1:首端口 + auth + 证书 SAN，并记住 RS_NODE（渲染时靠它抄 obfs/ECH/跳跃）">
+                  <select className="input h-8 w-full text-[11.5px]" value={fNode || importNode}
+                    disabled={view.nodes.length === 0}
+                    onChange={(e) => {
+                      const n = e.target.value
+                      setImportNode(n); setServerProbe(null)
+                      setFNode(n)
+                      const node = view.nodes.find(x => x.name === n)
+                      if (node) {
+                        // 地址/SNI 先在表单里预览，保存时仍由内核从节点 yaml 精确抄一遍
+                        const first = firstPortOf(node)
+                        if (first) setFAddr(`127.0.0.1:${first}`)
+                        if (node.sni) setFSni(node.sni)
+                      }
+                    }}>
+                    <option value="">（不导入，手工填地址/认证/SNI）</option>
+                    {view.nodes.map(n => (
+                      <option key={n.name} value={n.name}>
+                        {n.name} {n.active ? '· 运行中' : '· 未运行'}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <div className="flex items-end gap-1.5">
+                  <button className="btn-primary btn-sm" disabled={srvBusy
+                    || (srvResult || srv)?.ops?.ops?.set === false}
+                    title={(srvResult || srv)?.ops?.ops?.set === false
+                      ? ((srvResult || srv)?.ops?.reason || '不支持')
+                      : '保存到 relay-server.conf（内核先备份，备份失败就拒绝写；内容没变则幂等跳过）'}
+                    onClick={() => void saveServer()}>
+                    {srvBusy ? <Spinner /> : <Check size={12} />} 保存
+                  </button>
+                  <button className="btn-outline btn-sm" disabled={srvBusy}
+                    onClick={() => { void loadServer(); setSrvResult(null); setFErr('') }}>
+                    <RefreshCw size={12} /> 重新读
+                  </button>
+                </div>
+              </div>
+              {fErr && (
+                <div className="mt-2 rounded-lg border border-bad/25 bg-bad-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-bad">
+                  内核拒绝了这次写入：{fErr}
+                </div>
+              )}
+              {srvErr && !fErr && (
+                <div className="mt-2 rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
+                  读不到 relay-server.conf：{srvErr}
+                </div>
+              )}
+              {srvResult && (
+                <div className="mt-2 rounded-lg border border-ok/25 bg-ok-soft/50 px-2.5 py-2 text-[11.5px] leading-relaxed">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone="ok" dot>{srvResult.changed ? '已写入 relay-server.conf' : '内容未变（幂等）'}</Badge>
+                    <span className="font-mono text-[10.5px] text-muted">{srvResult.conf_file}</span>
+                  </div>
+                  {srvResult.backup && (
+                    <div className="mt-1 text-[10.5px] text-faint">
+                      写前备份：<span className="font-mono">{srvResult.backup}</span>
+                    </div>
+                  )}
+                  <div className="mt-1 text-[11px] text-warn">
+                    ⚠ 只改了文件，<b>还没生效</b>：必须去第 3 步点「应用」重新生成 client-relay.yaml
+                    并重启中继客户端（{srvResult.service?.unit || 'hysteria-relayclient.service'}）。
+                  </div>
+                </div>
+              )}
+            </div>
 
             <div className="grid gap-2 sm:grid-cols-2">
               <div>
                 <Field label={<span className="flex items-center gap-1">
-                  从我的节点导入（只读摘要）{relayHelp('import')}</span>}>
+                  从我的节点导入{relayHelp('import')}</span>}>
                   <select className="input h-8 w-full text-[11.5px]" value={importNode}
                     disabled={view.nodes.length === 0}
                     onChange={(e) => { setImportNode(e.target.value); setServerProbe(null) }}>
@@ -558,7 +758,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
                   </select>
                 </Field>
                 <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
-                  导入只是把节点摘要带出来核对，<b>不会</b>改 relay-server.conf。
+                  选节点只是把地址/SNI 预填到表单；真正写盘要按「保存」（内核用 --from-node 精确抄一遍）。
                 </div>
               </div>
               <div>
