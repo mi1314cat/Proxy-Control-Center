@@ -7,8 +7,13 @@ import {
 import { api, ApiError, type Role } from '../lib/api'
 import { Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, Spinner } from './ui'
 import {
-  explainDomainText, type Hy2Egress,
+  explainDomainText, type Hy2Egress, type Hy2EgressRule, type Hy2ShuntOps,
 } from '../lib/hy2Egress'
+import {
+  buildRuleText, checkOutboundForm, checkRuleForm, checkTag, matchHelp,
+  outboundOptions, outboundWarnings, RULE_MATCH_HELP,
+  type OutboundForm, type RuleForm,
+} from '../lib/hy2ShuntForm'
 
 /** 口径：帮助文案**全部**转写自内核自己的中文说明书
  *  `hysteria2-core/docs/FEATURES.zh.md`（578 行），每项都标章节号。
@@ -359,6 +364,12 @@ export interface Hy2CertCandidate {
   domain: string; cert_path: string; key_path: string
   days_left: number | null; trusted_ca: boolean; self_signed: boolean; source_dir: string
 }
+/** 证书本身合格、但**当前进程读不到/复制不了**的那批（后端 `certs.blocked_certs()`）。
+ *  仍然列在下拉里，只是标灰 + 显示 reason——用户报的"点了才报证书复制失败"就是这么修的。 */
+export interface Hy2CertBlocked extends Hy2CertCandidate {
+  reason: string
+  copyable: boolean
+}
 export interface Hy2Overview {
   kernel: string
   role: string
@@ -519,6 +530,8 @@ export function Hy2CreateNode({ view, onCreated }:
   { view: Hy2Overview; onCreated: () => void }) {
   const [open, setOpen] = useState(false)
   const [certs, setCerts] = useState<Hy2CertCandidate[]>([])
+  // 证书本身合格、但当前进程读不到/复制不了的那批（下拉里标灰 + 写原因）
+  const [blockedCerts, setBlockedCerts] = useState<Hy2CertBlocked[]>([])
   const [certNote, setCertNote] = useState('')
   const [form, setForm] = useState<CreateForm>(() => emptyForm(
     view.create.defaults, view.nodes.map((n) => n.name), []))
@@ -539,11 +552,13 @@ export function Hy2CreateNode({ view, onCreated }:
     setForm(emptyForm(d, view.nodes.map((n) => n.name), certs))
     setErrs([]); setResult(null); setFailure(null)
     setOpen(true)
-    api.get<{ candidates: Hy2CertCandidate[]; reason: string }>(
+    api.get<{ candidates: Hy2CertCandidate[]; blocked?: Hy2CertBlocked[]
+      reason: string }>(
       '/api/client/hysteria2/node/certificates')
       .then((r) => {
         const list = r.candidates ?? []
         setCerts(list)
+        setBlockedCerts(r.blocked ?? [])
         setCertNote(r.reason || '')
         // 默认证书方案：有可用正式证书就用第一个（certs.py 已按"有私钥 + CA 可信 + 过期晚"
         // 排过序），没有就保持面板的默认（自签）。默认值始终显示在界面上。
@@ -718,7 +733,7 @@ export function Hy2CreateNode({ view, onCreated }:
             <Field label="证书 / 私钥路径" required
               hint="两个都要填；kctl 会把它们复制到 /etc/hysteria/（hysteria 用户读不到 /root）">
               {form.certMode === 'existing' && (
-                <div className="mb-2">
+                <div className="mb-2 space-y-1.5">
                   {certs.length === 0 ? (
                     <div className="rounded-lg border border-warn/25 bg-warn-soft px-2 py-1.5 text-[11px] leading-relaxed text-warn">
                       {certNote || '本机没扫到可用的正式证书；建议用自签（切回上一个选项）'}
@@ -737,7 +752,43 @@ export function Hy2CreateNode({ view, onCreated }:
                           {x.trusted_ca ? ' · CA 可信' : ''} · {x.cert_path}
                         </option>
                       ))}
+                      {/* 不可用的证书**仍然列出来**，只是 select 里选不了（disabled）+ 写明原因。
+                          这样用户不会"点了才发现复制失败"（真机 bug：/home/web/certs/* 属主 web）。 */}
+                      {blockedCerts.length > 0 && (
+                        <optgroup label="— 不可用（PCC 读不到/复制不了，点了必然失败）—">
+                          {blockedCerts.map((x) => (
+                            <option key={`blocked-${x.cert_path}`} value={x.cert_path} disabled>
+                              ⚠ {x.domain} · {x.cert_path}（{x.reason}）
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                     </select>
+                  )}
+                  {blockedCerts.length > 0 && (
+                    <div className="rounded-lg border border-line bg-elevated px-2 py-1.5 text-[10.5px] leading-relaxed text-muted">
+                      <div className="mb-0.5 flex items-center gap-1 font-medium text-[11px]">
+                        <Lock size={10} className="text-muted" />
+                        有 {blockedCerts.length} 个证书本机读不到/复制不了（已从候选里排除，仅列出）
+                      </div>
+                      <ul className="space-y-0.5">
+                        {blockedCerts.slice(0, 3).map((x) => (
+                          <li key={x.cert_path} className="break-all">
+                            · <span className="font-mono">{x.cert_path}</span>：{x.reason}
+                          </li>
+                        ))}
+                        {blockedCerts.length > 3 && (
+                          <li className="text-faint">· 还有 {blockedCerts.length - 3} 个同类证书…</li>
+                        )}
+                      </ul>
+                      <div className="mt-0.5 text-faint">
+                        想用它们：先让 PCC 进程能读（<span className="font-mono">chown/chmod</span>），
+                        或者改用域名走自签。
+                      </div>
+                    </div>
+                  )}
+                  {certs.length > 0 && blockedCerts.length === 0 && certNote && (
+                    <div className="text-[10.5px] leading-relaxed text-faint">{certNote}</div>
                   )}
                 </div>
               )}
@@ -1131,28 +1182,662 @@ export function Hy2NodesRelayTab() {
   )
 }
 
-/* ------------------------------------------------------------------ 出站与分流 */
-/** 出站（socks5 / http）+ ACL 规则：**只读**，但要让用户"看得见"。
+/** 出站（socks5 / http）与 ACL 分流：**看得见，也点得动**。
  *
- *  用户的原话有两层：
+ *  用户的原话有三层：
  *    1. "出口那一块，我们没有添加出口的东西。这个内核支持什么协议出口？"
  *    2. "我 gpt.com 想从指定节点出口出来，有没有方法？最好能直观看见。"
+ *    3. "我不知道怎么去添加外部的节点…就是我给手动添加 SOCKS 和 HTTP 的节点。"
  *
- *  所以这一页做三件事（都不写内核配置）：
+ *  内核侧补齐了 `kctl server shunt outbound add / rule add / rule delete / apply`
+ *  之后（真机实测），这一页从"只读"变成"能操作"，但三条边界没变：
+ *    * **PCC 不写 yaml**：写、备份、静态校验、内核预检、重启、回滚全在内核那一份实现里
+ *      （`kctl.sh` → `hy2-panel-b.sh shunt_*_core`，和原生菜单同一份代码）；
+ *    * **写与应用分开**：写完只提示"已写入，尚未生效"，要生效必须**再点一次「应用」**
+ *      （用户要能先看再应用）；
+ *    * **口令不回显**：界面上只显示"有密码"，回显的 argv 里 `--pass` 是 `***`。
+ *
+ *  这一页做五件事：
  *    * 把出站清单摊开（名称 / 类型 / 地址 / 有没有账号密码 / 谁是默认出口）；
- *    * 把 ACL 规则渲染成「条件 → 出口」的表格，并标出"这条出口在不在出站清单里"；
- *    * 给一个"查一个域名"的小输入框，用 `explainDomainText()`（纯函数）回答
- *      "它现在从哪个出口出去"——包括"没有规则命中，走默认出口"这种情况。
- *
- *  写入口为什么没有：见后端 `hy2.EGRESS_WRITE`（面板是逐项 read 的交互流程，
- *  kctl 只有 `server shunt show` 一条只读命令）。这里如实显示，不做假按钮。
+ *    * 把 ACL 规则渲染成「条件 → 出口」的表格，并让每行都能**删**；
+ *    * 「加出站」「加规则」两个表单（tag 实时校验、匹配器带说明与例子）；
+ *    * 每次写完给一条"已写入，尚未生效"的横幅 + 「应用」按钮；
+ *    * 应用结果按内核的**三态**显示：成功 / 已回滚（带 kernel_error 原文）/
+ *      回滚失败（带备份路径与手工命令）。
  */
+
+/* ------------------------------------------------------------------ 分流表单的字段说明 */
+/** 每一格的「说明」：口径同 `HY2_FEATURES`（转写自 `FEATURES.zh.md`），但按"这一格怎么填、
+ *  填错会怎样"重写，并标出章节号。§3.16 = 分流（acl + outbounds），§3.17 = 多节点。 */
+const SHUNT_HELP: Record<string, FieldHelp> = {
+  tag: {
+    name: '出站名（tag）',
+    section: '§3.16',
+    what: '出站名就是 outbounds 里的 name，也是 ACL 规则「出口(条件)」里的那个出口。'
+      + '一个节点里名字必须唯一（内核按**忽略大小写**查重）。',
+    when: '只允许 ASCII 字母 / 数字 / 下划线，1-32 位；不能叫 direct / reject / default'
+      + '（这三个是内核内建出口）。',
+    risk: '真机事故：hysteria 的 ACL 解析器只认 Go 的 \\w，名字里带连字符 - 会被内核拒成 '
+      + 'invalid syntax，**节点直接起不来**。所以这一格是硬校验，不是友好提示。',
+  },
+  type: {
+    name: '出站协议（type）',
+    section: '§3.16',
+    what: '这个内核的出站只有 socks5 与 http 两种（加上内置的 direct 直连）——'
+      + '没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站。',
+    when: '要 UDP 就别选 http（官方明确 http 出站不支持 UDP）。'
+      + '想"链下一跳 HY2"只能在下游机器开一个 socks5 再指过去。',
+    risk: '选错类型不会报错，但该类型的流量会走不通（尤其 http 丢 UDP），'
+      + '表现为"某些网站打得开、某些一直转圈"。',
+  },
+  addr: {
+    name: '代理地址与端口',
+    section: '§3.16',
+    what: '填 socks5/http 代理的主机名或 IP，端口单独填。内核按 addr/port/user/pass '
+      + '自己拼 URL，所以这里**不要**写 http:// 前缀。',
+    when: '典型就是本机另跑的 hysteria 客户端：panel 预设是 127.0.0.1:33934；'
+      + '别人的代理就填他的 IP 与端口。',
+    risk: '地址写错不会在写入时报错，要等 apply 重启后由内核/连通性才暴露；'
+      + '端口写错表现为"规则命中但连不上"。',
+  },
+  creds: {
+    name: '出站账号密码（可选）',
+    section: '§3.16',
+    what: 'socks5 把用户名/密码写成 username/password 字段；http 写成 URL 里的 '
+      + 'user:pass@host:port。两个都留空 = 无认证代理。',
+    when: '代理要求认证时才填。注意口令会**明文**写进 /etc/hysteria/<节点>.yaml'
+      + '（内核就是这么存的），面板与 PCC 只回"有没有密码"，不显示明文。',
+    risk: '口令写错等于认证失败，分流规则照样命中但连接会被代理拒；'
+      + '改口令必须重新写一遍出站（没有"改"接口，只有删了重加）。',
+  },
+  match: {
+    name: '匹配方式（match）',
+    section: '§3.16',
+    what: 'kctl 的写命令只开放四种：domain（域名后缀）、keyword（包含这段字）、'
+      + 'ip（IP/网段）、regexp（Go 正则）。内核还支持 suffix/geoip/geosite/all，'
+      + '但那几种只在内核原生菜单里能填。',
+    when: '「gpt.com 走指定出口」用 domain；「所有 openai 相关」用 keyword；'
+      + '按目标 IP 分流用 ip。regexp 最灵活也最容易写错。',
+    risk: '写错的正则或域名不会在写入时被拦（内核 load 时才炸）；geoip/geosite '
+      + '首次使用还要联网下载 .dat，纯内网机器会失败。',
+  },
+  value: {
+    name: '匹配值（value）',
+    section: '§3.16',
+    what: '这条规则要匹配什么。domain 填域名（gpt.com，子域也算），'
+      + 'keyword 填一段字（openai），ip 填 1.2.3.4 或 10.0.0.0/8，regexp 填 Go 正则。',
+    when: '别写空值；别在正则里堆复杂逻辑（比如带捕获组的整串匹配）——'
+      + '内核报错只会说 invalid syntax，很难查。',
+    risk: '值的语义按匹配方式变：同一个 gpt.com 在 domain 下是后缀、在 keyword 下是'
+      + '"包含"，选错方式会命中多余或漏掉的流量。',
+  },
+  outbound: {
+    name: '出口（outbound）',
+    section: '§3.16',
+    what: '命中的流量从哪个出口出去：可以是出站清单里的某个名字，也可以是内建的 '
+      + 'direct（直连）/ reject（拒绝）。',
+    when: '出口必须是出站清单里**已经存在**的名字，否则内核会回 NOT_FOUND（404）——'
+      + '所以要先「加出站」再「加规则」。',
+    risk: '规则**自上而下命中第一条**，一条都不命中时走 outbounds 的**第一项**（默认出口，'
+      + '不是"默认直连"）。想把剩下的流量直连，最后要补一条 direct(all) 类似的兜底。',
+  },
+  apply: {
+    name: '应用（让改动生效）',
+    section: '§3.17',
+    what: '写命令只改 yaml、**不重启**；apply 才会：静态校验 → 内核预检（候选副本真解析）→ '
+      + '重启 hysteria-server@<节点> → 轮询 is-active 看到 active 才算成功。',
+    when: '可以攒几处改动再一起应用（少断几次）。但改之前请确认规则顺序对：'
+      + '顺序错了会立刻改变线上出口。',
+    risk: '这一步会**断流几秒**。回滚是自动的：重启后没起来会用写前备份盖回去并再次确认 '
+      + 'active；仍失败时页面会给备份路径与手工命令。',
+  },
+  del: {
+    name: '删除规则',
+    section: '§3.16',
+    what: '按规则编号（表格第一列）删除一条 ACL 规则。删掉最后一条时内核会把 acl 段整体移除，'
+      + '节点回到纯 direct。',
+    when: '先把规则表看仔细再删：编号是**当前 yaml 里的顺序**，删一条之后后面的编号会前移。',
+    risk: '删除同样只改 yaml、不重启——必须再点「应用」才生效；误删可以用 '
+      + '/tmp/hy2-shunt-bak 里的写前备份手工恢复。',
+  },
+}
+
+function ShuntHelp({ field }: { field: string }) {
+  const h = SHUNT_HELP[field]
+  if (!h) return null
+  return <Help name={h.name} what={h.what} when={h.when} risk={h.risk}
+    source={`FEATURES.zh.md ${h.section}`} />
+}
+
+/* ------------------------------------------------------------------ 表单初值 */
+function emptyOutbound(): OutboundForm {
+  // 默认值照抄面板 shunt_add_outbound 的预设（socks01 / 127.0.0.1 / 33934），
+  // 用户反馈"终端里直接回车就有默认值，Web 里也要有"。名字留空，逼用户自己想一个。
+  return { tag: '', type: 'socks5', addr: '127.0.0.1', port: '33934', user: '', pass: '' }
+}
+
+function pickRuleOutbound(names: string[]): string {
+  // 默认选第一个"代理出站"（不是内建 direct/reject）：用户来加规则就是想走代理
+  const proxy = names.find((n) => n !== 'direct' && n !== 'reject')
+  return proxy ?? 'direct'
+}
+
+function emptyRule(names: string[]): RuleForm {
+  return { match: 'domain', value: '', outbound: pickRuleOutbound(names) }
+}
+
+/* ------------------------------------------------------------------ 应用结果（三态） */
+/** 应用结果：`state` 是内核 `shunt_apply_core` 的五态之一（OK / ROLLED_BACK /
+ *  ROLLBACK_FAILED / VALIDATION_FAILED / PREFLIGHT_FAILED / RESTART_FAILED）。 */
+interface ApplyOutcome {
+  ok: boolean
+  state: string
+  state_label: string
+  message: string
+  unit?: string
+  file?: string
+  preflight?: string
+  preflight_detail?: string
+  restarted?: boolean
+  rolled_back?: boolean
+  rollback_backup?: string
+  failed_config_backup?: string
+  kernel_error?: string
+  manual_command?: string
+  errors?: string[]
+  log_tail?: string[]
+}
+
+const APPLY_TONE: Record<string, 'ok' | 'warn' | 'bad'> = {
+  OK: 'ok',
+  ROLLED_BACK: 'warn',
+  ROLLBACK_FAILED: 'bad',
+  RESTART_FAILED: 'bad',
+  VALIDATION_FAILED: 'bad',
+  PREFLIGHT_FAILED: 'bad',
+}
+
+function ApplyOutcomeCard({ outcome }: { outcome: ApplyOutcome }) {
+  const tone = outcome.ok ? 'ok' : (APPLY_TONE[outcome.state] ?? 'bad')
+  const wrap = tone === 'ok'
+    ? 'border-ok/30 bg-ok-soft text-ok'
+    : tone === 'warn' ? 'border-warn/25 bg-warn-soft text-warn'
+      : 'border-danger/30 bg-danger-soft text-danger'
+  const Icon = tone === 'ok' ? CheckCircle2 : tone === 'warn' ? AlertTriangle : XCircle
+  return (
+    <div className={clsx('rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed', wrap)}>
+      <div className="mb-1 flex flex-wrap items-center gap-1.5 font-medium">
+        <Icon size={12} />
+        <span>{outcome.ok ? '应用成功：已生效' : `应用未成功：${outcome.state_label || outcome.state}`}</span>
+        {outcome.unit && <span className="font-mono text-[10.5px] opacity-80">{outcome.unit}</span>}
+        {outcome.preflight && (
+          <span className="rounded border border-current/30 px-1 text-[10px] opacity-80">
+            预检 {outcome.preflight}
+          </span>
+        )}
+      </div>
+      <div className="break-words">{outcome.message || '（内核没有给出 message）'}</div>
+      {outcome.kernel_error && (
+        <div className="mt-1">
+          <div className="text-[10.5px] font-medium opacity-90">内核原文（不改写，方便你搜/贴出去问）：</div>
+          <pre className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded border border-current/25 bg-surface/60 p-1.5 font-mono text-[10.5px]">
+            {outcome.kernel_error}
+          </pre>
+        </div>
+      )}
+      {(outcome.rollback_backup || outcome.manual_command) && (
+        <div className="mt-1 space-y-0.5 text-[10.5px] opacity-90">
+          {outcome.rollback_backup && (
+            <div>回滚备份：<span className="break-all font-mono">{outcome.rollback_backup}</span></div>
+          )}
+          {outcome.manual_command && (
+            <div>
+              手工恢复：
+              <code className="break-all font-mono">{outcome.manual_command}</code>
+            </div>
+          )}
+          {outcome.failed_config_backup && (
+            <div>坏配置另存：<span className="break-all font-mono">{outcome.failed_config_backup}</span></div>
+          )}
+        </div>
+      )}
+      {(outcome.errors?.length ?? 0) > 0 && (
+        <ul className="mt-1 space-y-0.5 text-[10.5px] opacity-90">
+          {outcome.errors!.slice(0, 6).map((e, i) => <li key={i}>· {e}</li>)}
+        </ul>
+      )}
+      {(outcome.log_tail?.length ?? 0) > 0 && (
+        <details className="mt-1">
+          <summary className="cursor-pointer text-[10.5px] opacity-80">看内核日志尾部（{outcome.log_tail!.length} 行）</summary>
+          <pre className="mt-0.5 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded border border-current/25 bg-surface/60 p-1.5 font-mono text-[10px]">
+            {outcome.log_tail!.join('\n')}
+          </pre>
+        </details>
+      )}
+      {!outcome.ok && outcome.state === 'ROLLED_BACK' && (
+        <div className="mt-1 text-[10.5px] opacity-90">
+          已自动回滚到写前备份并确认 active：线上跑的还是旧配置，节点没挂。
+          想再试就改一改被内核拒绝的那条（上面的内核原文），或者去内核原生菜单里核对。
+        </div>
+      )}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 加出站 */
+function AddOutboundModal({ open, node, onClose, onDone }: {
+  open: boolean; node: string; onClose: () => void
+  onDone: (text: string) => void
+}) {
+  const [form, setForm] = useState<OutboundForm>(emptyOutbound)
+  const [errs, setErrs] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState<{ code: string; message: string; errors: string[] } | null>(null)
+
+  useEffect(() => {
+    if (open) { setForm(emptyOutbound()); setErrs([]); setFailure(null) }
+  }, [open])
+
+  function set<K extends keyof OutboundForm>(k: K, v: OutboundForm[K]) {
+    setForm((f) => ({ ...f, [k]: v }))
+    setErrs([])
+    setFailure(null)
+  }
+
+  const tagCheck = checkTag(form.tag, { what: '出站名' })
+  const tagErr = form.tag.trim() && !tagCheck.ok ? tagCheck.reason : ''
+  const warnings = outboundWarnings(form)
+
+  async function submit() {
+    const found = checkOutboundForm(form)
+    if (found.length) { setErrs(found); return }
+    setBusy(true); setFailure(null)
+    try {
+      const r = await api.post<{ tag: string; type: string; addr: string; port: number; file: string }>(
+        '/api/client/hysteria2/shunt/outbound', {
+          node,
+          tag: form.tag.trim(),
+          type: form.type,
+          addr: form.addr.trim(),
+          port: Number(form.port.trim()),
+          user: form.user.trim(),
+          pass: form.pass,
+        })
+      onDone(`已写入出站「${r.tag}」（${r.type} ${r.addr}:${r.port}），尚未生效`)
+      onClose()
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      const detail = (ae?.detail ?? {}) as { errors?: string[] }
+      setFailure({
+        code: ae?.code ?? 'error',
+        message: ae?.message ?? (e instanceof Error ? e.message : String(e)),
+        errors: detail.errors ?? [],
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} width="lg"
+      title={<span className="flex items-center gap-2"><Plus size={13} className="text-accent" />
+        加一个出站（socks5 / http）· 节点 {node || '—'}</span>}
+      footer={<div className="flex w-full items-center justify-between gap-2">
+        <div className="text-[10.5px] text-faint">
+          写入走 <span className="font-mono">kctl server shunt outbound add</span>，写完**不重启**
+        </div>
+        <div className="flex gap-2">
+          <button className="btn-outline btn-sm" onClick={onClose}>取消</button>
+          <button className="btn-primary btn-sm" onClick={() => void submit()} disabled={busy || !!tagErr}>
+            {busy ? <Spinner className="h-3 w-3" /> : <Plus size={12} />} 写入（尚未生效）
+          </button>
+        </div>
+      </div>}>
+      <div className="space-y-3">
+        <div className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
+          <Info size={11} className="mr-1 inline align-[-1px] text-accent" />
+          这一步只是把出站**写进**这个节点的 yaml（内核会先备份到
+          <span className="font-mono"> /tmp/hy2-shunt-bak</span>）；
+          要让线上生效，写完还要点一次<b className="text-ink">「应用」</b>。
+        </div>
+
+        <Field label="出站名（tag）" required
+          hint={`只允许 ${'字母 A-Z a-z、数字 0-9、下划线 _'}，1-32 位；不能叫 direct/reject/default`}>
+          <div className="flex items-center gap-1.5">
+            <input className={clsx('input h-8 flex-1 font-mono text-[12px]',
+              tagErr && 'border-danger')} value={form.tag}
+              placeholder="例如 socks01 / pcc_s5_01"
+              onChange={(e) => set('tag', e.target.value)} />
+            <ShuntHelp field="tag" />
+          </div>
+          {tagErr ? (
+            <div className="mt-1 rounded border border-danger/30 bg-danger-soft px-2 py-1 text-[10.5px] leading-relaxed text-danger">
+              {tagErr}
+            </div>
+          ) : form.tag.trim() ? (
+            <div className="mt-1 text-[10.5px] text-ok">✓ 这个名字内核能用（只含字母数字下划线）</div>
+          ) : null}
+        </Field>
+
+        <Field label="出站协议" required hint="这个内核只有 socks5 和 http 两种代理出站">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['socks5', 'http'] as const).map((t) => (
+              <button key={t} type="button"
+                className={clsx('btn-sm rounded-md border px-2.5 py-1 text-[11.5px]',
+                  form.type === t ? 'border-accent bg-accent-soft text-accent-ink'
+                    : 'border-line bg-elevated text-muted')}
+                onClick={() => set('type', t)}>
+                {t}
+                <span className="ml-1 text-[10px] opacity-70">
+                  {t === 'socks5' ? '（TCP+UDP）' : '（不支持 UDP）'}
+                </span>
+              </button>
+            ))}
+            <ShuntHelp field="type" />
+          </div>
+        </Field>
+
+        <div className="grid gap-2 sm:grid-cols-3">
+          <Field label="代理地址（addr）" required hint="主机名或 IP，不要带 http:// 前缀">
+            <div className="flex items-center gap-1.5">
+              <input className="input h-8 flex-1 font-mono text-[12px]" value={form.addr}
+                placeholder="127.0.0.1"
+                onChange={(e) => set('addr', e.target.value)} />
+              <ShuntHelp field="addr" />
+            </div>
+          </Field>
+          <Field label="端口" required hint="1-65535">
+            <input className="input h-8 w-24 font-mono text-[12px]" value={form.port}
+              inputMode="numeric" placeholder="33934"
+              onChange={(e) => set('port', e.target.value)} />
+          </Field>
+          <Field label="类型说明" hint="">
+            <div className="text-[10.5px] leading-relaxed text-faint">
+              {form.type === 'socks5'
+                ? 'socks5：账号密码写进 username/password 字段'
+                : 'http：账号密码写进 URL 的 user:pass@ 里'}
+            </div>
+          </Field>
+        </div>
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Field label="用户名（可选）" hint="代理要求认证时才填">
+            <div className="flex items-center gap-1.5">
+              <input className="input h-8 flex-1 font-mono text-[12px]" value={form.user}
+                autoComplete="off" placeholder="留空 = 无认证"
+                onChange={(e) => set('user', e.target.value)} />
+              <ShuntHelp field="creds" />
+            </div>
+          </Field>
+          <Field label="密码（可选）" hint={'明文写进该节点的 yaml；页面只回显「有没有密码」'}>
+            <input className="input h-8 w-full font-mono text-[12px]" value={form.pass}
+              type="password" autoComplete="new-password" placeholder="留空 = 无认证"
+              onChange={(e) => set('pass', e.target.value)} />
+          </Field>
+        </div>
+
+        {warnings.length > 0 && (
+          <div className="rounded-lg border border-line bg-elevated/60 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-muted">
+            <div className="mb-0.5 flex items-center gap-1 font-medium text-[11px]">
+              <Info size={10} className="text-accent" /> 提交前看一眼
+            </div>
+            {warnings.map((w, i) => <div key={i}>· {w}</div>)}
+          </div>
+        )}
+
+        {errs.length > 0 && (
+          <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-danger">
+            <div className="mb-1 flex items-center gap-1.5 font-medium">
+              <AlertTriangle size={12} /> 有 {errs.length} 项要改（还没发请求）
+            </div>
+            <ul className="space-y-0.5">{errs.map((e, i) => <li key={i}>· {e}</li>)}</ul>
+          </div>
+        )}
+        {failure && (
+          <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-danger">
+            <div className="mb-1 flex items-center gap-1.5 font-medium">
+              <XCircle size={12} /> 内核拒绝了这次写入（{failure.code}）
+            </div>
+            <div className="break-words">{failure.message}</div>
+            {failure.errors.length > 0 && (
+              <ul className="mt-1 space-y-0.5">
+                {failure.errors.map((e, i) => <li key={i}>· {e}</li>)}
+              </ul>
+            )}
+            <div className="mt-1 text-[10.5px] opacity-80">
+              上面是内核自己的原话（PCC 不改写）；对应的就是面板「2 添加 socks5 出站」那条校验。
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+/* ------------------------------------------------------------------ 加规则 */
+function AddRuleModal({ open, node, nodes, egress, onClose, onDone }: {
+  open: boolean; node: string; nodes: string[]; egress: Hy2Egress
+  onClose: () => void; onDone: (text: string, nodeName: string) => void
+}) {
+  const names = egress.outbounds.map((o) => o.name).filter(Boolean)
+  const [form, setForm] = useState<RuleForm>(() => emptyRule(names))
+  const [target, setTarget] = useState(node)
+  const [errs, setErrs] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState<{ code: string; message: string } | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setForm(emptyRule(names))
+    setTarget(node)
+    setErrs([])
+    setFailure(null)
+  }, [open])                       // eslint-disable-line react-hooks/exhaustive-deps
+
+  function set<K extends keyof RuleForm>(k: K, v: RuleForm[K]) {
+    setForm((f) => ({ ...f, [k]: v }))
+    setErrs([])
+    setFailure(null)
+  }
+
+  const help = matchHelp(form.match)
+  const options = outboundOptions(names)
+  const preview = buildRuleText(form)
+  const obMissing = form.outbound !== 'direct' && form.outbound !== 'reject'
+    && !names.includes(form.outbound)
+
+  async function submit() {
+    const found = checkRuleForm(form)
+    if (found.length) { setErrs(found); return }
+    setBusy(true); setFailure(null)
+    try {
+      const r = await api.post<{ rule: string; index: number; added: boolean }>(
+        '/api/client/hysteria2/shunt/rule', {
+          node: target, match: form.match, value: form.value.trim(), outbound: form.outbound,
+        })
+      onDone(r.added
+        ? `已写入规则「${r.rule || preview}」，尚未生效`
+        : `这条规则本来就在（内核按幂等处理，没有重复写入）：${r.rule || preview}`, target)
+      onClose()
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      setFailure({
+        code: ae?.code ?? 'error',
+        message: ae?.message ?? (e instanceof Error ? e.message : String(e)),
+      })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} width="lg"
+      title={<span className="flex items-center gap-2"><Route size={13} className="text-accent" />
+        加一条分流规则（条件 → 出口）</span>}
+      footer={<div className="flex w-full items-center justify-between gap-2">
+        <div className="truncate text-[10.5px] text-faint">
+          内核会写成一整行：<span className="font-mono">{preview || '<出口>(<匹配器>:<值>)'}</span>
+        </div>
+        <div className="flex gap-2">
+          <button className="btn-outline btn-sm" onClick={onClose}>取消</button>
+          <button className="btn-primary btn-sm" onClick={() => void submit()}
+            disabled={busy || obMissing}>
+            {busy ? <Spinner className="h-3 w-3" /> : <Plus size={12} />} 写入（尚未生效）
+          </button>
+        </div>
+      </div>}>
+      <div className="space-y-3">
+        <div className="rounded-lg border border-line bg-elevated px-2.5 py-1.5 text-[11px] leading-relaxed text-muted">
+          <Info size={11} className="mr-1 inline align-[-1px] text-accent" />
+          规则是「出口(条件)」，**自上而下命中第一条**；一条都不命中时走 outbounds 的
+          <b className="text-ink">第一项</b>（默认出口，不是"默认直连"）。
+        </div>
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Field label="写到哪个节点" required hint="分流是每节点独立的">
+            <select className="input h-8 w-full text-[11.5px]" value={target}
+              onChange={(e) => { setTarget(e.target.value); setErrs([]) }}>
+              {(nodes.length ? nodes : [node]).filter(Boolean).map((n) => (
+                <option key={n} value={n}>{n}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="匹配方式（match）" required hint={help.what}>
+            <div className="flex items-center gap-1.5">
+              <select className="input h-8 flex-1 text-[11.5px]" value={form.match}
+                onChange={(e) => set('match', e.target.value)}>
+                {RULE_MATCH_HELP.map((m) => (
+                  <option key={m.value} value={m.value}>{m.label}</option>
+                ))}
+              </select>
+              <ShuntHelp field="match" />
+            </div>
+          </Field>
+        </div>
+
+        <Field label="匹配值（value）" required
+          hint={`例子：${help.example || '—'}`}>
+          <div className="flex items-center gap-1.5">
+            <input className="input h-8 flex-1 font-mono text-[12px]" value={form.value}
+              placeholder={help.example || 'gpt.com'}
+              onChange={(e) => set('value', e.target.value)} />
+            <ShuntHelp field="value" />
+          </div>
+        </Field>
+
+        <Field label="出口（outbound）" required
+          hint="只能是出站清单里已有的名字，或内建的 direct / reject">
+          <div className="flex items-center gap-1.5">
+            <select className="input h-8 flex-1 font-mono text-[11.5px]" value={form.outbound}
+              onChange={(e) => set('outbound', e.target.value)}>
+              {options.map((n) => (
+                <option key={n} value={n}>
+                  {n}{n === 'direct' ? '（内建：直连）' : n === 'reject' ? '（内建：拒绝）' : ''}
+                </option>
+              ))}
+            </select>
+            <ShuntHelp field="outbound" />
+          </div>
+          {names.length === 0 && (
+            <div className="mt-1 rounded border border-warn/25 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+              这个节点还没有任何出站：现在只能选内建的 direct / reject。
+              想让某个域名走代理，先点「加出站」。
+            </div>
+          )}
+          {obMissing && (
+            <div className="mt-1 rounded border border-danger/30 bg-danger-soft px-2 py-1 text-[10.5px] leading-relaxed text-danger">
+              出站清单里没有「{form.outbound}」这个名字 → 内核会回 404（NOT_FOUND）。
+              请先从下拉里选一个，或先去「加出站」。
+            </div>
+          )}
+        </Field>
+
+        {preview && (
+          <div className="rounded-lg border border-line px-2.5 py-1.5">
+            <div className="text-[10.5px] text-faint">将写入（内核的 legacy inline 语法）</div>
+            <div className="break-all font-mono text-[11.5px]">{preview}</div>
+          </div>
+        )}
+
+        {errs.length > 0 && (
+          <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-danger">
+            <div className="mb-1 flex items-center gap-1.5 font-medium">
+              <AlertTriangle size={12} /> 有 {errs.length} 项要改（还没发请求）
+            </div>
+            <ul className="space-y-0.5">{errs.map((e, i) => <li key={i}>· {e}</li>)}</ul>
+          </div>
+        )}
+        {failure && (
+          <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-danger">
+            <div className="mb-1 flex items-center gap-1.5 font-medium">
+              <XCircle size={12} /> 内核拒绝了这条规则（{failure.code}）
+            </div>
+            <div className="break-words">{failure.message}</div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+/* ------------------------------------------------------------------ 删规则 */
+function DeleteRuleModal({ rule, node, busy, canApply, onClose, onConfirm }: {
+  rule: Hy2EgressRule | null; node: string; busy: boolean; canApply: boolean
+  onClose: () => void; onConfirm: (applyAfter: boolean) => void
+}) {
+  return (
+    <Modal open={!!rule} onClose={onClose} width="md"
+      title={<span className="flex items-center gap-2"><XCircle size={13} className="text-danger" />
+        删除规则 #{rule?.index ?? '—'}</span>}
+      footer={<div className="flex flex-wrap justify-end gap-2">
+        <button className="btn-outline btn-sm" onClick={onClose}>取消</button>
+        <button className="btn-outline btn-sm text-danger" onClick={() => onConfirm(false)} disabled={busy}>
+          {busy ? <Spinner className="h-3 w-3" /> : <XCircle size={12} />} 删除（尚未生效）
+        </button>
+        <button className="btn-danger btn-sm" onClick={() => onConfirm(true)} disabled={busy || !canApply}
+          title={canApply ? '删除后立刻应用（会重启该节点，断几秒）' : '这台机器上暂时不能应用'}>
+          <RefreshCw size={12} /> 删除并立即应用
+        </button>
+      </div>}>
+      <div className="space-y-2 text-[11.5px] leading-relaxed">
+        <div className="rounded-lg border border-line px-2.5 py-1.5">
+          <div className="text-[10.5px] text-faint">节点 / 规则</div>
+          <div className="font-mono text-[11.5px]">{node}</div>
+          <div className="break-all font-mono text-[11.5px]">{rule?.raw || rule?.match || '—'}</div>
+        </div>
+        <div className="flex items-start gap-1.5 text-muted">
+          <Info size={11} className="mt-0.5 shrink-0 text-accent" />
+          <span>
+            删除只改这个节点的 yaml（内核会先备份到
+            <span className="font-mono"> /tmp/hy2-shunt-bak</span>），
+            <b className="text-ink">要生效还得再点一次「应用」</b>。
+            删掉最后一条规则时 acl 段整体移除，节点回到纯 direct。
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <ShuntHelp field="del" />
+          <span className="text-[10.5px] text-faint">编号按当前 yaml 顺序，删一条后面的会前移</span>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+/* ------------------------------------------------------------------ 主视图 */
 export function Hy2ShuntTab() {
   const [view, setView] = useState<Hy2Overview | null>(null)
   const [node, setNode] = useState('')
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [probe, setProbe] = useState('gpt.com')
+  // 写入成功但还没应用（横幅 + 应用按钮）
+  const [pending, setPending] = useState<{ text: string } | null>(null)
+  const [outcome, setOutcome] = useState<ApplyOutcome | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [outboundOpen, setOutboundOpen] = useState(false)
+  const [ruleOpen, setRuleOpen] = useState(false)
+  const [delTarget, setDelTarget] = useState<Hy2EgressRule | null>(null)
+  const [delErr, setDelErr] = useState('')
 
   const load = useCallback(async (nodeName?: string) => {
     setLoading(true)
@@ -1170,6 +1855,65 @@ export function Hy2ShuntTab() {
   }, [])
 
   useEffect(() => { void load() }, [load])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  const applyNow = useCallback(async () => {
+    setBusy(true)
+    setOutcome(null)
+    try {
+      const r = await api.post<ApplyOutcome>('/api/client/hysteria2/shunt/apply', { node })
+      setOutcome({ ...r, ok: true })
+      setPending(null)
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      const d = (ae?.detail ?? {}) as Partial<ApplyOutcome>
+      setOutcome({
+        ok: false,
+        state: d.state ?? 'ERROR',
+        state_label: d.state_label ?? '没有生效',
+        message: ae?.message ?? (e instanceof Error ? e.message : String(e)),
+        unit: d.unit ?? '',
+        file: d.file ?? '',
+        preflight: d.preflight ?? '',
+        rolled_back: !!d.rolled_back,
+        rollback_backup: d.rollback_backup ?? '',
+        failed_config_backup: d.failed_config_backup ?? '',
+        kernel_error: d.kernel_error ?? '',
+        manual_command: d.manual_command ?? '',
+        errors: d.errors ?? [],
+        log_tail: d.log_tail ?? [],
+      })
+    } finally {
+      setBusy(false)
+      // 不管成功失败都重新读一次：回滚会把 yaml 盖回旧内容，表格必须跟着变
+      void load(node)
+    }
+  }, [node, load])
+
+  const confirmDelete = useCallback(async (applyAfter: boolean) => {
+    if (!delTarget) return
+    setBusy(true)
+    setDelErr('')
+    try {
+      const r = await api.del<{ rule: string; index: number; remaining: number }>(
+        '/api/client/hysteria2/shunt/rule',
+        { node, index: delTarget.index })
+      setPending({
+        text: `已删除规则 #${delTarget.index}${r.rule ? `「${r.rule}」` : ''}，尚未生效`
+          + `（这个节点还剩 ${r.remaining ?? '—'} 条规则）`,
+      })
+      setOutcome(null)
+      setDelTarget(null)
+      void load(node)
+      // 「删除并立即应用」：先删再 apply **两次请求**，不是把写与应用合成一步
+      // （apply 始终是它自己的端点；这里只是把两次点击连起来，中间仍是用户明确同意的）
+      if (applyAfter) await applyNow()
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null
+      setDelErr(ae?.message ?? (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setBusy(false)
+    }
+  }, [delTarget, node, load, applyNow])
 
   if (loading && !view) {
     return <div className="flex h-40 items-center justify-center gap-2 text-[12px] text-muted">
@@ -1195,11 +1939,21 @@ export function Hy2ShuntTab() {
       </Card>
     )
   }
+  const ops = eg.ops
+  const writable = !!ops?.available
+  const canAddOutbound = writable && !!ops?.ops?.outbound_add
+  const canAddRule = writable && !!ops?.ops?.rule_add
+  const canDelete = writable && !!ops?.ops?.rule_delete
+  const canApply = writable && !!ops?.ops?.apply
   const select = (
     <div className="flex flex-wrap items-center gap-1.5">
       <span className="text-[11px] text-muted">节点</span>
       <select className="input h-7 w-40 text-[11.5px]" value={node}
-        onChange={(e) => { setNode(e.target.value); void load(e.target.value) }}>
+        onChange={(e) => {
+          setNode(e.target.value)
+          setPending(null); setOutcome(null); setDelErr('')
+          void load(e.target.value)
+        }}>
         {view.nodes.length === 0 && <option value="">（无节点）</option>}
         {view.nodes.map((n) => <option key={n.name} value={n.name}>{n.name}</option>)}
       </select>
@@ -1210,35 +1964,40 @@ export function Hy2ShuntTab() {
     </div>
   )
 
+  const defaultName = eg.default_outbound || 'direct'
+
   return (
     <div className="space-y-3">
       {/* ------------------------------ 一句话把规则讲清楚 */}
       <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">
         <div className="flex flex-wrap items-center gap-2">
           <Route size={13} className="text-accent" />
-          <span className="text-[12.5px] font-semibold">出站与分流怎么看</span>
-          <Badge tone="accent">只读</Badge>
+          <span className="text-[12.5px] font-semibold">出站与分流怎么看 / 怎么加</span>
+          <Badge tone={writable ? 'accent' : 'neutral'}>
+            {writable ? '可加出站 · 可加规则' : '当前只能看'}
+          </Badge>
           <Badge tone="neutral">出站只有 socks5 / http</Badge>
         </div>
         <ul className="mt-2 space-y-1 text-[11.5px] leading-relaxed text-muted">
           <li>
             每条 <span className="font-mono">acl</span> 规则写成「
             <b className="text-ink">出口(条件)</b>」，例如
-            <span className="font-mono"> socks01(suffix:gpt.com)</span>
-            ：意思是"凡是 gpt.com 及其子域，都从 socks01 这个出口出去"。
+            <span className="font-mono"> socks01(domain:gpt.com)</span>
+            ：意思是"gpt.com 及其子域，都从 socks01 这个出口出去"。
           </li>
           <li>
             规则<b className="text-ink">自上而下，命中第一条就停</b>；一条都不命中时走
             <b className="text-ink">默认出口</b>——也就是出站列表的
-            <b className="text-ink">第一项</b>，<u>不是"默认直连"</u>。
+            <b className="text-ink">第一项</b>（当前是
+            <span className="font-mono"> {defaultName}</span>），<u>不是"默认直连"</u>。
             所以想让"只分流一部分、其余直连"，最后要补一条
             <span className="font-mono"> direct(all)</span>。
           </li>
           <li>
-            想加一条 gpt.com 的规则？<b className="text-ink">前提是那个 socks5/http 出站已经在面板里配好</b>，
-            然后在原生菜单「服务端 → 5 分流管理 → 4 添加分流规则」里加。
-            出站本身也只能在「2 添加 socks5 出站 / 3 添加 http 出站」里加——
-            这个内核没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站。
+            做法就三步：<b className="text-ink">① 加出站</b>（填 socks5/http 的地址端口账号）
+            → <b className="text-ink">② 加规则</b>（哪个域名走哪个出口）
+            → <b className="text-ink">③ 应用</b>（重启这个节点，改动才生效）。
+            写完不会自动生效，中间可以反复核对——这是刻意的。
           </li>
         </ul>
       </div>
@@ -1246,7 +2005,7 @@ export function Hy2ShuntTab() {
       <Card>
         <CardHeader title="出站与分流" icon={<Route size={13} />} dense
           subtitle={eg.available
-            ? `来自 kctl server shunt show --name ${eg.node || node || '—'} --json · 只读`
+            ? `来自 kctl server shunt show --name ${eg.node || node || '—'} --json · 只读展示，写入走 kctl`
             : '这个节点的出站与分流读不到'}
           right={select} />
 
@@ -1255,6 +2014,66 @@ export function Hy2ShuntTab() {
             hint={eg.unavailable_reason || 'kctl 没有返回这个节点的 shunt 结构。'} />
         ) : (
           <div className="space-y-3 p-3">
+            {/* ---------------- 写入口（加出站 / 加规则 / 应用） */}
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated/50 px-2.5 py-2">
+              <button className={clsx('btn-primary btn-sm', !canAddOutbound && 'opacity-50')}
+                disabled={!canAddOutbound}
+                title={canAddOutbound ? '加一个 socks5 / http 出站（写完不重启，还要点应用）'
+                  : (ops?.reason || '这台机器上暂时不能写')}
+                onClick={() => setOutboundOpen(true)}>
+                <Plus size={12} /> 加出站
+              </button>
+              <button className={clsx('btn-outline btn-sm', !canAddRule && 'opacity-50')}
+                disabled={!canAddRule}
+                title={canAddRule ? '加一条分流规则（写完不重启）'
+                  : (ops?.reason || '这台机器上暂时不能写')}
+                onClick={() => setRuleOpen(true)}>
+                <Route size={12} /> 加规则
+              </button>
+              <div className="mx-1 h-4 w-px bg-line" />
+              <button className={clsx('btn-outline btn-sm', !canApply && 'opacity-50')}
+                disabled={!canApply || busy || !node}
+                title={canApply ? `应用：重启 hysteria-server@${node} 让改动生效（会断几秒）`
+                  : (ops?.reason || '这台机器上暂时不能应用')}
+                onClick={() => void applyNow()}>
+                {busy ? <Spinner className="h-3 w-3" /> : <RefreshCw size={12} />} 应用
+              </button>
+              <div className="flex flex-1 flex-wrap items-center justify-end gap-1.5 text-[10.5px] leading-relaxed text-faint">
+                <ShuntHelp field="apply" />
+                <span>
+                  写只改 yaml（自动备份到 /tmp/hy2-shunt-bak），<b className="text-ink">应用才重启生效</b>
+                </span>
+              </div>
+            </div>
+
+            {!writable && (
+              <div className="rounded-lg border border-line px-2.5 py-2">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-medium">
+                  <Lock size={11} className="text-muted" />
+                  为什么现在还不能写
+                </div>
+                <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                  {ops?.reason || '读不到 kctl 的写能力清单'}
+                </div>
+              </div>
+            )}
+
+            {/* ---------------- 未生效横幅 + 应用结果 */}
+            {pending && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
+                <AlertTriangle size={12} className="shrink-0" />
+                <span className="min-w-0 flex-1">
+                  <b>{pending.text}</b>——要让线上生效，点右边「应用」（会重启
+                  <span className="font-mono"> hysteria-server@{node} </span>，断几秒）。
+                </span>
+                <button className="btn-outline btn-sm" disabled={!canApply || busy}
+                  onClick={() => void applyNow()}>
+                  {busy ? <Spinner className="h-3 w-3" /> : <RefreshCw size={12} />} 现在应用
+                </button>
+              </div>
+            )}
+            {outcome && <ApplyOutcomeCard outcome={outcome} />}
+
             <div className="grid gap-0 rounded-lg border border-line px-2.5 py-1.5 sm:grid-cols-2">
               <KV k="默认出口" v={eg.default_outbound
                 ? <span className="font-mono text-[11px]">{eg.default_outbound}</span>
@@ -1267,7 +2086,12 @@ export function Hy2ShuntTab() {
             {/* 空态：明确说「没有出站」，并给出下一步去哪（不是一张空表格） */}
             {eg.empty ? (
               <EmptyState compact icon={<Route size={18} />} title="这个节点还没有出站与规则"
-                hint={eg.empty_reason} />
+                hint={eg.empty_reason}
+                action={canAddOutbound ? (
+                  <button className="btn-primary btn-sm" onClick={() => setOutboundOpen(true)}>
+                    <Plus size={12} /> 加第一个出站
+                  </button>
+                ) : undefined} />
             ) : null}
 
             {/* ---------------- 出站清单 */}
@@ -1311,7 +2135,7 @@ export function Hy2ShuntTab() {
               </div>
             )}
 
-            {/* ---------------- 规则：条件 → 出口 */}
+            {/* ---------------- 规则：条件 → 出口（每行可删） */}
             {eg.rules.length > 0 && (
               <div className="overflow-x-auto rounded-lg border border-line">
                 <table className="table">
@@ -1319,6 +2143,7 @@ export function Hy2ShuntTab() {
                     <tr>
                       <th className="w-10">#</th><th>条件（域名 / IP）</th>
                       <th>类别</th><th>→ 出口</th><th>这条规则的状态</th>
+                      <th className="w-16">操作</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1338,6 +2163,16 @@ export function Hy2ShuntTab() {
                             : r.outbound_in_list ? <Badge tone="ok">出站清单里有</Badge>
                               : <Badge tone="warn">出站清单里没有这个名字</Badge>}
                         </td>
+                        <td>
+                          <button className={clsx('btn-ghost btn-sm text-danger',
+                            !canDelete && 'opacity-40')}
+                            disabled={!canDelete || busy}
+                            title={canDelete ? '删除这条规则（删除后还要点应用才生效）'
+                              : (ops?.reason || '这台机器上暂时不能删')}
+                            onClick={() => { setDelErr(''); setDelTarget(r) }}>
+                            <XCircle size={11} /> 删除
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1345,18 +2180,47 @@ export function Hy2ShuntTab() {
               </div>
             )}
 
-            {/* ---------------- "我会怎么配"：3-5 行路径说明，不是表单 */}
+            {delErr && (
+              <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-danger">
+                <div className="mb-1 flex items-center gap-1.5 font-medium">
+                  <XCircle size={12} /> 删除失败
+                </div>
+                <div className="break-words">{delErr}</div>
+              </div>
+            )}
+
+            {/* ---------------- "我会怎么配"：3-6 行路径说明（Web 与原生菜单两条路） */}
             <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5">
-              <div className="mb-1 flex items-center gap-1.5 text-[11.5px] font-medium">
+              <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
                 <Info size={11} className="text-accent" />
                 我会怎么配（以 gpt.com 走指定出口为例）
+                <ShuntHelp field="outbound" />
               </div>
               <ol className="ml-4 list-decimal space-y-0.5 text-[11px] leading-relaxed text-muted">
                 <li>先确认有一个能用的 socks5 / http 代理（例如本机再跑一个 hysteria 客户端，它会开 socks5 端口）。</li>
-                <li>原生菜单「1 服务端 → 5 分流管理」→「2 添加 socks5 出站」（或 3 添加 http 出站），给它起个名字，如 <span className="font-mono">socks01</span>。</li>
-                <li>同一个菜单「4 添加分流规则」→ 自由填写 <span className="font-mono">socks01(suffix:gpt.com)</span>。</li>
-                <li>想让其余流量仍走直连，最后再加一条 <span className="font-mono">direct(all)</span>；顺序不能反（命中第一条就停）。</li>
-                <li>保存后面板会重启该节点（断几秒）——分流编辑没有自动备份，改之前先 <span className="font-mono">cp /etc/hysteria/&lt;节点&gt;.yaml</span> 一份。</li>
+                <li>
+                  点上面「加出站」：出站名 <span className="font-mono">socks01</span>、类型 socks5、
+                  地址 <span className="font-mono">127.0.0.1</span>、端口 <span className="font-mono">33934</span>
+                  （要认证就再填账号密码）→ 写入后提示"尚未生效"。
+                </li>
+                <li>
+                  点「加规则」：匹配方式 domain、值 <span className="font-mono">gpt.com</span>、
+                  出口选 <span className="font-mono">socks01</span> →
+                  内核会写成一整行 <span className="font-mono">socks01(domain:gpt.com)</span>。
+                </li>
+                <li>
+                  想让其余流量仍走直连，最后再加一条 <span className="font-mono">direct(all)</span>
+                  类似的兜底；顺序不能反（命中第一条就停）。
+                </li>
+                <li>
+                  点「应用」：内核先静态校验、再用候选副本做内核预检，都过了才重启
+                  <span className="font-mono"> hysteria-server@{node || '<节点>'} </span>
+                  （断几秒）。失败会自动用写前备份回滚，并把内核原文显示出来。
+                </li>
+                <li>
+                  不想用 Web 也行：原生菜单「1 服务端 → 5 分流管理 → 2/3 添加出站、4 添加规则」，
+                  走的是同一批<span className="font-mono"> shunt_*_core </span>函数。
+                </li>
               </ol>
             </div>
 
@@ -1385,16 +2249,16 @@ export function Hy2ShuntTab() {
               )}
             </div>
 
-            {/* ---------------- 协议能力（调研结论）+ 为什么没有写入口 */}
+            {/* ---------------- 协议能力 */}
             <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
                 <ShieldQuestion size={11} className="text-accent" />
-                这个内核支持什么出口
+                这个内核支持什么出口 / 能写什么
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-muted">支持：</span>
                 {eg.supported_types.map((t) => <span key={t} className="tag">{t}</span>)}
-                <span className="ml-1 text-muted">面板能加：</span>
+                <span className="ml-1 text-muted">Web 能加：</span>
                 {eg.writable_types.map((t) => <span key={t} className="tag">{t}</span>)}
                 <span className="ml-1 text-muted">不支持：</span>
                 {eg.unsupported_types.slice(0, 6).map((t) => (
@@ -1409,32 +2273,39 @@ export function Hy2ShuntTab() {
               <div className="mt-1.5 text-[10.5px] leading-relaxed text-muted">
                 {eg.capability_note}
               </div>
-              {!eg.write.available && (
-                <div className="mt-2 rounded-lg border border-line px-2.5 py-1.5">
-                  <div className="flex items-center gap-1.5 text-[11px] font-medium">
-                    <Lock size={10} className="text-muted" />
-                    为什么 Web 里现在不能加出站
-                  </div>
-                  <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
-                    {eg.write.reason}
-                  </div>
-                  <ul className="mt-1 space-y-0.5 text-[10.5px] leading-relaxed text-faint">
-                    {eg.write.blocked_by.map((b, i) => <li key={i}>· {b}</li>)}
-                  </ul>
-                  <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                    <b className="text-ink">内核侧要补的：</b>{eg.write.kernel_requirement}
-                  </div>
-                </div>
+              {writable && (
+                <ul className="mt-1.5 space-y-0.5 text-[10.5px] leading-relaxed text-faint">
+                  {(ops?.notes ?? []).map((n, i) => <li key={i}>· {n}</li>)}
+                </ul>
               )}
             </div>
 
             <div className="text-[10.5px] leading-relaxed text-faint">
               {eg.note || 'ACL 规则自上而下命中第一条；都不命中时走 outbounds 第一项。'}
               出站只报"有没有账号/密码"，不回显明文（kctl 自己就把 http 出站的 url 脱敏成 ***@）。
+              写入的内核实现只有一份（<span className="font-mono">shunt_*_core</span>），
+              和原生菜单「服务端 → 5 分流管理」是同一批函数。
             </div>
           </div>
         )}
       </Card>
+
+      <AddOutboundModal open={outboundOpen} node={node}
+        onClose={() => setOutboundOpen(false)}
+        onDone={(text) => { setPending({ text }); setOutcome(null) }} />
+
+      <AddRuleModal open={ruleOpen} node={node} nodes={view.nodes.map((n) => n.name)}
+        egress={eg} onClose={() => setRuleOpen(false)}
+        onDone={(text, usedNode) => {
+          setPending({ text })
+          setOutcome(null)
+          if (usedNode && usedNode !== node) { setNode(usedNode); void load(usedNode) }
+          else void load(node)
+        }} />
+
+      <DeleteRuleModal rule={delTarget} node={node} busy={busy} canApply={canApply}
+        onClose={() => setDelTarget(null)}
+        onConfirm={(applyAfter) => void confirmDelete(applyAfter)} />
     </div>
   )
 }

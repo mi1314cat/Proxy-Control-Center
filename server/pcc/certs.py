@@ -11,6 +11,7 @@ import hashlib
 import os
 import re
 import socket
+import stat
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
@@ -475,16 +476,110 @@ def scan(extra_dirs: list[str] | None = None) -> list[CertInfo]:
     return out
 
 
-def usable_certs(*, include_self_signed: bool = False) -> list[CertInfo]:
-    """可用于「一键部署」的证书。
+def _owner_mode(path: str) -> tuple[str, str]:
+    """文件的（属主名，八进制权限）——**只用于把原因说人话**，不参与判定。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "", ""
+    try:
+        import pwd
+        owner = pwd.getpwuid(st.st_uid).pw_name or str(st.st_uid)
+    except (KeyError, ImportError):
+        owner = str(st.st_uid)
+    return owner, f"{stat.S_IMODE(st.st_mode):04o}"
+
+
+def copy_blocker(cert_path: str, key_path: str = "") -> str:
+    """PCC 现在**能不能**把这对证书复制进 `/etc/hysteria`：空串=能，否则是原因。
+
+    为什么要判（真机事故）：`/home/web/certs/*` 那批证书属主是 web、目录 700，
+    在「建节点 → 用本机已有证书」下拉里被列为候选，用户点了之后内核 `cp` 才失败，
+    报一句"证书复制失败"——**点之前就该知道**。所以这里按"当前进程真的能读"来探：
+      1. 两个文件都存在且是普通文件；
+      2. 当前进程对文件有读权限，而且**真的能 open 读到前 4KB**（root 例外地能读 000
+         文件，所以 `os.access` 之外还要实读一次，不能只信 mode 位）；
+      3. 文件所在目录可读可进入（`cp` 要遍历它，目录 700 会让 stat/cp 直接 EACCES）；
+      4. 私钥文件里真的有 PRIVATE KEY（否则 hysteria 起来时才炸）。
+
+    **不是**在判"证书好不好"（可信 CA / 过期 / 匹配与否由 `_parse_cert` 判），
+    只判"这对文件能不能被复制过去"。
+    """
+    for label, path in (("证书", cert_path), ("私钥", key_path)):
+        p = (path or "").strip()
+        if not p:
+            return f"{label}路径缺失（重名或没配对），内核复制时会直接失败"
+        if not os.path.isfile(p):
+            return f"{label}不是普通文件：{p}"
+        owner, mode = _owner_mode(p)
+        who = f"属主 {owner}、权限 {mode}" if owner else "读不到文件属主"
+        if not os.access(p, os.R_OK):
+            return (f"{label} {p} {who}，PCC 进程读不到 → 复制必然失败"
+                    f"（可 chown/chmod 让 PCC 能读，或改用域名自签）")
+        try:
+            with open(p, "rb") as fh:
+                fh.read(4096)
+        except OSError as e:
+            return (f"{label} {p} {who}，PCC 实际读取失败（{e.strerror or e}）"
+                    f" → 复制必然失败")
+        directory = os.path.dirname(p) or "/"
+        d_owner, d_mode = _owner_mode(directory)
+        if not (os.access(directory, os.R_OK) and os.access(directory, os.X_OK)):
+            d_who = f"属主 {d_owner}、权限 {d_mode}" if d_owner else "读不到目录属主"
+            return (f"证书所在目录 {directory} {d_who}，PCC 进不去/列不出"
+                    f" → 复制必然失败")
+    if key_path and not _has_private_key(key_path):
+        return f"私钥 {key_path} 里没有 PRIVATE KEY 标记（不是 PEM 私钥），hysteria 加载时会失败"
+    return ""
+
+
+#: 证书扫描的短缓存（秒）：一次请求要同时算「能用的」和「标灰的」两份清单，
+#: 而 `scan()` 每个证书都要跑 openssl —— 不缓存就是同一次请求扫两遍。
+#: 只缓存 `usable_certs`/`blocked_certs` 的入参，`scan()` 本身仍然每次真扫（测试依赖这点）。
+_SCAN_CACHE: dict[str, Any] = {"ts": 0.0, "items": None}
+_SCAN_TTL = 30.0
+
+
+def _scan_recent() -> list[CertInfo]:
+    """最近 30 秒内的扫描结果（进程内缓存，不落盘、不跨用户）。"""
+    now = time.time()
+    items = _SCAN_CACHE.get("items")
+    if isinstance(items, list) and now - float(_SCAN_CACHE.get("ts") or 0.0) < _SCAN_TTL:
+        return items
+    items = scan()
+    _SCAN_CACHE["ts"] = now
+    _SCAN_CACHE["items"] = items
+    return items
+
+
+def _candidate_key(c: CertInfo) -> dict:
+    """给前端「本机已有证书」下拉用的最小字段（不含私钥内容，只含路径）。"""
+    return {
+        "domain": c.domain,
+        "cert_path": c.cert_path,
+        "key_path": c.key_path,
+        "days_left": c.days_left,
+        "trusted_ca": bool(c.trusted_ca),
+        "self_signed": bool(c.self_signed),
+        "source_dir": c.source_dir,
+    }
+
+
+def usable_certs(*, include_self_signed: bool = False,
+                 require_copyable: bool = True) -> list[CertInfo]:
+    """可用于「一键部署 / 建节点」的证书。
 
     默认**排除自签**：产品要求是复用服务器**已有可信证书**，而不是拿自签
     （例如 /home/web/certs/default_server.crt 这种默认站点证书）去对外服务。
     需要排查时可用 ``include_self_signed=True``。
+
+    ``require_copyable=True``（默认）时再过滤掉**当前进程读不到/复制不了**的那批
+    （属主不是 root、目录 700 的 `/home/web/certs/*` 是典型）。这些不是"坏证书"，
+    而是"PCC 搬不动"——它们不会消失，会出现在 `blocked_certs()` 里并带上原因。
     """
     now = time.time()
     out = []
-    for c in scan():
+    for c in _scan_recent():
         if not c.usable:
             continue
         if c.days_left is not None and c.days_left < 0:
@@ -493,7 +588,38 @@ def usable_certs(*, include_self_signed: bool = False) -> list[CertInfo]:
             continue
         if c.self_signed and not include_self_signed:
             continue
+        if require_copyable and copy_blocker(c.cert_path, c.key_path):
+            continue
         out.append(c)
+    return out
+
+
+def blocked_certs(*, include_self_signed: bool = False) -> list[dict]:
+    """证书本身合格、但**当前进程复制不了**的那批（前端标灰，不让用户点了才失败）。
+
+    返回 `[{...候选字段, "reason": "属主 web、权限 0700 …"}]`，按域名排序。
+    空列表有两种含义：要么全都能用，要么本机根本没有证书——所以调用方
+    **不要**用它判断"有没有证书"，那是 `usable_certs()` 的事。
+    """
+    now = time.time()
+    out: list[dict] = []
+    for c in _scan_recent():
+        if not c.usable:
+            continue
+        if c.days_left is not None and c.days_left < 0:
+            continue
+        if c.expires_ts is not None and c.expires_ts < now:
+            continue
+        if c.self_signed and not include_self_signed:
+            continue
+        reason = copy_blocker(c.cert_path, c.key_path)
+        if not reason:
+            continue
+        item = _candidate_key(c)
+        item["reason"] = reason
+        item["copyable"] = False
+        out.append(item)
+    out.sort(key=lambda x: (x.get("domain") or "", x.get("cert_path") or ""))
     return out
 
 

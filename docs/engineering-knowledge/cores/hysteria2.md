@@ -418,7 +418,12 @@
 风险（`FEATURES.zh.md §3.16` 已写明，这里再钉一次）：`validate_node_cfg` **不校验 ACL/出站语义**，
 出站名写错、规则语法错、geoip 库下载失败都只在重启时才炸 —— 节点可能直接起不来。
 
-### 15.4 为什么 Web 里现在还不能"加出站"（写入口）
+### 15.4 为什么 Web 里**当时**不能"加出站"（历史记录 · 已被 §15.5 取代）
+
+> ⚠️ 本节是 PCC 2.1 第一期做"只读展示"时的判断留档。内核随后补齐了四条非交互写命令
+> （`server shunt outbound add / rule add / rule delete / apply`），Web 里**现在能加了**，
+> 现状与契约见下面 **§15.5**。本节保留是因为它记录了"当时内核到底缺什么"，
+> 也是 `tests/test_hy2_egress.py` 钉住的证据。
 
 PCC 2.1 第一期只做**只读展示**，原因全是可核对的硬事实：
 
@@ -435,3 +440,43 @@ PCC 就能把「出站清单 + 条件 → 出口」直接做成表单。
 
 PCC 侧的现状就是这一节的可视化：`GET /api/client/hysteria2/overview` 的 `egress` 块
 （出站清单 / 规则「条件 → 出口」/ 默认出口 / 协议能力清单 / 写入口不可用的原因）。
+
+### 15.5 写入口已补齐：Web 里"加出站 / 加规则 / 删规则 / 应用"（PCC 2.1 追加）
+
+内核侧把 §15.4「内核侧要补的」那句话实现了，命令名跟当时的建议基本一致（`outbound add` /
+`rule add` / `rule delete` / `apply`，不是连字符形态）。PCC 这边**只透传**，一个字节都不写：
+
+| PCC 端点（全部 `admin` + `nodes.manage`，client 角色 403） | 透传的 kctl 命令 |
+|---|---|
+| `POST /api/client/hysteria2/shunt/outbound` `{node,tag,type,addr,port,user?,pass?}` | `server shunt outbound add --name N --tag T --type socks5\|http --addr H --port P [--user U --pass P]` |
+| `POST /api/client/hysteria2/shunt/rule` `{node,match,value,outbound}` | `server shunt rule add --name N --match domain\|keyword\|ip\|regexp --value V --outbound T` |
+| `DELETE /api/client/hysteria2/shunt/rule` `{node,index \| value}` | `server shunt rule delete --name N (--index I \| --value EXPR)` |
+| `POST /api/client/hysteria2/shunt/apply` `{node}` | `server shunt apply --name N` |
+
+三条硬约定（都在 `server/pcc/hy2.py` 里，测试在 `tests/test_hy2_shunt_ops.py`）：
+
+1. **写与应用分开**：三个写命令的内核输出就是 `applied:false`（`kctl.sh` 的
+   `server.shunt.outbound.add` / `rule.add` / `rule.delete` 的 `"restarts_service": false`）。
+   PCC 原样透出并提示"已写入，尚未生效"，apply 是**单独一次请求**——用户要能先看再应用。
+2. **出站名（tag）字符集**：`^[0-9A-Za-z_]{1,32}$`。前端 `web/src/lib/hy2ShuntForm.ts`
+   做**实时**校验（带"连字符会被拒"的人话），后端 `hy2.validate_outbound()` 用同一条正则
+   再拦一次并**零 kctl 调用**，内核 `shunt_tag_check()` 是最后一道闸。三处口径一致有测试钉着。
+3. **口令不回显**：`command` 回显里 `--pass` 的值是 `***`；响应只给 `has_pass`
+   （内核 `hy2_machine_shunt_outbound_add` 也是只回 `has_user`/`has_pass`）。
+
+apply 的**五态**（内核 `hy2-panel-b.sh:3727-3736` / `shunt_apply_core`）与 PCC 的 HTTP 映射：
+
+| 内核 code | 含义 | PCC HTTP |
+|---|---|---|
+| `OK` | 校验 + 预检 + 重启后确认 `active` | 200（`state:"OK"`） |
+| `ROLLED_BACK` | 新配置起不来，已回滚到写前备份并确认 `active` | 409（detail 带 `kernel_error` / `rollback_backup`） |
+| `ROLLBACK_FAILED` | 回滚后仍不 `active` | 500（detail 带备份路径 + `manual_command`） |
+| `VALIDATION_FAILED` / `PREFLIGHT_FAILED` | 静态校验 / 内核预检没过（生产文件未改） | 400 |
+| `RESTART_FAILED` | 重启失败且无备份可回滚 | 500 |
+
+其余 code 的映射与「建节点」同一张表：`CONFLICT→409`、`INVALID_ARGUMENT→400`、
+`NOT_FOUND→404`、`PERMISSION→403`、kctl 缺失（`DEPENDENCY_MISSING` / `MISSING_DEPENDENCY`）→`503`。
+
+前端表单在 `web/src/components/Hy2Workspace.tsx` 的 `Hy2ShuntTab`：两个表单的每一格都有
+`<Help>`（文案转写自 `FEATURES.zh.md §3.16 / §3.17`），规则表每行有「删除」，写完给
+"已写入，尚未生效"横幅 + 「应用」按钮，应用结果按三态渲染。

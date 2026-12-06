@@ -35,6 +35,33 @@ export interface Hy2EgressRule {
   outbound_builtin: boolean
 }
 
+/** 写能力块（后端 `hy2.shunt_write_availability()` 的产物）：前端据此决定
+ *  「加出站 / 加规则 / 应用 / 删除」这几个按钮是亮着还是灰着，灰着就显示 reason。 */
+export interface Hy2ShuntOps {
+  available: boolean
+  reason: string
+  requires_root: boolean
+  kctl: string
+  ops: { outbound_add: boolean; rule_add: boolean; rule_delete: boolean; apply: boolean }
+  constraints: {
+    node_re: string
+    tag_re: string
+    tag_max: number
+    tag_desc: string
+    tag_why: string
+    tag_builtin_taken: string[]
+    rule_builtin_outbounds: string[]
+    types: string[]
+    type_labels: Record<string, string>
+    match_types: string[]
+    match_labels: Record<string, { label: string; what: string; example: string }>
+    port_min: number
+    port_max: number
+  }
+  notes: string[]
+  apply_states: Record<string, { tone: string; label: string; what: string }>
+}
+
 export interface Hy2Egress {
   available: boolean
   node: string
@@ -52,11 +79,18 @@ export interface Hy2Egress {
   writable_types: string[]
   unsupported_types: string[]
   capability_note: string
+  /** 写入口（PCC 2.1：内核补齐 `server shunt outbound add / rule add / rule delete /
+   *  apply` 之后，Web 里可以加出站、加规则、删规则、应用了）。判"能不能写"看这里。 */
+  ops: Hy2ShuntOps
+  /** ⚠️ 历史字段（第一期只读时的说明与内核缺口清单），**不要**用它判断能不能写；
+   *  保留是为了旧前端不白屏。 */
   write: {
     available: boolean
     reason: string
     blocked_by: string[]
     kernel_requirement: string
+    historical?: boolean
+    superseded_by?: string
   }
 }
 

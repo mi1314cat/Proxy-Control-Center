@@ -72,7 +72,11 @@ const HY2_TAB: { id: TabId; label: string; icon: LucideIcon } =
 
 /** 只在 hysteria2 出现的 Tab：出站（outbounds）+ ACL 分流规则。
  *  单独一个 Tab 是因为它是用户真正会问的那件事 —— "我 gpt.com 能不能从指定出口出"：
- *  这里把「条件 → 出口」摊成一张表，并把"这个内核只支持 socks5 / http 出站"说清楚。 */
+ *  这里把「条件 → 出口」摊成一张表，并把"这个内核只支持 socks5 / http 出站"说清楚。
+ *
+ *  PCC 2.1 起这一页**可写**（内核补齐了 `kctl server shunt outbound add / rule add /
+ *  rule delete / apply`）：能加 socks5/http 出站、加规则、删规则，写完单独一步「应用」。
+ *  写仍然只透传 kctl —— PCC 不碰 `/etc/hysteria/*.yaml`。 */
 const HY2_SHUNT_TAB: { id: TabId; label: string; icon: LucideIcon } =
   { id: 'hy2shunt', label: '出站与分流', icon: Route }
 

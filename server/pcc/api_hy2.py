@@ -1,22 +1,33 @@
-"""Hysteria2 的 HTTP 接口（PCC 2.1 · 需求 B / 建节点）。
+"""Hysteria2 的 HTTP 接口（PCC 2.1 · 需求 B / 建节点 / 出站与分流可操作）。
 
-    GET  /api/client/hysteria2/overview[?node=<节点名>]
+    GET    /api/client/hysteria2/overview[?node=<节点名>]
          → 节点 / 中继 / 分流只读聚合 + 建节点表单所需的 `create` 块
-           （available / reason / defaults / constraints）
-    GET  /api/client/hysteria2/node/certificates
-         → 本机可用于"真证书"的证书候选（来自 certs.scan，只读）
-    POST /api/client/hysteria2/node
+           + 出站写能力 `egress.ops`
+    GET    /api/client/hysteria2/node/certificates
+         → 本机可用于"真证书"的证书候选（来自 certs.scan，只读）；
+           不可复制的那批放在 `blocked[]` 里（标灰 + 原因），不再让用户点了才发现失败
+    POST   /api/client/hysteria2/node
          → 建节点。**唯一写路径**是 `kctl server node create`（非交互），
            PCC 不生成 yaml、不碰 /etc/hysteria。
 
+出站与分流（PCC 2.1 追加，全部 admin + nodes.manage；client 角色 403）：
+    POST   /api/client/hysteria2/shunt/outbound   {node, tag, type, addr, port, user?, pass?}
+    POST   /api/client/hysteria2/shunt/rule       {node, match, value, outbound}
+    DELETE /api/client/hysteria2/shunt/rule       {node, index | value}
+    POST   /api/client/hysteria2/shunt/apply      {node}
+         → **只有 apply 会重启节点**。三个写命令都回 `applied:false` + "已写入，尚未生效"，
+           apply 是单独一次请求（用户要能"先看再应用"），返回三态：
+           成功 / 已回滚（带 kernel_error 原文）/ 回滚失败（带备份路径 + 手工命令）。
+
 路径里的 `client` 是为了与前端既有的 `/api/client/<内核>/<视图>` 习惯保持一致
 （`/api/client/mihomo/structure`），**不代表只有 client 角色能调**：HY2 的节点 /
-中继 / 分流数据在角色两边都来自本机同一批内核产物。建节点那条 **要**过角色闸门
+中继 / 分流数据在角色两边都来自本机同一批内核产物。四条写端点 **要**过角色闸门
 （`nodes.manage`，只有 server 角色有）。
 
 不伪造：kctl 缺失 / 版本旧 / 命令失败，一律 `available=false` 或 `partial=true`
-+ `reason`，绝不返回空列表假装"没有节点/没有中继"；建节点的失败一律把内核的
-原始 code + message 透出来，不换成一句"失败了"。
++ `reason`，绝不返回空列表假装"没有节点/没有中继"；写命令的失败一律把内核的
+原始 code + message（apply 还带 kernel_error / rollback_backup / log_tail）透出来，
+不换成一句"失败了"。
 """
 from __future__ import annotations
 
@@ -29,7 +40,7 @@ from .web import Request
 
 #: kctl 退出码/语义码 → HTTP 状态（与 kernelcli 的 _EXIT_CODE 一一对应）。
 #: 为什么这么映射：用户看到的状态码要能区分"我填错了(400)""内核说已存在(409)"
-#: "这台机器没法做(503)""要 root(403)"，而不是一律 500。
+#: "这台机器没法做(503)""要 root(403)""节点起不来但已回滚(409)"，而不是一律 500。
 KCTL_STATUS = {
     "INVALID_ARGUMENT": 400,
     "VALIDATION_FAILED": 400,
@@ -42,17 +53,249 @@ KCTL_STATUS = {
     "INTERNAL": 500,
 }
 
+#: 分流写命令的补充映射（在内核 `kctl.sh` / `hy2-panel-b.sh` 的真实 code 之上）。
+#:
+#:   * `MISSING_DEPENDENCY` —— kctl 找不到面板脚本时的 code（kctl.sh 用这个名字）
+#:   * `PERMISSION`         —— 面板 `_hy2_machine_require_root` 的 code（不是 PERMISSION_DENIED）
+#:   * `BACKUP_FAILED`      —— 写前备份失败（内核拒绝写入，不是我们写坏了）
+#:   * apply 五态：`ROLLED_BACK`（已回滚 → 409，带 kernel_error）、
+#:     `ROLLBACK_FAILED`（回滚后仍不 active → 500，要人工）、
+#:     `RESTART_FAILED`（重启失败且无备份 → 500）、`PREFLIGHT_FAILED`（内核预检拒 → 400）
+SHUNT_STATUS = {
+    **KCTL_STATUS,
+    "MISSING_DEPENDENCY": 503,
+    "PERMISSION": 403,
+    "BACKUP_FAILED": 500,
+    "ROLLED_BACK": 409,
+    "ROLLBACK_FAILED": 500,
+    "RESTART_FAILED": 500,
+    "PREFLIGHT_FAILED": 400,
+}
+
+#: apply 会走到的那几个 code（这几种失败要把 payload 里的三态字段全带上）
+_APPLY_CODES = ("VALIDATION_FAILED", "PREFLIGHT_FAILED", "RESTART_FAILED",
+                "ROLLED_BACK", "ROLLBACK_FAILED")
+
+
+def _kctl_api_error(e, what: str) -> ApiError:
+    """把 kctl 的 CliError 翻成 ApiError（状态码分档 + 内核原文一个都不丢）。"""
+    from . import kernelcli
+    status = SHUNT_STATUS.get(e.code, 500)
+    data = e.detail if isinstance(e.detail, dict) else {}
+    detail: dict = {"kctl_code": e.code, "kctl_message": e.message}
+    errors = data.get("errors") if isinstance(data.get("errors"), list) else []
+    if errors:
+        detail["errors"] = [str(x) for x in errors][:20]
+
+    # apply 的五态：把"已回滚/回滚失败"的现场原样给前端（它要分三种颜色显示）
+    if e.code in _APPLY_CODES:
+        node = hy2._str(data.get("name"))
+        unit = hy2._str(data.get("unit")) or (f"hysteria-server@{node}.service" if node else "")
+        file = hy2._str(data.get("file"))
+        backup = hy2._str(data.get("rollback_backup"))
+        detail.update({
+            "action": "apply",
+            "state": hy2._str(data.get("code")) or e.code,
+            "state_label": (hy2.SHUNT_APPLY_STATES.get(hy2._str(data.get("code")))
+                            or {}).get("label", e.code),
+            "unit": unit,
+            "file": file,
+            "validated": bool(data.get("validated")),
+            "preflight": hy2._str(data.get("preflight")),
+            "preflight_detail": hy2._str(data.get("preflight_detail")),
+            "restarted": bool(data.get("restarted")),
+            "rolled_back": bool(data.get("rolled_back")),
+            "rollback_backup": backup,
+            "failed_config_backup": hy2._str(data.get("failed_config_backup")),
+            "unit_state": hy2._str(data.get("unit_state")),
+            "final_state": hy2._str(data.get("final_state")),
+            "kernel_error": hy2._str(data.get("kernel_error")),
+            "manual_command": (f"cp {backup} {file} && systemctl restart {unit}"
+                               if (backup and file and unit) else ""),
+            "log_tail": [str(x) for x in (data.get("log_tail") or [])][-20:],
+            "message": e.message,
+        })
+
+    msg = f"内核拒绝{what}（{e.code}）：{e.message or '没有给出原因'}"
+    kernel_error = detail.get("kernel_error") or ""
+    if kernel_error:
+        # ROLLED_BACK / ROLLBACK_FAILED 的关键信息就是内核原文。内核自己的 message
+        # 通常已经带了一遍（"内核原文: FATAL …"），那就只补没提到的那半句，
+        # 免得同一句话在界面上出现两次。
+        if kernel_error not in msg:
+            msg += f"｜内核原文：{kernel_error}"
+    elif detail.get("errors"):
+        msg += "｜" + "；".join(str(x) for x in detail["errors"][:5])
+    return ApiError(status, str(e.code).lower(), msg, detail)
+
+
+def _require_shunt_role() -> None:
+    """角色闸门：client 角色 403（**在参数校验之前**，不查 kctl、不碰文件）。"""
+    role_mod.require_capability("nodes.manage")
+
+
+def _require_shunt_write(what: str) -> dict:
+    """写端点的公共闸门：kctl 在不在 → capabilities 里四条写命令是否 supported。
+
+    位置很关键：它**在参数校验之后**调用。校验失败时一次 kctl 都不跑（连
+    `capabilities` 都不查），这样"填错了"的响应又快又能断言"零调用"。
+    """
+    role_mod.require_capability("nodes.manage")
+    avail = hy2.shunt_write_availability()
+    if not avail["available"]:
+        raise ApiError(503 if not avail.get("kctl") else 409,
+                       "shunt_unavailable", avail["reason"],
+                       {"kctl": avail.get("kctl") or "", "ops": avail.get("ops")})
+    return avail
+
+
+def _audit(ctx, req: Request, action: str, target: str, detail: dict) -> None:
+    db = getattr(ctx, "db", None)
+    if db is None:
+        return
+    db.audit((req.ctx.get("user") or {}).get("username", ""), action,
+             target=target, ip=req.client_ip, detail=detail)
+
+
+def _register_shunt(router, ctx: Ctx) -> None:
+    """出站与分流的三个写命令 + 应用（全部只透传 kctl）。"""
+
+    @router.post("/api/client/hysteria2/shunt/outbound", auth="admin")
+    def hysteria2_shunt_outbound_add(req: Request):
+        """加一个 socks5 / http 出站（写 yaml 的是内核，PCC 只传参）。"""
+        _require_shunt_role()
+        body = req.json({})
+        values, errors = hy2.validate_outbound(body if isinstance(body, dict) else {})
+        if errors:
+            # 校验失败**一次 kctl 都不调**：这是"用户填错了"，不是"内核拒绝了"
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in ("node", "tag", "type", "addr", "port")}})
+        _require_shunt_write("加出站")
+        from . import kernelcli
+        try:
+            result = hy2.add_outbound(values)
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "写出站") from None
+        except Exception as e:                   # noqa: BLE001 - 统一收敛成结构化错误
+            raise ApiError(500, "internal",
+                           f"写出站失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.shunt.outbound.add",
+               target=f"hysteria2/{values['node']}/{values['tag']}",
+               detail={"type": values["type"], "addr": values["addr"],
+                       "port": values["port"], "has_user": bool(values["user"]),
+                       # 只记"有没有密码"，绝不记明文
+                       "has_pass": bool(values["pass"]),
+                       "command": result["command"]})
+        return result
+
+    @router.post("/api/client/hysteria2/shunt/rule", auth="admin")
+    def hysteria2_shunt_rule_add(req: Request):
+        """加一条 ACL 分流规则（`出口(匹配器:值)`，写的是内核那一份实现）。"""
+        _require_shunt_role()
+        body = req.json({})
+        values, errors = hy2.validate_rule(body if isinstance(body, dict) else {})
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in ("node", "match", "value", "outbound")}})
+        _require_shunt_write("加分流规则")
+        from . import kernelcli
+        try:
+            result = hy2.add_rule(values)
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "写分流规则") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"写分流规则失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.shunt.rule.add",
+               target=f"hysteria2/{values['node']}",
+               detail={"match": values["match"], "value": values["value"],
+                       "outbound": values["outbound"], "added": result["added"],
+                       "command": result["command"]})
+        return result
+
+    @router.delete("/api/client/hysteria2/shunt/rule", auth="admin")
+    def hysteria2_shunt_rule_delete(req: Request):
+        """删一条规则（`--index` 与 `--value` 二选一；body 或 query 都收）。"""
+        _require_shunt_role()
+        body = req.json({})
+        body = dict(body) if isinstance(body, dict) else {}
+        for key in ("node", "index", "value"):
+            if body.get(key) in (None, "") and req.q(key):
+                body[key] = req.q(key)
+        values, errors = hy2.validate_rule_delete(body)
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in ("node", "index", "value")}})
+        _require_shunt_write("删除分流规则")
+        from . import kernelcli
+        try:
+            result = hy2.delete_rule(values)
+        except kernelcli.CliError as e:
+            raise _kctl_api_error(e, "删除分流规则") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"删除分流规则失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.shunt.rule.delete",
+               target=f"hysteria2/{values['node']}",
+               detail={"index": values["index"] or result["index"],
+                       "value": values["value"], "rule": result["rule"],
+                       "command": result["command"]})
+        return result
+
+    @router.post("/api/client/hysteria2/shunt/apply", auth="admin")
+    def hysteria2_shunt_apply(req: Request):
+        """**单独一步**：静态校验 → 内核预检 → 重启 → 确认 active（失败自动回滚）。
+
+        三态对外表现：200 已生效 / 409 已回滚（带 kernel_error）/
+        500 回滚失败（带 rollback_backup + manual_command）。
+        """
+        _require_shunt_role()
+        body = req.json({})
+        values, errors = hy2.validate_apply(body if isinstance(body, dict) else {})
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors), {"errors": errors})
+        _require_shunt_write("应用分流配置")
+        from . import kernelcli
+        try:
+            result = hy2.apply_shunt(values)
+        except kernelcli.CliError as e:
+            err = _kctl_api_error(e, "应用分流配置")
+            _audit(ctx, req, "hysteria2.shunt.apply",
+                   target=f"hysteria2/{values['node']}",
+                   detail={"ok": False, "code": e.code,
+                           "kernel_error": (err.detail or {}).get("kernel_error", "")})
+            raise err from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"应用分流配置失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.shunt.apply",
+               target=f"hysteria2/{values['node']}",
+               detail={"ok": True, "state": result["state"], "unit": result["unit"],
+                       "preflight": result["preflight"], "command": result["command"]})
+        return result
+
 
 def _register_create(router, ctx: Ctx) -> None:
 
     @router.get("/api/client/hysteria2/node/certificates")
     def hysteria2_node_certificates(req: Request):
-        """本机已有证书候选（给"用真证书"下拉用）。只读，不写任何文件。"""
+        """本机已有证书候选（给"用真证书"下拉用）。只读，不写任何文件。
+
+        两个清单，口径是"**PCC 现在能不能把这对文件复制进 /etc/hysteria**"：
+          * `candidates[]` —— 能用的（默认候选，点了就能成）；
+          * `blocked[]`    —— 证书本身没问题、但当前进程读不到/复制不了的那批
+            （例如 `/home/web/certs/*` 属主 web、目录 700）。**仍然列出来**并写明
+            原因，前端把它们标灰——不让用户点了才发现"证书复制失败"。
+        """
         from . import certs as certs_mod
         try:
             found = certs_mod.usable_certs()
         except Exception as e:                   # noqa: BLE001 - 扫描失败不该 500
-            return {"candidates": [], "reason": f"证书扫描失败：{type(e).__name__}: {e}",
+            return {"candidates": [], "blocked": [],
+                    "reason": f"证书扫描失败：{type(e).__name__}: {e}",
                     "scanned_at": int(time.time())}
         items = [{
             "domain": c.domain,
@@ -63,9 +306,24 @@ def _register_create(router, ctx: Ctx) -> None:
             "self_signed": bool(c.self_signed),
             "source_dir": c.source_dir,
         } for c in found]
-        return {"candidates": items, "reason": "" if items else
-                "本机没扫到「可信且带私钥」的证书；建节点请用域名走自签",
-                "scanned_at": int(time.time())}
+        try:
+            blocked = certs_mod.blocked_certs()
+        except Exception as e:                   # noqa: BLE001 - 标灰清单失败不该让整个下拉挂掉
+            blocked = []
+            scan_err = f"（不可用证书清单没读出来：{type(e).__name__}: {e}）"
+        else:
+            scan_err = ""
+        reason = ("" if items else
+                  "本机没扫到「可信且带私钥」的证书；建节点请用域名走自签")
+        if scan_err:
+            reason = (reason + scan_err).strip()
+        return {
+            "candidates": items,
+            # 不可用但**列出来**的那批（前端标灰 + 显示 reason）
+            "blocked": blocked,
+            "reason": reason,
+            "scanned_at": int(time.time()),
+        }
 
     @router.post("/api/client/hysteria2/node", auth="admin")
     def hysteria2_node_create(req: Request):
@@ -134,3 +392,4 @@ def register(router, ctx: Ctx) -> None:
         return view
 
     _register_create(router, ctx)
+    _register_shunt(router, ctx)

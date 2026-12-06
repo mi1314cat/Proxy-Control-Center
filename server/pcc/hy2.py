@@ -1,4 +1,7 @@
-"""Hysteria2 只读聚合：节点 / 中继 / 分流（PCC 2.1 · 需求 B）。
+"""Hysteria2 聚合：节点 / 中继 / 分流（只读聚合）+ 出站与分流（写命令透传）。
+
+PCC 2.1 · 需求 B；「出站可操作」见文件后半段「分流写操作」一节。
+
 
 背景：HY2 解除只读后，Web 里能"点得动"了，但用户看不到任何**结构**——
 有几个节点、每个节点在哪个端口、中继配了几条映射、分流规则有几条、默认出口
@@ -10,15 +13,26 @@
                                               client-relay.yaml / systemd 单元 + ready）
   * `kctl server shunt show --name N --json` → 该节点的 acl + outbounds 结构
 
-三条硬边界（与 D-004 / D-006 修订一致）：
-  * **只读**：本模块不写、不建、不重生成任何内核文件，也不提供写接口。
+写能力（PCC 2.1 追加）**只透传**内核已经具备的写命令，PCC 仍然一个字节都不写：
+  * `kctl server shunt outbound add --name N --tag T --type socks5|http --addr H --port P` +
+    可选 `--user/--pass`
+  * `kctl server shunt rule add --name N --match domain|keyword|ip|regexp --value V --outbound OB`
+  * `kctl server shunt rule delete --name N (--index I | --value EXPR)`
+  * `kctl server shunt apply --name N [--backup BAK]`
+
+四条硬边界（与 D-004 / D-006 修订一致）：
+  * **不写内核文件**：本模块不 `open(..., "w")` 任何 `/etc/hysteria/*`、不生成 yaml、
+    不重启服务。写/备份/校验/预检/回滚全在内核那一份实现里（`shunt_*_core`）。
   * **不自己解析内核配置**：PCC 不读 `/etc/hysteria/*.yaml`、不解析 relay.conf 的
     语法、不推断 ACL。解析口径全部在内核侧（`kctl.sh`），否则会出现第二套真相。
   * **拿不到就说拿不到**：没有 kctl / kctl 版本旧 / 命令失败，一律
     `available=false` 或 `partial=true` + 明确的 `reason`，绝不用空列表假装"没有"。
+  * **写与应用分开**：写命令回 `applied:false`（"已写入，尚未生效"），apply 是单独一步，
+    用户能"先看再应用"；apply 失败的三态（已回滚 / 回滚失败）原样透出。
 
 安全：kctl 自己就只回 `auth_set`（密码是否存在）与 `has_username`/`has_password`，
-本模块不做任何补充展开，也不把 relay 的 `raw` 行里的认证信息透出去。
+本模块不做任何补充展开，也不把 relay 的 `raw` 行里的认证信息透出去；新写入口
+的口令只回 `has_pass`，argv 回显里 `--pass` 打码。
 """
 from __future__ import annotations
 
@@ -355,17 +369,27 @@ OUTBOUND_TYPE_LABEL = {
     "http": "HTTP 代理（URL 里写账号密码，**不支持 UDP**）",
 }
 
-#: 为什么 Web 里先不做「加出站」的写入口 —— 一句话给出内核侧缺什么。
-#: 事实依据：`kctl.sh` 的 `server shunt` 分支只有 `show`（`kctl.sh:1072-1077`，
-#: 其它操作一律 INVALID_ARGUMENT 并提示"增删规则请在面板里做"）。
+#: 【历史记录 · 已被内核侧的写命令取代】这段是 PCC 2.1 第一期「只读」时留下的判断与
+#: 内核缺口清单。内核后来补齐了四条非交互写命令（`kctl.sh` 的
+#: `_kctl_cmd_shunt_outbound_add / _kctl_cmd_shunt_rule_add / _kctl_cmd_shunt_rule_delete /
+#: _kctl_cmd_shunt_apply`，真机实测通过），所以 Web 现在**有**写入口了。
+#:
+#: ⚠️ 运行期判断"能不能写"一律看 `shunt_write_availability()` /
+#: `shunt_display()["ops"]`，**不要**读这里的 `available`——它刻意保持 False，
+#: 是"当时为什么只读"的存档，不是当前状态：
+#:   * 测试把这段钉成"内核缺什么、我们如实说了"的凭据（`tests/test_hy2_egress.py`）；
+#:   * 旧前端（≤ 2.1.0）仍会读 `egress.write`，删掉会让它白屏。
 EGRESS_WRITE = {
     "available": False,
+    "historical": True,
+    "superseded_by": "ops",
     "reason": (
         "面板加出站/规则是**纯交互**流程：`hy2-panel-b.sh:3054 shunt_add_outbound` 逐项 "
         "`read -r`（名称 → 地址/URL → 账号 → 密码），没有 argv 入口；kctl 侧只有 "
         "`server shunt show` 这一条只读命令（`kctl.sh:1072-1077`，写操作回 "
         "INVALID_ARGUMENT），PCC 又不自己改 `/etc/hysteria/*.yaml`。"
         "所以第一期只做只读展示，不在 Web 里造一条会写内核配置的通路。"
+        "（历史记录：以上缺口已由内核侧补齐，现在的写入口见 `ops`。）"
     ),
     "blocked_by": [
         "kctl 没有写命令（只有 `server shunt show`）",
@@ -377,6 +401,560 @@ EGRESS_WRITE = {
         "--name N … --json`（自带 ACL 语法校验 + apply/回滚），PCC 就能把上面这张表做成表单。"
     ),
 }
+
+#: =========================================================================== 分流写操作
+#: 内核侧**已经具备**写能力（真机实测通过），PCC 只做**透传**，一个字节都不自己写：
+#:   kctl server shunt outbound add --name N --tag T --type socks5|http --addr H --port P
+#:                                  [--user U] [--pass P]
+#:   kctl server shunt rule add     --name N --match domain|keyword|ip|regexp \
+#:                                  --value EXPR --outbound TAG|direct|reject
+#:   kctl server shunt rule delete  --name N (--index I | --value EXPR)
+#:   kctl server shunt apply        --name N [--backup BAK]
+#: 三条硬边界（与只读那三条配套，缺一不可）：
+#:   1. **不写 yaml**：写/备份/静态校验/内核预检/重启/回滚全部在内核那一份实现里
+#:      （`hy2-panel-b.sh` 的 `shunt_*_core`，kctl 与原生菜单同一个实现）。
+#:   2. **写与应用分开**：写命令回 `applied:false`，前端必须提示"已写入，尚未生效"，
+#:      再单独调 `apply`。用户要能"先看再应用"。
+#:   3. **口令只回 has_pass**：argv 回显里 `--pass` 打码，`data` 里只透传 `has_pass`。
+#:
+#: 出站名（tag）字符集是**真机事故**换来的硬约束：hysteria 的 ACL 解析器只认 Go 的 `\w`
+#: = `[0-9A-Za-z_]`，名字里带 `-` `.` `@` `:` 空格 `/` `+` 或中文 → 内核 FATAL
+#: `invalid config: ... invalid syntax`，节点直接起不来。所以：
+#:   * 内核（面板 `shunt_tag_check` + kctl `_kctl_shunt_tag_msg`）是第一道闸；
+#:   * PCC 后端 `validate_outbound` 用**逐字相同**的规则再拦一次（**零 kctl 调用**）；
+#:   * PCC 前端 `web/src/lib/hy2ShuntForm.ts` 用同一条正则做**实时**校验并给人话解释。
+OUTBOUND_TAG_RE = re.compile(r"^[0-9A-Za-z_]{1,32}$")
+OUTBOUND_TAG_MAX = 32
+#: 错误文案里要原样出现的那句人话（前端/后端/测试共用同一份措辞）
+OUTBOUND_TAG_DESC = "字母 A-Z a-z、数字 0-9、下划线 _"
+OUTBOUND_TAG_WHY = ("hysteria 的 ACL 解析器只认字母数字下划线（Go 的 \\w）："
+                    "连字符 -、点 .、@、冒号 :、空格、斜杠 /、加号 +、中文都会被内核"
+                    "拒成 `invalid syntax`，节点会直接起不来")
+#: 内核内建出口名：**不能**作为新出站名，但规则里可以直接引用（kctl 的 allow_builtin=1）
+OUTBOUND_BUILTIN = ("direct", "reject", "default")
+RULE_OUTBOUND_BUILTIN = ("direct", "reject")
+
+#: `kctl server shunt rule add --match` 只认这四种（面板菜单支持更多，kctl 的契约是这四种；
+#: 见 `kctl.sh` `_kctl_cmd_shunt_rule_add` 的 case 分支）
+RULE_MATCH_TYPES = ("domain", "keyword", "ip", "regexp")
+#: 每种匹配器 → 一句说明 + 例子（前端下拉直接显示这一份，不另写）
+RULE_MATCH_LABEL = {
+    "domain": {
+        "label": "domain（域名后缀）",
+        "what": "按域名后缀匹配，子域也算命中",
+        "example": "gpt.com → 命中 gpt.com 与 api.gpt.com",
+    },
+    "keyword": {
+        "label": "keyword（关键词包含）",
+        "what": "域名/地址里包含这段字面文本就命中",
+        "example": "openai → 命中 api.openai.com、openai.org",
+    },
+    "ip": {
+        "label": "ip（IP / 网段）",
+        "what": "按目标 IP 或 CIDR 网段匹配（不做域名解析）",
+        "example": "10.0.0.0/8 或 1.2.3.4",
+    },
+    "regexp": {
+        "label": "regexp（正则）",
+        "what": "写 Go 正则，最灵活也最容易写错（内核加载时才报错）",
+        "example": "^ads\\.(x|y)$",
+    },
+}
+
+#: apply 的**五态**（内核 `shunt_apply_core` 的状态机，`hy2-panel-b.sh:3727-3736`）。
+#: 前端按这张表渲染：成功 / 已回滚 / 回滚失败，其余两态归"没生效"。
+SHUNT_APPLY_STATES = {
+    "OK": {"tone": "ok", "label": "已生效",
+           "what": "重启了该节点并轮询确认 active"},
+    "VALIDATION_FAILED": {"tone": "bad", "label": "静态校验没过",
+                          "what": "配置没通过面板的静态校验，**没有重启**（生产文件未改）"},
+    "PREFLIGHT_FAILED": {"tone": "bad", "label": "内核预检没过",
+                         "what": "内核拿候选副本真解析一遍就失败了；生产文件未改、未重启"},
+    "RESTART_FAILED": {"tone": "bad", "label": "重启失败且无备份可回滚",
+                       "what": "重启后没看到 active，也没有可回滚的备份 → 要人工修"},
+    "ROLLED_BACK": {"tone": "warn", "label": "已回滚",
+                    "what": "新配置起不来，已用写前备份回滚并确认 active（线上恢复旧配置）"},
+    "ROLLBACK_FAILED": {"tone": "bad", "label": "回滚失败",
+                        "what": "回滚后节点仍未 active → 按给出的手工命令处理"},
+}
+
+#: 写操作的能力开关（真源 = kctl 的 capabilities，不是我们猜的）
+_SHUNT_OPS_KEYS = {
+    "outbound_add": "server.shunt.outbound.add",
+    "rule_add": "server.shunt.rule.add",
+    "rule_delete": "server.shunt.rule.delete",
+    "apply": "server.shunt.apply",
+}
+
+#: 给前端的表单约束（前端不写死这些字符串：正则、字符集说明、匹配器清单都从这里取）
+SHUNT_OPS_CONSTRAINTS = {
+    "node_re": NODE_NAME_RE.pattern,
+    "tag_re": OUTBOUND_TAG_RE.pattern,
+    "tag_max": OUTBOUND_TAG_MAX,
+    "tag_desc": OUTBOUND_TAG_DESC,
+    "tag_why": OUTBOUND_TAG_WHY,
+    "tag_builtin_taken": list(OUTBOUND_BUILTIN),
+    "rule_builtin_outbounds": list(RULE_OUTBOUND_BUILTIN),
+    "types": list(SHUNT_WRITABLE_TYPES),
+    "type_labels": {k: OUTBOUND_TYPE_LABEL[k] for k in SHUNT_WRITABLE_TYPES},
+    "match_types": list(RULE_MATCH_TYPES),
+    "match_labels": {k: dict(v) for k, v in RULE_MATCH_LABEL.items()},
+    "port_min": 1,
+    "port_max": 65535,
+}
+
+
+def _ops_unknown(reason: str = "尚未查询 kctl 能力") -> dict:
+    """`ops` 块的空态（纯函数，`shunt_display` 用它兜底；collect 里会被真值覆盖）。"""
+    return {
+        "available": False,
+        "reason": reason,
+        "requires_root": True,
+        "kctl": "",
+        "ops": {k: False for k in _SHUNT_OPS_KEYS},
+        "constraints": SHUNT_OPS_CONSTRAINTS,
+        "notes": [],
+        "apply_states": {k: dict(v) for k, v in SHUNT_APPLY_STATES.items()},
+    }
+
+
+def shunt_write_availability() -> dict:
+    """能不能在 Web 里加出站 / 加规则 / 删规则 / 应用，以及为什么不能。
+
+    与 `create_availability()` 同一口径：**拿不到就说拿不到**。判定顺序是
+    角色 → kctl 在不在 → capabilities 里这四条命令是不是 supported。前端据此
+    置灰按钮并显示 reason，而不是让人点了再吃一个 403/503。
+    """
+    out = _ops_unknown("")
+    out["kctl"] = kernelcli.find_kctl(KERNEL)
+    out["notes"] = [
+        "写命令**只改该节点的 yaml，不重启**：点「写」之后必须再点「应用」，"
+        "该节点才会重启生效（断几秒）。这是刻意分开的两步，方便你先核对再加。",
+        "每次写之前内核会先备份到 /tmp/hy2-shunt-bak（备份失败就拒绝写入，不会留半截配置）。",
+        "应用（apply）会先做静态校验 + 内核预检，都过了才重启；重启后轮询确认 active，"
+        "失败会自动用写前备份回滚，并把内核原文（kernel_error）带回来。",
+    ]
+    try:
+        current = role_mod.current()
+    except Exception:                            # noqa: BLE001 - 非法 PCC_ROLE 不在本函数兜底
+        current = ""
+    if current == role_mod.CLIENT:
+        out["reason"] = ("这台机器是 client 角色：出站/分流只存在于服务端节点的配置里，"
+                         "客户端没有 nodes.manage 权限。要配分流请到服务端那台机器上操作。")
+        return out
+    if not out["kctl"]:
+        out["reason"] = ("未找到 hysteria2 的 kctl.sh（可用 PCC_KERNEL_HYSTERIA2_KCTL 指定路径）；"
+                         "没有它 PCC 不会绕开内核自己去写 /etc/hysteria，所以这台机器上没法在 Web 里改分流")
+        return out
+    caps = kernelcli.capabilities(KERNEL)
+    if caps is None:
+        out["reason"] = ("读不到 kctl.sh 的能力清单：要么这台机器的 kctl.sh 太旧（不认 `--json`），"
+                         "要么它还没有分流写命令。为了不瞎写配置，这里先禁用（升级到带 "
+                         "`server shunt outbound add / rule add / rule delete / apply` 的 kctl.sh 后刷新即可）")
+        return out
+    cmds = caps.get("commands") or {}
+    missing: list[str] = []
+    for key, cap_key in _SHUNT_OPS_KEYS.items():
+        supported = bool((cmds.get(cap_key) or {}).get("supported"))
+        out["ops"][key] = supported
+        if not supported:
+            missing.append(cap_key)
+    if missing:
+        first = cmds.get(missing[0]) or {}
+        out["reason"] = (
+            first.get("reason")
+            or f"这台机器上的 kctl.sh 缺少分流写命令：{' / '.join(missing)}"
+               "（capabilities 里不是 supported）；升级内核侧的 kctl.sh 后刷新即可，"
+               "PCC 不会绕开它自己写配置")
+        return out
+    out["available"] = True
+    return out
+
+
+def tag_error(tag: str, what: str = "出站名", *, allow_builtin: bool = False) -> str:
+    """出站名（tag）校验 → 空串表示合法，否则返回**给人看**的完整原因。
+
+    规则逐条对齐内核两道闸（`hy2-panel-b.sh` 的 `shunt_tag_check` 与 kctl 的
+    `_kctl_shunt_tag_msg`）：非空 → 字符集 → 长度 → 内建名。PCC 侧先判的好处是
+    **一次 kctl 都不用调**就能把话说清楚，而且不依赖本机有没有 root。
+    """
+    t = _str(tag)
+    if not t:
+        return f"{what}不能为空（{OUTBOUND_TAG_DESC}，1-{OUTBOUND_TAG_MAX} 位）"
+    bad = "".join(dict.fromkeys(ch for ch in t if not (ch.isascii() and (ch.isalnum() or ch == "_"))))
+    if bad:
+        return (f"{what}含非法字符 {bad!r}：{t!r}。{OUTBOUND_TAG_WHY}。"
+                f"只允许 {OUTBOUND_TAG_DESC}（1-{OUTBOUND_TAG_MAX} 位），"
+                f"例如 pccs5 / pcc_s5_01")
+    if len(t) > OUTBOUND_TAG_MAX:
+        return (f"{what}过长：{len(t)} 位（最多 {OUTBOUND_TAG_MAX} 位）。"
+                f"只允许 {OUTBOUND_TAG_DESC}")
+    if not allow_builtin and t.lower() in OUTBOUND_BUILTIN:
+        return (f"{what} {t!r} 是内核内建名（{' / '.join(OUTBOUND_BUILTIN)}），"
+                f"不能作为新的出站名；请换一个（只允许 {OUTBOUND_TAG_DESC}）")
+    return ""
+
+
+#: 规则文本 `TAG(matcher:...)` 的前缀 TAG（与 kctl `_kctl_shunt_rule_tag_prefix` 同一判定）
+_RULE_TAG_PREFIX_RE = re.compile(
+    r"^([^()\s]+)\((domain|suffix|keyword|ip|regexp|geoip|geosite|all):|^([^()\s]+)\(all\)$")
+
+
+def rule_tag_prefix(value: str) -> str:
+    """规则文本的出口名前缀（`socks01(suffix:gpt.com)` → `socks01`）；不是该形态返回空。"""
+    v = _str(value)
+    m = _RULE_TAG_PREFIX_RE.match(v)
+    if not m:
+        return ""
+    return m.group(1) or m.group(3) or ""
+
+
+def _port_value(raw) -> tuple[int, str]:
+    """端口归一化 → (port, 错误)。与 kctl 的 `--port` 语义一致：1-65535 的整数。"""
+    if raw in (None, ""):
+        return 0, "端口必须填（kctl 的 --port 是必填，没有默认值）：1-65535"
+    if isinstance(raw, bool):
+        return 0, f"端口必须是 1-65535 的整数：{raw!r}"
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0, f"端口必须是整数：{raw!r}"
+    if not (1 <= port <= 65535):
+        return 0, f"端口超出范围 1-65535：{port}"
+    return port, ""
+
+
+def _node_value(body: dict, errors: list[str]) -> str:
+    node = _str(body.get("node") or body.get("name"))
+    if not node:
+        errors.append("节点名不能为空（要改哪个节点的分流）")
+    elif not NODE_NAME_RE.match(node):
+        errors.append(f"节点名不合法：{node!r}（要求 {NODE_NAME_RE.pattern}，"
+                      "例如 default / hnode1234）")
+    return node
+
+
+def validate_outbound(body: dict) -> tuple[dict, list[str]]:
+    """校验「加出站」请求，返回 (归一化参数, 错误列表)。
+
+    规则全部来自内核：`kctl.sh` 的 `_kctl_cmd_shunt_outbound_add` 参数表 +
+    `hy2-panel-b.sh` 的 `shunt_outbound_add_core`（tag 字符集、type ∈ socks5|http、
+    addr 不许带 `://`/空白、port 1-65535）。
+    """
+    body = body if isinstance(body, dict) else {}
+    errors: list[str] = []
+    node = _node_value(body, errors)
+
+    tag = _str(body.get("tag") or body.get("name_tag"))
+    tag_err = tag_error(tag, "出站名", allow_builtin=False)
+    if tag_err:
+        errors.append(tag_err)
+
+    typ = _str(body.get("type")).lower()
+    if not typ:
+        errors.append(f"出站类型必须填（{' / '.join(SHUNT_WRITABLE_TYPES)}）")
+    elif typ not in SHUNT_WRITABLE_TYPES:
+        extra = ("；这个内核没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站"
+                 if typ in SHUNT_UNSUPPORTED_TYPES else "")
+        errors.append(f"出站类型只支持 {' / '.join(SHUNT_WRITABLE_TYPES)}，收到 {typ!r}{extra}")
+
+    addr = _str(body.get("addr") or body.get("host"))
+    if not addr:
+        errors.append("代理地址（addr）必须填：socks5/http 的主机名或 IP")
+    elif "://" in addr:
+        errors.append(f"addr 只写主机名/IP，不要带协议前缀（kctl 会直接拒）：{addr!r}"
+                      "——http 的完整 URL 由内核按 addr/port/user/pass 自己拼")
+    elif any(c.isspace() for c in addr):
+        errors.append(f"addr 不能含空白字符：{addr!r}")
+
+    port, port_err = _port_value(body.get("port"))
+    if port_err:
+        errors.append(port_err)
+
+    user = _str(body.get("user"))
+    # 口令**不做 strip**（首尾空格可能是口令的一部分），但要挡掉会破坏 argv/注入的字符
+    raw_pass = body.get("pass")
+    pwd = "" if raw_pass is None else str(raw_pass)
+    for label, val in (("用户名", user), ("密码", pwd)):
+        if any(c in val for c in "\n\r\0"):
+            errors.append(f"{label}不能含换行或 NUL 字符")
+
+    values = {"node": node, "tag": tag, "type": typ, "addr": addr,
+              "port": port, "user": user, "pass": pwd}
+    return values, errors
+
+
+def outbound_args(values: dict) -> list[str]:
+    """归一化参数 → kctl argv（**逐字**对齐 `kctl.sh` 的 --name/--tag/--type/--addr/--port/
+    --user/--pass；留空的 user/pass 一个都不传，让内核走默认）。"""
+    args = ["server", "shunt", "outbound", "add",
+            "--name", values["node"], "--tag", values["tag"],
+            "--type", values["type"], "--addr", values["addr"],
+            "--port", str(values["port"])]
+    if values.get("user"):
+        args += ["--user", values["user"]]
+    if values.get("pass"):
+        args += ["--pass", values["pass"]]
+    return args
+
+
+def validate_rule(body: dict) -> tuple[dict, list[str]]:
+    """校验「加规则」请求（`kctl server shunt rule add` 的契约）。"""
+    body = body if isinstance(body, dict) else {}
+    errors: list[str] = []
+    node = _node_value(body, errors)
+
+    match = _str(body.get("match")).lower()
+    if not match:
+        errors.append(f"匹配方式（match）必须填：{' / '.join(RULE_MATCH_TYPES)}")
+    elif match not in RULE_MATCH_TYPES:
+        errors.append(f"match 只支持 {' / '.join(RULE_MATCH_TYPES)}，收到 {match!r}"
+                      "（面板菜单还支持 suffix/geoip 等，但 kctl 的写命令只开放这四种）")
+
+    value = _str(body.get("value"))
+    if not value:
+        errors.append("匹配值（value）必须填，例如 gpt.com")
+    elif any(c in value for c in "\n\r"):
+        errors.append(f"value 不能含换行：{value!r}")
+
+    ob = _str(body.get("outbound"))
+    ob_err = tag_error(ob, "规则里的出站名", allow_builtin=True)
+    if ob_err:
+        errors.append(ob_err)
+
+    values = {"node": node, "match": match, "value": value, "outbound": ob}
+    return values, errors
+
+
+def rule_args(values: dict) -> list[str]:
+    return ["server", "shunt", "rule", "add",
+            "--name", values["node"], "--match", values["match"],
+            "--value", values["value"], "--outbound", values["outbound"]]
+
+
+def validate_rule_delete(body: dict) -> tuple[dict, list[str]]:
+    """校验「删规则」请求：`--index` 与 `--value` **必须且只能给一个**（kctl 的硬契约）。"""
+    body = body if isinstance(body, dict) else {}
+    errors: list[str] = []
+    node = _node_value(body, errors)
+
+    raw_index = body.get("index")
+    index = ""
+    if raw_index not in (None, ""):
+        text = str(raw_index).strip()
+        if not re.match(r"^[0-9]{1,6}$", text) or int(text) < 1:
+            errors.append(f"规则编号（index）必须是 ≥1 的整数（从 1 开始，见规则表第一列）：{raw_index!r}")
+        else:
+            index = str(int(text))
+    value = _str(body.get("value"))
+    if value and any(c in value for c in "\n\r"):
+        errors.append(f"规则文本（value）不能含换行：{value!r}")
+    if bool(index) == bool(value):
+        errors.append("规则编号（index）与规则文本（value）必须且只能给一个")
+    if value:
+        vtag = rule_tag_prefix(value)
+        if vtag:
+            tag_err = tag_error(vtag, "规则里的出站名", allow_builtin=True)
+            if tag_err:
+                errors.append(tag_err + "；如需删除历史遗留的非法出站名规则，"
+                                        "请改用编号删除（见规则表第一列）")
+    values = {"node": node, "index": index, "value": value}
+    return values, errors
+
+
+def rule_delete_args(values: dict) -> list[str]:
+    args = ["server", "shunt", "rule", "delete", "--name", values["node"]]
+    if values.get("index"):
+        args += ["--index", str(values["index"])]
+    else:
+        args += ["--value", values["value"]]
+    return args
+
+
+def validate_apply(body: dict) -> tuple[dict, list[str]]:
+    """校验「应用」请求：只有节点名（可选回滚备份，但 PCC 不引导用户手填，默认让内核取最新）。"""
+    body = body if isinstance(body, dict) else {}
+    errors: list[str] = []
+    node = _node_value(body, errors)
+    backup = _str(body.get("backup"))
+    if backup and (not backup.startswith("/") or any(c.isspace() for c in backup)):
+        errors.append(f"备份路径必须是绝对路径且不含空白：{backup!r}")
+    return {"node": node, "backup": backup}, errors
+
+
+def apply_args(values: dict) -> list[str]:
+    args = ["server", "shunt", "apply", "--name", values["node"]]
+    if values.get("backup"):
+        args += ["--backup", values["backup"]]
+    return args
+
+
+def _write_notes(file: str = "", verb: str = "已写入") -> list[str]:
+    where = f"（{file}）" if file else ""
+    return [
+        f"{verb}{where}，**尚未生效**：必须再点一次「应用」，这个节点才会重启加载新配置"
+        "（重启会断几秒）。",
+        "想撤销？内核在写入前已备份到 /tmp/hy2-shunt-bak；不改就直接「应用」也行，"
+        "因为它只是把当前 yaml 重启一遍。",
+    ]
+
+
+def _kctl_doc_info(doc: dict, args: list[str]) -> dict:
+    return {
+        "kctl": {
+            "code": _str(doc.get("code")) or "OK",
+            "message": _str(doc.get("message")),
+            "duration_ms": _int(doc.get("_duration_ms")),
+        },
+        # 回显"PCC 到底执行了什么"：便于核对参数；口令一律打码
+        "command": redact_args(args, ("--pass", "--obfs")),
+    }
+
+
+def add_outbound(values: dict) -> dict:
+    """`kctl server shunt outbound add` —— 唯一的写出站路径。
+
+    失败一律抛 `kernelcli.CliError`（调用方把内核 code 映射成 HTTP，不吞错）。
+    """
+    args = outbound_args(values)
+    doc = kernelcli.call(KERNEL, *args, timeout=120)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    file = _str(data.get("file"))
+    return {
+        "ok": True,
+        "action": "outbound_add",
+        "applied": bool(data.get("applied")),
+        "node": _str(data.get("name")) or values["node"],
+        "tag": _str(data.get("tag")) or values["tag"],
+        "type": _str(data.get("type")) or values["type"],
+        "addr": _str(data.get("addr")) or values["addr"],
+        "port": _int(data.get("port")) or values["port"],
+        # 只回"有没有凭据"，永远不回显明文（内核也是这么做的）
+        "has_user": bool(data.get("has_user") or values.get("user")),
+        "has_pass": bool(data.get("has_pass") or values.get("pass")),
+        "file": file,
+        "backup": _str(data.get("backup")),
+        "notes": _write_notes(file),
+        **_kctl_doc_info(doc, args),
+    }
+
+
+def add_rule(values: dict) -> dict:
+    """`kctl server shunt rule add`（幂等：同一条规则重复加 → added:false + exit 0）。"""
+    args = rule_args(values)
+    doc = kernelcli.call(KERNEL, *args, timeout=120)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    file = _str(data.get("file"))
+    added = bool(data.get("added", True))
+    notes = list(_write_notes(file))
+    if not added:
+        notes = [f"这条规则本来就在：{_str(data.get('rule')) or values['value']}"
+                 "（内核按幂等处理，没有重复写入，也没有备份）。"]
+    return {
+        "ok": True,
+        "action": "rule_add",
+        "applied": bool(data.get("applied")),
+        "added": added,
+        "duplicate": bool(data.get("duplicate", not added)),
+        "node": _str(data.get("name")) or values["node"],
+        "rule": _str(data.get("rule")),
+        "match": _str(data.get("match")) or values["match"],
+        "value": _str(data.get("value")) or values["value"],
+        "outbound": _str(data.get("outbound")) or values["outbound"],
+        "index": _int(data.get("index")),
+        "file": file,
+        "backup": _str(data.get("backup")),
+        "notes": notes,
+        **_kctl_doc_info(doc, args),
+    }
+
+
+def delete_rule(values: dict) -> dict:
+    """`kctl server shunt rule delete`（--index 或 --value 二选一）。"""
+    args = rule_delete_args(values)
+    doc = kernelcli.call(KERNEL, *args, timeout=120)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    file = _str(data.get("file"))
+    return {
+        "ok": True,
+        "action": "rule_delete",
+        "applied": bool(data.get("applied")),
+        "removed": bool(data.get("removed", True)),
+        "node": _str(data.get("name")) or values["node"],
+        "rule": _str(data.get("rule")),
+        "index": _int(data.get("index")) or _int(values.get("index")),
+        "remaining": _int(data.get("remaining")),
+        "file": file,
+        "backup": _str(data.get("backup")),
+        "notes": _write_notes(file, "已删除"),
+        **_kctl_doc_info(doc, args),
+    }
+
+
+def _apply_payload(data: dict, values: dict, args: list[str]) -> dict:
+    """把内核 apply 的 payload 收敛成前端三态展示要的字段（成功/失败共用一份）。"""
+    # 五态之一（OK / ROLLED_BACK / ROLLBACK_FAILED / VALIDATION_FAILED / PREFLIGHT_FAILED /
+    # RESTART_FAILED）；字段缺失时按 ok 兜底，绝不编一个"成功"
+    state = _str(data.get("code")) or ("OK" if data.get("ok") else "INTERNAL")
+    unit = _str(data.get("unit")) or f"hysteria-server@{values['node']}.service"
+    file = _str(data.get("file"))
+    rollback_backup = _str(data.get("rollback_backup"))
+    manual = ""
+    if rollback_backup and file:
+        manual = f"cp {rollback_backup} {file} && systemctl restart {unit}"
+    errs = data.get("errors") if isinstance(data.get("errors"), list) else []
+    tail = data.get("log_tail") if isinstance(data.get("log_tail"), list) else []
+    return {
+        "ok": bool(data.get("ok")) and state == "OK",
+        "action": "apply",
+        "node": _str(data.get("name")) or values["node"],
+        "state": state,
+        "state_label": (SHUNT_APPLY_STATES.get(state) or {}).get("label", state),
+        "file": file,
+        "unit": unit,
+        "validated": bool(data.get("validated")),
+        "preflight": _str(data.get("preflight")),
+        "preflight_detail": _str(data.get("preflight_detail")),
+        "restarted": bool(data.get("restarted")),
+        "rolled_back": bool(data.get("rolled_back")),
+        "rollback_verified": bool(data.get("rollback_verified")),
+        "rollback_backup": rollback_backup,
+        "failed_config_backup": _str(data.get("failed_config_backup")),
+        "backup": rollback_backup,
+        "unit_state": _str(data.get("unit_state")),
+        "final_state": _str(data.get("final_state")),
+        # 内核原文（FATAL 那一行）：前端原样显示，不换写成"失败了"
+        "kernel_error": _str(data.get("kernel_error")),
+        "errors": [str(x) for x in errs][:20],
+        "log_tail": [str(x) for x in tail][-20:],
+        # 回滚失败时给用户能直接粘的命令
+        "manual_command": manual,
+        "message": _str(data.get("message")),
+        "command": redact_args(args, ("--pass", "--obfs")),
+    }
+
+
+def apply_shunt(values: dict) -> dict:
+    """`kctl server shunt apply` —— **单独一步**：静态校验 → 内核预检 → 重启 → 确认 active。
+
+    成功返回 `applied:True` + 三态字段；失败**抛 CliError**（内核 code 是五态之一，
+    data 里带 kernel_error / rollback_backup / manual_command），由 API 层原样透出。
+    """
+    args = apply_args(values)
+    doc = kernelcli.call(KERNEL, *args, timeout=180)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    out = _apply_payload(data, values, args)
+    out["applied"] = out["ok"]
+    out["kctl"] = {
+        "code": _str(doc.get("code")) or "OK",
+        "message": _str(doc.get("message")),
+        "duration_ms": _int(doc.get("_duration_ms")),
+    }
+    out["notes"] = [
+        f"已生效：{out['unit']} 已重启并确认 active"
+        + (f"（内核预检：{out['preflight']}）" if out["preflight"] else ""),
+    ]
+    return out
 
 
 def classify_matcher(matcher: str) -> tuple[str, str]:
@@ -431,14 +1009,16 @@ def parse_rule(raw: str, index: int = 0) -> dict:
     }
 
 
-def shunt_display(shunt: dict | None) -> dict:
+def shunt_display(shunt: dict | None, ops: dict | None = None) -> dict:
     """把 `kctl server shunt show --json` 的原始结构收敛成"看得见"的展示模型。
 
     这一层是**纯函数**（不碰 kctl、不碰文件），前端只负责画：
       * `outbounds[]`：名称 / 类型 / 地址 / 有没有账号密码 / 是不是默认出口 / 类型是否被内核支持；
       * `rules[]`：条件（域名或 IP）→ 出口，外加"这个出口在不在出站清单里"；
       * `default_outbound`：内核语义是 **outbounds 第一项**（`kctl.sh:838-839`），
-        一条规则都不命中时走它 —— 不是"默认直连"。
+        一条规则都不命中时走它 —— 不是"默认直连"；
+      * `ops`：**写能力**（加出站 / 加规则 / 删规则 / 应用）。真值由调用方（collect）注入，
+        这里只负责兜底成"尚未查询"，保持本函数可被单测直接调用。
 
     没有任何出站/规则时给明确空态文案（`empty=True` + `empty_reason`），
     而不是一张空表格；读不到时 `available=False` + `unavailable_reason`，不假装没有。
@@ -506,6 +1086,9 @@ def shunt_display(shunt: dict | None) -> dict:
             "没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站——"
             "想「链下一跳」只能在下游机器上开一个 socks5（比如另跑一个 hysteria 客户端）再指过去。"
         ),
+        # 现在的写入口（加出站 / 加规则 / 删规则 / 应用）——真值由 collect 注入
+        "ops": ops if isinstance(ops, dict) else _ops_unknown(),
+        # ⚠️ 历史字段（第一期只读时的说明），运行期请读 `ops`；保留是为了旧前端不白屏
         "write": EGRESS_WRITE,
     }
     if empty:
@@ -693,8 +1276,12 @@ def create_args(values: dict) -> list[str]:
     return args
 
 
-def redact_args(args: list[str]) -> list[str]:
-    """回显给前端的命令里把 obfs 口令打码（它是口令，不是路径）。"""
+def redact_args(args: list[str], secret_flags: tuple[str, ...] = ("--obfs",)) -> list[str]:
+    """回显给前端的命令里把**口令**打码（它们是口令，不是路径）。
+
+    `secret_flags` 默认只挡 obfs（建节点）；分流写出站时传 `("--pass", "--obfs")`
+    —— 口令绝不出现在 `command` 数组里（它会被前端画到界面上，也可能进日志）。
+    """
     out: list[str] = []
     hide = False
     for a in args:
@@ -703,7 +1290,7 @@ def redact_args(args: list[str]) -> list[str]:
             hide = False
             continue
         out.append(a)
-        if a == "--obfs":
+        if a in secret_flags:
             hide = True
     return out
 
@@ -748,7 +1335,11 @@ def create_node(values: dict) -> dict:
 
 # =========================================================================== 聚合
 def collect(role: str | None = None, node: str | None = None) -> dict:
-    """返回 HY2 的节点 / 中继 / 分流只读视图。**只读**：不改任何文件。"""
+    """返回 HY2 的节点 / 中继 / 分流只读视图 + 写能力（`ops`）。
+
+    **不写任何文件**：写能力只查 kctl 的 capabilities（"能不能写"），真写发生在
+    `api_hy2` 的四个写端点里，而且仍然是透传给 kctl。
+    """
     if role is None:
         try:
             role = role_mod.current()
@@ -768,6 +1359,7 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
         view["shunt"]["reason"] = view["reason"]
         # 出站/分流的展示模型跟着说同一个原因（不是"没有出站"，是"读不到"）
         view["egress"]["unavailable_reason"] = view["reason"]
+        view["egress"]["ops"] = shunt_write_availability()   # 必然 available=false + 原因
         view["create"] = create_availability()      # 这里必然 available=false + 原因
         return view
 
@@ -838,7 +1430,10 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
     }
     # 「出站与分流」的展示模型：由上面读到的 shunt 原始结构**纯函数**收敛而来，
     # 不额外调 kctl、不做第二次解析（前端只画，不在前端再算一遍"条件 → 出口"）。
-    view["egress"] = shunt_display(view["shunt"])
+    # 写能力（加出站/加规则/删规则/应用）单独查一次 kctl capabilities：它决定前端
+    # 的按钮是亮着还是灰着 + 灰着的原因。与只读数据分开，是因为"能读"不等于"能写"
+    # （老 kctl 只有 show）。
+    view["egress"] = shunt_display(view["shunt"], shunt_write_availability())
     view["partial"] = bool(partial_fields)
     view["partial_fields"] = partial_fields[:40]
     view["available"] = got_any
