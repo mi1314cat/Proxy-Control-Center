@@ -467,7 +467,10 @@ PrivateTmp=yes
 ProtectSystem=full
 # 整机出口要写 systemd/pam 的全局代理环境。不加这条，
 # ProtectSystem=full 会让 /etc 只读，写入报 EROFS（实测踩过）。
-ReadWritePaths=$DATA $ETC -/etc/environment.d -/etc/profile.d
+# 内核写操作（HY2 建节点会往 /etc/hysteria 复制证书、写节点 yaml）必须可写，
+# 否则子进程继承 ProtectSystem=full 的只读 /etc，cp 直接 EROFS（实测：
+# 内核报"证书复制失败: /home/web/certs/…"，真实原因是 /etc 只读）。
+ReadWritePaths=$DATA $ETC /etc/hysteria -/etc/environment.d -/etc/profile.d
 RuntimeDirectory=pcc-$ROLE
 StateDirectory=pcc-$ROLE
 
