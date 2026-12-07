@@ -19,7 +19,7 @@ import {
 } from '../lib/consoleNav'
 import {
   Badge, Card, CardHeader, EmptyState, Field, KV, PageHeader, ProjectMark,
-  RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal,
+  RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal, Progress,
 } from '../components/ui'
 import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
 import {
@@ -564,6 +564,9 @@ export default function KernelWorkspace() {
   const [pcc, setPcc] = useState<PccVersion | null>(null)
   /** 危险动作的一次性确认（停止 / 更新内核 / 卸载共用同一个弹窗） */
   const [danger, setDanger] = useState<DangerSpec | null>(null)
+  /** 「更新内核」弹窗（备份 → 校验 → 预检 → 重启 → 验证 → 失败自动回退）。
+   *  只有 HY2 走这条路：它的 kctl 声明了 server.upgrade；其它内核点了仍是原来的终端/菜单。 */
+  const [upgradeOpen, setUpgradeOpen] = useState(false)
   /** "这条命令要在机器上执行"的说明弹窗（重新分发 kctl / 更新 PCC） */
   const [cmdSpec, setCmdSpec] = useState<CommandSpec | null>(null)
 
@@ -706,6 +709,8 @@ export default function KernelWorkspace() {
    */
   const runAction = (a: ActionDef) => {
     if (readonly) { push('err', '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'); return }
+    // HY2 更新内核：从「原生功能」Tab 的动作列表直接点也是同一件事（同 askDanger 的分流）
+    if (projectId === 'hysteria2' && a.id === 'core.update_kernel') { setUpgradeOpen(true); return }
     if (nodeCreateGoesToForm(projectId, a.id)) { setTab(HY2_NODE_FORM_TAB as TabId); return }
     if (ptyIds.has(`${projectId}/${a.id}`)) {
       navigate(consoleUrl(actionTarget(hostId, projectId, currentRole, a.id)))
@@ -745,10 +750,19 @@ export default function KernelWorkspace() {
     installDir: core?.install_dir || '（未检出安装目录）',
   }), [project, projectId, core, roleLabel])
 
-  /** 危险动作的二次确认：**一个**入口，顶部操作条与 ① 都调它。 */
+  /** 危险动作的二次确认：**一个**入口，顶部操作条与 ① 都调它。
+   *
+   *  ⚠ HY2 的「更新内核」是例外：它不再是"跳终端点菜单"，而是 PCC 的一键升级
+   *  （备份→校验→预检→重启→验证→失败自动回退，走 `/api/kernels/<p>/upgrade`）。
+   *  在这里分流（而不是改每个按钮），保证顶部操作条与 ① 两个入口行为一致、
+   *  且**不会**先弹一个通用确认再弹一个升级预览（两次确认=用户骂的那种）。 */
   const askDanger = useCallback((kind: DangerKind, action: ActionDef) => {
+    if (kind === 'update' && projectId === 'hysteria2' && action.id === 'core.update_kernel') {
+      setUpgradeOpen(true)
+      return
+    }
     setDanger(buildDanger(kind, action, dangerCtx))
-  }, [dangerCtx])
+  }, [dangerCtx, projectId])
 
   if (loading) {
     return <div className="flex h-56 items-center justify-center gap-2.5 text-[13px] text-muted"><Spinner /> 加载内核工作区…</div>
@@ -969,6 +983,22 @@ export default function KernelWorkspace() {
       {/* 危险动作的二次确认（停止 / 更新内核 / 卸载）与"要在机器上执行"的命令说明
           （重新分发 kctl / 更新 PCC）：各一份实现，四个入口共用。 */}
       <DangerModal spec={danger} onClose={() => setDanger(null)} onConfirm={runAction} />
+
+      {/* 更新内核：预览（当前/目标/会重启哪些单元/断流预估）→ 二次确认 → 进度 → 三态结果。
+          只透传 kctl server upgrade；PCC 不下载二进制、不碰 systemd。 */}
+      {isHy2 && (
+        <KernelUpgradeModal
+          open={upgradeOpen}
+          projectId={projectId}
+          currentVersion={core?.engine_version || core?.project_version || ''}
+          onClose={() => setUpgradeOpen(false)}
+          onGotoTerminal={() => {
+            setUpgradeOpen(false)
+            navigate(consoleUrl(actionTarget(hostId, projectId, currentRole, 'core.update_kernel')))
+          }}
+          onDone={() => { void load(); void loadKctl(true) }}
+        />
+      )}
       <CommandModal spec={cmdSpec} onClose={() => setCmdSpec(null)} />
       <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)} />
     </div>
@@ -2768,5 +2798,429 @@ function MihomoStructureTab() {
         )}
       </div>
     </div>
+  )
+}
+
+/* ================================================================== 内核升级
+ * 用户原话："我更新内核之后，它会自己去重启，尝试能否重启成功。成功就成功；
+ *           如果重启失败，应该有个回退，返回原本的内核版本。可以做到吗？"
+ *
+ * 能。但**不是**在这里实现的：备份 → 下载 → 校验 sha256 → 配置预检 → 原子替换 →
+ * 逐个重启 → 每个都验证 → 失败自动回退并复核，全部是内核侧 `kctl server upgrade`
+ * 那一份状态机（hysteria2-core rev 13）。网页这一层只做三件事：
+ *   ① 预览（`GET /api/kernels/<project>/upgrade`，透传 `--dry-run`）：当前版本 /
+ *      目标版本 / **会重启哪些单元** / 断流预估；
+ *   ② 二次确认后 `POST`（admin + 审计）开一个 job，按 700ms 轮询进度；
+ *   ③ 完成后按内核给的**五态**画三种颜色：成功 / 已回退 / 回滚失败（原文 + 备份路径）。
+ * PCC 不下载二进制、不碰 systemd、不重算状态 —— 内核说 rolled_back 就是 rolled_back。
+ */
+interface UpgradeUnitRow {
+  name: string; unit: string; node: string; kind: string
+  state_before: string; state_after: string
+  left_untouched: boolean; restarted: boolean
+  restart_ms: number | null; verify_ok: boolean | null
+  port: number | null; port_listening: boolean | null
+  rollback_restarted: boolean
+}
+interface UpgradeEstimate {
+  active_units?: number; units?: number; per_unit_ms?: number
+  sequential_ms?: number; mode?: string; note?: string; restart_units?: string[]
+}
+interface UpgradePlanRow {
+  project: string; available: boolean; supported: boolean
+  reason: string; needs: string[]; hint?: string
+  from_version: string; to_version: string; upgradable: boolean | null
+  units: UpgradeUnitRow[]; restart_units: string[]
+  estimate: UpgradeEstimate
+  verify: { mode?: string; expected_sha256?: string; asset_url?: string; size?: number }
+  kernel_code: string; kernel_message: string
+}
+interface UpgradeJobRow {
+  id: string; project: string; state: string; kernel_state: string
+  label: string; tone: string; stage: string; pct: number
+  stages: { stage: string; pct: number; detail: string }[]
+  started_at: number; ended_at: number | null
+  message: string; error: string
+  from_version: string; to_version: string
+  rolled_back: boolean; rollback_verified: boolean
+  binary_backup: string; kernel_error: string
+  manual_commands: string[]
+  units: UpgradeUnitRow[]
+  per_node: { name: string; preflight: string; config_ok: boolean | null; reason: string }[]
+  result?: { data?: { errors?: string[]; log_tail?: string[]; notes?: string[]; verify?: { mode?: string }; estimate?: UpgradeEstimate } } | null
+}
+
+/** 内核 stage（`--progress-file` 里的 stage 字段）→ 中文 */
+const UPGRADE_STAGE_LABEL: Record<string, string> = {
+  queued: '排队',
+  resolve: '解析目标版本',
+  download: '下载产物',
+  verify: '校验 sha256',
+  preflight: '配置预检（新二进制解析每个节点 yaml）',
+  backup: '备份旧二进制与单元状态',
+  replace: '原子替换二进制',
+  reload: 'systemctl daemon-reload',
+  restart: '逐个重启单元',
+  rollback: '自动回退',
+  'dry-run': '只读预演',
+  noop: '无需动作',
+  ok: '完成',
+}
+
+/** 五态 → 语义色。**不重算**：只映射内核 data.code。 */
+function upgradeTone(kernelState: string, jobState: string): 'ok' | 'warn' | 'bad' | 'info' | 'neutral' {
+  const k = (kernelState || '').toUpperCase()
+  if (k === 'OK' || k === 'NOOP') return 'ok'
+  if (k === 'ROLLED_BACK') return 'warn'
+  if (k === 'ROLLBACK_FAILED' || k === 'PREFLIGHT_FAILED') return 'bad'
+  if (jobState === 'running' || jobState === 'queued') return 'info'
+  return 'bad'
+}
+
+function upgradeStateText(job: UpgradeJobRow): string {
+  const k = (job.kernel_state || '').toUpperCase()
+  if (k === 'OK') return '升级成功'
+  if (k === 'NOOP') return '已是目标版本（什么都没做）'
+  if (k === 'PREFLIGHT_FAILED') return '已中止：生产未改动'
+  if (k === 'ROLLED_BACK') return '已自动回退到升级前版本'
+  if (k === 'ROLLBACK_FAILED') return '回滚失败：需要人工'
+  if (job.state === 'error') return '失败'
+  return job.label || job.state
+}
+
+/** 「更新内核」弹窗：预览 → 确认 → 进度 → 三态结果。全过程一个组件，避免"点了之后没下文"。 */
+function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTerminal, onDone }:
+  { open: boolean; projectId: string; currentVersion: string
+    onClose: () => void; onGotoTerminal: () => void; onDone: () => void }) {
+  const { push } = useToast()
+  const [plan, setPlan] = useState<UpgradePlanRow | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState('')
+  const [reinstall, setReinstall] = useState(false)
+  const [job, setJob] = useState<UpgradeJobRow | null>(null)
+  const [starting, setStarting] = useState(false)
+  const jobId = job?.id ?? ''
+  const running = !!job && ['queued', 'running'].includes(job.state)
+
+  /** 打开就取预览：这一步只读，不会下载/替换/重启（内核侧 --dry-run） */
+  useEffect(() => {
+    if (!open) return
+    let stop = false
+    setPlan(null); setErr(''); setJob(null); setReinstall(false)
+    setLoading(true)
+    api.get<UpgradePlanRow>(`/api/kernels/${projectId}/upgrade`)
+      .then((p) => { if (!stop) setPlan(p) })
+      .catch((e) => { if (!stop) setErr(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (!stop) setLoading(false) })
+    return () => { stop = true }
+  }, [open, projectId])
+
+  /** 轮询任务：进度来自内核写的 --progress-file（stage/pct/detail） */
+  useEffect(() => {
+    if (!jobId) return
+    let stop = false
+    let timer: number | undefined
+    const tick = async () => {
+      if (stop) return
+      try {
+        const j = await api.get<UpgradeJobRow>(`/api/kernels/${projectId}/upgrade/jobs/${jobId}`)
+        setJob(j)
+        if (['queued', 'running'].includes(j.state)) {
+          timer = window.setTimeout(tick, 700)
+        } else {
+          onDone()
+        }
+      } catch (e) {
+        if (!stop) setErr(e instanceof Error ? e.message : String(e))
+        timer = window.setTimeout(tick, 2500)
+      }
+    }
+    void tick()
+    return () => { stop = true; if (timer) window.clearTimeout(timer) }
+  }, [jobId, projectId, onDone])
+
+  const begin = async () => {
+    setStarting(true)
+    setErr('')
+    try {
+      const r = await api.post<{ job_id: string }>(`/api/kernels/${projectId}/upgrade`, {
+        to: 'latest',
+        reinstall,
+        confirm: 'kernel.upgrade',
+      })
+      const j = await api.get<UpgradeJobRow>(`/api/kernels/${projectId}/upgrade/jobs/${r.job_id}`)
+      setJob(j)
+      push('info', '已开始：备份 → 校验 → 预检 → 重启 → 验证（失败会自动回退）')
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setErr(msg)
+      push('err', msg)
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  if (!open) return null
+  const tone = job ? upgradeTone(job.kernel_state, job.state) : 'info'
+  const restartUnits = plan?.restart_units?.length
+    ? plan.restart_units
+    : (plan?.units ?? []).filter((u) => u.state_before === 'active').map((u) => u.unit || u.name)
+  const errors = job?.result?.data?.errors ?? []
+  const kernelLog = (job?.result?.data?.log_tail ?? []).slice(-8)
+
+  return (
+    <Modal open onClose={running ? () => {} : onClose} width="lg"
+      title={<span className="flex items-center gap-2">
+        <ArrowUpCircle size={14} className="text-accent" /> 更新内核
+        <span className="text-[11px] font-normal text-faint">备份 → 校验 → 预检 → 重启 → 验证 → 失败自动回退</span>
+      </span>}
+      footer={running ? (
+        <span className="text-[11px] text-faint">执行中（不可关闭）：内核正在逐个重启单元并验证</span>
+      ) : (
+        <>
+          <button className="btn-outline" onClick={onClose}>关闭</button>
+          {plan?.supported && !job && (
+            <button className="btn-primary" disabled={starting || loading} onClick={() => { void begin() }}>
+              {starting ? <Spinner className="h-3 w-3" /> : <ArrowUpCircle size={13} />}
+              {reinstall ? '开始更新（强制重装同版本）' : '开始更新'}
+            </button>
+          )}
+        </>
+      )}>
+      {err && (
+        <div className="tone-bad tone-panel mb-2 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
+          {err}
+        </div>
+      )}
+
+      {loading && !plan && (
+        <div className="flex h-24 items-center justify-center gap-2 text-[12px] text-muted">
+          <Spinner /> 正在问内核：当前版本 / 目标版本 / 会重启哪些单元…
+        </div>
+      )}
+
+      {/* ---- 不支持：如实说清楚"缺什么"，并给回老路的入口 ---- */}
+      {plan && !plan.supported && (
+        <div className="space-y-3">
+          <div className="tone-warn tone-panel rounded-lg border px-3 py-2.5 text-[11.5px] leading-relaxed">
+            <div className="mb-1 flex items-center gap-1.5 font-medium">
+              <AlertTriangle size={13} /> 这个内核在 PCC 里还做不到「一键升级」
+            </div>
+            <div className="text-muted">{plan.reason || '内核没有声明 server.upgrade 能力'}</div>
+          </div>
+          {plan.needs?.length > 0 && (
+            <div className="rounded-lg border border-line bg-elevated/60 p-3">
+              <div className="mb-1.5 text-[11.5px] font-medium text-ink">要补什么才能支持</div>
+              <ul className="space-y-1">
+                {plan.needs.map((t, i) => (
+                  <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
+                    <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-current opacity-60" />
+                    <span className="min-w-0 break-words">{t}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="text-[11px] text-faint">
+            PCC 不会假装能升：这条弹窗就是内核能力的原样回答。要继续用内核自己的交互菜单，点下面。
+          </div>
+        </div>
+      )}
+
+      {/* ---- 预览（还没开始） ---- */}
+      {plan?.supported && !job && (
+        <div className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2">
+              <div className="text-[10.5px] text-faint">当前版本</div>
+              <div className="font-mono text-[12.5px]">{plan.from_version || currentVersion || '未知'}</div>
+            </div>
+            <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2">
+              <div className="text-[10.5px] text-faint">目标版本</div>
+              <div className="font-mono text-[12.5px]">{plan.to_version || '（上游最新）'}</div>
+            </div>
+            <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2">
+              <div className="text-[10.5px] text-faint">能否升级</div>
+              <div className="text-[12px]">
+                {plan.upgradable === false
+                  ? <Badge tone="neutral">已是最新（产物一致）</Badge>
+                  : <Badge tone="ok">可升级</Badge>}
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-warn/30 bg-warn-soft/50 p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-warn">
+              <AlertTriangle size={12} /> 会重启这些单元（执行期间它们各有约 1~3 秒断流）
+            </div>
+            {restartUnits.length === 0 ? (
+              <div className="text-[11.5px] text-muted">
+                没有需要重启的单元（这台机器上没有 active 的 hysteria-server 实例）
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {restartUnits.map((u) => (
+                  <span key={u} className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[11px]">{u}</span>
+                ))}
+              </div>
+            )}
+            {plan.estimate?.note && (
+              <div className="mt-1.5 text-[11px] leading-relaxed text-muted">{plan.estimate.note}</div>
+            )}
+          </div>
+
+          <div className="rounded-lg border border-line bg-elevated/60 p-3 text-[11.5px] leading-relaxed text-muted">
+            <div className="mb-1 font-medium text-ink">会做什么（全在内核侧完成，PCC 不下载不替换）</div>
+            <ol className="ml-4 list-decimal space-y-0.5">
+              <li>从上游下产物，并与 release 的 sha256 比对（对不上就**中止，生产不动**）</li>
+              <li>用**新二进制**把每个节点的 yaml 真解析一遍（有节点解析失败 → 中止，不换）</li>
+              <li>备份旧二进制 + 记录所有单元状态（备份路径执行后给你）</li>
+              <li>原子替换 → daemon-reload → 逐个重启 active 单元</li>
+              <li>每个单元都要 is-active 稳定 1.5s + 端口在听；**任一失败 → 自动换回旧版本并复核**</li>
+            </ol>
+            <div className="mt-1.5 text-[11px] text-faint">
+              校验方式：{plan.verify?.mode === 'local-file' ? '本地产物（无上游 digest 可比对）' : '上游 release digest'} · 停着的实例不会被启动
+            </div>
+          </div>
+
+          {plan.upgradable === false && (
+            <label className="flex items-start gap-2 rounded-lg border border-line bg-elevated/60 px-3 py-2 text-[11.5px] leading-relaxed">
+              <input type="checkbox" className="mt-0.5" checked={reinstall}
+                onChange={(e) => setReinstall(e.target.checked)} />
+              <span>
+                <b>强制重装同版本</b>（<span className="font-mono text-[11px]">--reinstall</span>）：
+                产物与当前二进制 sha256 相同，默认**不重启**；勾上才会走完整条"替换 + 重启 + 验证"。
+              </span>
+            </label>
+          )}
+        </div>
+      )}
+
+      {/* ---- 执行中 / 结果 ---- */}
+      {job && (
+        <div className="space-y-3">
+          <div className="flex items-center gap-2">
+            <Badge tone={tone} dot>{upgradeStateText(job)}</Badge>
+            <span className="text-[11px] text-faint">
+              {job.state === 'running'
+                ? `${UPGRADE_STAGE_LABEL[job.stage] ?? job.stage} · ${job.pct}%`
+                : `${job.from_version || '?'} → ${job.to_version || '?'}`}
+            </span>
+            {running && <Spinner className="h-3 w-3" />}
+          </div>
+          <Progress value={job.state === 'running' ? job.pct : 100}
+            tone={tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : tone === 'bad' ? 'bad' : 'accent'} />
+
+          {running && (
+            <div className="max-h-40 space-y-0.5 overflow-auto rounded-lg border border-line bg-elevated/40 p-2 font-mono text-[10.5px] text-muted">
+              {job.stages.slice(-14).map((s, i) => (
+                <div key={i} className="truncate">
+                  <span className="text-faint">[{String(s.pct).padStart(3, ' ')}%]</span>{' '}
+                  <span className="text-ink">{UPGRADE_STAGE_LABEL[s.stage] ?? s.stage}</span>
+                  {s.detail ? ` — ${s.detail}` : ''}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {job.message && (
+            <div className={clsx('rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed',
+              tone === 'ok' ? 'border-ok/30 bg-ok-soft/40 text-ink'
+                : tone === 'warn' ? 'border-warn/30 bg-warn-soft/50 text-ink'
+                  : 'border-danger/30 bg-danger-soft/40 text-ink')}>
+              {job.message}
+            </div>
+          )}
+
+          {/* 三态各自的"现场"：成功给版本+备份；已回退给内核原文+备份；回滚失败给命令 */}
+          {!running && job.units?.length > 0 && (
+            <div className="overflow-hidden rounded-lg border border-line">
+              <table className="w-full text-[11px]">
+                <thead className="bg-elevated/60 text-faint">
+                  <tr>
+                    <th className="px-2 py-1 text-left font-medium">单元</th>
+                    <th className="px-2 py-1 text-left font-medium">升级前</th>
+                    <th className="px-2 py-1 text-left font-medium">现在</th>
+                    <th className="px-2 py-1 text-left font-medium">重启</th>
+                    <th className="px-2 py-1 text-left font-medium">验证</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {job.units.map((u) => (
+                    <tr key={u.unit || u.name} className="border-t border-line">
+                      <td className="px-2 py-1 font-mono">{u.name}</td>
+                      <td className="px-2 py-1">{u.state_before || '—'}</td>
+                      <td className="px-2 py-1">{u.state_after || '—'}</td>
+                      <td className="px-2 py-1">
+                        {u.left_untouched ? <span className="text-faint">未动（本来停着）</span>
+                          : u.restarted
+                            ? <span>{u.restart_ms != null ? `${u.restart_ms}ms` : '已重启'}</span>
+                            : <span className="text-faint">—</span>}
+                      </td>
+                      <td className="px-2 py-1">
+                        {u.verify_ok === true ? <Badge tone="ok">通过</Badge>
+                          : u.verify_ok === false ? <Badge tone="bad">失败</Badge>
+                            : <span className="text-faint">—</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {job.binary_backup && (
+            <div className="flex items-center gap-2 text-[11px] text-muted">
+              <Archive size={12} className="shrink-0" />
+              <span className="min-w-0 flex-1 truncate font-mono">{job.binary_backup}</span>
+              <CopyButton text={job.binary_backup} label="复制备份路径" />
+            </div>
+          )}
+
+          {job.rolled_back && (
+            <div className="rounded-lg border border-warn/30 bg-warn-soft/40 p-3 text-[11.5px] leading-relaxed">
+              <div className="mb-1 font-medium text-warn">
+                已回退：{job.rollback_verified ? '单元复核回到升级前状态' : '但复核未通过'}
+              </div>
+              <div className="text-muted">
+                旧版本已换回 <span className="font-mono">{job.from_version || '（升级前版本）'}</span>；
+                备份在 <span className="font-mono text-[10.5px]">{job.binary_backup || '（见内核输出）'}</span>，
+                同目录还有 <span className="font-mono text-[10.5px]">restore.sh</span> 可手工再执行一次。
+              </div>
+            </div>
+          )}
+
+          {job.kernel_error && (
+            <div className="rounded-lg border border-line bg-elevated/60 p-2">
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-[11px] font-medium text-ink">内核原文（journalctl）</span>
+                <CopyButton text={job.kernel_error} label="复制" />
+              </div>
+              <pre className="max-h-32 overflow-auto whitespace-pre-wrap font-mono text-[10.5px] text-muted">{job.kernel_error}</pre>
+            </div>
+          )}
+
+          {errors.length > 0 && (
+            <ul className="space-y-0.5 rounded-lg border border-line bg-elevated/40 p-2 text-[11px] leading-relaxed text-muted">
+              {errors.slice(0, 8).map((t, i) => <li key={i} className="break-words">· {t}</li>)}
+            </ul>
+          )}
+
+          {job.manual_commands?.length > 0 && (
+            <div className="rounded-lg border border-danger/30 bg-danger-soft/30 p-2">
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-[11px] font-medium text-danger">手工恢复命令（可直接粘贴）</span>
+                <CopyButton text={job.manual_commands.join('\n')} label="全部复制" />
+              </div>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[10.5px] text-ink">{job.manual_commands.join('\n')}</pre>
+            </div>
+          )}
+
+          {kernelLog.length > 0 && !job.kernel_error && (
+            <pre className="max-h-28 overflow-auto rounded-lg border border-line bg-elevated/40 p-2 font-mono text-[10.5px] text-muted">{kernelLog.join('\n')}</pre>
+          )}
+        </div>
+      )}
+    </Modal>
   )
 }
