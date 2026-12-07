@@ -32,6 +32,7 @@ import {
  *  先「解决什么问题」，再「什么时候别用」，最后一句「风险」。 */
 
 import { DoctorNodeLamp, Hy2DoctorChip } from './Hy2Doctor'
+import { reloadDoctorAfterWrite, setDoctorFocus, useDoctor } from '../lib/hy2Doctor'
 
 export interface Hy2Feature {
   key: string
@@ -126,7 +127,8 @@ export const HY2_FEATURES: Hy2Feature[] = [
       + '认证与 SNI）、client-relay.yaml（真正喂给客户端的配置）、hysteria-relayclient.service（独立单元）。'
       + '看懂这四件产物的状态，就知道"我到底配了几条映射、服务端信息齐不齐、单元在不在"。',
     when: '别指望"改完映射就生效"：加/删只改 relay.conf，必须再点「应用」（或 `kctl server relay apply`）'
-      + '才会重启中继客户端。中继服务端（relay-server.conf：连哪台 HY2 + 认证）本版仍要在内核菜单里写一次。',
+      + '才会重启中继客户端。中继服务端（relay-server.conf：连哪台 HY2 + 认证）现在能在外面的'
+      + '三步向导第 1 步直接改并保存（内核备份+原子写+幂等），改完同样要点「应用」才生效。',
     risk: '应用会重启中继客户端（断几秒）。端口占用、本地端口已被另一条映射占用都会在"加映射"时就被内核拒绝；'
       + 'apply 失败会自动回滚上一份配置，但第一次下发失败没有备份可回，会停掉服务并把内核 FATAL 原文给你。',
   },
@@ -942,6 +944,8 @@ export function Hy2CreateNode({ view, onCreated }:
   /** 自动挑选端口/区间时的忙闲与错误（按钮上的 Spinner 与说明） */
   const [pickBusy, setPickBusy] = useState<'' | 'port' | 'hop'>('')
   const [pickErr, setPickErr] = useState('')
+  /** 端口预检（`ports/check`）**自己失败**时的黄条：不拦创建，但绝不静默吞掉 */
+  const [portWarn, setPortWarn] = useState('')
   /** 「自动挑一个空闲端口」的结果（显示"已检测空闲 / 扫描 xx ms"） */
   const [portInfo, setPortInfo] = useState<Hy2PortCheck | null>(null)
   /** 「自动挑选」挑出来的跳跃区间预览：将使用 30000-30009（已检测空闲） */
@@ -1120,7 +1124,7 @@ export function Hy2CreateNode({ view, onCreated }:
   const submit = useCallback(async () => {
     const found = validateForm(form, c, fields)
     if (found.length) { setErrs(found); return }   // 校验失败**不发请求**
-    setBusy(true); setFailure(null); setResult(null)
+    setBusy(true); setFailure(null); setResult(null); setPortWarn('')
     // 提交前用后端再核一次端口（已有节点区间 + 真实占用 + 跳跃起点联动）：
     // 这一步失败就**不建**，把"为什么不行 + 建议值"直接摆在表单上。
     try {
@@ -1131,13 +1135,18 @@ export function Hy2CreateNode({ view, onCreated }:
           : {}),
       })
       setPortInfo(chk)
+      setPortWarn('')
       if (!chk.ok) {
         setErrs(chk.reasons.map((r) => r.message))
         setBusy(false)
         return
       }
-    } catch {
-      // 校验服务本身失败（超时/老后端没有这个端点）不拦创建：内核建节点时还会再校验一次
+    } catch (e) {
+      // 校验服务本身失败（超时/老后端没有这个端点）**不拦创建**，但也**不静默**：
+      // 端口只做了内核侧校验（内核 bind 探测看不到已停止节点的跳跃区间），必须让用户看见。
+      setPortWarn(`端口预检没跑成：${e instanceof ApiError ? e.message
+        : (e instanceof Error ? e.message : String(e))}`
+        + '｜这次只做内核侧校验（建节点时 kctl 还会再查一次），建议先确认端口没被占用')
     }
     const body: Record<string, unknown> = {
       name: form.name.trim(),
@@ -1156,6 +1165,7 @@ export function Hy2CreateNode({ view, onCreated }:
       const r = await api.post<Hy2CreateResult>('/api/client/hysteria2/node', body)
       setResult(r)
       onCreated()
+      reloadDoctorAfterWrite()          // 节点表变了：体检里的 nodes[]/灯必须重算
     } catch (e) {
       const ae = e instanceof ApiError ? e : null
       const detail = (ae?.detail ?? {}) as { errors?: string[]; kctl_message?: string }
@@ -1179,6 +1189,7 @@ export function Hy2CreateNode({ view, onCreated }:
         { node, action: 'start' })
       setStartOutcome(r)
       onCreated()
+      reloadDoctorAfterWrite()          // 一键启动了节点：体检结论立刻作废重拉
     } catch (e) {
       const ae = e instanceof ApiError ? e : null
       const d = (ae?.detail ?? {}) as Partial<Hy2NodeActionResult>
@@ -1325,6 +1336,12 @@ export function Hy2CreateNode({ view, onCreated }:
             {pickErr && (
               <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
                 <AlertTriangle size={10} className="mr-1 inline" />{pickErr}
+              </div>
+            )}
+            {portWarn && (
+              <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+                <AlertTriangle size={10} className="mr-1 inline" />
+                <b>端口预检失败，这次只做了内核侧校验</b>：{portWarn}
               </div>
             )}
             {form.hopOn && (
@@ -2210,6 +2227,8 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
         { node: node.name, port: portNum || undefined, proto })
       setResult(r)
       onDone()
+      // 放行/撤销改了防火墙：体检里的 firewall.* 结论与节点行首端口标记都会变
+      reloadDoctorAfterWrite()
     } catch (e) {
       const ae = e instanceof ApiError ? e : null
       const d = (ae?.detail ?? {}) as Partial<Hy2FirewallResult>
@@ -2386,6 +2405,8 @@ export function Hy2NodesTab() {
   const [fwTarget, setFwTarget] = useState<{ node: Hy2Node; action: 'allow' | 'deny' } | null>(null)
   /** 「分享」抽屉：单节点四类客户端片段 + 分享/订阅链接（内容全部由 kctl 导出） */
   const [shareNode, setShareNode] = useState('')
+  /** 当前体检范围（节点行点名字 = 选中它；体检面板与行内健康灯都跟它走） */
+  const { focus: doctorFocus } = useDoctor()
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -2433,6 +2454,9 @@ export function Hy2NodesTab() {
     } finally {
       setBusy('')
       void load()
+      // 启停改了单元状态：体检缓存必须作废并重拉，否则同一行会出现
+      // 「运行中」+「体检：服务没在跑」两个互相打脸的徽标。
+      reloadDoctorAfterWrite()
     }
   }, [load])
 
@@ -2457,6 +2481,7 @@ export function Hy2NodesTab() {
         log_tail: [], is_ok: true, is_rolled_back: false, is_failed: false,
       })
       void load()
+      reloadDoctorAfterWrite()          // 删了节点：体检里那个节点/灯必须消失或重算
     } catch (e) {
       const ae = e instanceof ApiError ? e : null
       setDelErr(ae?.message ?? (e instanceof Error ? e.message : String(e)))
@@ -2514,7 +2539,8 @@ export function Hy2NodesTab() {
       <Card>
         <CardHeader title="节点" icon={<ListTree size={13} />} dense
           subtitle={`来自 kctl server nodes --json（磁盘真相，含未启动的）· ${view.counts.nodes} 个 · `
-            + `${view.counts.nodes_active} 运行中 · ${view.counts.nodes_never_started ?? 0} 未启用`}
+            + `${view.counts.nodes_active} 运行中 · ${view.counts.nodes_never_started ?? 0} 未启用`
+            + ` · 点节点名 = 把顶部体检的范围设为该节点${doctorFocus ? `（当前：${doctorFocus}）` : ''}`}
           right={<div className="flex flex-wrap items-center gap-1.5">
             {view.create ? <Hy2CreateNode view={view} onCreated={() => void load()} /> : null}
             <Help name="节点状态：运行中 / 已停止 / 未启用（为什么建完是停止的）"
@@ -2561,11 +2587,23 @@ export function Hy2NodesTab() {
                   const stopBusy = busy === `stop:${n.name}`
                   const restartBusy = busy === `restart:${n.name}`
                   return (
-                    <tr key={n.name}>
+                    <tr key={n.name}
+                      className={doctorFocus === n.name ? 'bg-accent-soft/20' : undefined}>
                       <td className="font-medium">
-                        {n.name}
+                        {/* 点名字 = 把它设为「当前体检范围」（体检结论必须针对一个明确的节点） */}
+                        <button type="button"
+                          className={clsx('text-left hover:underline',
+                            doctorFocus === n.name ? 'text-accent-ink' : 'text-ink')}
+                          title={doctorFocus === n.name
+                            ? '当前体检范围就是这个节点'
+                            : `把「当前体检范围」设为 ${n.name}（顶部体检会针对它重查）`}
+                          onClick={() => setDoctorFocus(n.name)}>
+                          {n.name}
+                        </button>
                         {n.name === 'default'
                           ? <span className="ml-1 text-[10px] text-faint">（默认节点）</span> : null}
+                        {doctorFocus === n.name
+                          ? <Badge tone="accent">体检对象</Badge> : null}
                         {/* 体检健康灯：与工作区顶部「体检」用**同一份 level**（内核 nodes[].level），
                             不再由前端另算一套"绿/黄/红"，避免两处口径不一致。 */}
                         <DoctorNodeLamp name={n.name} />
@@ -2657,9 +2695,14 @@ export function Hy2NodesTab() {
                             onClick={() => void runAction(n.name, 'restart')}>
                             {restartBusy ? <Spinner className="h-3 w-3" /> : <RotateCw size={11} />} 重启
                           </button>
-                          <button className="btn-ghost btn-sm text-danger" disabled={opsDisabled('delete')}
-                            title={opsDisabled('delete') ? opsReason('delete')
-                              : '删除节点（会删掉配置/证书/ECH 密钥，先备份）'}
+                          {/* default 是内核模板节点：后端一定 400。按钮**不存在**比"点了才失败"好
+                              —— 置灰 + 写明原因即可（后端护栏保留）。 */}
+                          <button className="btn-ghost btn-sm text-danger"
+                            disabled={n.name === 'default' || opsDisabled('delete')}
+                            title={n.name === 'default'
+                              ? 'default 是内核的模板节点（/etc/hysteria/config.yaml），内核不允许通过 PCC 删除'
+                              : opsDisabled('delete') ? opsReason('delete')
+                                : '删除节点（会删掉配置/证书/ECH 密钥，先备份）'}
                             onClick={() => { setDelErr(''); setDelNode(n) }}>
                             <Trash2 size={11} /> 删除
                           </button>
@@ -2839,7 +2882,7 @@ export function Hy2NodesRelayTab() {
       <Hy2DoctorChip />
 
       {/* 三步向导（拓扑图 + 1 服务端 → 2 映射表 → 3 应用） */}
-      <Hy2RelayWizard view={view} onChanged={() => void load()} />
+      <Hy2RelayWizard view={view} onChanged={() => { void load(); reloadDoctorAfterWrite() }} />
 
       {/* 一行只读摘要：映射条数 + 单元状态（数据来自 kctl server relay list --json） */}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-[11.5px]">
@@ -3587,6 +3630,8 @@ export function Hy2ShuntTab() {
       setBusy(false)
       // 不管成功失败都重新读一次：回滚会把 yaml 盖回旧内容，表格必须跟着变
       void load(node)
+      // apply 会重启节点：体检里的 service/port/cert 结论全部可能变，缓存必须失效重拉
+      reloadDoctorAfterWrite()
     }
   }, [node, load])
 

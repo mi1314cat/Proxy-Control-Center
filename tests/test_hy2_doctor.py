@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.join(ROOT, "server"))
 ENV_KCTL = "PCC_KERNEL_HYSTERIA2_KCTL"
 ENV_DATA = "PCC_TEST_DOC_DATA"
 ENV_REC = "PCC_TEST_DOC_REC"
+ENV_AUTO = "PCC_TEST_DOC_AUTO"
 
 #: 14 项（与 `kctl server doctor` 的 id 一一对应；顺序就是内核输出的顺序）
 CHECK_IDS = [
@@ -190,8 +191,10 @@ done
 key="${args# }"
 case "$key" in
   capabilities) cat "$d/caps.json" ;;
-  "server doctor") cat "$d/doctor.json" ;;
+  "server nodes") cat "$d/nodes.json" ;;
+  "server doctor") cat "${PCC_TEST_DOC_AUTO:-$d/doctor.json}" ;;
   "server doctor --name rnhy2-1") cat "$d/doctor.json" ;;
+  "server doctor --name hnode1401") cat "$d/doctor_1401.json" ;;
   "server doctor --name ghost") cat "$d/doctor_unknown_name.json" ;;
   *)
     printf '%s\n' '{"ok":false,"code":"INVALID_ARGUMENT","message":"unknown","data":null,"meta":{"schema":1,"project":"hysteria2"}}'
@@ -203,6 +206,11 @@ esac
 class _Base(unittest.TestCase):
     caps = CAPS
     doctor = DOCTOR_DATA
+    #: 不带 `--name` 时内核返回的 payload（真机 auto 口径：mode=auto、落在模板 default）。
+    #: None = 跟 `doctor` 同一份（大多数用例只关心显式节点那条路）。
+    doctor_auto = None
+    #: `server nodes` 的 payload（体检"没选中节点 → 首个 active 节点"靠它）
+    nodes = {"count": 0, "nodes": []}
 
     def setUp(self):
         from pcc import kernelcli
@@ -211,7 +219,8 @@ class _Base(unittest.TestCase):
         self.dir = os.path.join(self.tmp, "hy2")
         os.makedirs(self.dir, exist_ok=True)
         self.rec = os.path.join(self.tmp, "calls.txt")
-        self.old_env = {k: os.environ.get(k) for k in (ENV_KCTL, ENV_DATA, ENV_REC)}
+        self.old_env = {k: os.environ.get(k)
+                        for k in (ENV_KCTL, ENV_DATA, ENV_REC, ENV_AUTO)}
         self.old_role = CONFIG.role
         CONFIG.role = "server"
         kernelcli.invalidate()
@@ -235,6 +244,10 @@ class _Base(unittest.TestCase):
         payloads = {
             "caps.json": _doc(self.caps),
             "doctor.json": _doc(self.doctor),
+            "doctor_auto.json": _doc(self.doctor if self.doctor_auto is None
+                                     else self.doctor_auto),
+            "doctor_1401.json": _doc(DOCTOR_1401),
+            "nodes.json": _doc(self.nodes),
             "doctor_unknown_name.json": _doc({
                 **self.doctor,
                 "scope": {**self.doctor["scope"], "node": "ghost"},
@@ -248,6 +261,7 @@ class _Base(unittest.TestCase):
             with open(os.path.join(data, name), "w", encoding="utf-8") as fh:
                 json.dump(doc, fh, ensure_ascii=False)
         os.environ[ENV_DATA] = data
+        os.environ[ENV_AUTO] = os.path.join(data, "doctor_auto.json")
         path = os.path.join(self.dir, "kctl.sh")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(_FAKE_KCTL)
@@ -547,6 +561,137 @@ class DoctorCopyTest(unittest.TestCase):
         # 二次确认：组件里必须有一个确认按钮，而不是点一下就跑
         comp = self._read("web", "src", "components", "Hy2Doctor.tsx")
         self.assertIn("确认", comp)
+
+
+
+# ================================================== 体检范围：必须钉在一个真实节点上
+#: 真机 `kctl server doctor --name hnode1401` 的形状（scope.mode=name，error=0）
+DOCTOR_1401 = {
+    **DOCTOR_DATA,
+    "scope": {"mode": "name", "node": "hnode1401",
+              "nodes": ["default", "hnode1401"],
+              "other_nodes": ["default"],
+              "note": "本次针对节点 hnode1401"},
+    "checks": [{**c,
+                "fix": ({} if c["level"] == "unknown" else c["fix"])}
+               for c in FIXTURE_CHECKS],
+    "nodes": [{"name": "hnode1401", "level": "ok", "unit": "hysteria-server@hnode1401.service",
+               "active": True, "state": "active", "enabled": "enabled", "reasons": []}],
+}
+
+#: 真机不带 `--name` 的 auto 口径：scope.mode=auto、落到模板节点 default，
+#: service.running 是 error，修复建议是 **启动 default**（就是这条会误伤）。
+AUTO_CHECKS = [
+    {**FIXTURE_CHECKS[0],
+     "fix": {"kind": "action", "action": "server.node.start",
+             "params": {"name": "default"},
+             "command": "kctl server node start --name default",
+             "label": "启动节点", "impact": "会启动模板节点 default"}},
+    *FIXTURE_CHECKS[1:],
+]
+AUTO_DOCTOR_DATA = {
+    "role": "server",
+    "version": {"core": "2.12.3", "panel": "unknown", "kctl": 11},
+    "scope": {"mode": "auto", "node": "default",
+              "nodes": ["default", "hnode1401"],
+              "other_nodes": ["hnode1401"],
+              "note": "没有指定节点：按默认节点 default 体检"},
+    "summary": {"ok": 5, "warn": 3, "error": 2, "unknown": 4},
+    "checks": AUTO_CHECKS,
+    "nodes": [
+        {"name": "default", "level": "error", "unit": "hysteria-server.service",
+         "active": False, "state": "inactive", "enabled": "disabled",
+         "reasons": ["service.not_running"]},
+    ],
+}
+
+NODES_WITH_ACTIVE = {
+    "count": 3,
+    "nodes": [
+        {"name": "default", "state": "inactive", "active": False, "enabled": "disabled",
+         "unit": "hysteria-server.service", "listen": ":443", "sni": "bing.com"},
+        {"name": "hnode1401", "state": "active", "active": True, "enabled": "enabled",
+         "unit": "hysteria-server@hnode1401.service", "listen": ":59860", "sni": "x.example.org"},
+        {"name": "stopped1", "state": "inactive", "active": False, "enabled": "enabled",
+         "unit": "hysteria-server@stopped1.service", "listen": ":18443", "sni": "y.example.org"},
+    ],
+}
+
+
+class DoctorScopeTest(_Base):
+    """P0-2：没选中节点时不能把 auto 交给内核（它会落到模板节点 default）。"""
+
+    nodes = NODES_WITH_ACTIVE
+    doctor_auto = AUTO_DOCTOR_DATA
+
+    def test_no_selected_node_uses_first_active_node(self):
+        status, body = self.get("")
+        self.assertEqual(status, 200)
+        doctor_calls = [c for c in self.calls() if c.startswith("server doctor")]
+        self.assertEqual(doctor_calls, ["server doctor --name hnode1401 --json"], doctor_calls)
+        self.assertEqual(body["scope"]["resolved_from"], "first_active")
+        self.assertIn("hnode1401", body["scope"]["label"])
+        self.assertIn("首个运行中的节点", "".join(body["notes"]))
+        # 结论来自那个真在跑的节点（不是 default）
+        self.assertEqual(body["scope"]["node"], "hnode1401")
+
+    def test_selected_node_is_passed_through(self):
+        status, body = self.get("?node=rnhy2-1")
+        self.assertEqual(status, 200)
+        doctor_calls = [c for c in self.calls() if c.startswith("server doctor")]
+        self.assertEqual(doctor_calls, ["server doctor --name rnhy2-1 --json"])
+        self.assertEqual(body["scope"]["resolved_from"], "explicit")
+        self.assertEqual(body["scope"]["label"], "节点 rnhy2-1")
+
+    def test_first_active_skips_the_template_default_node(self):
+        from pcc import hy2
+        self.assertEqual(hy2.first_active_node(), "hnode1401")
+
+
+class DoctorAutoScopeTest(_Base):
+    """auto / default 口径：不许派发 node.start（否则一键启的是模板节点）。"""
+
+    nodes = {"count": 0, "nodes": []}
+    doctor_auto = AUTO_DOCTOR_DATA
+
+    def test_auto_scope_never_dispatches_node_start(self):
+        status, body = self.get("")
+        self.assertEqual(status, 200)
+        doctor_calls = [c for c in self.calls() if c.startswith("server doctor")]
+        self.assertEqual(doctor_calls, ["server doctor --json"])
+        sr = [c for c in body["checks"] if c["id"] == "service.running"][0]
+        self.assertEqual(sr["level"], "error")
+        self.assertIsNone(sr["fix"]["dispatch"],
+                          "整机口径不许给「启动节点」按钮（会启模板节点 default）")
+        self.assertNotEqual(sr["fix"]["kind"], "action")
+        hint = sr["fix"]["why_no_dispatch"] + sr["fix"]["hint"]
+        self.assertIn("选择节点", hint)
+        self.assertTrue(body["scope"]["auto"])
+        self.assertEqual(body["scope"]["label"], "整机（内核口径 auto，落在 default）")
+        self.assertIn("整机口径", "".join(body["notes"]))
+
+
+class DoctorScopeUiTest(unittest.TestCase):
+    """前端契约：体检必须带当前选中节点，并把「当前体检范围」显示出来。"""
+
+    def _read(self, *parts: str) -> str:
+        with open(os.path.join(ROOT, *parts), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_doctor_panel_passes_the_focus_node(self):
+        comp = self._read("web", "src", "components", "Hy2Doctor.tsx")
+        self.assertIn("refreshDoctor(focus", comp)
+        self.assertIn("当前体检范围", comp)
+        self.assertIn("医生", comp.replace("体检", "医生"))    # 文案在
+        lib = self._read("web", "src", "lib", "hy2Doctor.ts")
+        self.assertIn("export function setDoctorFocus", lib)
+        self.assertIn("doctorCacheKey", lib)
+
+    def test_node_row_selects_the_focus(self):
+        src = self._read("web", "src", "components", "Hy2Workspace.tsx")
+        self.assertIn("setDoctorFocus(n.name)", src)
+        self.assertIn("体检对象", src)
+        self.assertIn("当前体检范围", self._read("web", "src", "components", "Hy2Workspace.tsx"))
 
 
 if __name__ == "__main__":

@@ -14,9 +14,15 @@
 | GET | `/api/client/hysteria2/relay/server` | 中继服务端（`relay-server.conf`）现状 | 只读 |
 | POST | `/api/client/hysteria2/relay/server` | 写 `relay-server.conf`（`kctl server relay server set`） | 写文件 |
 
-鉴权：`GET` 走默认 `user` 角色；两个 `POST` 需要 `auth="admin"` + 能力闸门
-（导出/订阅 = `nodes.manage`，中继服务端 = `nodes.manage`（server）/ `cores.client.edit`（client））。
-能力缺失（老 kctl）→ **409 + reason**，前端置灰并显示原因。
+鉴权：`GET` 默认 `user` 角色，但 **`reveal=1` 需要管理员**（非 admin → 403，且写审计
+`auth.node_export_reveal`，detail 含 project/node/format）；两个 `POST` 需要 `auth="admin"`
++ 能力闸门（导出/订阅 = `nodes.manage`，中继服务端 = `nodes.manage`（server）/
+`cores.client.edit`（client））。能力缺失（老 kctl）→ **409 + reason**，前端置灰并显示原因。
+
+**默认脱敏的完整含义**：`masked=true` 时 `formats[].config` 与 `share_url`（含 userinfo 与
+`obfs-password`）里的口令都换成前缀；内核若漏脱敏，PCC 会把该口令从整份响应里抹掉并给
+`credentials_scrubbed_in`。分享抽屉首帧**不带** `reveal`（默认脱敏），要明文必须用户主动
+勾选「显示完整凭据」（管理员，会记录审计）。
 
 ## 2. 导出契约（内核 → PCC → UI）
 
@@ -55,6 +61,8 @@ PCC **不生成任何片段**：`formats[].config` 是内核原样输出，PCC �
   `meta={kernel, node, format, source:"kctl-node-export"}`；
 * `scope` 恒为 `single-node`（内容就是这一个节点）；
 * **幂等**：同节点同格式已发布 → 复用原链接（`created:false`），不重复建；
+* **`ttl_hours` / `max_uses` 必填且必须 > 0**（1h/24h/7d × 10/100 次预设）：`/share/<token>`
+  是**无认证**的，0/0 等于发布一条永不过期、无限次可取的节点口令 → 后端直接 400；
 * 可单独撤销：复用既有 `share.manage` / `/api/shares/live/action`（`revoke`/`regenerate`/`ttl`/`max_uses`）；
 * `xray` / `hysteria` 原生：`supported:false` + reason（xray 核心没有订阅/URL 拉取机制，
   hysteria 原生只认配置文件/链接）——**不给假链接**；
@@ -72,7 +80,13 @@ xray 通道显式丢弃 `hysteria2://`、mihomo/sing-box 通道只读各自项�
 * 写 `$INSTALL_DIR/relay-server.conf`（面板 `relay_server_info` 直接 source 的同一个文件）；
 * 内核先备份到 `/tmp/hy2-relay-server-bak`（失败拒绝写）→ 原子写（0600）→ 内容没变则幂等跳过；
 * `--from-node` 由内核抄 `127.0.0.1:首端口` + auth + 证书 SAN，并记 `RS_NODE`（渲染时靠它抄 obfs/ECH/跳跃）；
-* **不重启**：响应 `pending_apply:true`，界面必须提示"还要第 3 步应用"。
+* **不重启**：界面必须提示"还要第 3 步应用"；`pending_apply` 不再是常量 —— 内核给了就透传
+  （`pending_apply_source=kernel`），没给就按 `relay-server.conf` / `relay.conf` 与
+  `client-relay.yaml` 的时间戳比较（`source_newer` / `target_missing` 等），比较不了才保守取 true。
+* 第 1 步的状态**只认 `relay server show`**（`present/addr/auth_set/sni`）；`relay list` 的
+  server 块在文件不存在时会回退到本机 default 节点（`source=local_default`），不能当真相；
+  两者冲突时以 show 为准，差异写进 `wizard.notes` / `server_conflict`。第 1 步的文案指回
+  本页表单（"在下方表单修改并保存，再点应用生效"），终端面板 `2 → 9 → 5` 只作为备选。
 
 ## 6. 测试
 

@@ -195,6 +195,8 @@ class _Base(unittest.TestCase):
     caps = CAPS_OK
     #: ok = 内核支持；missing = 老 kctl 没这条命令；broken = 命令失败（真的读不到）
     firewall_mode = "ok"
+    #: `server nodes` 的 payload（有的用例要节点自带 firewall{}）
+    nodes_fixture = NODES_OK
 
     def setUp(self):
         from pcc import kernelcli
@@ -229,7 +231,7 @@ class _Base(unittest.TestCase):
         os.makedirs(data, exist_ok=True)
         files = {
             "caps.json": _doc(caps),
-            "nodes.json": _doc(NODES_OK),
+            "nodes.json": _doc(self.nodes_fixture),
             "relay.json": _doc(RELAY_OK),
             "shunt.json": _doc(SHUNT_OK),
             "action_ok.json": _doc(STARTED_OK),
@@ -507,3 +509,45 @@ class MissingCapabilityTest(_Base):
         self.assertTrue(ops["actions"]["start"]["reason"])
         self.assertIn("server.node.start", ops["actions"]["start"]["reason"])
         self.assertEqual(ops["supported_actions"], ["stop", "restart"])
+
+
+# ===================================================================== 首端口真值
+#: 真机 `server nodes` 每节点本来就带 firewall{first_port_open,hop_range_open}
+NODES_WITH_FW = json.loads(json.dumps(NODES_OK))
+for _n in NODES_WITH_FW["nodes"]:
+    _n["firewall"] = {
+        "first_port_open": _n["name"] != "stopped1",
+        "hop_range_open": True if _n["name"] == "fresh1" else None,
+        "backend": "ufw", "auto_rules": [],
+    }
+
+
+class NodeFirewallTruthTest(_Base):
+    """S6：`server firewall` 读不到时，不能把节点自带的首端口真值丢掉。"""
+
+    firewall_mode = "missing"
+    nodes_fixture = NODES_WITH_FW
+
+    def test_node_block_is_used_when_firewall_command_fails(self):
+        from pcc import hy2
+        view = hy2.collect(role="server")
+        by_name = {n["name"]: n for n in view["nodes"]}
+        self.assertTrue(by_name["default"]["first_port_open"])
+        self.assertFalse(by_name["stopped1"]["first_port_open"])
+        self.assertTrue(by_name["fresh1"]["hop_range_open"])
+        # 命令确实失败了（这是"没读到"，不是"没放行"）；但没有因此丢掉节点里的值
+        self.assertFalse(view["firewall"]["available"])
+        self.assertFalse(view["partial"])
+
+
+class CreateNotePointsToOneClickStartTest(_Base):
+    """S1：建节点结果卡与后端 note 不能再互相打架（一个给按钮、一个叫去内核菜单）。"""
+
+    def test_note_points_at_the_one_click_start(self):
+        status, body = self.call({"name": "fresh2", "port": 40100, "domain": "bing.com"},
+                                 path="/api/client/hysteria2/node")
+        self.assertEqual(status, 200, body)
+        notes = "".join(body["notes"])
+        self.assertIn("立即启动", notes)
+        self.assertNotIn("内核原生菜单", notes)
+        self.assertNotIn("多节点管理", notes)

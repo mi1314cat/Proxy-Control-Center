@@ -45,6 +45,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import urllib.parse
 
 from . import kernelcli, role as role_mod
 
@@ -587,6 +588,11 @@ def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
         return None, ["nodes[].name: 缺失（这条记录无法指认，已跳过）"]
     missing = [k for k in ("listen", "sni", "state", "unit") if k not in raw]
     hop = raw.get("hop") if isinstance(raw.get("hop"), dict) else {}
+    # 每节点的防火墙块（真源 = kctl）：新版 `server nodes` 本来就带
+    # firewall{first_port_open,hop_range_open,backend,auto_rules[]}（同一次探测亲眼看的值），
+    # 先拿它预填；`server firewall` 只在节点没带时补（见 collect 的防火墙段）——
+    # 不要把手里已有的真值丢掉，只剩另一条命令可依赖。
+    nfw = _norm_node_firewall(raw.get("firewall"))
     node = {
         "name": name,
         "file": _str(raw.get("file")),
@@ -606,13 +612,13 @@ def _norm_node(raw: dict) -> tuple[dict | None, list[str]]:
         "cert_mode": _str(raw.get("cert_mode")),
         "cert_source": _str(raw.get("cert_source")),
         "cert_stale": raw.get("cert_stale"),
-        # 防火墙：新版 kctl 的 `server nodes` 每节点自带 firewall{...}；
-        # 老 kctl 没有 → 由 `server firewall` 的探测结果合并进来（见 collect 的 firewall 段）。
+        # 防火墙：新版 kctl 的 `server nodes` 每节点自带 firewall{...} → 上面已按它预填；
+        # 老 kctl 没有 → 留 None，由 `server firewall` 的探测结果补上（见 collect 的 firewall 段）。
         # None = 没读到（PCC 不猜），True/False = 内核的判定
-        "first_port_open": None,
-        "hop_range_open": None,
+        "first_port_open": nfw.get("first_port_open"),
+        "hop_range_open": nfw.get("hop_range_open"),
         # 每节点的防火墙块（真源 = kctl）：backend/auto_rules[] 决定「放行端口/撤销放行」按钮
-        "firewall": _norm_node_firewall(raw.get("firewall")),
+        "firewall": nfw,
         # obfs / auth_summary 摘要：只报"有没有设"（kctl 只给这些，不回显口令）；
         # 中继向导「从我的节点导入」用它们展示摘要
         "obfs": {
@@ -1185,6 +1191,68 @@ def _relay_probe_payload(data: dict, values: dict, code: str) -> dict:
     }
 
 
+def _merge_relay_server_truth(relay: dict, partial_fields: list[str] | None = None) -> dict:
+    """用 `server relay server show` 的输出去覆盖 `relay list` 的 server 块（唯一真相）。
+
+    为什么必须这样：`relay-server.conf` 不存在时，`relay list` 会回退到本机 default 节点，
+    给出 `addr/auth_set/sni`（真机实测：`auth_set:true` 但机器上根本没有这个文件）。
+    把回退值当"用户配置"会得到自相矛盾的结论（"有认证但地址没设置"）。
+
+    规则：
+      * `server relay server show` 能跑 → **文件是否存在、addr/auth_set/sni 全以 show 为准**；
+      * `relay list` 只继续负责映射与单元状态（保留在 `server_from_list` 里备查）；
+      * 两者不一致 → 以 show 为准，并把差异写进 `server_conflict`（向导 notes 会显示）；
+      * 老 kctl 没有 show → 如实退回 relay list 的口径，并标注来源，不假装是 show 的值。
+    """
+    relay = relay if isinstance(relay, dict) else {}
+    server = relay.get("server") if isinstance(relay.get("server"), dict) else {}
+    relay["server_from_list"] = dict(server)
+    relay["server_source"] = "relay_list"
+    relay.setdefault("server_conflict", [])
+    relay.setdefault("server_notes", [])
+    ops = relay_server_availability()
+    if not (ops.get("ops") or {}).get("show"):
+        relay["server_notes"].append(
+            "这台机器的 kctl 没有 `server relay server show`：第 1 步只能退回 "
+            "`relay list` 的口径（可能含本机 default 节点的回退值），升级内核后以 show 为准。")
+        return relay
+    try:
+        data = kernelcli.data(KERNEL, "server", "relay", "server", "show", timeout=30)
+    except kernelcli.CliError as e:
+        relay["server_notes"].append(
+            f"读不到 relay-server.conf（{e.code}）：第 1 步暂时退回 relay list 的口径，"
+            "不排除含 default 节点的回退值。")
+        if partial_fields is not None and e.code not in ("UNSUPPORTED", "INVALID_ARGUMENT"):
+            partial_fields.append(f"relay.server: {e.code}")
+        return relay
+    show = relay_server_payload(data, ops)
+    truth = {
+        "present": show["present"],
+        "addr": show["addr"],
+        "sni": show["sni"],
+        "auth_set": show["auth_set"],
+        "node": show["node"],
+        "source": "relay-server.conf" if show["present"] else "local_default",
+        "conf_file": show["conf_file"],
+        "fallback": show["fallback"],
+        "ready": show["ready"],
+        "pending_apply": show["pending_apply"],
+        "pending_apply_source": show.get("pending_apply_source", ""),
+        "server_source": "relay_server_show",
+    }
+    conflicts: list[str] = []
+    for key, label in (("addr", "地址"), ("auth_set", "认证是否已设置"),
+                       ("sni", "SNI"), ("source", "来源")):
+        if key in server and server.get(key) != truth.get(key):
+            conflicts.append(
+                f"{label}：relay list 说 {server.get(key)!r}，"
+                f"relay server show 说 {truth.get(key)!r}（以 show 为准）")
+    relay["server"] = {**server, **truth}
+    relay["server_source"] = "relay_server_show"
+    relay["server_conflict"] = conflicts
+    return relay
+
+
 def relay_wizard(relay: dict | None, ops: dict | None = None) -> dict:
     """「三步向导」的状态机（纯函数，测试直接喂不同 payload 断言步骤状态）。
 
@@ -1202,14 +1270,33 @@ def relay_wizard(relay: dict | None, ops: dict | None = None) -> dict:
     addr = _str(srv.get("addr"))
     auth_set = bool(srv.get("auth_set"))
     source = _str(srv.get("source"))
+    # relay-server.conf 到底在不在：**只认 `relay server show` 的 present**
+    # （`relay list` 的 server 块在文件不存在时会回退到本机 default 节点，那不是用户配的）。
+    # None = 这台机器的 kctl 没有 show（老版本）→ 只能退回 relay list 的口径，并如实说明。
+    present = srv.get("present") if isinstance(srv.get("present"), bool) else None
+    server_source = _str(srv.get("server_source"))
     source_text = {"relay-server.conf": "来自 relay-server.conf",
                    "local_default": "没有 relay-server.conf，回退到本机 default 节点"}.get(
                        source, source or "来源未知")
+    if present is False:
+        source_text = "还没有 relay-server.conf（下面是对照值，不是你配的）"
+    elif present is True and server_source == "relay_server_show":
+        source_text = "来自 relay-server.conf（relay server show）"
     writable = bool(ops.get("available"))
     write_reason = _str(ops.get("reason"))
 
-    # ---- 第 1 步：中继服务端（只读展示；写仍在面板菜单）
-    if addr and auth_set:
+    # ---- 第 1 步：中继服务端（可直接在本页表单里改；写 = POST relay/server）
+    if present is False:
+        # 文件不存在 = 没配过。**不能**把 relay list 的 fallback 值当"已配好"：
+        # 那会让用户以为"只差地址"，实际 apply 会因配置不完整被内核拒绝。
+        step1 = {"id": "server", "index": 1, "label": "中继服务端", "status": "blocked",
+                 "detail": "还没有 relay-server.conf：现在展示的地址/认证是回退值，不是你配的",
+                 "blocked_reason": (
+                     "在下面的「编辑中继服务端」表单里填地址 + 认证 + SNI（或选一个"
+                     "「从我的节点导入」让内核自己抄），点「保存」写进 relay-server.conf，"
+                     "再回第 3 步点「应用」生效。"
+                     "也可以继续在终端面板 `2 → 9 → 5` 里操作。")}
+    elif addr and auth_set:
         step1 = {"id": "server", "index": 1, "label": "中继服务端", "status": "done",
                  "detail": f"当前生效：{addr}（{source_text}）",
                  "blocked_reason": ""}
@@ -1222,9 +1309,10 @@ def relay_wizard(relay: dict | None, ops: dict | None = None) -> dict:
         step1 = {"id": "server", "index": 1, "label": "中继服务端", "status": "blocked",
                  "detail": "还没有「连哪台 HY2、用什么认证」",
                  "blocked_reason": (
-                     "先在内核菜单『2 客户端 → 9 中继管理 → 5 配置中继服务端』里设置一次"
-                     "（从本机节点导入或手填 IP:端口 + 认证 + SNI），写进 "
-                     "relay-server.conf 后回到本页刷新。中继服务端的写入本版没有 Web 端点。")}
+                     "在下面的「编辑中继服务端」表单里填地址 + 认证 + SNI（或选一个"
+                     "「从我的节点导入」让内核自己抄），点「保存」写进 relay-server.conf 后"
+                     "回到本页；再回第 3 步点「应用」生效。"
+                     "也可以继续在终端面板 `2 → 9 → 5` 里操作。")}
 
     # ---- 第 2 步：映射表
     if not mappings:
@@ -1262,15 +1350,27 @@ def relay_wizard(relay: dict | None, ops: dict | None = None) -> dict:
 
     steps = [step1, step2, step3]
     current = next((s["index"] for s in steps if s["status"] != "done"), 4)
-    can_apply = writable and bool(mappings) and bool(addr) and auth_set
+    # 能 apply 的前提：写能力 + 有映射 + **relay-server.conf 真的有可用值**。
+    # present=false 时哪怕 relay list 的 fallback 看着"有地址有认证"，也不许放行：
+    # 那台机器上压根没这个文件，apply 必被内核拒。
+    server_ready = (present is not False) and bool(addr) and auth_set
+    can_apply = writable and bool(mappings) and server_ready
     if not writable:
         apply_block = write_reason
+    elif present is False:
+        apply_block = ("第 1 步还没完成：这台机器没有 relay-server.conf（relay list 里的值是"
+                       "回退值）；先在表单里保存一次再应用")
     elif not addr or not auth_set:
         apply_block = "第 1 步还没完成：中继服务端信息不齐，apply 会被内核拒绝"
     elif not mappings:
         apply_block = "没有映射：先在第 2 段加一条（0 条映射时应用=停止中继客户端）"
     else:
         apply_block = ""
+    # 两份来源打架时：以 show 为准，并把差异如实记下来（不装作没看见）。
+    notes = [str(x) for x in (relay.get("server_conflict") or [])][:6]
+    if present is None:
+        notes.append("这台机器的 kctl 没有 `server relay server show`：第 1 步只能退回 "
+                     "`relay list` 的口径（可能含 default 节点的回退值），升级内核后以 show 为准。")
     return {
         "steps": steps,
         "current_step": current,
@@ -1279,6 +1379,10 @@ def relay_wizard(relay: dict | None, ops: dict | None = None) -> dict:
         "apply_blocked_reason": apply_block,
         "writable": writable,
         "write_reason": write_reason,
+        "server_source": server_source or ("relay_list" if present is None else "relay_server_show"),
+        "server_present": present,
+        "server_conflict": [str(x) for x in (relay.get("server_conflict") or [])],
+        "notes": notes,
         "topology": {
             "text": "你的电脑 ──(HY2 隧道)──> <服务端> ──> <目标地址>",
             "note": ("远端地址以**服务端视角**填写：127.0.0.1:22 是服务端自己的 22 端口，"
@@ -2736,8 +2840,7 @@ def create_availability() -> dict:
         # 下面两条是"点了之后会发生什么"的预告，直接显示在表单里
         "notes": [
             "创建后**不会自动启动**（kctl 明确 started:false）：先让你核对端口/证书/ECH，"
-            "再在「节点」Tab 点「启动」（或创建结果卡上的「立即启动」），"
-            "也可以进内核原生菜单「服务端 → 1 多节点管理 → 3 启停」。",
+            "再在「节点」Tab 点「启动」（或创建结果卡上的「立即启动」）。",
             "kctl.sh 的写命令需要 root；PCC 以什么身份运行就要有对应权限，否则内核会回 PERMISSION_DENIED。",
         ],
     }
@@ -3409,7 +3512,8 @@ def create_node(values: dict) -> dict:
         "command": redact_args(args),
         "notes": ([] if data.get("started") else
                   ["节点已创建但**没有启动**（kctl 的 started:false）："
-                   "要它跑起来请进内核原生菜单「服务端 → 1 多节点管理 → 3 启停」。"]),
+                   "点上面的「立即启动」即可（等价 `kctl server node start --name <节点>`）；"
+                   "启动失败会原样显示内核 FATAL 原文。"]),
     }
 
 
@@ -3479,6 +3583,10 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
     except kernelcli.CliError as e:
         view["relay"]["reason"] = _clearly(e, "中继列表")
         partial_fields.append(f"relay: {e.code}")
+    # 中继服务端的**真相**只认 `server relay server show`：relay list 的 server 块在
+    # relay-server.conf 不存在时会回退到本机 default 节点（那是模板值，不是用户配的）。
+    # relay list 继续负责映射与单元状态；两者冲突以 show 为准，并把差异写进 notes。
+    _merge_relay_server_truth(view["relay"], partial_fields)
     # 中继的写能力 + 三步向导状态：**同一份** kctl capabilities 真值（缺能力就置灰 + 原因）
     view["relay"]["ops"] = relay_write_availability()
     view["relay"]["wizard"] = relay_wizard(view["relay"], view["relay"]["ops"])
@@ -3714,8 +3822,11 @@ def export_availability(caps: dict | None = None) -> dict:
     out["kctl"] = kernelcli.find_kctl(KERNEL)
     out["notes"] = [
         "四类片段都由内核 `kctl server node export` 生成（PCC 不自己拼配置）。",
-        "凭据：默认脱敏（只看得到前缀），点「显示完整凭据」才会带 `--reveal` 再问一次内核。",
-        "分享链接 / 订阅链接里含完整凭据（等价密码），页面上要按「请勿公开」处理。",
+        "凭据：默认脱敏（四份配置里的口令只留前缀）；点「显示完整凭据」才会带 `--reveal` "
+        "再问一次内核 —— 这一步是管理员操作，会写审计（谁在什么时候看了哪个节点的凭据）。",
+        "脱敏模式连 `hysteria2://` 分享链接里的口令也一起换成前缀：复制后要替换真实口令，"
+        "或者点「显示完整凭据」拿完整链接。",
+        "分享链接 / 订阅链接含凭据（等价密码），页面上要按「请勿公开」处理。",
     ]
     if not out["kctl"]:
         out["reason"] = ("未找到 hysteria2 的 kctl.sh（可用 PCC_KERNEL_HYSTERIA2_KCTL 指定路径）；"
@@ -3789,6 +3900,58 @@ def validate_node_export(body: dict) -> tuple[dict, list[str]]:
     return {"node": node, "format": fmt, "host": host, "reveal": reveal}, errors
 
 
+#: 订阅链接的分发上限（默认值必须由用户**显式选**，不存在"不过期 + 无限次"）
+SUBSCRIPTION_TTL_PRESETS = [
+    {"id": "1h", "label": "1 小时", "ttl_hours": 1},
+    {"id": "24h", "label": "24 小时", "ttl_hours": 24},
+    {"id": "7d", "label": "7 天", "ttl_hours": 168},
+]
+SUBSCRIPTION_MAX_USES_PRESETS = [
+    {"id": "10", "label": "10 次", "max_uses": 10},
+    {"id": "100", "label": "100 次", "max_uses": 100},
+]
+SUBSCRIPTION_TTL_MAX_HOURS = 720          # 30 天：再长就不是"临时分享"了
+SUBSCRIPTION_MAX_USES_LIMIT = 100000
+
+
+def validate_subscription(body: dict) -> tuple[dict, list[str]]:
+    """订阅链接参数校验（零 kctl 调用）：`ttl_hours` / `max_uses` **必填且不能为 0**。
+
+    为什么不允许 0：`/share/<token>` 是**无认证**的，ttl=0 + max_uses=0 等于点一下
+    就发布一条永不过期、无限次可取的节点口令。所以 PCC 不再提供"永久/无限"选项，
+    后端对 0（或缺失）直接 400 并说明原因。
+    """
+    errors: list[str] = []
+    node = _str(body.get("node") or body.get("name"))
+    if not node:
+        errors.append("缺少节点名")
+    elif not NODE_NAME_RE.match(node):
+        errors.append("节点名非法（只允许小写字母/数字/下划线/短横线，1-24 位）")
+    ttl_raw = body.get("ttl_hours")
+    max_raw = body.get("max_uses")
+    try:
+        ttl = int(ttl_raw)
+    except (TypeError, ValueError):
+        ttl = 0
+    try:
+        uses = int(max_raw)
+    except (TypeError, ValueError):
+        uses = 0
+    if ttl <= 0:
+        errors.append(
+            "ttl_hours 必须 > 0（不支持「不过期」的订阅链接：/share/<token> 无认证，"
+            "永久链接等于永久泄露节点口令；请选 1h / 24h / 7d 之一）")
+    elif ttl > SUBSCRIPTION_TTL_MAX_HOURS:
+        errors.append(f"ttl_hours 不能超过 {SUBSCRIPTION_TTL_MAX_HOURS}（30 天）")
+    if uses <= 0:
+        errors.append(
+            "max_uses 必须 > 0（不支持「无限次」的订阅链接：每个拉取都是一次口令分发；"
+            "请选 10 / 100 次之一）")
+    elif uses > SUBSCRIPTION_MAX_USES_LIMIT:
+        errors.append(f"max_uses 不能超过 {SUBSCRIPTION_MAX_USES_LIMIT}")
+    return {"node": node, "ttl_hours": ttl, "max_uses": uses}, errors
+
+
 def node_export(values: dict, *, caps: dict | None = None) -> dict:
     """一份节点配置 → 四类客户端片段 + 分享链接（**只透传 kctl**，只读）。"""
     node = _str(values.get("node"))
@@ -3803,6 +3966,64 @@ def node_export(values: dict, *, caps: dict | None = None) -> dict:
     doc = kernelcli.call(KERNEL, "server", "node", "export", *args, timeout=60)
     data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
     return export_view(data, values, args, export_availability(caps))
+
+
+#: 脱敏模式下替换口令的值（保留"这里本来有个口令"的形状，但不泄露内容）
+MASK_VALUE = "***"
+
+#: URL 里可能带口令的 query 参数（HY2 的 hysteria2:// URI 里是 obfs-password）
+_URL_SECRET_KEYS = ("obfs-password", "obfs_password", "auth", "password")
+
+
+def _share_url_secrets(url: str) -> list[str]:
+    """从 `hysteria2://` URI 里取出**真实口令**（脱敏前调用；返回原始与 URL 解码两种形态）。
+
+    这是"脱敏必须真的脱敏"的最后一道保险：有些内核对 `formats[].config` 做了脱敏、
+    却把完整口令留在 `share_url` 里。PCC 先把 URL 里的口令取出来，再把它们从整份响应
+    （四份配置 + 链接 + warnings/notes）里抹掉 —— 用户看到的响应体不含真实口令。
+    """
+    if not url:
+        return []
+    found: list[str] = []
+    m = re.match(r"^[a-zA-Z0-9+.\-]+://([^@/]+)@", url)
+    if m:
+        found.append(m.group(1))
+        dec = urllib.parse.unquote(m.group(1))
+        if dec and dec != m.group(1):
+            found.append(dec)
+    for key in _URL_SECRET_KEYS:
+        mm = re.search(rf"[?&]{re.escape(key)}=([^&#]*)", url)
+        if not mm:
+            continue
+        found.append(mm.group(1))
+        dec = urllib.parse.unquote(mm.group(1))
+        if dec and dec != mm.group(1):
+            found.append(dec)
+    return [s for s in dict.fromkeys(found) if s]
+
+
+def mask_share_url(url: str, auth_masked: str = "", obfs_masked: str = "") -> str:
+    """把 `hysteria2://` 里的 userinfo 与口令类 query 参数换成脱敏前缀。"""
+    if not url:
+        return ""
+    out = re.sub(r"^([a-zA-Z0-9+.\-]+://)[^@/]+@",
+                 lambda m: m.group(1) + (auth_masked or MASK_VALUE) + "@", url)
+    for key in _URL_SECRET_KEYS:
+        val = obfs_masked if key.startswith("obfs") else auth_masked
+        out = re.sub(rf"([?&]{re.escape(key)}=)[^&#]*",
+                     lambda m: m.group(1) + (val or MASK_VALUE), out)
+    return out
+
+
+def _scrub_secrets(text: str, secrets: list[str]) -> tuple[str, int]:
+    """把真实口令从任意文本里抹掉（太短的串不动，避免把正常配置打成筛子）。"""
+    hits = 0
+    for s in secrets:
+        if len(s) < 4 or s not in text:
+            continue
+        text = text.replace(s, MASK_VALUE)
+        hits += 1
+    return text, hits
 
 
 def export_view(data: dict, values: dict, args: list[str], ops: dict) -> dict:
@@ -3842,6 +4063,31 @@ def export_view(data: dict, values: dict, args: list[str], ops: dict) -> dict:
     obfs = data.get("obfs") if isinstance(data.get("obfs"), dict) else {}
     if not formats:
         notes.append("内核没有返回任何格式")
+    # ---- 脱敏：`masked=true` 时**必须**连 share_url 一起脱敏（内核可能只在 config 里脱敏）
+    masked = bool(data.get("masked"))
+    raw_share_url = _str(data.get("share_url"))
+    auth_masked = _str(auth.get("password_masked"))
+    obfs_masked = _str(obfs.get("password_masked"))
+    secrets: list[str] = []
+    if masked:
+        for u in [raw_share_url] + [_str(f.get("share_url")) for f in formats]:
+            secrets.extend(_share_url_secrets(u))
+        secrets = list(dict.fromkeys(secrets))
+    share_url = mask_share_url(raw_share_url, auth_masked, obfs_masked) if masked else raw_share_url
+    scrubbed: list[str] = []
+    if masked:
+        for f in formats:
+            f["share_url"] = mask_share_url(_str(f.get("share_url")), auth_masked, obfs_masked)
+            cfg, hits = _scrub_secrets(_str(f.get("config")), secrets)
+            if hits:
+                # 内核漏脱敏的兜底：把真口令从配置里抹掉，并如实标记"这份的凭据已脱敏"
+                f["config"] = cfg
+                f["credentials_masked"] = True
+                scrubbed.append(f["id"])
+        notes.append(
+            "脱敏模式：四份配置里的口令与 `hysteria2://` 分享链接里的授权密码/obfs 口令"
+            "都已换成前缀（`***` 或 `前缀…`）——复制链接后要替换真实口令；"
+            "要能直接用的完整内容请点「显示完整凭据」（管理员，会写审计）。")
     # 每种客户端能不能携带 tls.ech（真源 = 内核实测结论）
     clients = gate.get("clients") if isinstance(gate.get("clients"), dict) else {}
     ech_clients = {k: {"supported": bool((v or {}).get("supported")),
@@ -3884,12 +4130,19 @@ def export_view(data: dict, values: dict, args: list[str], ops: dict) -> dict:
             },
         },
         "formats": formats,
-        "share_url": _str(data.get("share_url")),
+        "share_url": share_url,
+        # 这条 URL 现在还带不带**真实**口令（true = 复制即可用；false = 已脱敏，要替换）
+        "share_url_contains_credentials": bool(share_url) and not masked,
+        "share_url_masked": bool(masked and share_url != raw_share_url),
+        # 内核漏脱敏、被 PCC 兜底抹掉的格式（空数组 = 内核自己脱敏到位）
+        "credentials_scrubbed_in": scrubbed,
         "share_url_note": _str(share.get("reason")),
         "contains_credentials": True,
-        "masked": bool(data.get("masked")),
-        "warnings": [w for w in (data.get("warnings") or []) if isinstance(w, str)],
-        "notes": [n for n in (data.get("notes") or []) if isinstance(n, str)] + notes,
+        "masked": masked,
+        "warnings": [_scrub_secrets(w, secrets)[0]
+                     for w in (data.get("warnings") or []) if isinstance(w, str)],
+        "notes": ([_scrub_secrets(n, secrets)[0]
+                   for n in (data.get("notes") or []) if isinstance(n, str)] + notes),
         "ops": {"export": bool((ops.get("ops") or {}).get("export")),
                 "subscription": bool((ops.get("ops") or {}).get("subscription")),
                 "reason": _str(ops.get("reason")),
@@ -3924,8 +4177,12 @@ def _share_find(shares: list[dict], node: str, fmt: str) -> dict | None:
     return None
 
 
-def _share_create(node: str, fmt: str, content: str, *, ttl_hours: int = 0,
-                  max_uses: int = 0) -> tuple[dict | None, str]:
+def _share_create(node: str, fmt: str, content: str, *, ttl_hours: int,
+                  max_uses: int) -> tuple[dict | None, str]:
+    # 最后一道闸：0/0 = 永久 + 无限次公开链接，PCC 任何路径都不发这种请求
+    if int(ttl_hours or 0) <= 0 or int(max_uses or 0) <= 0:
+        return None, ("拒绝创建「永久 + 无限次」的分享（ttl 与 max_uses 必须 > 0）："
+                      "分享链接无认证，永久链接等于永久泄露节点口令")
     try:
         from . import builtins as bi
     except Exception as e:                       # noqa: BLE001
@@ -3954,15 +4211,22 @@ def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
 
     复用用户自己的分享服务：能单独 revoke（用既有 `share.manage` / `/api/shares/live/action`）。
     幂等：同节点同格式已经发布过 → 直接返回原链接（不重复创建）。
+
+    **不允许"永久 + 无限次"**：`ttl_hours` / `max_uses` 必须 > 0（`/share/<token>` 无认证，
+    0/0 等于发布一条永不过期、无限次可取的口令副本）。缺省/为 0 → ValueError（API 层转 400）。
     """
+    sub, sub_errors = validate_subscription(values)
+    if sub_errors:
+        # 这里是唯一的发布路径：宁可 400，也不要静默改成"永久公开"。
+        raise ValueError("；".join(sub_errors))
     node = _str(values.get("node"))
     want = values.get("formats")
     formats = [f for f in (want if isinstance(want, list) else SUBSCRIPTION_FORMATS)
                if _str(f) in SUBSCRIPTION_FORMATS]
     if not formats:
         formats = list(SUBSCRIPTION_FORMATS)
-    ttl_hours = _int(values.get("ttl_hours"))
-    max_uses = _int(values.get("max_uses"))
+    ttl_hours = sub["ttl_hours"]
+    max_uses = sub["max_uses"]
 
     ops = export_availability(caps)
     state = share_service_state()
@@ -4021,7 +4285,7 @@ def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
             "supported": bool(token), "url": f"/share/{token}" if token else "",
             "token": token, "scope": "single-node", "created": True,
             "expires_at": created_payload.get("expires_at"),
-            "max_uses": max_uses or 0, "used_count": 0,
+            "max_uses": _int(created_payload.get("max_uses")) or max_uses, "used_count": 0,
             "reason": "" if token else "分享服务没有返回 token",
             "revoke_hint": "用分享服务既有的撤销接口单独撤销这一条",
         }
@@ -4033,9 +4297,13 @@ def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
                  "所以单节点分享必须走这里，别把两种链接混用。")
     notes.append("分享服务地址：PCC 不托管 /share/，链接要拼在你分享服务的地址上"
                  f"（端口 {state.get('port') or '9443'}）。")
+    notes.append(f"这条链接的有效期 {ttl_hours} 小时、最多领取 {max_uses} 次"
+                 "（PCC 不提供「不过期 + 无限次」：`/share/<token>` 无认证，"
+                 "永久链接等于永久泄露节点口令）。")
     return {"node": node, "available": any(v.get("supported") for v in out_formats.values()),
             "reason": "", "share_service": state, "formats": out_formats,
             "created": created, "notes": notes,
+            "ttl_hours": ttl_hours, "max_uses": max_uses,
             "contains_credentials": True}
 
 
@@ -4101,10 +4369,42 @@ def relay_server_view() -> dict:
     return relay_server_payload(data, relay_server_availability())
 
 
+def relay_pending_apply(data: dict, client_cfg: dict | None = None) -> tuple[bool, str]:
+    """relay-server.conf / relay.conf 改了但还没 apply?（不写死 true，也不自己猜）
+
+    优先级：内核在 show/set 的 data 里给 `pending_apply` → 直接透传（真机上它有真值）；
+    没给 → 比时间戳：`relay-server.conf` / `relay.conf` 比 `client-relay.yaml` 新，或者
+    client-relay.yaml / 单元根本还不存在 → True（保守：宁可让用户多点一次「应用」，
+    也不能把"可能没生效"说成"已生效"）。比较不了（路径缺/读不到）→ True + 原因。
+    """
+    raw = data.get("pending_apply") if isinstance(data, dict) else None
+    if isinstance(raw, bool):
+        return raw, "kernel"
+    data = data if isinstance(data, dict) else {}
+    client_cfg = client_cfg if isinstance(client_cfg, dict) else {}
+    inner = data.get("client_config") if isinstance(data.get("client_config"), dict) else {}
+    target = _str(client_cfg.get("file")) or _str(inner.get("file"))
+    sources = [p for p in (_str(data.get("conf_file")), _str(data.get("relay_conf_file"))) if p]
+    if not target or not sources:
+        return True, "no_paths"
+    try:
+        if not os.path.isfile(target):
+            return True, "target_missing"
+        target_m = os.path.getmtime(target)
+        for src in sources:
+            if os.path.isfile(src) and os.path.getmtime(src) > target_m:
+                return True, "source_newer"
+        return False, "source_not_newer"
+    except OSError:
+        return True, "unreadable"
+
+
 def relay_server_payload(data: dict, ops: dict) -> dict:
     assoc = data.get("association") if isinstance(data.get("association"), dict) else {}
     svc = data.get("service") if isinstance(data.get("service"), dict) else {}
     fb = data.get("fallback") if isinstance(data.get("fallback"), dict) else {}
+    client_cfg = data.get("client_config") if isinstance(data.get("client_config"), dict) else {}
+    pending_apply, pending_source = relay_pending_apply(data, client_cfg)
     return {
         "conf_file": _str(data.get("conf_file")),
         "present": bool(data.get("present")),
@@ -4120,12 +4420,14 @@ def relay_server_payload(data: dict, ops: dict) -> dict:
             "ech": assoc.get("ech") if isinstance(assoc.get("ech"), dict) else {},
             "hop": assoc.get("hop") if isinstance(assoc.get("hop"), dict) else {},
         },
-        "client_config": data.get("client_config") if isinstance(data.get("client_config"), dict) else {},
+        "client_config": client_cfg,
         "service": {"unit": _str(svc.get("unit")),
                     "active": _str(svc.get("active")) or "unknown",
                     "enabled": _str(svc.get("enabled")) or "unknown"},
         "ready": bool(data.get("ready")),
-        "pending_apply": True,
+        # 真值：内核给了就透传，没给就按文件时间戳算（不再写死 True）
+        "pending_apply": pending_apply,
+        "pending_apply_source": pending_source,
         "note": _str(data.get("note")),
         "ops": ops,
     }
@@ -4343,6 +4645,28 @@ def _doctor_fix(raw, level: str, node: str = "", can_fix: bool = True) -> dict:
     return out
 
 
+def _doctor_scope_guard(fix: dict, auto_scope: bool) -> dict:
+    """整机口径（auto / 模板 default）下，**禁止**派发 `server.node.start`。
+
+    真机教训：`kctl server doctor`（不带 `--name`）的 auto 口径优先落到模板节点 `default`，
+    而 `default` 通常 inactive → 报 error=1 + 建议"启动 default 节点"。用户按下去启的是
+    模板节点，不是他那个坏节点。所以整机口径下不给这个按钮，改成"先选节点"。
+    """
+    if not auto_scope or _str(fix.get("action")) != "server.node.start":
+        return fix
+    fix = dict(fix)
+    fix["dispatch"] = None
+    fix["why_no_dispatch"] = (
+        "这次体检是**整机口径**（内核 auto 落到模板节点 default）：不知道你要操作哪个节点，"
+        "所以不给「启动节点」按钮。先选择节点（「节点」Tab 里点节点名）再体检，"
+        "或直接点那一行的「启动」。")
+    if fix.get("kind") == "action":
+        fix["kind"] = "command" if fix.get("command") else "none"
+    if not fix.get("hint"):
+        fix["hint"] = "先选一个节点（或直接点节点行上的「启动」），再回来体检"
+    return fix
+
+
 def doctor_view(data: dict, *, availability: dict | None = None,
                 duration_ms: int | None = None, node: str = "",
                 can_fix: bool = True) -> dict:
@@ -4350,6 +4674,11 @@ def doctor_view(data: dict, *, availability: dict | None = None,
     data = data if isinstance(data, dict) else {}
     avail = availability or {}
     raw_checks = data.get("checks")
+    scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
+    scope_mode = _str(scope.get("mode"))
+    scope_node_raw = _str(scope.get("node"))
+    # 整机口径：内核没按名字跑（auto），或明确落在模板节点 default
+    auto_scope = scope_mode in ("auto", "default") or scope_node_raw == "default"
     checks: list[dict] = []
     ignored: list[str] = []
     if isinstance(raw_checks, list):
@@ -4363,7 +4692,7 @@ def doctor_view(data: dict, *, availability: dict | None = None,
             level = _doctor_level(raw.get("level"))
             if _str(raw.get("level")).strip().lower() not in DOCTOR_LEVELS:
                 ignored.append(f"{cid}: 内核给了未知 level {raw.get('level')!r} → 按 unknown 显示")
-            scope_node = _str(raw.get("node")) or _str((data.get("scope") or {}).get("node"))
+            scope_node = _str(raw.get("node")) or scope_node_raw
             checks.append({
                 "id": cid,
                 "level": level,
@@ -4374,7 +4703,8 @@ def doctor_view(data: dict, *, availability: dict | None = None,
                 "evidence": raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {},
                 "why": _str(raw.get("why")),
                 "docs": _str(raw.get("docs")) or "FEATURES.zh.md §3.28",
-                "fix": _doctor_fix(raw.get("fix"), level, scope_node, can_fix),
+                "fix": _doctor_scope_guard(
+                    _doctor_fix(raw.get("fix"), level, scope_node, can_fix), auto_scope),
                 "node": scope_node,
             })
 
@@ -4405,11 +4735,21 @@ def doctor_view(data: dict, *, availability: dict | None = None,
     reason = "" if not partial else (
         "kctl 返回的体检数据里没有 checks 列表（命令版本不匹配？）：PCC 不自己补检查项，"
         "所以这次什么也不能断言")
-    scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
     version = data.get("version") if isinstance(data.get("version"), dict) else {}
+    # 体检范围文案（UI 直接显示「当前体检范围：<这里>」，让"打哪个节点"一眼可见）
+    if scope_mode == "name" and scope_node_raw:
+        scope_label = f"节点 {scope_node_raw}"
+    elif scope_node_raw:
+        scope_label = f"整机（内核口径 {scope_mode or 'auto'}，落在 {scope_node_raw}）"
+    else:
+        scope_label = "整机（未指定节点）"
     notes = list(DOCTOR_NOTES)
     if partial:
         notes.append(reason)
+    if auto_scope:
+        notes.append(
+            f"这次体检是**整机口径**（{scope_label}）：节点级「启动」不派发；"
+            "要针对某个节点体检，先在「节点」Tab 选中它。")
     if summary_mismatch:
         notes.append("内核 summary 与 checks 的计数不一致：页面按 checks 重新统计（如实呈现每项 level）")
     if ignored:
@@ -4422,13 +4762,17 @@ def doctor_view(data: dict, *, availability: dict | None = None,
         "partial": partial,
         "reason": reason,
         "role": _str(data.get("role")) or "server",
-        "node": node or _str(scope.get("node")),
+        "node": node or scope_node_raw,
         "scope": {
-            "mode": _str(scope.get("mode")),
-            "node": _str(scope.get("node")),
+            "mode": scope_mode,
+            "node": scope_node_raw,
             "nodes": [str(x) for x in (scope.get("nodes") or [])],
             "other_nodes": [str(x) for x in (scope.get("other_nodes") or [])],
             "note": _str(scope.get("note")),
+            # 显眼的一行："当前体检范围：<节点名|整机>"
+            "label": scope_label,
+            "auto": bool(auto_scope),
+            "auto_downgraded": bool(auto_scope),
         },
         "version": {
             "core": _str(version.get("core")) or "unknown",
@@ -4488,11 +4832,33 @@ def doctor_availability() -> dict:
     }
 
 
+def first_active_node() -> str:
+    """本机第一个 `active` 的节点名（体检"没选中节点"时的落点；读不到返回 ""）。
+
+    为什么要它：内核 `server doctor` 不带 `--name` 时走 auto 口径，会**优先落到模板
+    节点 default**（真机：default 通常 inactive → 健康机器也报 error=1）。所以 PCC 在
+    用户没选中节点时显式指定"首个运行中的节点"，把体检钉在一个真实存在的节点上。
+    """
+    try:
+        data = kernelcli.data(KERNEL, "server", "nodes", timeout=30)
+    except kernelcli.CliError:
+        return ""
+    nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else []
+    for raw in nodes:
+        if isinstance(raw, dict) and bool(raw.get("active")) and _str(raw.get("name")):
+            return _str(raw["name"])
+    return ""
+
+
 def doctor(node: str | None = None, *, can_fix: bool | None = None) -> dict:
     """跑一次体检：**唯一路径**是 `kctl server doctor [--name N]`。
 
     kctl 缺失 / 旧版本 → 200 + `available:false` + 原因（不是 500：这台机器就是没这个能力）；
     真正执行失败（内核回了非结构化错误）→ 由 api 层按 CliError 映射成 4xx/5xx。
+
+    `node` 为空时**不直接把 auto 交给内核**（那会落到模板节点 default）：先找"首个
+    active 节点"显式 `--name`；一个 active 节点都没有才退回 auto，并在 scope 里标明
+    整机口径（此时 `server.node.start` 的派发会被 `_doctor_scope_guard` 挡掉）。
     """
     if can_fix is None:
         try:
@@ -4506,7 +4872,9 @@ def doctor(node: str | None = None, *, can_fix: bool | None = None) -> dict:
             "can_fix": bool(can_fix),
             "fix_blocked_reason": ("" if can_fix else "当前是 client 角色：体检只读"),
             "node": node or "", "scope": {"mode": "name" if node else "auto", "node": node or "",
-                                          "nodes": [], "other_nodes": [], "note": avail.get("reason") or ""},
+                                          "nodes": [], "other_nodes": [], "note": avail.get("reason") or "",
+                                          "label": (f"节点 {node}" if node else "整机（未指定节点）"),
+                                          "auto": not node, "auto_downgraded": not node},
             "version": {"core": "unknown", "panel": "unknown", "kctl": 0},
             "summary": {"ok": 0, "warn": 0, "error": 0, "unknown": 0},
             "total": 0, "all_ok": False, "checks": [], "nodes": [],
@@ -4514,10 +4882,26 @@ def doctor(node: str | None = None, *, can_fix: bool | None = None) -> dict:
             "fix_actions": {}, "notes": list(DOCTOR_NOTES) + [avail.get("reason") or ""],
             "duration_ms": 0,
         }
+    resolved_from = "explicit" if node else ""
+    auto_node = ""
+    if not node:
+        auto_node = first_active_node()
+        if auto_node:
+            node = auto_node
+            resolved_from = "first_active"
     args = ["server", "doctor"]
     if node:
         args += ["--name", node]
     doc = kernelcli.call(KERNEL, *args, timeout=30)
-    return doctor_view(doc.get("data") or {}, availability=avail,
+    view = doctor_view(doc.get("data") or {}, availability=avail,
                        duration_ms=_int(doc.get("_duration_ms")), node=node or "",
                        can_fix=bool(can_fix))
+    view["scope"]["resolved_from"] = resolved_from
+    view["scope"]["requested_node"] = auto_node if resolved_from == "first_active" else (node or "")
+    if resolved_from == "first_active":
+        view["scope"]["label"] = f"节点 {node}（未选中节点，自动取首个运行中的节点）"
+        view["notes"].append(
+            f"没有选中节点：本次自动按**首个运行中的节点 {node}** 体检"
+            "（内核 auto 口径默认会落到模板节点 default，那会误报）；"
+            "想换节点就在「节点」Tab 选中它。")
+    return view

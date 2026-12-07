@@ -128,7 +128,21 @@ export interface DoctorView {
   reason?: string
   role?: string
   node?: string
-  scope?: { mode?: string; node?: string; nodes?: string[]; other_nodes?: string[]; note?: string }
+  scope?: {
+    mode?: string
+    node?: string
+    nodes?: string[]
+    other_nodes?: string[]
+    note?: string
+    /** 显眼的一行：「节点 X」/「整机（内核口径 auto，落在 default）」 */
+    label?: string
+    /** 整机口径（auto / 模板 default）→ 节点级修复不派发 */
+    auto?: boolean
+    auto_downgraded?: boolean
+    /** 后端在没选中节点时自动选了谁（first_active = 首个运行中的节点） */
+    resolved_from?: string
+    requested_node?: string
+  }
   version?: { core?: string; panel?: string; kctl?: number }
   can_fix?: boolean
   fix_blocked_reason?: string
@@ -261,9 +275,18 @@ interface DoctorState {
   open: boolean
   /** 手动展开"全部正常时"的明细列表（默认不铺绿条） */
   showOk: boolean
+  /** 当前选中的节点（"" = 整机口径）。体检请求与「当前体检范围」都跟它走。 */
+  focus: string
+  /** 当前 view 的缓存键（node + 后端版本）；写操作后置空 = 失效 */
+  key: string
+  /** 已被写操作标记为过期（下次 open/load 必须重拉，不许复用旧结论） */
+  stale: boolean
 }
 
-let state: DoctorState = { view: null, loading: false, error: '', open: false, showOk: false }
+let state: DoctorState = {
+  view: null, loading: false, error: '', open: false, showOk: false,
+  focus: '', key: '', stale: false,
+}
 const listeners = new Set<() => void>()
 
 function emit() {
@@ -284,14 +307,53 @@ function getSnapshot(): DoctorState {
   return state
 }
 
-/** 拉一次体检（node 为空 = 机器级，与后端 `--name` 语义一致）。 */
-export async function loadDoctor(node?: string): Promise<void> {
+/** 缓存键：**node + 后端版本**（core / kctl rev）。
+ *  同一节点但后端升级过、或换了节点，都不能复用旧结论。 */
+export function doctorCacheKey(node: string, view: DoctorView | null): string {
+  if (!view) return ''
+  return `${node || ''}|${view.version?.core || ''}|${view.version?.kctl ?? 0}`
+}
+
+/** 体检范围文案：`节点 <名字>` / `整机（…）`（后端 scope.label 优先）。 */
+export function doctorScopeText(view: DoctorView | null | undefined): string {
+  if (!view) return ''
+  const label = view.scope?.label || ''
+  if (label) return label
+  const node = view.scope?.node || view.node || ''
+  if (view.scope?.mode === 'name' && node) return `节点 ${node}`
+  return node ? `整机（落在 ${node}）` : '整机'
+}
+
+/** 缓存失效：写操作（启停 / 删除 / 放行 / apply / 建节点 / 保存中继服务端）后必须调。
+ *  清掉 view（节点行的体检灯同时消失，不会出现"运行中 + 服务没在跑"并存的旧结论）
+ *  并把缓存键置空，下一次 load 必定重新拉。 */
+export function invalidateDoctor(): void {
+  setState({ view: null, key: '', stale: true })
+}
+
+/** 写操作成功后：失效 + **立刻重拉**（不等用户手点「体检」）。 */
+export function reloadDoctorAfterWrite(): void {
+  invalidateDoctor()
+  void refreshDoctor()
+}
+
+/** 拉一次体检（node 为空 = 整机口径，后端会先取"首个运行中的节点"）。
+ *  缓存键（node + 后端版本）命中且未失效 → 直接复用，不重复打 kctl。 */
+export async function loadDoctor(node?: string, opts?: { force?: boolean }): Promise<void> {
   if (state.loading) return
-  setState({ loading: true })
+  const focus = node === undefined ? state.focus : node
+  if (!opts?.force && state.view && !state.stale
+      && state.key === doctorCacheKey(focus, state.view)) {
+    return
+  }
+  setState({ loading: true, focus })
   try {
-    const q = node ? `?node=${encodeURIComponent(node)}` : ''
+    const q = focus ? `?node=${encodeURIComponent(focus)}` : ''
     const view = await api.get<DoctorView>(`/api/client/hysteria2/doctor${q}`)
-    setState({ view, loading: false, error: '' })
+    setState({
+      view, loading: false, error: '', focus,
+      key: doctorCacheKey(focus, view), stale: false,
+    })
   } catch (e) {
     setState({ loading: false, error: e instanceof Error ? e.message : String(e) })
   }
@@ -299,13 +361,20 @@ export async function loadDoctor(node?: string): Promise<void> {
 
 /** 刷新（忽略缓存） */
 export function refreshDoctor(node?: string): Promise<void> {
-  setState({ view: null })
-  return loadDoctor(node)
+  setState({ view: null, key: '', stale: true })
+  return loadDoctor(node, { force: true })
+}
+
+/** 选中"当前体检的节点"（节点行点名字 / 「体检对象」按钮）：换节点必须重拉。 */
+export function setDoctorFocus(node: string): void {
+  if ((node || '') === state.focus && state.view) return
+  setState({ focus: node || '', view: null, key: '', stale: true })
+  void refreshDoctor(node || '')
 }
 
 export function setDoctorOpen(open: boolean): void {
   setState({ open })
-  if (open && !state.view && !state.loading) void loadDoctor()
+  if (open && (!state.view || state.stale) && !state.loading) void loadDoctor()
 }
 
 export function toggleDoctorShowOk(showOk?: boolean): void {

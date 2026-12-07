@@ -1054,26 +1054,38 @@ def _register_share(router, ctx: Ctx) -> None:
     def hysteria2_node_export(req: Request):
         """只读：一份节点配置 → hysteria/mihomo/sing-box/xray 片段 + 分享链接。
 
-        `?node=&format=&host=&reveal=1`。`reveal=1` 才会让内核给完整凭据（默认脱敏）。
+        `?node=&format=&host=&reveal=1`。**默认脱敏**（四份配置 + `hysteria2://` 链接里的
+        口令都只留前缀）；`reveal=1` 才会让内核给完整凭据 —— 这一步是**管理员操作**
+        （非 admin → 403），并写一条审计 `auth.node_export_reveal`（谁、哪个节点、哪种格式）。
         能力缺失 → 409 + ops.reason（前端置灰并显示原因），不编造配置。
         """
-        raw = {"node": req.q("node"), "format": req.q("format") or "all",
-               "host": req.q("host"), "reveal": (req.q("reveal") or "") in ("1", "true", "yes")}
-        values, errors = hy2.validate_node_export(raw)
+        values, errors = hy2.validate_node_export(
+            {"node": req.q("node"), "format": req.q("format") or "all",
+             "host": req.q("host"), "reveal": req.q_bool("reveal")})
         if errors:
             raise ApiError(400, "bad_request", "；".join(errors), {"errors": errors})
+        if values["reveal"]:
+            # 完整凭据 = 节点口令明文：照 api_clients 的口径，非管理员直接 403 并留审计。
+            ctx.auth.require_admin(req)
         ops = hy2.export_availability()
         if not ops["ops"]["export"]:
             raise ApiError(409, "unsupported", ops["reason"] or "这台机器的 kctl 不支持导出",
                            {"ops": ops})
         from . import kernelcli
         try:
-            return hy2.node_export(values, caps=None)
+            result = hy2.node_export(values, caps=None)
         except kernelcli.CliError as e:
             raise _kctl_api_error(e, "导出节点配置") from None
         except Exception as e:                   # noqa: BLE001
             raise ApiError(500, "internal",
                            f"导出节点配置失败：{type(e).__name__}: {e}") from None
+        if values["reveal"]:
+            _audit(ctx, req, "auth.node_export_reveal",
+                   target=f"hysteria2/node/{values['node']}",
+                   detail={"project": hy2.KERNEL, "node": values["node"],
+                           "format": values["format"], "host": values.get("host") or "",
+                           "revealed": bool(result.get("auth", {}).get("revealed"))})
+        return result
 
     @router.post("/api/client/hysteria2/node/export", auth="admin")
     def hysteria2_node_subscriptions(req: Request):
@@ -1083,6 +1095,8 @@ def _register_share(router, ctx: Ctx) -> None:
         内容 = 上面 GET 导出的该格式片段，发布到用户自己的分享服务（可单独 revoke）。
         xray / hysteria 原生给 `supported:false + reason`（xray 核心没有订阅/URL 拉取机制，
         后者只认配置文件/链接），**不给假链接**。
+        `ttl_hours` / `max_uses` **必填且 > 0**：`/share/<token>` 无认证，
+        "不过期 + 无限次"等于一次点击发布一条永久有效的节点口令。
         """
         role_mod.require_capability(hy2.export_capability())
         body = req.json({})
@@ -1090,15 +1104,23 @@ def _register_share(router, ctx: Ctx) -> None:
         values, errors = hy2.validate_node_export(body)
         if errors:
             raise ApiError(400, "bad_request", "；".join(errors), {"errors": errors})
+        sub, sub_errors = hy2.validate_subscription(body)
+        if sub_errors:
+            raise ApiError(400, "bad_request", "；".join(sub_errors),
+                           {"errors": sub_errors,
+                            "ttl_presets": hy2.SUBSCRIPTION_TTL_PRESETS,
+                            "max_uses_presets": hy2.SUBSCRIPTION_MAX_USES_PRESETS})
         ops = hy2.export_availability()
         if not ops["ops"]["export"]:
             raise ApiError(409, "unsupported", ops["reason"] or "这台机器的 kctl 不支持导出",
                            {"ops": ops})
         from . import kernelcli
         try:
-            result = hy2.node_subscriptions(body, caps=None)
+            result = hy2.node_subscriptions({**body, **sub}, caps=None)
         except kernelcli.CliError as e:
             raise _kctl_api_error(e, "生成订阅链接") from None
+        except ValueError as e:
+            raise ApiError(400, "bad_request", str(e)) from None
         except Exception as e:                   # noqa: BLE001
             raise ApiError(500, "internal",
                            f"生成订阅链接失败：{type(e).__name__}: {e}") from None
@@ -1106,6 +1128,7 @@ def _register_share(router, ctx: Ctx) -> None:
                target=f"hysteria2/node/{values['node']}",
                detail={"ok": bool(result.get("available")),
                        "created": result.get("created"),
+                       "ttl_hours": sub["ttl_hours"], "max_uses": sub["max_uses"],
                        "formats": {k: {"supported": v.get("supported"),
                                        "scope": v.get("scope"),
                                        "token": (v.get("token") or "")[:6] + "…"

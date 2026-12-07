@@ -194,7 +194,7 @@ key="${args# }"
 case "$key" in
   capabilities) cat "$d/caps.json" ;;
   "server node export --name rnhy2-1 --format all --reveal")
-    cat "$d/export.json" ;;
+    cat "$d/export_reveal.json" ;;
   "server node export --name rnhy2-1 --format all")
     cat "$d/export.json" ;;
   "server node export --name rnhy2-1 --format mihomo --host 1.2.3.4")
@@ -234,6 +234,10 @@ def _read(*parts: str) -> str:
 
 class _Base(unittest.TestCase):
     caps = CAPS
+    #: 导出 fixture（脱敏相关的测试换一份"内核漏脱敏"的 payload）
+    export_fixture = EXPORT
+    #: `--reveal` 时内核返回的 payload（真实内核这时 masked=false，口令是明文）
+    export_reveal_fixture = EXPORT
 
     def setUp(self):
         from pcc import kernelcli
@@ -254,6 +258,17 @@ class _Base(unittest.TestCase):
         self.share_ok = True
         self.share_reason = ""
         self._patch_share()
+
+        # 审计桩：`db.audit(...)` 的调用逐条记下来（reveal 必须留痕；订阅发布也要留痕）
+        audits: list[dict] = []
+
+        class _Db:
+            def audit(self, actor, action, target="", result="ok", ip="", detail=None):
+                audits.append({"actor": actor, "action": action, "target": target,
+                               "result": result, "ip": ip, "detail": detail or {}})
+
+        self.db = _Db()
+        self.audits = audits
 
     def tearDown(self):
         from pcc import kernelcli
@@ -310,7 +325,8 @@ class _Base(unittest.TestCase):
         os.makedirs(data, exist_ok=True)
         files = {
             "caps.json": _doc(self.caps),
-            "export.json": _doc(EXPORT),
+            "export.json": _doc(self.export_fixture),
+            "export_reveal.json": _doc(self.export_reveal_fixture),
             "relay_server_show.json": _doc(RELAY_SERVER_SHOW),
             "relay_server_set.json": _doc(RELAY_SERVER_SET),
             "mapping_list.json": _doc(MAPPING_LIST),
@@ -335,35 +351,38 @@ class _Base(unittest.TestCase):
                     for ln in fh if ln.strip()]
 
     def call(self, body=None, path="/api/client/hysteria2/node/export", method="POST",
-             query=None, expect_exc=False):
+             query=None, expect_exc=False, role="admin"):
         from pcc import api_hy2
         from pcc.util import ApiError
         from pcc.web import App, Request, Router
 
         class _Auth:
             def authenticate_user(self, req):
-                req.ctx["user"] = {"id": 1, "username": "t", "role": "admin"}
+                req.ctx["user"] = {"id": 1, "username": "t", "role": role}
                 return req.ctx["user"]
 
             def check_csrf(self, req):
                 return None
 
             def require_admin(self, req):
-                return None
+                # 与 pcc.auth.AuthManager.require_admin 同语义：非 admin → 403
+                if (req.ctx.get("user") or {}).get("role") != "admin":
+                    raise ApiError(403, "forbidden", "admin required")
 
-        ctx = type("Ctx", (), {"db": None, "hub": None, "reg": None,
+        auth = _Auth()
+        ctx = type("Ctx", (), {"db": self.db, "auth": auth, "hub": None, "reg": None,
                                "cfg": None, "probes": {}})()
         router = Router()
         api_hy2.register(router, ctx)
         app = App(router, None)
-        app.auth = _Auth()
+        app.auth = auth
         req = Request()
         req.method = method
         req.path = path
         req.query = {k: [str(v)] for k, v in (query or {}).items()}
         req.body = b"" if body is None else json.dumps(body).encode("utf-8")
         req.headers = {"content-type": "application/json"}
-        req.ctx = {"user": {"username": "t"}, "csrf": True}
+        req.ctx = {"user": {"username": "t", "role": role}, "csrf": True}
         req.client_ip = "127.0.0.1"
         try:
             resp = app.handle(req)
@@ -530,7 +549,7 @@ class ExportCapabilityTest(_Base):
 class SubscriptionTest(_Base):
     def test_post_creates_links_for_mihomo_and_singbox_only(self):
         status, body = self.call(path="/api/client/hysteria2/node/export", method="POST",
-                                 body={"node": "rnhy2-1",
+                                 body={"node": "rnhy2-1", "ttl_hours": 24, "max_uses": 10,
                                        "formats": ["mihomo", "sing-box", "xray", "hysteria"]})
         self.assertEqual(status, 200)
         fm = body["formats"]
@@ -563,7 +582,8 @@ class SubscriptionTest(_Base):
                         "content_bytes": 120, "max_uses": 0, "used_count": 0,
                         "expires_at": None}]
         status, body = self.call(path="/api/client/hysteria2/node/export", method="POST",
-                                 body={"node": "rnhy2-1", "formats": ["mihomo"]})
+                                 body={"node": "rnhy2-1", "ttl_hours": 24, "max_uses": 10,
+                                       "formats": ["mihomo"]})
         self.assertEqual(status, 200)
         fm = body["formats"]["mihomo"]
         self.assertEqual(fm["url"], "/share/exist01")
@@ -575,7 +595,7 @@ class SubscriptionTest(_Base):
         from pcc import hy2
         self._patch_share_state_off(hy2)
         status, body = self.call(path="/api/client/hysteria2/node/export", method="POST",
-                                 body={"node": "rnhy2-1"})
+                                 body={"node": "rnhy2-1", "ttl_hours": 24, "max_uses": 10})
         self.assertEqual(status, 200)
         self.assertFalse(body["available"])
         for fmt in ("mihomo", "sing-box", "xray", "hysteria"):
@@ -606,7 +626,8 @@ class SubscriptionTest(_Base):
 
     def test_scope_is_never_claimed_all_nodes(self):
         _, body = self.call(path="/api/client/hysteria2/node/export", method="POST",
-                            body={"node": "rnhy2-1", "formats": ["mihomo", "sing-box"]})
+                            body={"node": "rnhy2-1", "ttl_hours": 24, "max_uses": 10,
+                              "formats": ["mihomo", "sing-box"]})
         for fmt in ("mihomo", "sing-box"):
             self.assertEqual(body["formats"][fmt]["scope"], "single-node")
         self.assertTrue(any("四合一" in n for n in body["notes"]))
@@ -756,6 +777,244 @@ class ShareUiContractTest(unittest.TestCase):
         self.assertIn("/api/client/hysteria2/relay/server", self.wizard)
         self.assertIn("向第 3 步", self.wizard.replace("必须去第 3 步点「应用」", "向第 3 步"))
         self.assertIn("保存", self.wizard)
+
+
+
+# ============================================== 5) 凭据：默认脱敏 / reveal 要 admin + 审计
+#: 一份"内核漏脱敏"的导出：masked=true，但 config 与 share_url 里还留着真口令。
+#: PCC 必须在**同一次响应**里把它们全部抹掉（M6 / P1-6 的回归）。
+REAL_AUTH_SECRET = "RealAuthSecret998877"
+REAL_OBFS_SECRET = "RealObfsSecret665544"
+EXPORT_MASKED = json.loads(json.dumps(EXPORT))
+EXPORT_MASKED["auth"] = {**EXPORT_MASKED["auth"], "password_masked": "RealAu…",
+                         "reveal": False}
+EXPORT_MASKED["obfs"] = {**EXPORT_MASKED["obfs"], "password_masked": "RealOb…"}
+EXPORT_MASKED["formats"]["hysteria"] = {
+    **EXPORT_MASKED["formats"]["hysteria"],
+    "config": "auth: " + REAL_AUTH_SECRET + "\ntls:\n  sni: x.example.org\n",
+    "share_url": ("hysteria2://" + REAL_AUTH_SECRET + "@1.2.3.4:59860/"
+                  "?sni=x.example.org&obfs-password=" + REAL_OBFS_SECRET),
+}
+EXPORT_MASKED["formats"]["mihomo"] = {
+    **EXPORT_MASKED["formats"]["mihomo"],
+    "share_url": "hysteria2://" + REAL_AUTH_SECRET + "@1.2.3.4:59860/",
+}
+EXPORT_MASKED["share_url"] = (
+    "hysteria2://" + REAL_AUTH_SECRET + "@1.2.3.4:59860/"
+    "?sni=x.example.org&obfs-password=" + REAL_OBFS_SECRET
+    + "&mport=59860-59875")
+EXPORT_MASKED["masked"] = True
+
+
+class ExportRevealAuthTest(_Base):
+    """`reveal=1` = 节点口令明文：必须 admin + 写审计；默认脱敏对普通登录开放。"""
+
+    def test_reveal_without_admin_is_403_and_calls_no_kernel(self):
+        status, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                                 query={"node": "rnhy2-1", "reveal": "1"}, role="user")
+        self.assertEqual(status, 403)
+        self.assertEqual(self.calls(), [], "非管理员要在**碰内核之前**就被挡住")
+
+    def test_reveal_with_admin_is_200_and_writes_audit(self):
+        status, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                                 query={"node": "rnhy2-1", "reveal": "1"}, role="admin")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["node"], "rnhy2-1")
+        self.assertIn("server node export --name rnhy2-1 --format all --reveal",
+                      self.calls()[-1])
+        hits = [a for a in self.audits if a["action"] == "auth.node_export_reveal"]
+        self.assertEqual(len(hits), 1, self.audits)
+        self.assertEqual(hits[0]["target"], "hysteria2/node/rnhy2-1")
+        self.assertEqual(hits[0]["detail"]["project"], "hysteria2")
+        self.assertEqual(hits[0]["detail"]["node"], "rnhy2-1")
+        self.assertEqual(hits[0]["detail"]["format"], "all")
+
+    def test_masked_export_is_available_to_normal_user_and_not_audited(self):
+        status, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                                 query={"node": "rnhy2-1"}, role="user")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["auth"]["revealed"])
+        self.assertFalse([a for a in self.audits if "reveal" in a["action"]])
+
+
+class SubscriptionLifetimeTest(_Base):
+    """订阅发布**不允许 0/0**（永久 + 无限次）—— 后端 400 且零内核/分享调用。"""
+
+    def _sub(self, body):
+        return self.call(path="/api/client/hysteria2/node/export", method="POST", body=body)
+
+    def test_zero_ttl_is_400_with_reason(self):
+        status, body = self._sub({"node": "rnhy2-1", "ttl_hours": 0, "max_uses": 10})
+        self.assertEqual(status, 400)
+        self.assertIn("ttl_hours", body["message"])
+        self.assertIn("不过期", body["message"])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.created, [])
+
+    def test_zero_max_uses_is_400_with_reason(self):
+        status, body = self._sub({"node": "rnhy2-1", "ttl_hours": 24, "max_uses": 0})
+        self.assertEqual(status, 400)
+        self.assertIn("max_uses", body["message"])
+        self.assertIn("无限次", body["message"])
+        self.assertEqual(self.created, [])
+
+    def test_missing_both_is_400_and_offers_presets(self):
+        status, body = self._sub({"node": "rnhy2-1"})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("ttl_presets", body["detail"])
+        self.assertIn("max_uses_presets", body["detail"])
+        ids = [p["ttl_hours"] for p in body["detail"]["ttl_presets"]]
+        self.assertEqual(ids, [1, 24, 168])
+        self.assertEqual([p["max_uses"] for p in body["detail"]["max_uses_presets"]],
+                         [10, 100])
+
+    def test_valid_values_reach_the_share_service(self):
+        status, body = self._sub({"node": "rnhy2-1", "ttl_hours": 24, "max_uses": 10})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["ttl_hours"], 24)
+        self.assertEqual(body["max_uses"], 10)
+        self.assertTrue(self.created)
+        for c in self.created:
+            self.assertEqual(c["ttl"], 24 * 3600)
+            self.assertEqual(c["max_uses"], 10)
+
+    def test_pure_function_refuses_zero_too(self):
+        """就算有人绕过 HTTP 层直接调 `node_subscriptions`，也不许发出永久链接。"""
+        from pcc import hy2
+        with self.assertRaises(ValueError):
+            hy2.node_subscriptions({"node": "rnhy2-1", "ttl_hours": 0, "max_uses": 0})
+        self.assertEqual(self.created, [])
+
+
+class MaskedPayloadTest(_Base):
+    """M6：`masked=true` 时响应体全文不许出现真实口令（含 share_url 与四份配置）。"""
+
+    export_fixture = EXPORT_MASKED
+    export_reveal_fixture = {**EXPORT, "masked": False}
+
+    def test_response_never_contains_the_real_credentials(self):
+        status, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                                 query={"node": "rnhy2-1"})
+        self.assertEqual(status, 200)
+        text = json.dumps(body, ensure_ascii=False)
+        self.assertNotIn(REAL_AUTH_SECRET, text)
+        self.assertNotIn(REAL_OBFS_SECRET, text)
+        self.assertTrue(body["masked"])
+        self.assertTrue(body["share_url_masked"])
+        self.assertFalse(body["share_url_contains_credentials"])
+        # URL 里的口令换成了内核给的脱敏前缀
+        self.assertIn("RealAu…", body["share_url"])
+        self.assertIn("RealOb…", body["share_url"])
+        # 四份配置里也不许有真口令；内核漏掉的那份被 PCC 兜底抹掉并如实标记
+        for f in body["formats"]:
+            self.assertNotIn(REAL_AUTH_SECRET, f["config"], f["id"])
+            self.assertNotIn(REAL_OBFS_SECRET, f["config"], f["id"])
+            self.assertNotIn(REAL_AUTH_SECRET, f["share_url"], f["id"])
+        self.assertIn("hysteria", body["credentials_scrubbed_in"])
+        hy = [f for f in body["formats"] if f["id"] == "hysteria"][0]
+        self.assertIn("***", hy["config"])
+        self.assertTrue(hy["credentials_masked"])
+
+    def test_masked_semantics_are_written_into_notes(self):
+        _, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                            query={"node": "rnhy2-1"})
+        notes = "".join(body["notes"])
+        self.assertIn("脱敏", notes)
+        self.assertIn("替换真实口令", notes)
+        # 旧口径"默认脱敏（只看得到前缀）"不再单独成立 —— 必须说明链接也脱敏了
+        caps = hy2_export_notes(self)
+        self.assertTrue(any("链接" in n and "脱敏" in n for n in caps), caps)
+
+    def test_revealed_export_keeps_url_usable(self):
+        """reveal=1（管理员）时不允许再脱敏：URL 必须能直接用。"""
+        status, body = self.call(path="/api/client/hysteria2/node/export", method="GET",
+                                 query={"node": "rnhy2-1", "reveal": "1"}, role="admin")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["share_url_masked"])
+        self.assertTrue(body["share_url_contains_credentials"])
+
+
+def hy2_export_notes(_case) -> list[str]:
+    from pcc import hy2
+    with mock.patch.object(hy2, "share_service_state",
+                           lambda: {"ok": True, "port": "9443", "reason": ""}):
+        return list(hy2.export_availability()["notes"])
+
+
+class ShareUiContractTest2(unittest.TestCase):
+    """前端契约（源码断言）：默认脱敏 / reveal 审计 / 订阅必须选有效期与次数。"""
+
+    def setUp(self):
+        self.drawer = _read(WEB, "components", "Hy2ShareDrawer.tsx")
+
+    def test_reveal_defaults_to_false(self):
+        self.assertIn("useState(false)", self.drawer)
+        self.assertNotIn("useState(true)", self.drawer)
+        # 首帧必须显式 load(false)：不许把 reveal 的初始值带进第一次请求
+        self.assertIn("void load(false)", self.drawer)
+        self.assertIn("if (withReveal) q.set('reveal', '1')", self.drawer)
+        # reveal 不许出现在依赖数组里（旧 bug：初始 true → 首帧就 --reveal）
+        self.assertNotIn("void load(reveal)\n  }, [open, node, load])", self.drawer)
+
+    def test_reveal_toggle_says_it_is_audited_and_admin_only(self):
+        self.assertIn("会记录审计", self.drawer)
+        self.assertIn("403", self.drawer)
+        self.assertIn("管理员", self.drawer)
+
+    def test_subscription_requires_ttl_and_max_uses_presets(self):
+        self.assertIn("TTL_PRESETS", self.drawer)
+        self.assertIn("USES_PRESETS", self.drawer)
+        for label in ("1 小时", "24 小时", "7 天", "10 次", "100 次"):
+            self.assertIn(label, self.drawer, label)
+        self.assertIn("ttl_hours: ttl.ttl_hours", self.drawer)
+        self.assertIn("max_uses: uses.max_uses", self.drawer)
+        # 以前 UI 会显示"不过期"；现在不允许永久链接
+        self.assertNotIn(">不过期<", self.drawer)
+        self.assertIn("PCC 不提供「不过期 / 无限次」", self.drawer)
+
+    def test_masked_share_url_is_labelled_honestly(self):
+        self.assertIn("shareUrlMasked", self.drawer)
+        self.assertIn("复制后需替换真实凭据", self.drawer)
+        self.assertIn("share_url_masked", self.drawer)
+
+
+class NoStaleRelayMenuCopyTest(unittest.TestCase):
+    """P1-5 防回归：全仓不许再教用户"回内核菜单改中继服务端"。"""
+
+    BAD = (
+        "2 客户端 → 9 中继管理 → 5",
+        "9 中继管理 → 5 配置中继服务端",
+        "去内核菜单",
+        "仍在内核菜单",
+        "本版没有 Web 端点",
+        "本版仍要在内核菜单",
+        "服务端 → 1 多节点管理 → 3 启停",
+    )
+
+    def test_no_old_menu_instructions_anywhere(self):
+        roots = [os.path.join(ROOT, "web", "src"), os.path.join(ROOT, "server", "pcc")]
+        hits = []
+        for root in roots:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in ("node_modules", "dist")]
+                for fn in filenames:
+                    if not fn.endswith((".tsx", ".ts", ".py")):
+                        continue
+                    path = os.path.join(dirpath, fn)
+                    text = _read(path)
+                    for bad in self.BAD:
+                        if bad in text:
+                            hits.append(f"{os.path.relpath(path, ROOT)}: {bad}")
+        self.assertEqual(hits, [], "残留的旧文案：" + "; ".join(hits))
+
+    def test_kernel_menu_shortcut_is_still_offered(self):
+        """仍然保留一句"也可在终端面板 2 → 9 → 5 操作"（不是把终端路拆了）。"""
+        hy2 = _read(ROOT, "server", "pcc", "hy2.py")
+        self.assertIn("2 → 9 → 5", hy2)
+        wizard = _read(WEB, "components", "Hy2RelayWizard.tsx")
+        self.assertIn("2 → 9 → 5", wizard)
+        self.assertIn("在下面的「编辑中继服务端」表单", hy2)
 
 
 if __name__ == "__main__":

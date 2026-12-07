@@ -47,6 +47,13 @@ export interface RelayWizardState {
   apply_blocked_reason: string
   writable: boolean
   write_reason: string
+  /** 第 1 步的真相来源：relay_server_show（新） / relay_list（老 kctl 退回） */
+  server_source?: string
+  server_present?: boolean | null
+  /** relay list 与 relay server show 的差异（以 show 为准，这里如实列出） */
+  server_conflict?: string[]
+  /** 向导自己的说明（含"老 kctl 只能退回 relay list 口径"等） */
+  notes?: string[]
   topology: { text: string; note: string }
 }
 export interface RelayStatefulLabel { label: string; tone: string; what: string }
@@ -132,8 +139,9 @@ const RELAY_HELP: Record<string, { name: string; section: string
       + 'SNI、obfs 类型、ECH、端口跳跃区间。**只做展示**，不改任何文件；'
       + '也不会显示认证密码明文（只显示"已设置"）。',
     when: '中继客户端就跑在这台服务端机器上、想确认"等一下生成的配置连的是不是我以为的那个节点"时用。',
-    risk: '它不会替你写 relay-server.conf —— 导入只是核对。真要换服务端，去内核菜单'
-      + '『2 客户端 → 9 中继管理 → 5 配置中继服务端』。',
+    risk: '保存时会带上 --from-node：内核自己从节点 yaml 抄地址/认证/证书 SAN 写进 '
+      + 'relay-server.conf（备份 + 原子写 + 幂等）。改完还要点第 3 步「应用」才生效；'
+      + '也可以继续在终端面板 2 → 9 → 5 里操作。',
   },
   localhost: {
     name: '本地端口（你自己电脑上监听的）',
@@ -269,6 +277,8 @@ export interface RelayServerView {
   service: { unit: string; active: string; enabled: string }
   ready: boolean
   pending_apply: boolean
+  /** pending_apply 是怎么来的：kernel（内核透传）/ source_newer / target_missing … */
+  pending_apply_source?: string
   note: string
   ops: RelayServerAvailability
   changed?: boolean
@@ -397,7 +407,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
 
   const currentStep = wizard?.current_step ?? 1
   const pickedNode = useMemo(
-    () => view.nodes.find(n => n.name === importNode) || null, [view.nodes, importNode])
+    () => view.nodes.find(n => n.name === (fNode || importNode)) || null,
+    [view.nodes, importNode, fNode])
 
   /* ---------------- 动作：加映射 */
   const addMapping = useCallback(async () => {
@@ -631,6 +642,14 @@ export function Hy2RelayWizard({ view, onChanged }: {
               <KV2 k="relay-server.conf" v={(srvResult || srv)?.present
                 ? '已存在' : '不存在（还没写过）'} />
             </div>
+            {(wizard?.server_conflict?.length ?? 0) > 0 && (
+              <div className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11px] leading-relaxed text-warn">
+                <div className="font-medium">两份数据对不上，以 `relay server show` 为准：</div>
+                <ul className="mt-0.5 space-y-0.5">
+                  {(wizard?.server_conflict || []).map((x, i) => <li key={i}>· {x}</li>)}
+                </ul>
+              </div>
+            )}
             {((srvResult || srv)?.fallback?.used ?? false) && (
               <div className="rounded-lg border border-line bg-elevated/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
                 现在没有 relay-server.conf，展示的是<b>回退值</b>（本机 default 节点）：
@@ -742,25 +761,10 @@ export function Hy2RelayWizard({ view, onChanged }: {
               )}
             </div>
 
+            {/* 只有一个「从我的节点导入」下拉：它同时负责
+                ① 预填地址/SNI ② 保存时作为 --from-node 交给内核精确抄 ③ 下面这张摘要卡。
+                以前这里还有第二个同名下拉（只切摘要、不影响保存），用户分不清哪个生效。 */}
             <div className="grid gap-2 sm:grid-cols-2">
-              <div>
-                <Field label={<span className="flex items-center gap-1">
-                  从我的节点导入{relayHelp('import')}</span>}>
-                  <select className="input h-8 w-full text-[11.5px]" value={importNode}
-                    disabled={view.nodes.length === 0}
-                    onChange={(e) => { setImportNode(e.target.value); setServerProbe(null) }}>
-                    <option value="">（选一个本机节点看摘要）</option>
-                    {view.nodes.map(n => (
-                      <option key={n.name} value={n.name}>
-                        {n.name} {n.active ? '· 运行中' : '· 未运行'}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
-                  选节点只是把地址/SNI 预填到表单；真正写盘要按「保存」（内核用 --from-node 精确抄一遍）。
-                </div>
-              </div>
               <div>
                 <Field label={<span className="flex items-center gap-1">
                   手工核对服务端地址（IP:端口）{relayHelp('probe')}</span>}
@@ -1041,7 +1045,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
             <div className="flex items-center justify-between">
               <button className="btn-outline btn-sm" onClick={() => goStep(2)}>上一步</button>
               <span className="text-[10.5px] text-faint">
-                想改中继服务端（连哪台 HY2）？仍在内核菜单：2 客户端 → 9 中继管理 → 5
+                想改中继服务端（连哪台 HY2）？回到第 1 步在表单里改并保存，再点「应用」生效
+                （也可在终端面板 2 → 9 → 5 操作）
               </span>
             </div>
           </div>

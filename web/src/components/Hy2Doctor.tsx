@@ -20,9 +20,9 @@ import {
 import { Badge, Modal, Spinner, useToast } from './ui'
 import { ApiError } from '../lib/api'
 import {
-  checkTitle, doctorBadgeText, doctorSummaryText, doctorSummaryTone, evidenceRows, fixEntryLabel,
-  hasFixEntry, levelMeta, levelTone, openDoctorPanel, refreshDoctor, runDoctorFix,
-  setDoctorOpen, sortDoctorChecks, toggleDoctorShowOk, useDoctor,
+  checkTitle, doctorBadgeText, doctorScopeText, doctorSummaryText, doctorSummaryTone, evidenceRows,
+  fixEntryLabel, hasFixEntry, levelMeta, levelTone, openDoctorPanel, refreshDoctor, runDoctorFix,
+  setDoctorFocus, setDoctorOpen, sortDoctorChecks, toggleDoctorShowOk, useDoctor,
   type DoctorCheck, type DoctorLevel,
 } from '../lib/hy2Doctor'
 import clsx from 'clsx'
@@ -223,17 +223,20 @@ function CheckRow({ check, onDone }: { check: DoctorCheck; onDone: () => void })
 
 /** HY2 工作区顶部的体检面板：默认收起成一个按钮 + 一行摘要。 */
 export function Hy2Doctor() {
-  const { view, loading, error, open, showOk } = useDoctor()
+  const { view, loading, error, open, showOk, focus } = useDoctor()
   const { push } = useToast()
+  // 体检**必须带当前选中的节点**：没有选中节点时后端会取"首个运行中的节点"（不会落到
+  // 模板节点 default 上去误报），这里把 focus 原样透传。
   const reload = useCallback(async (announce = false) => {
-    await refreshDoctor()
+    await refreshDoctor(focus || undefined)
     if (announce) push('info', '已重新体检')
-  }, [push])
+  }, [focus, push])
 
   const summary = view?.summary || { ok: 0, warn: 0, error: 0, unknown: 0 }
   const total = view?.total || 0
   const sorted = useMemo(() => sortDoctorChecks(view?.checks || []), [view])
   const tone = doctorSummaryTone(summary, total)
+  const scopeText = doctorScopeText(view)
 
   if (!open) {
     return (
@@ -243,6 +246,10 @@ export function Hy2Doctor() {
           title="一次检查 14 项：哪里不对、为什么、怎么修（只读，不会自动修）">
           <Stethoscope size={12} /> 体检
         </button>
+        {/* 体检范围：让"这次到底查的是哪个节点"一眼可见（点击可展开换节点） */}
+        <span className="text-[11px] text-muted" title="体检范围跟着「节点」Tab 里选中的节点走">
+          当前体检范围：<b className="text-ink">{focus || (scopeText || '整机（自动取首个运行中的节点）')}</b>
+        </span>
         {loading ? <span className="flex items-center gap-1 text-[11.5px] text-muted"><Spinner /> 正在体检…</span>
           : error ? <span className="text-[11.5px] text-danger">体检失败：{error}</span>
             : view ? (
@@ -267,6 +274,15 @@ export function Hy2Doctor() {
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
         <Stethoscope size={14} className="text-muted" />
         <span className="text-[12.5px] font-semibold">HY2 体检</span>
+        {/* 体检范围单独一行、字号够大：这是"结论到底是针对谁的"的前提 */}
+        <span className="rounded border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[11px] text-accent-ink"
+          title="范围 = 你在「节点」Tab 选中的节点；没选时后端取首个运行中的节点">
+          当前体检范围：<b>{scopeText || '（还没体检）'}</b>
+        </span>
+        {focus ? (
+          <button className="btn-ghost btn-sm" title="改回整机口径（由后端取首个运行中的节点）"
+            onClick={() => setDoctorFocus('')}>改回整机</button>
+        ) : null}
         {loading ? <span className="flex items-center gap-1 text-[11px] text-muted"><Spinner /> 正在读…</span>
           : view?.available === false
             ? <Badge tone="neutral">无法体检</Badge>
@@ -376,7 +392,7 @@ export function Hy2DoctorChip() {
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-[11.5px]">
       <Stethoscope size={12} className="text-muted" />
-      <span className="text-faint">体检（与顶部同一份结果）：</span>
+      <span className="text-faint">体检（范围：{doctorScopeText(view) || '整机'}）：</span>
       <span className={clsx('flex items-center gap-1.5',
         tone === 'bad' ? 'text-danger' : tone === 'warn' ? 'text-warn' : tone === 'ok' ? 'text-ok' : 'text-muted')}>
         <span className={clsx('h-1.5 w-1.5 rounded-full', DOT[tone])} />
@@ -387,22 +403,27 @@ export function Hy2DoctorChip() {
   )
 }
 
-/** 节点行的小健康灯：直接用体检 `nodes[]` 的 level（不再另算一套口径）。 */
+/** 节点行的小健康灯：直接用体检 `nodes[]` 的 level（不再另算一套口径）。
+ *  点击 = 把这个节点设为「当前体检范围」（体检结论必须针对一个明确的节点）。 */
 export function DoctorNodeLamp({ name }: { name: string }) {
-  const { view } = useDoctor()
+  const { view, focus } = useDoctor()
   const hit = (view?.nodes || []).find((n) => n.name === name)
   if (!hit) return null
   const tone = levelTone(hit.level)
   const label = levelMeta(hit.level).label
+  const isFocus = !!focus && focus === name
   return (
-    <span className="ml-1.5 inline-flex items-center gap-1 align-middle"
-      title={`体检：${label}${hit.reasons.length ? `（${hit.reasons.join('、')}）` : ''}`}>
+    <button type="button" onClick={() => setDoctorFocus(name)}
+      className={clsx('ml-1.5 inline-flex items-center gap-1 align-middle',
+        isFocus ? 'rounded bg-accent-soft px-1' : '')}
+      title={`体检：${label}${hit.reasons.length ? `（${hit.reasons.join('、')}）` : ''}`
+        + (isFocus ? '｜当前体检范围就是这个节点' : '｜点击把它设为当前体检范围')}>
       <span className={clsx('h-1.5 w-1.5 rounded-full', DOT[tone])} />
       <span className={clsx('text-[10px]',
         tone === 'bad' ? 'text-danger' : tone === 'warn' ? 'text-warn' : tone === 'ok' ? 'text-ok' : 'text-muted')}>
         {label}
       </span>
-    </span>
+    </button>
   )
 }
 

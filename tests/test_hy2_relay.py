@@ -249,6 +249,7 @@ case "$key" in
   capabilities) cat "$d/caps.json" ;;
   "server nodes") cat "$d/nodes.json" ;;
   "server relay list") cat "$d/relay.json" ;;
+  "server relay server show") cat "$d/relay_server_show.json" ;;
   "server relay mapping list") cat "$d/mapping_list.json" ;;
   "server relay probe --host 127.0.0.1 --port 22 --proto tcp")
     cat "$d/probe_ok.json" ;;
@@ -297,6 +298,10 @@ class _Base(unittest.TestCase):
     #: ok / stopped / validation / rolledback / rollbackfailed / firstfailed
     mode = "ok"
     caps = CAPS
+    #: `server relay list` 的 payload（冲突测试要换一份"回退值"）
+    relay_fixture = RELAY_LIST
+    #: `server relay server show` 的 payload；None = 这台机器的 kctl 没这个能力
+    server_show_fixture = None
 
     def setUp(self):
         from pcc import kernelcli
@@ -329,7 +334,7 @@ class _Base(unittest.TestCase):
         files = {
             "caps.json": _doc(self.caps),
             "nodes.json": _doc(NODES),
-            "relay.json": _doc(RELAY_LIST),
+            "relay.json": _doc(self.relay_fixture),
             "mapping_list.json": _doc(MAPPING_LIST),
             "add_ok.json": _doc(ADD_OK),
             "add_dup.json": _doc(ADD_DUP),
@@ -357,6 +362,8 @@ class _Base(unittest.TestCase):
             "probe_unreach.json": _doc(PROBE_UNREACHABLE, ok=False, code="UNREACHABLE",
                                        message="TCP 127.0.0.1:12345 被拒绝 (端口没监听)"),
         }
+        if self.server_show_fixture is not None:
+            files["relay_server_show.json"] = _doc(self.server_show_fixture)
         for name, doc in files.items():
             with open(os.path.join(data, name), "w", encoding="utf-8") as fh:
                 json.dump(doc, fh, ensure_ascii=False)
@@ -884,6 +891,194 @@ class RelayWizardFrontendTest(unittest.TestCase):
         workspace = _read(WEB, "components", "Hy2Workspace.tsx")
         self.assertIn("Hy2RelayWizard", workspace)
         self.assertIn("<Hy2RelayWizard", workspace)
+
+
+
+# ================================================== 6) 中继服务端：只认 relay server show
+#: 真机 rn 的 `relay list`：relay-server.conf 不存在时 server 块回退到本机 default 节点
+#: （实测 auth_set=true、sni=news.ycombinator.com —— 全是"模板值"，不是用户配的）
+RELAY_LIST_FALLBACK = json.loads(json.dumps(RELAY_LIST))
+RELAY_LIST_FALLBACK["server"] = {
+    "file": "/root/catmi/hy2/relay-server.conf", "present": False,
+    "source": "local_default", "addr": "", "auth_set": True,
+    "sni": "news.ycombinator.com",
+}
+
+#: 同一次采集的 `relay server show`：文件不存在、地址与认证都没设置（这才是真相）
+SERVER_SHOW_ABSENT = {
+    "ok": True, "conf_file": "/root/catmi/hy2/relay-server.conf", "present": False,
+    "addr": "", "sni": "", "auth_set": False, "node": "",
+    "fallback": {"used": True, "source": "/etc/hysteria/config.yaml"},
+    "association": {}, "client_config": {"file": "/root/catmi/hy2/client-relay.yaml",
+                                         "present": False},
+    "service": {"unit": "hysteria-relayclient.service", "active": "inactive",
+                "enabled": "disabled"},
+    "ready": False, "note": "",
+}
+
+#: `relay server show` 说文件在，但 `relay list` 说不在/来源不同 —— 以 show 为准
+SERVER_SHOW_PRESENT = {
+    **SERVER_SHOW_ABSENT, "present": True, "addr": "127.0.0.1:59860",
+    "sni": "node-a.example.org", "auth_set": True, "node": "rnhy2-1",
+    "fallback": {"used": False, "source": ""}, "ready": True,
+}
+
+CAPS_SERVER_SHOW = {
+    **CAPS,
+    "commands": {
+        **CAPS["commands"],
+        "server.relay.server.show": {"supported": True, "readonly": True},
+        "server.relay.server.set": {"supported": True, "root_required": True},
+    },
+}
+
+
+class RelayListVsServerShowTest(_Base):
+    """M4：`relay list` 的回退值不算真相，第 1 步一律以 `relay server show` 为准。"""
+
+    caps = CAPS_SERVER_SHOW
+    relay_fixture = RELAY_LIST_FALLBACK
+    server_show_fixture = SERVER_SHOW_ABSENT
+
+    def test_server_show_wins_and_conflict_is_noted(self):
+        from pcc import hy2
+        relay = hy2.collect(role="server")["relay"]
+        self.assertEqual(relay["server_source"], "relay_server_show")
+        self.assertFalse(relay["server"]["present"])
+        self.assertEqual(relay["server"]["addr"], "")
+        self.assertFalse(relay["server"]["auth_set"])
+        # relay list 的回退值只留作对照
+        self.assertTrue(relay["server_from_list"]["auth_set"])
+        self.assertTrue(relay["server_conflict"], "两份来源不一致必须如实列出")
+        self.assertTrue(any("以 show 为准" in x for x in relay["server_conflict"]))
+        # 内核调用的顺序/次数：list 负责映射，show 负责服务端
+        self.assertTrue(any(c.startswith("server relay server show") for c in self.calls()),
+                        self.calls())
+
+    def test_step1_is_blocked_not_a_fake_warning(self):
+        from pcc import hy2
+        w = hy2.collect(role="server")["relay"]["wizard"]
+        step1 = w["steps"][0]
+        self.assertEqual(step1["status"], "blocked")
+        self.assertNotIn("有认证但地址没设置", step1["detail"])
+        self.assertIn("relay-server.conf", step1["detail"])
+        self.assertIn("表单", step1["blocked_reason"])
+        self.assertFalse(w["can_apply"])
+        self.assertIn("relay-server.conf", w["apply_blocked_reason"])
+
+    def test_wizard_notes_explain_the_conflict(self):
+        from pcc import hy2
+        w = hy2.collect(role="server")["relay"]["wizard"]
+        self.assertTrue(any("以 show 为准" in n for n in w["notes"]), w["notes"])
+
+
+class RelayWizardServerTruthTest(unittest.TestCase):
+    """纯函数：show 说 present=true 才算配过；present=false 一律 blocked。"""
+
+    def test_present_true_with_addr_and_auth_is_done(self):
+        from pcc import hy2
+        w = hy2.relay_wizard({"server": {"present": True, "addr": "1.2.3.4:443",
+                                         "auth_set": True, "sni": "x.example.org",
+                                         "server_source": "relay_server_show"},
+                              "mappings": [{"index": 1, "enabled": True}]},
+                             {"available": True})
+        self.assertEqual(w["steps"][0]["status"], "done")
+        self.assertTrue(w["can_apply"])
+
+    def test_present_false_blocks_even_with_fallback_values(self):
+        from pcc import hy2
+        w = hy2.relay_wizard({"server": {"present": False, "addr": "1.2.3.4:443",
+                                         "auth_set": True, "source": "local_default"},
+                              "mappings": [{"index": 1, "enabled": True}]},
+                             {"available": True})
+        self.assertEqual(w["steps"][0]["status"], "blocked")
+        self.assertFalse(w["can_apply"])
+        self.assertIn("回退值", w["steps"][0]["detail"])
+
+    def test_old_kctl_without_show_falls_back_honestly(self):
+        from pcc import hy2
+        w = hy2.relay_wizard({"server": {"addr": "1.2.3.4:443", "auth_set": True,
+                                         "source": "relay-server.conf"},
+                              "mappings": []}, {"available": True})
+        self.assertEqual(w["steps"][0]["status"], "done")
+        self.assertEqual(w["server_present"], None)
+        self.assertTrue(any("server relay server show" in n for n in w["notes"]))
+
+
+class PendingApplyTruthTest(unittest.TestCase):
+    """S4：`pending_apply` 不再是写死的 true。"""
+
+    def test_kernel_value_is_passed_through(self):
+        from pcc import hy2
+        p = hy2.relay_server_payload({"conf_file": "/tmp/x/relay-server.conf", "present": True,
+                                      "pending_apply": False}, {"ops": {}})
+        self.assertFalse(p["pending_apply"])
+        self.assertEqual(p["pending_apply_source"], "kernel")
+
+    def test_kernel_silent_compares_file_timestamps(self):
+        import time as _t
+        from pcc import hy2
+        d = tempfile.mkdtemp(prefix="pcc-pending-")
+        server_conf = os.path.join(d, "relay-server.conf")
+        client_conf = os.path.join(d, "client-relay.yaml")
+        with open(server_conf, "w", encoding="utf-8") as fh:
+            fh.write("addr=1.2.3.4:443\n")
+        with open(client_conf, "w", encoding="utf-8") as fh:
+            fh.write("server: 1.2.3.4:443\n")
+        old = _t.time() - 100
+        os.utime(server_conf, (old, old))
+        p = hy2.relay_server_payload(
+            {"conf_file": server_conf, "present": True,
+             "client_config": {"file": client_conf, "present": True}}, {"ops": {}})
+        self.assertFalse(p["pending_apply"], "配置比客户端 yaml 旧 = 已经应用过")
+        self.assertEqual(p["pending_apply_source"], "source_not_newer")
+        # 服务端配置改新了 → 需要重新应用
+        new = _t.time() + 10
+        os.utime(server_conf, (new, new))
+        p2 = hy2.relay_server_payload(
+            {"conf_file": server_conf, "present": True,
+             "client_config": {"file": client_conf, "present": True}}, {"ops": {}})
+        self.assertTrue(p2["pending_apply"])
+        self.assertEqual(p2["pending_apply_source"], "source_newer")
+
+    def test_missing_client_config_means_pending(self):
+        from pcc import hy2
+        p = hy2.relay_server_payload(
+            {"conf_file": "/tmp/nope/relay-server.conf", "present": True,
+             "client_config": {"file": "/tmp/nope/client-relay.yaml", "present": False}},
+            {"ops": {}})
+        self.assertTrue(p["pending_apply"])
+        self.assertEqual(p["pending_apply_source"], "target_missing")
+
+
+class RelayStep1CopyTest(unittest.TestCase):
+    """P1-5：第 1 步的文案必须指回本页表单（不是内核菜单）。"""
+
+    def test_blocked_reason_points_at_the_form(self):
+        from pcc import hy2
+        w = hy2.relay_wizard({"server": {"present": False, "addr": "", "auth_set": False}},
+                             {"available": True})
+        reason = w["steps"][0]["blocked_reason"]
+        self.assertIn("编辑中继服务端", reason)
+        self.assertIn("保存", reason)
+        self.assertIn("2 → 9 → 5", reason)      # 终端这条路仍然保留
+        self.assertNotIn("没有 Web 端点", reason)
+
+    def test_frontend_help_and_step3_point_at_the_form(self):
+        src = _read(WEB, "components", "Hy2RelayWizard.tsx")
+        self.assertNotIn("仍在内核菜单", src)
+        self.assertNotIn("去内核菜单", src)
+        self.assertIn("终端面板 2 → 9 → 5", src)
+        self.assertIn("回到第 1 步在表单里改并保存", src)
+
+    def test_only_one_import_dropdown(self):
+        """S2：第 1 步以前有两个同名「从我的节点导入」下拉，用户分不清哪个生效。"""
+        src = _read(WEB, "components", "Hy2RelayWizard.tsx")
+        self.assertEqual(src.count("<select"), src.count("</select>"))
+        self.assertNotIn("（选一个本机节点看摘要）", src)
+        # 帮助条目的 name/what + 表单标签 = 4 处；第二个同名下拉（连同它的说明）已删掉
+        self.assertEqual(src.count("从我的节点导入"), 4)
+        self.assertEqual(src.count("relayHelp('import')"), 2)
 
 
 if __name__ == "__main__":

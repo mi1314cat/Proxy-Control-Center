@@ -72,6 +72,12 @@ export interface ExportView {
   }
   formats: ExportFormat[]
   share_url: string
+  /** 这条 URL 现在还带不带**真实**口令（false = 已脱敏，复制后要替换） */
+  share_url_contains_credentials?: boolean
+  /** 脱敏模式是否真的把 URL 里的口令换掉了 */
+  share_url_masked?: boolean
+  /** 内核漏脱敏、被 PCC 兜底抹掉的格式 id（空数组 = 内核自己脱敏到位） */
+  credentials_scrubbed_in?: string[]
   contains_credentials: boolean
   masked: boolean
   warnings: string[]
@@ -99,6 +105,9 @@ export interface SubResult {
   share_service: ExportShareService
   formats: Record<string, SubFormat>
   created: number
+  /** 这次发布选的有效期（小时）与次数上限（PCC 不提供 0/0） */
+  ttl_hours?: number
+  max_uses?: number
   notes: string[]
   contains_credentials: boolean
 }
@@ -113,6 +122,19 @@ const CARD_META: Record<CardId, { short: string; sub: string; kernel: string }> 
   xray: { short: 'xray', sub: 'Xray-core', kernel: 'xray ≥26.x（协议名 hysteria）' },
 }
 type Mode = 'config' | 'subscription'
+
+/** 订阅发布的预设：**没有"永久 / 无限次"**（`/share/<token>` 无认证，永久链接 = 永久泄露）。
+ *  与后端 `hy2.SUBSCRIPTION_TTL_PRESETS` / `SUBSCRIPTION_MAX_USES_PRESETS` 同一组值；
+ *  用户必须显式选一个（默认 24h / 10 次，界面上看得见）。 */
+const TTL_PRESETS = [
+  { id: '1h', label: '1 小时', ttl_hours: 1 },
+  { id: '24h', label: '24 小时', ttl_hours: 24 },
+  { id: '7d', label: '7 天', ttl_hours: 168 },
+] as const
+const USES_PRESETS = [
+  { id: '10', label: '10 次', max_uses: 10 },
+  { id: '100', label: '100 次', max_uses: 100 },
+] as const
 
 export function nodeAddrText(v: ExportView | null): string {
   if (!v) return '—'
@@ -221,26 +243,37 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   const [view, setView] = useState<ExportView | null>(null)
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
-  const [reveal, setReveal] = useState(true)
+  // ⭐ 默认**脱敏**：打开抽屉只拿前缀；往内核要明文必须用户主动点「显示完整凭据」
+  //    （reveal=1 是管理员操作 + 写审计；非管理员会拿到 403）。
+  const [reveal, setReveal] = useState(false)
+  const [revealErr, setRevealErr] = useState('')
   const [mode, setMode] = useState<Record<string, Mode>>({})
   const [subs, setSubs] = useState<SubResult | null>(null)
   const [subBusy, setSubBusy] = useState(false)
   const [subErr, setSubErr] = useState('')
+  // 订阅发布必须**显式选**有效期与次数上限（后端对 0 直接 400：不允许永久/无限）
+  const [ttlPreset, setTtlPreset] = useState('24h')
+  const [usesPreset, setUsesPreset] = useState('10')
   const { push } = useToast()
 
   const load = useCallback(async (withReveal: boolean) => {
     if (!node) return
     setLoading(true)
+    setRevealErr('')
     try {
       const q = new URLSearchParams({ node, format: 'all' })
       if (withReveal) q.set('reveal', '1')
       const v = await api.get<ExportView>(`/api/client/hysteria2/node/export?${q.toString()}`)
       setView(v)
+      setReveal(withReveal)
       setErr('')
     } catch (e) {
       const ae = e instanceof ApiError ? e : null
-      setErr(ae?.message ?? (e instanceof Error ? e.message : String(e)))
-      setView(null)
+      const msg = ae?.message ?? (e instanceof Error ? e.message : String(e))
+      // 要完整凭据但没权限（403）→ 只把原因摆在开关旁边，**不影响**当前脱敏视图。
+      // 失败时也不清空 view：上一次成功的内容仍然有效（首帧本来就没有内容）。
+      if (withReveal) setRevealErr(msg || '没有权限显示完整凭据（需要管理员）')
+      else setErr(msg)
     } finally {
       setLoading(false)
     }
@@ -248,8 +281,9 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
 
   useEffect(() => {
     if (!open || !node) return
-    setSubs(null); setSubErr(''); setMode({})
-    void load(reveal)
+    setSubs(null); setSubErr(''); setMode({}); setRevealErr('')
+    // 首帧**不带** reveal：打开抽屉看到的一定是脱敏值
+    void load(false)
   }, [open, node, load])  // eslint-disable-line react-hooks/exhaustive-deps
 
   const formats = useMemo(() => {
@@ -259,15 +293,23 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   }, [view])
 
   const shareUrl = view?.share_url || formats.get('hysteria')?.share_url || ''
+  // 脱敏模式（后端已把 URL 里的口令换成前缀）→ 这条链接复制后不能直接用，要替换口令
+  const shareUrlMasked = !!view?.masked && !view?.auth.revealed
+
+  const ttl = TTL_PRESETS.find(p => p.id === ttlPreset) || TTL_PRESETS[1]
+  const uses = USES_PRESETS.find(p => p.id === usesPreset) || USES_PRESETS[0]
 
   const generateSubs = useCallback(async () => {
     if (!node) return
     setSubBusy(true); setSubErr('')
     try {
       const r = await api.post<SubResult>('/api/client/hysteria2/node/export',
-        { node, formats: ['mihomo', 'sing-box', 'xray', 'hysteria'] })
+        { node, ttl_hours: ttl.ttl_hours, max_uses: uses.max_uses,
+          formats: ['mihomo', 'sing-box', 'xray', 'hysteria'] })
       setSubs(r)
-      if (r.available) push('ok', r.created ? `已生成 ${r.created} 条订阅链接` : '复用已有订阅链接')
+      if (r.available) push('ok', r.created
+        ? `已生成 ${r.created} 条订阅链接（${ttl.label} · 最多 ${uses.label}）`
+        : '复用已有订阅链接')
       else push('info', r.reason || '分享服务不可用，暂时生成不了订阅链接')
     } catch (e) {
       const ae = e instanceof ApiError ? e : null
@@ -275,7 +317,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
     } finally {
       setSubBusy(false)
     }
-  }, [node, push])
+  }, [node, push, ttl, uses])
 
   const echClients = view?.tls.ech.clients || {}
   const echEnabled = !!view?.tls.ech.enabled
@@ -309,6 +351,12 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
         </div>
       )}
 
+      {err && view && (
+        <div className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] text-warn">
+          这次重新导出失败了（仍在显示上一次成功的结果）：{err}
+        </div>
+      )}
+
       {view && (
         <div className="space-y-3">
           {/* ---------- 顶部：节点事实 ---------- */}
@@ -329,7 +377,9 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
               <KV k="SNI" v={view.tls.sni || '—'} mono />
               <KV k="认证" v={view.auth.password_set
-                ? (view.auth.revealed ? '已显示完整凭据' : `已脱敏 ${view.auth.password_masked}`)
+                ? (view.auth.revealed
+                  ? '已显示完整凭据'
+                  : `已脱敏 ${view.auth.password_masked}（配置与分享链接里的口令都已脱敏）`)
                 : '未设置'} />
               <KV k="obfs" v={view.obfs.enabled
                 ? `salamander${view.obfs.password_set ? '（口令已设）' : ''}` : '未开启'} />
@@ -441,7 +491,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                           <CodeBlock text={configText} />
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-faint">
                             {f?.credentials_masked
-                              ? <span className="text-warn">凭据已脱敏（只显示前缀）；要能直接用请打开右上角「显示完整凭据」</span>
+                              ? <span className="text-warn">凭据已脱敏（只显示前缀）；要能直接用请勾选底部「显示完整凭据」（管理员，会记录审计）</span>
                               : <span>含完整凭据，可直接粘贴使用</span>}
                             {f?.ech?.field && echEnabled
                               ? <span className="ml-1 font-mono">ECH 字段：{f.ech.field}</span> : null}
@@ -457,7 +507,9 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                                 <div className="text-[11px] font-medium">分享链接（<code className="font-mono">hysteria2://</code>）</div>
                                 <div className="flex gap-1.5">
                                   <button className="btn-outline btn-sm"
-                                    title="复制分享链接（含完整凭据）"
+                                    title={shareUrlMasked
+                                      ? '复制分享链接（口令已脱敏，复制后需替换真实凭据）'
+                                      : '复制分享链接（含完整凭据）'}
                                     onClick={async () => {
                                       const ok = await copyToClipboard(shareUrl)
                                       push(ok ? 'ok' : 'info', copyHint(ok))
@@ -470,7 +522,11 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                                 {shareUrl}
                               </div>
                               <div className="mt-1 text-[10.5px] text-warn">
-                                这条链接里含完整授权密码与 obfs 口令，发给别人等于把节点给出去了。
+                                {shareUrlMasked
+                                  ? <>脱敏模式：这条 URL 里的授权密码与 obfs 口令也已换成前缀（
+                                    <b>复制后需替换真实凭据</b>）；要能直接用的完整链接请点
+                                    「显示完整凭据」（管理员，会记录审计）。</>
+                                  : <>这条链接里含完整授权密码与 obfs 口令，发给别人等于把节点给出去了。</>}
                               </div>
                             </div>
                           )}
@@ -481,9 +537,38 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                             <div className="rounded-lg border border-line bg-elevated/40 p-2 text-[11px] leading-relaxed text-muted">
                               订阅链接由你的分享服务（proxy-share-service）托管，内容就是<b>这一个节点</b>的
                               {meta.short} 配置（scope=single-node）。
-                              <button className="btn-primary btn-sm ml-2" disabled={subBusy}
+                              <div className="mt-1.5 rounded border border-warn/25 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">
+                                发布出去的是<b>含口令的公开链接</b>（<code className="font-mono">/share/&lt;token&gt;</code>
+                                无认证）。PCC 不提供「不过期 / 无限次」，有效期与领取次数必须选：
+                              </div>
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                <span className="text-[10.5px] text-faint">有效期</span>
+                                {TTL_PRESETS.map(p => (
+                                  <button key={p.id} type="button"
+                                    className={clsx('btn-sm rounded-md border px-2 py-0.5 text-[11px]',
+                                      ttlPreset === p.id
+                                        ? 'border-accent bg-accent-soft text-accent-ink'
+                                        : 'border-line bg-surface text-muted')}
+                                    onClick={() => setTtlPreset(p.id)}>
+                                    {p.label}
+                                  </button>
+                                ))}
+                                <span className="ml-2 text-[10.5px] text-faint">最多领取</span>
+                                {USES_PRESETS.map(p => (
+                                  <button key={p.id} type="button"
+                                    className={clsx('btn-sm rounded-md border px-2 py-0.5 text-[11px]',
+                                      usesPreset === p.id
+                                        ? 'border-accent bg-accent-soft text-accent-ink'
+                                        : 'border-line bg-surface text-muted')}
+                                    onClick={() => setUsesPreset(p.id)}>
+                                    {p.label}
+                                  </button>
+                                ))}
+                              </div>
+                              <button className="btn-primary btn-sm mt-2" disabled={subBusy}
                                 onClick={() => void generateSubs()}>
-                                {subBusy ? <Spinner /> : <Link2 size={12} />} 生成订阅链接
+                                {subBusy ? <Spinner /> : <Link2 size={12} />}
+                                生成订阅链接（{ttl.label} · 最多 {uses.label}）
                               </button>
                             </div>
                           )}
@@ -502,9 +587,11 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                                 {sub.created ? <Badge tone="ok">新建</Badge> : <Badge tone="neutral">复用已有</Badge>}
                                 {typeof sub.content_bytes === 'number'
                                   ? <span>{sub.content_bytes} B</span> : null}
-                                {sub.expires_at ? <span>到期 {new Date(sub.expires_at * 1000).toLocaleString()}</span>
-                                  : <span>不过期</span>}
-                                {sub.max_uses ? <span>最多 {sub.max_uses} 次</span> : null}
+                                {sub.expires_at
+                                  ? <span>到期 {new Date(sub.expires_at * 1000).toLocaleString()}</span>
+                                  : <span className="text-warn">有效期待确认（分享服务没回 expires_at）</span>}
+                                {sub.max_uses ? <span>最多 {sub.max_uses} 次</span>
+                                  : <span className="text-warn">次数上限待确认</span>}
                               </div>
                               <div className="mt-1 text-[10.5px] text-warn">
                                 订阅链接里含凭据（等价密码），单独泄露就单独去分享服务里撤销（revoke）这一条。
@@ -563,11 +650,23 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
 
       {view && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
-          <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
-            <input type="checkbox" checked={reveal}
-              onChange={(e) => { setReveal(e.target.checked); void load(e.target.checked) }} />
-            显示完整凭据（关掉则脱敏，只看前缀）
-          </label>
+          <div className="min-w-0">
+            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
+              <input type="checkbox" checked={reveal}
+                onChange={(e) => { setRevealErr(''); void load(e.target.checked) }} />
+              显示完整凭据
+              <span className="text-warn">（会记录审计：谁在什么时候看了这个节点的凭据）</span>
+            </label>
+            <div className="mt-0.5 text-[10.5px] leading-relaxed text-faint">
+              默认脱敏：四份配置与 <code className="font-mono">hysteria2://</code> 链接里的口令都只显示前缀。
+              要明文必须管理员操作；非管理员点这里会收到 403，脱敏视图保持不变。
+            </div>
+            {revealErr && (
+              <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">
+                没能显示完整凭据：{revealErr}（当前显示的仍是脱敏值）
+              </div>
+            )}
+          </div>
           <div className="flex items-center gap-1.5">
             <Help name="四张卡各自的坑" source="docs/XRAY-HY2-EXPORT.md"
               what="四类配置全部由内核 `kctl server node export` 生成：hysteria 原生 / mihomo / sing-box / xray（四家都可用）。"

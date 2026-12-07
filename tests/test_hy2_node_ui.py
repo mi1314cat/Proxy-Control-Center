@@ -216,3 +216,62 @@ class OverviewContractInFrontendTest(unittest.TestCase):
         for field in ("state_label", "state_tone", "final_state", "kernel_error",
                       "log_tail", "is_rolled_back", "is_failed", "changed"):
             self.assertIn(field, body)
+
+
+# ===================================================================== 体检缓存失效
+class DoctorCacheInvalidationTest(unittest.TestCase):
+    """P1-3：写操作后体检缓存必须失效 + 重拉，否则同一行两个徽标互相打脸。"""
+
+    def setUp(self):
+        self.src = _read(WEB, "components", "Hy2Workspace.tsx")
+        self.lib = _read(WEB, "lib", "hy2Doctor.ts")
+        self.dialog = _fn_body(self.src, "function Hy2FirewallDialog(")
+
+    def test_store_offers_invalidate_and_reload_after_write(self):
+        self.assertIn("export function invalidateDoctor", self.lib)
+        self.assertIn("export function reloadDoctorAfterWrite", self.lib)
+        self.assertIn("void refreshDoctor()", self.lib)
+
+    def test_cache_key_contains_node_and_backend_version(self):
+        self.assertIn("export function doctorCacheKey", self.lib)
+        self.assertIn("version?.core", self.lib)
+        self.assertIn("version?.kctl", self.lib)
+        self.assertIn("stale", self.lib)
+
+    def test_every_write_path_reloads_the_doctor(self):
+        # 启停 / 删除 / 放行 / 分流 apply / 建节点 / 一键启动 / 中继写：都调同一个钩子
+        self.assertGreaterEqual(self.src.count("reloadDoctorAfterWrite()"), 6, self.src.count("reloadDoctorAfterWrite()"))
+        self.assertIn("reloadDoctorAfterWrite()", _fn_body(self.src, "export function Hy2NodesTab()"))
+        self.assertIn("reloadDoctorAfterWrite()", self.dialog)
+
+    def test_manual_reload_button_still_exists(self):
+        comp = _read(WEB, "components", "Hy2Doctor.tsx")
+        self.assertIn("重新体检", comp)
+
+
+# ===================================================================== 小修（S3 / S5）
+class DefaultRowDeleteTest(unittest.TestCase):
+    """S3：default 行的删除按钮一定失败 → 直接置灰并写明原因。"""
+
+    def test_default_row_delete_is_disabled_with_reason(self):
+        src = _read(WEB, "components", "Hy2Workspace.tsx")
+        panel = _fn_body(src, "export function Hy2NodesTab()")
+        self.assertIn("n.name === 'default' || opsDisabled('delete')", panel)
+        self.assertIn("模板节点", panel)
+
+
+class PortCheckFailureIsSurfacedTest(unittest.TestCase):
+    """S5：建节点前的 `ports/check` 失败不许被 `catch {}` 吞掉。"""
+
+    def test_failure_sets_a_visible_warning(self):
+        src = _read(WEB, "components", "Hy2Workspace.tsx")
+        create = _fn_body(src, "export function Hy2CreateNode(")
+        submit = create[create.index("const submit = useCallback("):]
+        submit = submit[:submit.index("const startCreated")]
+        self.assertIn("setPortWarn(", submit)
+        self.assertIn("端口预检", submit)
+        self.assertNotIn("catch {\n      // 校验服务本身失败", submit)
+        # 黄条真的渲染出来（不是只 set 不画）
+        self.assertIn("{portWarn && (", create)
+        self.assertIn("端口预检失败，这次只做了内核侧校验", create)
+
