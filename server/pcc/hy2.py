@@ -42,6 +42,7 @@ PCC 2.1 · 需求 B；「出站可操作」见文件后半段「分流写操作�
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
@@ -1464,6 +1465,309 @@ def relay_probe(values: dict) -> dict:
     payload = _relay_probe_payload(data, values, _str(doc.get("code")) or "OK")
     payload["message"] = _str(doc.get("message"))
     return payload
+
+
+# =============================================== 中继客户端配置（给"你的电脑"跑的那份）
+# 用户原话（决定了这一节的全部形状）：
+#   "我在我的感觉中，就是选一个节点，然后再选择一个 IP 和端口；或者我直接丢给你一个节点……
+#    它是不是会生成一个新的客户端配置？我是不是还要有，就相当于多了一个新的节点？"
+#
+# **要纠正的认知**：中继不是"给客户端 App 新增一个节点"，而是生成一份**转发客户端配置**
+# （`client-relay.yaml`）：在你电脑上跑一个独立的转发进程，它在本机开一个端口，把流量
+# 经 HY2 隧道送到"服务端视角"的目标地址。用户多的不是"一个节点"，而是"一个本地端口"。
+#
+# 这份文件怎么来（唯一口径，PCC 不自己拼整份配置）：
+#   * 隧道那一半（server / auth / tls.sni / tls.ech / obfs / transport.udp.hopInterval）
+#     **原样**来自 `kctl server node export --format hysteria`（内核唯一实现）；
+#   * PCC 只**追加**一段 `tcpForwarding` / `udpForwarding`（就是用户填的「本机端口 → 目标」）；
+#   * 全程**只读**：不写任何文件、不重启任何服务、绝不调用 `server relay apply`。
+RELAY_CLIENT_FILENAME = "client-relay.yaml"
+RELAY_CLIENT_RUN_CMD = "hysteria client -c client-relay.yaml"
+#: 能直接粘贴的节点链接协议（其余 scheme 一律明确拒绝，绝不猜）
+RELAY_TARGET_URI_SCHEMES = ("hysteria2", "hy2", "socks5", "socks5h", "socks")
+
+
+def _empty_relay_target() -> dict:
+    return {"target": "", "host": "", "port": 0, "scheme": "", "parsed_from": "",
+            "note": ""}
+
+
+def _split_host_port(authority: str) -> tuple[str, int, str]:
+    """把 `host:port`（支持 `[::1]:443`）拆开；返回 (host, port, 错误原因)。"""
+    raw = _str(authority).strip()
+    if not raw:
+        return "", 0, "链接里没有主机名"
+    host, port_raw = "", ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return "", 0, "IPv6 地址少了右方括号（形如 `[::1]:443`）"
+        host = raw[1:end]
+        rest = raw[end + 1:]
+        if rest.startswith(":"):
+            port_raw = rest[1:]
+        elif rest:
+            return "", 0, "IPv6 地址后面要是 `:端口`（形如 `[::1]:443`）"
+    else:
+        if ":" in raw:
+            host, port_raw = raw.rsplit(":", 1)
+        else:
+            host = raw
+    host = host.strip()
+    port_raw = port_raw.strip()
+    if not host:
+        return "", 0, "地址里没有主机名（要 `host:port`）"
+    if not re.match(r"^[A-Za-z0-9._:\-]+$", host):
+        return "", 0, "主机名/地址里只能有字母、数字、点、短横线、冒号（不要带 http:// 或路径）"
+    if not port_raw:
+        # host 仍然返回：hysteria2 链接可能把端口写在 `mport=` 里（见 parse_relay_target）
+        return host, 0, "地址里没有端口号（要 `host:port`，例如 127.0.0.1:22）"
+    if not port_raw.isdigit():
+        return "", 0, f"端口必须是数字（收到 {port_raw!r}）"
+    port = int(port_raw)
+    if port < 1 or port > 65535:
+        return "", 0, f"端口要 1-65535（收到 {port}）"
+    return host, port, ""
+
+
+def parse_relay_target(raw) -> tuple[dict, list[str]]:
+    """把用户粘贴的东西解析成「中继目标」= `host:port`（**服务端视角**）。
+
+    接受两种写法：
+      * 直接写 `host:port`（`127.0.0.1:22` / `10.0.0.6:80` / `[::1]:443`）；
+      * 直接粘贴一个**节点链接**：`hysteria2://auth@host:port/?...` 或
+        `socks5://user:pass@host:port`，自动取出 `host:port`。
+
+    链接里的 auth / SNI / obfs / path / query 全部**忽略**——中继只把字节流搬到这个端口，
+    不解析对面的认证。解析失败一律给出**具体原因**（不猜、不静默换成别的地址）。
+    """
+    out = _empty_relay_target()
+    text = _str(raw).strip()
+    if not text:
+        return out, ["先填一个要访问的地址：`host:port`（例如 127.0.0.1:22），"
+                     "或直接粘贴一个节点链接（hysteria2://… / socks5://…）"]
+
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", text)
+    if m:
+        scheme = m.group(1).lower()
+        if scheme not in RELAY_TARGET_URI_SCHEMES:
+            return out, [f"只认 `hysteria2://` 或 `socks5://` 链接（收到 `{scheme}://`）："
+                         "这里要的是中继**要访问的目标地址**，不是网页地址"]
+        rest = text[m.end():]
+        cut = len(rest)
+        for ch in ("/", "?", "#"):
+            i = rest.find(ch)
+            if i >= 0:
+                cut = min(cut, i)
+        authority = rest[:cut]
+        query = ""
+        qm = re.search(r"[?&][^#]*", rest)
+        if qm:
+            query = qm.group(0)
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        host, port, why = _split_host_port(authority)
+        if not port and scheme in ("hysteria2", "hy2"):
+            # 端口跳跃链接常把端口写在 `mport=59860-59875` 里（取区间第一个）
+            mm = re.search(r"[?&]mport=(\d{1,5})", query)
+            if mm:
+                port = int(mm.group(1))
+                if host:
+                    why = ""
+        if why:
+            if "没有端口" in why:
+                return out, ["这个链接里没有端口号（应该是 `hysteria2://…@主机:端口`）："
+                             "没有端口就没法确定要转发到哪"]
+            return out, [why]
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        return {"target": target, "host": host, "port": port, "scheme": scheme,
+                "parsed_from": "uri",
+                "note": (f"已从 `{scheme}://` 链接里解析出目标 `{target}`——"
+                         "链接自带的 auth / SNI / obfs 用不到：中继只把字节流搬到这个端口，"
+                         "不解析对面的认证。")}, []
+
+    host, port, why = _split_host_port(text)
+    if why:
+        return out, [f"地址要写成 `host:port`（例如 127.0.0.1:22），不要带 http:// 或路径：{why}"]
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return {"target": target, "host": host, "port": port, "scheme": "",
+            "parsed_from": "host:port", "note": ""}, []
+
+
+def validate_relay_client_config(body: dict) -> tuple[dict, list[str]]:
+    """「生成转发客户端配置」的参数校验（零 kctl 调用：填错了一次都不调）。"""
+    errors: list[str] = []
+    node = _str(body.get("node") or body.get("name"))
+    if not node:
+        errors.append("先选一个节点（「用哪个节点连出去」下拉）")
+    elif not NODE_NAME_RE.match(node):
+        errors.append(f"节点名不合法（要求 {NODE_NAME_RE.pattern}）：{node!r}")
+    target, target_errors = parse_relay_target(
+        body.get("target") or body.get("remote") or body.get("uri"))
+    errors.extend(target_errors)
+    proto = _str(body.get("proto")) or "tcp"
+    if proto not in RELAY_PROTOS:
+        errors.append(f"协议只支持 tcp / udp（收到 {proto!r}）")
+    local_raw = body.get("local_port")
+    local_port = 0                       # 0 = 让内核挑一个当前空闲端口
+    if local_raw not in (None, "", 0, "0"):
+        try:
+            local_port = int(local_raw)
+        except (TypeError, ValueError):
+            local_port = -1
+        if local_port < 1 or local_port > 65535:
+            errors.append(f"「本机端口」要 1-65535 的整数（收到 {local_raw!r}）")
+    return {**target, "node": node, "proto": proto, "local_port": local_port,
+            "reveal": bool(body.get("reveal"))}, errors
+
+
+def render_relay_forwarding(proto: str, local_addr: str, remote: str) -> str:
+    """追加到 `client-relay.yaml` 末尾的 forwarding 段（PCC 只写这一段）。
+
+    形状与内核 `relay_render_client_config` 一致（`tcpForwarding[].listen/remote`；
+    `udpForwarding` 多一个 `timeout`，内核模板写 20s）。
+    """
+    proto = proto if proto in RELAY_PROTOS else "tcp"
+    head = ("# ---- 中继转发（PCC 追加；隧道那一半原样来自 "
+            "`kctl server node export`） ----\n"
+            f"# 在你电脑上访问 {local_addr} 就等于访问 {remote}"
+            "（目标地址以**服务器**视角填写）\n")
+    if proto == "udp":
+        return (head + "udpForwarding:\n"
+                f"  - listen: {local_addr}\n    remote: {remote}\n    timeout: 20s\n")
+    return head + "tcpForwarding:\n" + f"  - listen: {local_addr}\n    remote: {remote}\n"
+
+
+def relay_client_config(values: dict) -> dict:
+    """生成「在你电脑上跑」的转发客户端配置（**只读**：不写盘、不重启、不 apply）。
+
+    1. `kctl server node export --name N --format hysteria [--reveal]` → 隧道那一半；
+    2. 没给本机端口 → `kctl server ports free` 让内核挑一个（只读探测，不是 bind）；
+    3. PCC 只在末尾追加 forwarding 段，返回文本 + 字节数 + sha256。
+    """
+    node = _str(values.get("node"))
+    proto = _str(values.get("proto")) or "tcp"
+    target = _str(values.get("target"))
+    # 直接调用 / 老调用方也要挡住：目标统一走同一个解析器（`hysteria2://…` 会先变成 host:port）
+    parsed, perr = parse_relay_target(target)
+    if perr:
+        raise kernelcli.CliError(KERNEL, "INVALID_ARGUMENT", "；".join(perr))
+    target = parsed["target"]
+    reveal = bool(values.get("reveal"))
+    local_port = _int(values.get("local_port"))
+    ops = export_availability()
+    if not ops["ops"]["export"]:
+        raise kernelcli.CliError(KERNEL, "UNSUPPORTED",
+                                 ops["reason"] or "这台机器的 kctl 不支持 `server node export`")
+    port_source = "input"
+    if not local_port:
+        free = find_free_ports(1, None, None, "both")
+        local_port = _int(free.get("start"))
+        port_source = "kernel_ports_free"
+        if not local_port:
+            raise kernelcli.CliError(KERNEL, "CONFLICT",
+                                     "内核没给出空闲端口：请自己填一个 10000 以上的本机端口")
+    local_addr = f"127.0.0.1:{local_port}"
+
+    args = ["--name", node, "--format", "hysteria"]
+    if reveal:
+        args.append("--reveal")
+    doc = kernelcli.call(KERNEL, "server", "node", "export", *args, timeout=60)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    fmts = data.get("formats") if isinstance(data.get("formats"), dict) else {}
+    hy = fmts.get("hysteria") if isinstance(fmts.get("hysteria"), dict) else {}
+    base = _str(hy.get("config"))
+    if not base:
+        raise kernelcli.CliError(
+            KERNEL, "INVALID_ARGUMENT",
+            "内核没有返回 hysteria 格式的客户端配置（kctl 版本旧？）")
+    masked = bool(data.get("masked"))
+    scrubbed: list[str] = []
+    if masked:
+        # 内核可能只在 config 里脱敏、却把真口令留在 share_url 里（已知坑）：
+        # 这里只取 config，所以再兜底把真口令从 config 里抹掉。
+        secrets: list[str] = []
+        secrets.extend(_share_url_secrets(_str(data.get("share_url"))))
+        for f in fmts.values():
+            if isinstance(f, dict):
+                secrets.extend(_share_url_secrets(_str(f.get("share_url"))))
+        secrets = list(dict.fromkeys(secrets))
+        base, hits = _scrub_secrets(base, secrets)
+        if hits:
+            scrubbed.append("hysteria")
+
+    config = base.rstrip("\n") + "\n\n" + render_relay_forwarding(
+        proto, local_addr, target)
+
+    tls = data.get("tls") if isinstance(data.get("tls"), dict) else {}
+    ech = tls.get("ech") if isinstance(tls.get("ech"), dict) else {}
+    obfs = data.get("obfs") if isinstance(data.get("obfs"), dict) else {}
+    hop = data.get("hop") if isinstance(data.get("hop"), dict) else {}
+    server_host = _str(data.get("host"))
+    port_spec = _str(data.get("port_spec")) or str(_int(data.get("port")))
+    tunnel = {
+        "server": f"{server_host}:{port_spec}" if server_host else "",
+        "sni": _str(tls.get("sni")),
+        "obfs": _str(obfs.get("type")) if obfs.get("enabled") else "",
+        "ech": bool(ech.get("enabled")),
+        "hop": _str(hop.get("range")) if hop.get("enabled") else "",
+    }
+
+    warnings: list[str] = []
+    notes: list[str] = [
+        "隧道那一半（server / auth / tls / obfs / ECH / 端口跳跃）**原样**来自 "
+        "`kctl server node export --format hysteria`；PCC 只追加了末尾这一段 forwarding。",
+        f"在你电脑上运行 `{RELAY_CLIENT_RUN_CMD}`，然后访问 `{local_addr}` 就等于访问 "
+        f"`{target}`（目标地址是**服务器视角**的）。",
+        "**不是给客户端 App 新增一个节点**，它是一个独立的转发进程：客户端里不会多出节点，"
+        "多的只是这一个本地端口。",
+        "目标自己的认证（目标端口本身也是 HY2/socks 时才有）不在这里填：中继只搬字节流，"
+        "由你连本地端口时用的应用自己提供。",
+    ]
+    if masked:
+        warnings.append(
+            "这份配置里的 auth / obfs 口令是**脱敏前缀**（`***` 或 `前缀…`），不能直接跑；"
+            "勾选「包含完整凭据」（管理员，会写审计）后重新生成。")
+    if reveal:
+        notes.append("本次带了 `--reveal`：配置里是**完整凭据**（等同密码），别外发。")
+    if port_source == "kernel_ports_free":
+        warnings.append(
+            f"本机端口 {local_port} 是让内核只读探测出来的**这台机器**当前空闲端口；"
+            "如果这份配置要在**别的电脑**上跑，请自己确认那个端口在那台电脑上空闲。")
+    if proto == "udp":
+        warnings.append("UDP 转发（udpForwarding）需要目标侧配合，成功率取决于链路；"
+                        "内核模板按 timeout: 20s 回收会话。")
+    if hop.get("enabled"):
+        warnings.append(f"端口跳跃区间 {tunnel['hop']} 已随节点原样写进配置"
+                        "（`transport.udp.hopInterval`）。")
+    warnings.append(
+        "内核导出的配置里还自带 `socks5: 127.0.0.1:1080` 与 `http: 127.0.0.1:8080` "
+        "两个本地监听（原样保留）；这两个端口在你电脑上被占时 hysteria 会启动失败——"
+        "删掉那两段即可，不影响 forwarding。")
+
+    return {
+        "ok": True,
+        "node": node,
+        "target": target,
+        "target_host": _str(values.get("host")),
+        "target_port": _int(values.get("port")),
+        "proto": proto,
+        "local_port": local_port,
+        "local_addr": local_addr,
+        "local_port_source": port_source,
+        "config": config,
+        "filename": RELAY_CLIENT_FILENAME,
+        "command": RELAY_CLIENT_RUN_CMD,
+        "bytes": len(config.encode("utf-8")),
+        "sha256": hashlib.sha256(config.encode("utf-8")).hexdigest(),
+        "contains_credentials": not masked,
+        "masked": masked,
+        "credentials_scrubbed_in": scrubbed,
+        "tunnel": tunnel,
+        "warnings": warnings,
+        "notes": notes,
+        "kctl": {"args": args, "code": "OK"},
+    }
 
 
 # =========================================================================== 分流

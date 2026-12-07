@@ -1026,5 +1026,88 @@ class NoStaleRelayMenuCopyTest(unittest.TestCase):
         self.assertIn("在下面的「编辑中继服务端」表单", hy2)
 
 
+# ================================ 6) 分享抽屉：首屏只有两个选择 + 一个按钮
+class ShareDrawerNoTypingTest(unittest.TestCase):
+    """用户原话（第 2 次）："还是要让我输入什么 X 什么 ID，还要选择什么东西，看起来有点怪怪的"。
+
+    所以这一组盯的是**控件**，不是文案：
+      * 首屏（不含「高级选项」折叠）**一个输入框都没有**，只有两个选择 + 一个按钮；
+      * 抽屉里**没有任何要手输节点名 / ID 的文本框**（节点只能是下拉，且默认选中当前节点）；
+      * 结果区只给三样：订阅链接（可复制）/ 配置片段（可复制可下载）/ 一句"含凭据别外发"。
+    """
+
+    def setUp(self):
+        self.src = _read(WEB, "components", "Hy2ShareDrawer.tsx")
+
+    def _first_screen(self) -> str:
+        """第 1 步里、**去掉「高级选项」折叠之后**的那段源码（= 用户看到的首屏）。"""
+        begin = self.src.index('data-screen="share-first"')
+        end = self.src.index("第 2 步：结果")
+        region = self.src[begin:end]
+        out, depth = [], 0
+        i = 0
+        while i < len(region):
+            if region.startswith("<details", i):
+                depth += 1
+                close = region.find("</details>", i)
+                if close < 0:
+                    break
+                i = close + len("</details>")
+                if depth:
+                    depth -= 1
+                continue
+            out.append(region[i])
+            i += 1
+        return "".join(out)
+
+    def test_first_screen_has_no_input_at_all(self):
+        first = self._first_screen()
+        for tag in ("<input", "<select", "<textarea"):
+            self.assertNotIn(tag, first, tag)
+        # 「高级选项」确实被排除掉了（它还在源码里，只是默认折叠）
+        self.assertIn("高级选项", self.src)
+        self.assertIn("<details", self.src)
+
+    def test_first_screen_has_exactly_two_choices_and_one_button(self):
+        first = self._first_screen()
+        self.assertEqual(first.count("data-choice="), 2, first[:400])
+        self.assertEqual(first.count("btn-primary"), 1, "首屏只该有一个主按钮（生成）")
+        self.assertIn("① 分享给谁", first)
+        self.assertIn("② 范围", first)
+
+    def test_there_is_no_hand_typed_node_id_or_name(self):
+        """整个抽屉里唯一的 input 是 reveal 的 checkbox：没有任何自由文本框。"""
+        self.assertEqual(self.src.count("<input"), self.src.count('type="checkbox"'))
+        for bad in ("节点 ID", "节点ID", "请输入节点", "输入节点名", "节点名称（手填）"):
+            self.assertNotIn(bad, self.src, bad)
+
+    def test_node_is_a_dropdown_defaulting_to_the_current_node(self):
+        self.assertIn("<select", self.src)
+        self.assertIn("value={effNode}", self.src)
+        self.assertIn("setNodeName(node)", self.src)        # 当前节点自动选中
+        self.assertIn("const effNode = nodeName || node", self.src)
+        self.assertIn("/api/client/hysteria2/overview", self.src)   # 下拉数据源 = kctl server nodes
+        self.assertIn("不用手输名字 / ID", self.src)
+
+    def test_result_area_has_the_three_things_and_no_inputs(self):
+        begin = self.src.index('data-screen="share-result"')
+        result = self.src[begin:]
+        self.assertIn("订阅链接", result)
+        self.assertIn("配置片段", result)
+        self.assertIn("这串包含凭据，别外发", result)
+        # 结果区不放输入控件（只放复制/下载/打开这类按钮）
+        self.assertNotIn("<input", result)
+        self.assertNotIn("<select", result)
+        self.assertNotIn("<textarea", result)
+
+    def test_advanced_options_hold_reveal_ttl_uses_and_are_collapsed(self):
+        adv = self.src[self.src.index("高级选项（默认隐藏"):]
+        self.assertIn("显示完整凭据", adv)
+        self.assertIn("有效期", adv)
+        self.assertIn("最多领取", adv)
+        self.assertIn("对外地址", adv)          # 只作为"自动"的说明，不再是输入框
+        self.assertNotIn("<details open", self.src)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -241,23 +241,29 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   })
   const [scope, setScope] = useState<Scope>('single')
   const [step, setStep] = useState<Step>(1)
-  // 高级选项（默认折叠）：host / reveal / 有效期 / 次数 —— 都有合理默认值
-  const [host, setHost] = useState('')
+  // 高级选项（默认折叠）：节点 / reveal / 有效期 / 次数 —— 都有合理默认值。
+  //   ★ 节点是**下拉**（默认就选中你点「分享」的那个节点），不允许手输节点名/ID：
+  //     用户原话"还是要让我输入什么 X 什么 ID" —— 抽屉里不该出现任何一个要背下来的标识。
+  const [nodeName, setNodeName] = useState(node)
+  const [nodeOpts, setNodeOpts] = useState<{ name: string; active?: boolean }[]>([])
   const [ttlPreset, setTtlPreset] = useState(ADVANCED_DEFAULTS.ttl)
   const [usesPreset, setUsesPreset] = useState(ADVANCED_DEFAULTS.uses)
+  /** 真正生效的节点：默认 = 打开抽屉时的那个节点（自动带出，不用填） */
+  const effNode = nodeName || node
   // 结果
   const [subs, setSubs] = useState<SubResult | null>(null)
   const [subBusy, setSubBusy] = useState(false)
   const [subErr, setSubErr] = useState('')
   const { push } = useToast()
 
-  const load = useCallback(async (withReveal: boolean) => {
-    if (!node) return
+  const load = useCallback(async (withReveal: boolean, targetNode?: string) => {
+    const want = (targetNode || node || nodeName || '').trim()
+    if (!want) return
     setLoading(true)
     setRevealErr('')
     try {
-      const q = new URLSearchParams({ node, format: 'all' })
-      if (host.trim()) q.set('host', host.trim())
+      // host 不再让用户填：后端默认自动挑（节点地址 → 出口源地址 → hostname -I）
+      const q = new URLSearchParams({ node: want, format: 'all' })
       if (withReveal) q.set('reveal', '1')
       const v = await api.get<ExportView>(`/api/client/hysteria2/node/export?${q.toString()}`)
       setView(v)
@@ -272,11 +278,12 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
     } finally {
       setLoading(false)
     }
-  }, [node, host])
+  }, [node, nodeName])
 
   useEffect(() => {
     if (!open || !node) return
-    setSubs(null); setSubErr(''); setRevealErr(''); setStep(1); setHost('')
+    setSubs(null); setSubErr(''); setRevealErr(''); setStep(1)
+    setNodeName(node)                       // 当前节点自动选中（下拉，不用手输）
     setPicked({ hysteria: true, mihomo: true, 'sing-box': true, xray: true })
     setScope('single')
     setTtlPreset(ADVANCED_DEFAULTS.ttl); setUsesPreset(ADVANCED_DEFAULTS.uses)
@@ -284,6 +291,16 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
     void load(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, node])
+
+  // 节点下拉的数据源：overview 里那份 `kctl server nodes`（只读，不用用户记节点名/ID）
+  useEffect(() => {
+    if (!open) return
+    let alive = true
+    api.get<{ nodes?: { name: string; active?: boolean }[] }>('/api/client/hysteria2/overview')
+      .then((v) => { if (alive) setNodeOpts((v.nodes || []).map(n => ({ name: n.name, active: !!n.active }))) })
+      .catch(() => { if (alive) setNodeOpts([]) })
+    return () => { alive = false }
+  }, [open])
 
   const formats = useMemo(() => {
     const by = new Map<string, ExportFormat>()
@@ -306,7 +323,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   const generate = useCallback(async () => {
     setStep(2)
     setSubErr(''); setSubs(null)
-    if (!node) return
+    if (!effNode) return
     if (!subCapable.length) {
       push('info', '这次没选 mihomo / sing-box：它们之外的格式没有订阅机制，下面只给配置片段')
       return
@@ -314,9 +331,8 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
     setSubBusy(true)
     try {
       const r = await api.post<SubResult>('/api/client/hysteria2/node/export',
-        { node, scope, ttl_hours: ttl.ttl_hours, max_uses: uses.max_uses,
-          formats: subCapable,
-          ...(host.trim() ? { host: host.trim() } : {}) })
+        { node: effNode, scope, ttl_hours: ttl.ttl_hours, max_uses: uses.max_uses,
+          formats: subCapable })
       setSubs(r)
       if (r.available) push('ok', r.created
         ? `已生成 ${r.created} 条订阅链接（${scope === 'all' ? '全节点' : '单节点'} · ${ttl.label} · 最多 ${uses.label}）`
@@ -328,7 +344,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
     } finally {
       setSubBusy(false)
     }
-  }, [node, scope, subCapable, host, push, ttl, uses])
+  }, [effNode, scope, subCapable, push, ttl, uses])
 
   const echClients = view?.tls.ech.clients || {}
   const echEnabled = !!view?.tls.ech.enabled
@@ -336,7 +352,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   return (
     <Modal open={open} onClose={onClose} width="xl"
       title={<span className="flex items-center gap-2">
-        <Link2 size={14} /> 分享节点 <span className="font-mono">{node}</span>
+        <Link2 size={14} /> 分享节点 <span className="font-mono">{effNode}</span>
         {echEnabled
           ? <Badge tone="accent" dot title="节点已启用 ECH（Encrypted Client Hello）">ECH 已开启</Badge>
           : <Badge tone="neutral">未开 ECH</Badge>}
@@ -370,8 +386,9 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
       {/* ============================== 第 1 步：只问两件事 */}
       {view && step === 1 && (
         <div className="space-y-3">
-          <div className="rounded-xl border border-line bg-elevated/40 p-3">
-            <div className="flex flex-wrap items-center gap-2">
+          {/* ---- 首屏（data-screen=share-first）：**只有两个选择 + 一个按钮**，其余全进「高级选项」 */}
+          <div data-screen="share-first" className="rounded-xl border border-line bg-elevated/40 p-3">
+            <div data-choice="1" className="flex flex-wrap items-center gap-2">
               <span className="text-[12px] font-semibold">① 分享给谁</span>
               <span className="text-[10.5px] text-faint">可多选；只给选中的客户端生成内容</span>
             </div>
@@ -403,7 +420,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
               })}
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center gap-2">
+            <div data-choice="2" className="mt-3 flex flex-wrap items-center gap-2">
               <span className="text-[12px] font-semibold">② 范围</span>
               {SCOPES.map(s => (
                 <button key={s.id} type="button" title={s.hint}
@@ -429,11 +446,23 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
               </summary>
               <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="block">
-                  <span className="text-[10.5px] text-faint">对外地址（host）</span>
-                  <input className="input mt-0.5 h-8 w-full font-mono text-[11.5px]" value={host}
-                    placeholder="自动（内核挑：节点地址 → 出口源地址 → hostname -I）"
-                    onChange={(e) => setHost(e.target.value)}
-                    onBlur={() => { if (view) void load(reveal) }} />
+                  <span className="text-[10.5px] text-faint">节点（下拉选择，不用手输名字 / ID）</span>
+                  <select className="input mt-0.5 h-8 w-full text-[11.5px]" value={effNode}
+                    disabled={!nodeOpts.length}
+                    onChange={(e) => {
+                      const next = e.target.value
+                      setNodeName(next); setSubs(null); setSubErr('')
+                      void load(false, next)     // 换节点 = 重新导出（仍然默认脱敏）
+                    }}>
+                    {!nodeOpts.some(o => o.name === effNode) && (
+                      <option value={effNode}>{effNode}（当前节点）</option>
+                    )}
+                    {nodeOpts.map(o => (
+                      <option key={o.name} value={o.name}>
+                        {o.name}{o.active ? ' · 运行中' : ''}
+                      </option>
+                    ))}
+                  </select>
                 </label>
                 <div>
                   <span className="text-[10.5px] text-faint">有效期</span>
@@ -470,6 +499,8 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                 </div>
               </div>
               <div className="mt-1.5 text-[10.5px] leading-relaxed text-faint">
+                对外地址：<b className="text-muted">自动</b>（内核挑：节点地址 → 出口源地址 → hostname -I）
+                —— 这一项不需要你填，也就没有输入框。
                 默认脱敏：四份配置与 <code className="font-mono">hysteria2://</code> 链接里的口令都只显示前缀。
                 要明文必须管理员操作（非管理员点这里会收到 403，脱敏视图保持不变）。
                 PCC 不提供「不过期 / 无限次」：<code className="font-mono">/share/&lt;token&gt;</code> 无认证，
@@ -504,7 +535,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
 
       {/* ============================== 第 2 步：结果（订阅链接 + 配置片段） */}
       {view && step === 2 && (
-        <div className="space-y-3">
+        <div data-screen="share-result" className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <button className="btn-outline btn-sm"
               onClick={() => { setStep(1); setSubs(null); setSubErr('') }}>
@@ -603,7 +634,8 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             )}
           </div>
 
-          {/* 配置片段（每个选中的客户端一张卡） */}
+          {/* 配置片段（每个选中的客户端一张卡）—— 结果区三样之一：可复制/可下载 */}
+          <div className="text-[11.5px] font-semibold">配置片段（可复制 / 可下载）</div>
           <div className="grid gap-2.5 lg:grid-cols-2">
             {chosen.map((id) => {
               const f = formats.get(id)
@@ -717,6 +749,11 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             })}
           </div>
 
+          <details className="rounded-lg border border-line bg-elevated/30 px-2.5 py-2">
+            <summary className="cursor-pointer text-[11.5px] font-medium">
+              说明与提醒（默认折叠）：ECH / 警告 / 备注
+            </summary>
+            <div className="mt-1.5 space-y-1.5">
           {echEnabled && (
             <div className="rounded-lg border border-accent/25 bg-accent-soft px-2.5 py-2 text-[11.5px] leading-relaxed">
               <div className="flex items-center gap-1.5 font-medium">
@@ -743,6 +780,8 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
               {view.warnings.map((w, i) => <li key={i}>{w}</li>)}
             </ul>
           ) : null}
+            </div>
+          </details>
 
           <div className="rounded-lg border border-bad/30 bg-bad-soft px-3 py-2">
             <div className="flex items-center gap-1.5 text-[12px] font-medium text-bad">

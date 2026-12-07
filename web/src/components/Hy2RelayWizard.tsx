@@ -19,16 +19,19 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertTriangle, ArrowRight, ArrowRightLeft, Check, Info, Lightbulb, Plus, RefreshCw,
-  Trash2, Wand2, Zap,
+  AlertTriangle, ArrowRight, ArrowRightLeft, Check, Copy, Download, Info, Lightbulb,
+  Plus, RefreshCw, Trash2, Wand2, Zap,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api, ApiError } from '../lib/api'
 import {
-  RELAY_REACH_OPTIONS, planRelayScenario, scenarioSummary,
+  RELAY_REACH_OPTIONS, parseRelayTarget, planRelayScenario, scenarioSummary,
   type RelayReach, type RelayScenarioPlan, type RelayTargetAuth,
 } from '../lib/hy2RelayScenario'
-import { Badge, Card, CardHeader, EmptyState, Field, Help, Modal, Spinner } from './ui'
+import { copyHint, copyText as copyToClipboard } from '../lib/clipboard'
+import {
+  Badge, Card, CardHeader, EmptyState, Field, Help, Modal, Spinner, useToast,
+} from './ui'
 
 /* ------------------------------------------------------------------ 后端契约的类型 */
 /** `/api/client/hysteria2/relay/mapping` 的一条映射（与 kctl `mapping list` 同字段）。 */
@@ -109,6 +112,36 @@ export interface RelayProbeResult {
   elapsed_ms: number; host: string; port: number; proto: string
   note: string; error: string; message?: string
 }
+/** `POST /api/client/hysteria2/relay/client-config` 的返回：一份**转发客户端配置**。
+ *
+ *  它不是"新节点"，而是在你电脑上跑的一个独立进程的配置：
+ *  本机开 `local_addr`，流量经隧道送到 `target`（服务端视角）。
+ */
+export interface RelayClientConfig {
+  ok: boolean
+  node: string
+  target: string
+  target_host: string
+  target_port: number
+  proto: 'tcp' | 'udp'
+  local_port: number
+  local_addr: string
+  /** `input` = 用户填的；`kernel_ports_free` = 让内核只读探测挑的 */
+  local_port_source: string
+  config: string
+  filename: string
+  command: string
+  bytes: number
+  sha256: string
+  contains_credentials: boolean
+  masked: boolean
+  credentials_scrubbed_in?: string[]
+  tunnel: { server: string; sni: string; obfs: string; ech: boolean; hop: string }
+  warnings: string[]
+  notes: string[]
+  kctl?: { args?: string[]; code?: string }
+}
+
 export interface RelayApplyResult {
   ok: boolean; code: string; state: string
   state_label: string; state_tone: string; state_what: string
@@ -225,8 +258,10 @@ const STEP_LABEL: Record<string, string> = {
 const STEP_TONE: Record<string, 'ok' | 'warn' | 'bad' | 'neutral'> = {
   done: 'ok', warn: 'warn', todo: 'neutral', blocked: 'bad',
 }
+/** 节点的首端口（跳跃节点是区间第一个）—— 下拉与摘要里显示的 `127.0.0.1:<端口>` 用它，
+ *  否则 `:59860-59875` 会被尾部正则读成 59875，看着像"另一个端口"。 */
 function splitListen(local: string): number {
-  const m = /:(\d{1,5})$/.exec(local || '')
+  const m = /:(\d{1,5})(?:-\d{1,5})?$/.exec(local || '')
   return m ? Number(m[1]) : 0
 }
 function errText(e: unknown): string {
@@ -345,6 +380,121 @@ export function Hy2RelayWizard({ view, onChanged }: {
   const [outcome, setOutcome] = useState<RelayApplyResult | null>(null)
   const [applyErr, setApplyErr] = useState('')
   const [delTarget, setDelTarget] = useState<RelayMapping | null>(null)
+
+  /* ---------------- 首屏三件事（2026-12 简化：一句话能懂） ----------------
+   * 用户原话："我在我的感觉中，就是选一个节点，然后再选择一个 IP 和端口；或者我直接丢给你
+   * 一个节点（把另一个服务器的节点信息放进去），你也可以帮我。它是不是会生成一个新的客户端
+   * 配置？我是不是还要有，就相当于多了一个新的节点？"
+   *
+   * 要纠正的认知（页面第一句就写）：**中继生成的不是"新节点"，而是一份"转发客户端配置"**。
+   * 它在你电脑上开一个本地端口，把流量经隧道送到远端目标 —— 所以用户多的不是一个节点，
+   * 而是一个本地端口。数据源：节点下拉 = `kctl server nodes`（只读）；
+   * 生成的配置 = `kctl server node export --format hysteria` + PCC 只追加的一段 forwarding。
+   */
+  const [pickNode, setPickNode] = useState('')
+  const [targetAddr, setTargetAddr] = useState('')
+  const [uriText, setUriText] = useState('')
+  const [uriMsg, setUriMsg] = useState('')
+  const [uriErr, setUriErr] = useState('')
+  const [localPort, setLocalPort] = useState('')
+  const [portBusy, setPortBusy] = useState(false)
+  const [portNote, setPortNote] = useState('')
+  const [revealCreds, setRevealCreds] = useState(false)
+  const [genBusy, setGenBusy] = useState(false)
+  const [genErr, setGenErr] = useState('')
+  const [client, setClient] = useState<RelayClientConfig | null>(null)
+  const [clientProbe, setClientProbe] = useState<RelayProbeResult | null>(null)
+  const portAuto = useRef(false)
+  const { push } = useToast()
+
+  const targetPlan = useMemo(() => parseRelayTarget(targetAddr), [targetAddr])
+  const pickNodeInfo = useMemo(
+    () => view.nodes.find(n => n.name === pickNode) || null, [view.nodes, pickNode])
+
+  /** ③ 的默认值：让内核只读探测一个空闲端口（`kctl server ports free`，不是 bind）。 */
+  const pickPreviewPort = useCallback(async () => {
+    setPortBusy(true)
+    try {
+      const r = await api.post<{ start: number; range: string }>(
+        '/api/client/hysteria2/ports/free',
+        { count: 1, min: 10000, max: 65000, proto: 'both' })
+      setLocalPort(String(r.start))
+      setPortNote(`默认 ${r.start}（内核只读探测到的空闲端口；要改直接改）`)
+    } catch (e) {
+      setPortNote(`自动挑端口失败：${errText(e)} —— 自己填一个 10000 以上的端口就行`)
+    } finally {
+      setPortBusy(false)
+    }
+  }, [])
+
+  // 默认选中"第一个正在运行的节点"（数据源就是 kctl server nodes 的返回）
+  useEffect(() => {
+    if (pickNode || !view.nodes?.length) return
+    const first = view.nodes.find(n => n.active) || view.nodes[0]
+    setPickNode(first.name)
+  }, [view.nodes, pickNode])
+
+  // 首帧自动挑一个空闲本机端口（只挑一次，不覆盖用户后来改的值）
+  useEffect(() => {
+    if (portAuto.current) return
+    portAuto.current = true
+    void pickPreviewPort()
+  }, [pickPreviewPort])
+
+  /** ② 的第二个入口：粘贴节点链接 → 自动填 host:port（解析失败给明确原因）。 */
+  const onUriPaste = useCallback((text: string) => {
+    setUriText(text); setUriMsg(''); setUriErr('')
+    if (!text.trim()) return
+    const p = parseRelayTarget(text)
+    if (!p.ok) { setUriErr(p.reason); return }
+    if (!p.scheme) {
+      setUriErr('这一格只收节点链接（hysteria2:// 或 socks5://）；host:port 直接填在左边那格')
+      return
+    }
+    setTargetAddr(p.target)
+    setUriMsg(p.note || `已解析出目标 ${p.target}`)
+  }, [])
+
+  /** 点「生成」：调**只读**端点拿 `client-relay.yaml`（不写盘、不重启、绝不 apply）。 */
+  const generateClientConfig = useCallback(async (reveal: boolean) => {
+    // 重新生成时**先留着上一份**：勾「包含完整凭据」被 403 时，脱敏结果不该凭空消失
+    setGenBusy(true); setGenErr(''); setClientProbe(null)
+    try {
+      const r = await api.post<RelayClientConfig>(
+        '/api/client/hysteria2/relay/client-config', {
+          node: pickNode,
+          target: targetAddr.trim(),
+          local_port: localPort.trim() ? Number(localPort) : undefined,
+          reveal,
+        })
+      setClient(r)
+      push('ok', r.masked
+        ? '已生成（凭据仍是脱敏前缀：要能直接跑请勾「包含完整凭据」）'
+        : '已生成可直接运行的转发客户端配置')
+    } catch (e) {
+      setGenErr(errText(e))
+    } finally {
+      setGenBusy(false)
+    }
+  }, [pickNode, targetAddr, localPort, push])
+
+  const copyClientConfig = useCallback(async () => {
+    if (!client) return
+    const ok = await copyToClipboard(client.config)
+    push(ok ? 'ok' : 'info', copyHint(ok))
+  }, [client, push])
+
+  const downloadClientConfig = useCallback(() => {
+    if (!client) return
+    const blob = new Blob([client.config], { type: 'text/yaml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = client.filename || 'client-relay.yaml'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 2000)
+    push('ok', `已下载 ${client.filename || 'client-relay.yaml'}`)
+  }, [client, push])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -498,10 +648,12 @@ export function Hy2RelayWizard({ view, onChanged }: {
       const r = await api.post<RelayProbeResult>('/api/client/hysteria2/relay/probe',
         { remote: remoteAddr, proto: p })
       if (key === 'server') setServerProbe(r)
+      else if (key === 'client') setClientProbe(r)
       else setProbes(prev => ({ ...prev, [key]: r }))
     } catch (e) {
       const msg = errText(e)
       if (key === 'server') setServerProbe(null)
+      if (key === 'client') setClientProbe(null)
       setFormErr(`探测 ${remoteAddr} 失败：${msg}`)
     } finally {
       setBusy('')
@@ -570,6 +722,275 @@ export function Hy2RelayWizard({ view, onChanged }: {
 
   return (
     <div className="space-y-3">
+      {/* ============================== 首屏：只问三件事 ==============================
+          ① 用哪个节点连出去（kctl server nodes 下拉）② 要访问的地址（host:port，或直接粘贴
+          一个节点链接）③ 本机端口（默认自动挑一个空闲的）→ 点「生成」拿一份转发客户端配置。
+
+          用户原话决定了这个形状："我在我的感觉中，就是选一个节点，然后再选择一个 IP 和端口；
+          或者我直接丢给你一个节点……它是不是会生成一个新的客户端配置？我是不是还要有，就
+          相当于多了一个新的节点？"
+          答案写在这一屏里：**生成的不是新节点，是一份转发客户端配置**（独立进程 + 本地端口）。
+          其余（中继服务端表单 / 多映射 / UDP / 端口跳跃 / 直接下发到本机）全部收进「高级」折叠。 */}
+      <Card>
+        <CardHeader dense
+          title="中继：三步生成一份转发客户端配置"
+          icon={<ArrowRightLeft size={13} />}
+          subtitle="生成的不是新节点，而是一份 client-relay.yaml：在你电脑上开一个本地端口，把流量经隧道送到远端目标"
+          right={<div className="flex items-center gap-1.5">
+            <Badge tone="accent" dot>不是新增节点</Badge>
+            {writable ? <Badge tone="neutral">写操作可用</Badge>
+              : <Badge tone="warn" dot>只能生成配置</Badge>}
+          </div>} />
+        <div className="space-y-2.5 p-3">
+          {/* 一句话拓扑：本地端口 → 隧道 → 目标（目标以服务器视角填） */}
+          <div className="overflow-x-auto rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[11.5px] leading-relaxed">
+            <span className="text-muted">你的电脑</span>
+            <span className="mx-1 text-faint">──</span>
+            <span className="text-ink">127.0.0.1:{localPort || '<本机端口>'}</span>
+            <span className="mx-1 text-faint">──(</span>
+            <span className="text-accent">HY2 隧道</span>
+            <span className="text-faint">)──&gt;</span>
+            <span className="ml-1 text-ink">
+              {pickNodeInfo ? (nodeAddr(pickNodeInfo) || pickNodeInfo.listen || pickNode) : '<节点>'}
+            </span>
+            <span className="mx-1 text-faint">──&gt;</span>
+            <span className="text-ink">{targetPlan.ok ? targetPlan.target : '<目标地址>'}</span>
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {/* ① 节点下拉：数据来自 kctl server nodes（只读），带地址 + ECH/obfs 徽标 */}
+            <Field label="① 用哪个节点连出去"
+              hint="数据来自 kctl server nodes（只读）；下拉里带地址与 ECH / obfs 标记">
+              <select className="input h-8 w-full text-[11.5px]" value={pickNode}
+                disabled={!view.nodes?.length}
+                onChange={(e) => { setPickNode(e.target.value); setClient(null) }}>
+                {!view.nodes?.length && <option value="">（这台机器还没有节点）</option>}
+                {view.nodes.map(n => (
+                  <option key={n.name} value={n.name}>
+                    {`${n.name} · ${nodeAddr(n) || n.listen || '—'}`
+                      + `${n.ech?.enabled ? ' · ECH' : ''}`
+                      + `${n.obfs?.enabled ? ` · obfs(${n.obfs.type || 'salamander'})` : ''}`
+                      + `${n.active ? ' · 运行中' : ''}`}
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            {/* ② 目标地址：host:port（可粘贴） */}
+            <Field label="② 要访问的地址（host:port）"
+              hint="以**服务器**视角填：127.0.0.1:22 = 服务器自己的 22 端口；10.0.0.6:80 = 服务器内网里的机器">
+              <input className="input h-8 w-full font-mono text-[11.5px]" value={targetAddr}
+                placeholder="127.0.0.1:22（可粘贴）"
+                onChange={(e) => { setTargetAddr(e.target.value); setClient(null) }} />
+            </Field>
+
+            {/* ③ 本机端口：默认自动挑一个空闲的（只读探测），可改 */}
+            <Field label="③ 本机端口" hint={portNote || '默认自动挑一个空闲端口（只读探测），可改'}>
+              <div className="flex gap-1.5">
+                <input className="input h-8 w-full font-mono text-[11.5px]" value={localPort}
+                  inputMode="numeric" placeholder="18080"
+                  onChange={(e) => {
+                    setLocalPort(e.target.value.replace(/[^0-9]/g, '')); setClient(null)
+                  }} />
+                <button className="btn-outline btn-sm shrink-0" disabled={portBusy}
+                  title="让内核只读探测一个当前空闲端口（kctl server ports free，不是 bind）"
+                  onClick={() => void pickPreviewPort()}>
+                  {portBusy ? <Spinner /> : <Wand2 size={12} />} 重新挑一个
+                </button>
+              </div>
+            </Field>
+          </div>
+
+          {/* ② 的第二个入口：直接粘贴一个节点链接（自动解析出 host:port） */}
+          <div>
+            <Field label="或直接粘贴一个节点链接 / URI"
+              hint="hysteria2://… 或 socks5://… 自动解析出 host:port 填进 ②；链接里的 auth / SNI / obfs 用不到">
+              <input className="input h-8 w-full font-mono text-[11.5px]" value={uriText}
+                placeholder="hysteria2://auth@1.2.3.4:59860/?sni=example.com　或　socks5://u:p@10.0.0.6:1080"
+                onChange={(e) => onUriPaste(e.target.value)} />
+            </Field>
+            {uriErr && (
+              <div className="mt-1 rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-danger">
+                没解析出来：{uriErr}
+              </div>
+            )}
+            {uriMsg && !uriErr && (
+              <div className="mt-1 rounded-lg border border-ok/25 bg-ok-soft/60 px-2.5 py-1.5 text-[11px] leading-relaxed text-ok">
+                {uriMsg}
+              </div>
+            )}
+          </div>
+
+          {targetAddr.trim() && !targetPlan.ok && (
+            <div className="rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-danger">
+              {targetPlan.reason}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button className="btn-primary btn-sm"
+              disabled={genBusy || !pickNode || !targetPlan.ok || !localPort.trim()}
+              title={!pickNode ? '先选一个节点'
+                : !targetPlan.ok ? (targetPlan.reason || '先填要访问的地址')
+                  : !localPort.trim() ? '先填本机端口'
+                    : '生成一份转发客户端配置（只读：不写盘、不重启）'}
+              onClick={() => void generateClientConfig(revealCreds)}>
+              {genBusy ? <Spinner /> : <Wand2 size={12} />} 生成
+            </button>
+            <span className="text-[10.5px] leading-relaxed text-faint">
+              「生成」只读：不写任何文件、不重启任何服务（真正下发到本机在下面的「高级」里）。
+            </span>
+            {pickNodeInfo && (
+              <span className="flex flex-wrap items-center gap-1">
+                <Badge tone={pickNodeInfo.active ? 'ok' : 'neutral'}>
+                  {pickNodeInfo.active ? '运行中' : (pickNodeInfo.state || '未运行')}
+                </Badge>
+                {pickNodeInfo.ech?.enabled ? <Badge tone="accent">ECH</Badge> : null}
+                {pickNodeInfo.obfs?.enabled
+                  ? <Badge tone="info">obfs {pickNodeInfo.obfs.type || 'salamander'}</Badge> : null}
+                {pickNodeInfo.hop?.enabled
+                  ? <Badge tone="neutral">跳跃 {pickNodeInfo.hop.range}</Badge> : null}
+              </span>
+            )}
+          </div>
+          {genErr && (
+            <div className="rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-danger">
+              生成失败：{genErr}
+            </div>
+          )}
+
+          {/* 「认识这三点」：默认折叠，3 行内回答用户的三个疑问 */}
+          <details className="rounded-lg border border-accent/25 bg-accent-soft/20 px-2.5 py-2">
+            <summary className="cursor-pointer text-[11.5px] font-medium">
+              认识这三点（默认折叠）：生成什么 / 要不要新增节点 / 两套密码
+            </summary>
+            <ol className="mt-1 space-y-1 text-[11px] leading-relaxed text-muted">
+              <li>
+                <b className="text-ink">1. 生成什么</b>：一份
+                <span className="mx-1 font-mono">client-relay.yaml</span>
+                （转发客户端配置）—— 在你电脑上跑一个独立进程，本机开一个端口，把流量经隧道送到目标。
+              </li>
+              <li>
+                <b className="text-ink">2. 要不要新增节点</b>：<b>不要</b>。
+                不是给客户端 App 新增一个节点，只是多一个本地端口；客户端里看不到新节点。
+              </li>
+              <li>
+                <b className="text-ink">3. 两套密码</b>：隧道认证（连节点用的 auth / obfs / ECH）
+                在生成的配置里只出现一次；目标自己的认证（目标本身也是代理时才有）这里不用填 ——
+                由你用这个本地端口的应用自己提供。
+              </li>
+            </ol>
+          </details>
+        </div>
+      </Card>
+
+      {/* ============================== 生成结果：一份客户端配置 ============================== */}
+      {client && (
+        <Card>
+          <CardHeader dense title="生成好了：一份转发客户端配置（不是新节点）"
+            icon={<Check size={13} />}
+            subtitle={`${client.node} · ${client.local_addr} → ${client.target}（${client.proto}）`}
+            right={<div className="flex items-center gap-1.5">
+              {genBusy ? <Spinner /> : null}
+              <button className="btn-outline btn-sm" onClick={() => void copyClientConfig()}>
+                <Copy size={12} /> 复制
+              </button>
+              <button className="btn-primary btn-sm" onClick={downloadClientConfig}
+                title="下载 client-relay.yaml（在你电脑上用 hysteria 跑它）">
+                <Download size={12} /> 下载 client-relay.yaml
+              </button>
+            </div>} />
+          <div className="space-y-2 p-3">
+            <div className="rounded-lg border border-ok/30 bg-ok-soft/50 px-2.5 py-2 text-[12px] leading-relaxed">
+              在你电脑上运行它，然后访问
+              <code className="mx-1 font-mono">127.0.0.1:{client.local_port}</code>
+              就等于访问 <code className="font-mono">{client.target}</code>。
+            </div>
+            <div className="rounded-lg border border-accent/30 bg-accent-soft/30 px-2.5 py-2 text-[11.5px] leading-relaxed">
+              <b>这不是给客户端 App 新增一个节点</b>，它是一个独立的转发进程
+              （客户端里不会多出节点，多的只是这一个本地端口）——
+              <b>不是新增节点</b>，只是一份「转发配置」。
+              运行命令：<code className="mx-0.5 font-mono">{client.command}</code>
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-3">
+              <KV2 k="隧道入口（节点自己的地址）" v={client.tunnel.server || '—'} mono />
+              <KV2 k="SNI（证书域名）" v={client.tunnel.sni || '—'} mono />
+              <KV2 k="obfs / ECH / 跳跃" v={`${client.tunnel.obfs || '未开'} · `
+                + `${client.tunnel.ech ? 'ECH' : '无 ECH'}`
+                + `${client.tunnel.hop ? ` · ${client.tunnel.hop}` : ''}`} />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated/40 px-2.5 py-1.5">
+              <span className="text-[11px] font-medium">凭据</span>
+              {client.contains_credentials
+                ? <Badge tone="warn" dot>含完整凭据（auth / obfs），别外发</Badge>
+                : <Badge tone="neutral" dot>已脱敏（只显示前缀）</Badge>}
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
+                <input type="checkbox" checked={revealCreds}
+                  onChange={(e) => {
+                    setRevealCreds(e.target.checked)
+                    void generateClientConfig(e.target.checked)
+                  }} />
+                包含完整凭据（管理员操作，会记录审计）
+              </label>
+              <div className="ml-auto flex items-center gap-1.5">
+                <button className="btn-outline btn-sm" disabled={busy === 'probe-client'}
+                  title="从**服务器**发一次探测，确认目标端口通不通（只读）"
+                  onClick={() => void probeRemote(client.target, client.proto, 'client')}>
+                  {busy === 'probe-client' ? <Spinner /> : <Wand2 size={12} />} 探测目标可达性
+                </button>
+                <button className="btn-ghost btn-sm"
+                  onClick={() => void generateClientConfig(revealCreds)}>
+                  <RefreshCw size={12} /> 重新生成
+                </button>
+              </div>
+            </div>
+
+            {clientProbe && <ProbeBanner result={clientProbe} />}
+
+            <pre className="scroll-thin max-h-64 overflow-auto whitespace-pre rounded-lg border border-line bg-ink/[0.03] p-2.5 font-mono text-[11px] leading-[1.55]">
+              {client.config}
+            </pre>
+            <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-faint">
+              <span>{client.bytes} B</span>
+              <span>·</span>
+              <span>sha256 <span className="font-mono">{client.sha256.slice(0, 16)}…</span></span>
+              <span>·</span>
+              <span>文件名 <span className="font-mono">{client.filename}</span></span>
+            </div>
+
+            {client.warnings.length > 0 && (
+              <ul className="space-y-1">
+                {client.warnings.map((w, i) => (
+                  <li key={i} className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-warn">
+                    {w}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {client.notes.length > 0 && (
+              <ul className="space-y-0.5">
+                {client.notes.map((n, i) => (
+                  <li key={i} className="text-[10.5px] leading-relaxed text-faint">· {n}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {/* ============================== 高级（默认折叠） ==============================
+          手动改中继服务端 / 多映射 / UDP / 端口跳跃 / 直接下发到本机（唯一会重启的一步）。
+          首屏不展开：用户第一次用只需要上面那三件事。 */}
+      <details className="rounded-xl border border-line bg-elevated/30 px-3 py-2">
+        <summary className="cursor-pointer text-[11.5px] font-medium">
+          高级（默认折叠）：手动改中继服务端 / 多映射 / UDP / 端口跳跃 / 直接下发到本机
+          <span className="ml-1 font-normal text-faint">
+            这一步才会写文件、重启中继客户端；平时不用展开
+          </span>
+        </summary>
+        <div className="mt-2 space-y-3">
       {/* ------------------------------ 拓扑图（最容易搞错的那件事先讲） */}
       <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -1255,6 +1676,9 @@ export function Hy2RelayWizard({ view, onChanged }: {
           </div>
         </div>
       )}
+
+        </div>
+      </details>
 
       {loading && <div className="flex items-center gap-1.5 text-[11px] text-faint">
         <Spinner /> 正在刷新…

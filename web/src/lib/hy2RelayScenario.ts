@@ -142,3 +142,127 @@ export function scenarioSummary(plan: RelayScenarioPlan): string {
   if (!plan.ok) return '还不能生成：' + (plan.missing[0] || '缺参数')
   return `${plan.proto} ${plan.localAddr} → ${plan.remoteAddr}`
 }
+
+/* ------------------------------------------------------------------ ② 要访问的地址
+ *  用户原话（决定了这里的两个输入口）：
+ *    "我在我的感觉中，就是选一个节点，然后再选择一个 IP 和端口；或者我直接丢给你一个节点
+ *     （把另一个服务器的节点信息放进去），你也可以帮我。"
+ *
+ *  所以「② 要访问的地址」收两种东西：
+ *    1. 直接写 `host:port`（服务端视角的目标）；
+ *    2. 直接粘贴一个**节点链接**：`hysteria2://auth@host:port/?…` 或
+ *       `socks5://user:pass@host:port` —— 自动取出 `host:port`。
+ *  链接里的 auth / SNI / obfs / path / query 全部忽略（中继只搬字节流，不解析对面的认证）。
+ *  解析不出来时**给明确原因**，绝不猜一个地址出来。
+ */
+export type RelayTargetParse = {
+  ok: boolean
+  /** 解析出的 `host:port`（ok=false 时为空） */
+  target: string
+  host: string
+  port: number
+  /** 链接协议（`hysteria2` / `socks5` …；空 = 直接填的 host:port） */
+  scheme: string
+  parsedFrom: 'uri' | 'host:port' | ''
+  /** ok=false 时给用户看的一句话 */
+  reason: string
+  /** ok=true 时的补充说明（链接里的 auth/sni 为什么用不到） */
+  note: string
+}
+
+/** 能直接粘贴的节点链接协议（其余 scheme 一律明确拒绝，不猜） */
+const TARGET_URI_SCHEMES = ['hysteria2', 'hy2', 'socks5', 'socks5h', 'socks']
+const HOST_CHARS_RE = /^[A-Za-z0-9._:-]+$/
+
+function emptyTarget(reason = ''): RelayTargetParse {
+  return { ok: false, target: '', host: '', port: 0, scheme: '', parsedFrom: '',
+    reason, note: '' }
+}
+
+/** 拆 `host:port`（支持 `[::1]:443`）；host 已拆出来但缺端口时也返回 host。 */
+function splitHostPort(raw: string): { host: string; port: number; why: string } {
+  const text = (raw || '').trim()
+  if (!text) return { host: '', port: 0, why: '链接里没有主机名' }
+  let host = ''
+  let portRaw = ''
+  if (text.startsWith('[')) {
+    const end = text.indexOf(']')
+    if (end < 0) return { host: '', port: 0, why: 'IPv6 地址少了右方括号（形如 `[::1]:443`）' }
+    host = text.slice(1, end)
+    const rest = text.slice(end + 1)
+    if (rest.startsWith(':')) portRaw = rest.slice(1)
+    else if (rest) return { host: '', port: 0, why: 'IPv6 地址后面要是 `:端口`（形如 `[::1]:443`）' }
+  } else {
+    const at = text.lastIndexOf(':')
+    if (at >= 0) { host = text.slice(0, at); portRaw = text.slice(at + 1) } else host = text
+  }
+  host = host.trim()
+  portRaw = portRaw.trim()
+  if (!host) return { host: '', port: 0, why: '地址里没有主机名（要 `host:port`）' }
+  if (!HOST_CHARS_RE.test(host)) {
+    return { host: '', port: 0, why: '主机名/地址里只能有字母、数字、点、短横线、冒号（不要带 http:// 或路径）' }
+  }
+  if (!portRaw) return { host, port: 0, why: '地址里没有端口号（要 `host:port`，例如 127.0.0.1:22）' }
+  if (!/^\d+$/.test(portRaw)) return { host: '', port: 0, why: `端口必须是数字（收到 ${portRaw}）` }
+  const port = Number(portRaw)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { host: '', port: 0, why: `端口要 1-65535（收到 ${portRaw}）` }
+  }
+  return { host, port, why: '' }
+}
+
+/** 解析「② 要访问的地址」：`host:port` 或粘贴的节点链接（纯函数，不碰网络）。 */
+export function parseRelayTarget(raw: string): RelayTargetParse {
+  const text = (raw || '').trim()
+  if (!text) {
+    return emptyTarget('先填一个要访问的地址：`host:port`（例如 127.0.0.1:22），'
+      + '或直接粘贴一个节点链接（hysteria2://… / socks5://…）')
+  }
+  const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(text)
+  if (m) {
+    const scheme = m[1].toLowerCase()
+    if (!TARGET_URI_SCHEMES.includes(scheme)) {
+      return emptyTarget(`只认 \`hysteria2://\` 或 \`socks5://\` 链接（收到 \`${scheme}://\`）：`
+        + '这里要的是中继**要访问的目标地址**，不是网页地址')
+    }
+    const rest = text.slice(m[0].length)
+    let cut = rest.length
+    for (const ch of ['/', '?', '#']) {
+      const i = rest.indexOf(ch)
+      if (i >= 0) cut = Math.min(cut, i)
+    }
+    let authority = rest.slice(0, cut)
+    if (authority.includes('@')) {
+      authority = authority.slice(authority.lastIndexOf('@') + 1)
+    }
+    const parsed = splitHostPort(authority)
+    let { host, port } = parsed
+    let why = parsed.why
+    if (!port && (scheme === 'hysteria2' || scheme === 'hy2')) {
+      // 端口跳跃链接常把端口写在 `mport=59860-59875` 里（取区间第一个）
+      const mm = /[?&]mport=(\d{1,5})/.exec(rest)
+      if (mm && host) { port = Number(mm[1]); why = '' }
+    }
+    if (why) {
+      return emptyTarget(why.includes('没有端口')
+        ? '这个链接里没有端口号（应该是 `hysteria2://…@主机:端口`）：没有端口就没法确定要转发到哪'
+        : why)
+    }
+    const target = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
+    return {
+      ok: true, target, host, port, scheme, parsedFrom: 'uri', reason: '',
+      note: `已从 \`${scheme}://\` 链接里解析出目标 \`${target}\`——链接自带的 auth / SNI / obfs`
+        + ' 用不到：中继只把字节流搬到这个端口，不解析对面的认证。',
+    }
+  }
+  const parsed = splitHostPort(text)
+  if (parsed.why) {
+    return emptyTarget('地址要写成 `host:port`（例如 127.0.0.1:22），'
+      + `不要带 http:// 或路径：${parsed.why}`)
+  }
+  const target = parsed.host.includes(':')
+    ? `[${parsed.host}]:${parsed.port}` : `${parsed.host}:${parsed.port}`
+  return { ok: true, target, host: parsed.host, port: parsed.port, scheme: '',
+    parsedFrom: 'host:port', reason: '', note: '' }
+}
+

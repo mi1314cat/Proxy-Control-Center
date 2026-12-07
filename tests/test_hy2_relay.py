@@ -209,6 +209,72 @@ PROBE_UNREACHABLE = {
     "note": "收到 RST: 包能到对端主机, 但那个端口没人监听",
 }
 
+#: `kctl server node export --name rnhy2-1 --format hysteria` 的**真实形状**（脱敏）。
+#: 这是「生成转发客户端配置」的隧道那一半：PCC 不拼它，原样拿内核给的。
+NODE_EXPORT_YAML_MASKED = """# Hysteria 2 原生客户端配置 — 节点 rnhy2-1（kctl server node export 生成）
+# 用法: 存成 client.yaml, 然后 `hysteria client -c client.yaml`
+# 注意: auth 已脱敏（只显示前缀），要能直接跑请重新用 --reveal 导出
+server: 198.51.100.10:59860-59875
+auth: "GuTXue…"
+tls:
+  sni: node-a.example.com
+  insecure: false
+  ech: AET+DQBAMwAgACAkqTo7Fpj4IXF37fEkuQjS1Z
+obfs:
+  type: salamander
+  salamander:
+    password: "dea5df…"
+transport:
+  udp:
+    hopInterval: 30s
+socks5:
+  listen: 127.0.0.1:1080
+http:
+  listen: 127.0.0.1:8080
+"""
+
+RELAY_TUNNEL_AUTH = "RealTunnelAuth998877"
+RELAY_OBFS_SECRET = "RealObfsSecret665544"
+
+NODE_EXPORT_HYSTERIA = {
+    "name": "rnhy2-1", "file": "/etc/hysteria/rnhy2-1.yaml",
+    "host": "198.51.100.10", "port": 59860, "port_spec": "59860-59875",
+    "hop": {"enabled": True, "range": "59860-59875", "first_port": 59860,
+            "last_port": 59875, "range_length": 16},
+    "auth": {"auth_type": "password", "password_set": True,
+             "password_masked": "GuTXue…", "reveal": False},
+    "obfs": {"type": "salamander", "enabled": True, "password_set": True,
+             "password_masked": "dea5df…"},
+    "tls": {"sni": "node-a.example.com", "insecure": False, "cert_trusted": True,
+            "cert_mode": "public-ca",
+            "ech": {"enabled": True, "public_name": "www.microsoft.com",
+                    "config_list": "AET+DQBAMwAgACAkqTo7Fpj4IXF37fEkuQjS1Z",
+                    "gate": {"active": True, "clients": {}}}},
+    "formats": {"hysteria": {
+        "supported": True, "label": "hysteria 原生", "config": NODE_EXPORT_YAML_MASKED,
+        "share_url": "hysteria2://GuTXue…@198.51.100.10:59860/",
+        "lang": "yaml", "download_name": "rnhy2-1.hysteria.client.yaml",
+        "ech": {"supported": True, "embedded": True, "field": "tls.ech"},
+        "credentials_masked": True, "reason": ""}},
+    "share_url": "hysteria2://GuTXue…@198.51.100.10:59860/",
+    "masked": True, "warnings": [], "notes": [],
+}
+
+#: 同一份带 `--reveal`：配置里是**完整凭据**（管理员 + 审计才允许要这个）
+NODE_EXPORT_HYSTERIA_REVEAL = json.loads(json.dumps(NODE_EXPORT_HYSTERIA))
+NODE_EXPORT_HYSTERIA_REVEAL["formats"]["hysteria"]["config"] = (
+    NODE_EXPORT_YAML_MASKED
+    .replace('"GuTXue…"', f'"{RELAY_TUNNEL_AUTH}"')
+    .replace('"dea5df…"', f'"{RELAY_OBFS_SECRET}"'))
+NODE_EXPORT_HYSTERIA_REVEAL["auth"] = {
+    **NODE_EXPORT_HYSTERIA_REVEAL["auth"], "reveal": True}
+NODE_EXPORT_HYSTERIA_REVEAL["masked"] = False
+NODE_EXPORT_HYSTERIA_REVEAL["formats"]["hysteria"]["credentials_masked"] = False
+
+#: `kctl server ports free --count 1 --min 10000 --max 65000 --proto both`
+PORTS_FREE_OK = {"range": "20000-20000", "start": 20000, "end": 20000, "count": 1,
+                 "scanned_ms": 12, "skipped": [], "methods": ["ss"], "proto": "both"}
+
 CAPS = {
     "schema": 1, "role": "server",
     "entrypoints": {"menu": "hy2-panel-b.sh"},
@@ -235,6 +301,24 @@ CAPS_OLD = {
                  and k != "server.relay.apply"},
 }
 
+#: 生成转发客户端配置要用到的两条**只读**命令：导出节点配置 + 让内核挑空闲端口
+CAPS_CLIENT_CONFIG = {
+    **CAPS,
+    "commands": {
+        **CAPS["commands"],
+        "server.node.export": {"supported": True, "readonly": True},
+        "server.ports.free": {"supported": True, "readonly": True,
+                             "defaults": {"min": 10000, "max": 65000, "proto": "both"}},
+    },
+}
+
+#: 有中继写能力、但**没有** `server node export`（生成配置必须 409 并给原因）
+CAPS_NO_EXPORT = {
+    **CAPS,
+    "commands": {k: v for k, v in CAPS["commands"].items()
+                 if k != "server.node.export"},
+}
+
 _FAKE_KCTL = r"""#!/bin/bash
 rec="${PCC_TEST_RELAY_REC:-}"
 if [[ -n "$rec" ]]; then printf '%s\n' "$*" >> "$rec"; fi
@@ -248,6 +332,15 @@ mode="$(cat "$d/mode" 2>/dev/null || echo ok)"
 case "$key" in
   capabilities) cat "$d/caps.json" ;;
   "server nodes") cat "$d/nodes.json" ;;
+  "server node export --name rnhy2-1 --format hysteria")
+    cat "$d/node_export_hysteria.json" ;;
+  "server node export --name rnhy2-1 --format hysteria --reveal")
+    cat "$d/node_export_hysteria_reveal.json" ;;
+  "server node export "*)
+    printf '%s\n' '{"ok":false,"code":"INVALID_ARGUMENT","message":"unknown export","data":null,"meta":{"schema":1,"project":"hysteria2"}}'
+    exit 2 ;;
+  "server ports free --count 1 --min 10000 --max 65000 --proto both")
+    cat "$d/ports_free.json" ;;
   "server relay list") cat "$d/relay.json" ;;
   "server relay server show") cat "$d/relay_server_show.json" ;;
   "server relay mapping list") cat "$d/mapping_list.json" ;;
@@ -361,6 +454,9 @@ class _Base(unittest.TestCase):
             "probe_sent.json": _doc(PROBE_SENT_ONLY, message="UDP 探测包已发出 127.0.0.1:18090 (仅证明去程)"),
             "probe_unreach.json": _doc(PROBE_UNREACHABLE, ok=False, code="UNREACHABLE",
                                        message="TCP 127.0.0.1:12345 被拒绝 (端口没监听)"),
+            "node_export_hysteria.json": _doc(NODE_EXPORT_HYSTERIA),
+            "node_export_hysteria_reveal.json": _doc(NODE_EXPORT_HYSTERIA_REVEAL),
+            "ports_free.json": _doc(PORTS_FREE_OK),
         }
         if self.server_show_fixture is not None:
             files["relay_server_show.json"] = _doc(self.server_show_fixture)
@@ -397,28 +493,45 @@ class _Base(unittest.TestCase):
             out.append(c.replace(" --json", "").strip())
         return out
 
-    def call(self, body, path="/api/client/hysteria2/relay/mapping", method="POST"):
+    def call(self, body, path="/api/client/hysteria2/relay/mapping", method="POST",
+             role="admin", record_audit=False):
         from pcc import api_hy2
         from pcc.util import ApiError
         from pcc.web import App, Request, Router
 
+        who = role
+
         class _Auth:
             def authenticate_user(self, req):
-                req.ctx["user"] = {"id": 1, "username": "t", "role": "admin"}
+                req.ctx["user"] = {"id": 1, "username": "t", "role": who}
                 return req.ctx["user"]
 
             def check_csrf(self, req):
                 return None
 
             def require_admin(self, req):
+                if who != "admin":
+                    raise ApiError(403, "forbidden", "需要管理员")
                 return None
 
-        ctx = type("Ctx", (), {"db": None, "hub": None, "reg": None,
-                               "cfg": None, "probes": {}})()
+        class _DB:
+            def audit(self, user, action, target="", ip="", detail=None):
+                self.rows.append({"user": user, "action": action, "target": target,
+                                  "ip": ip, "detail": detail or {}})
+
+            def __init__(self):
+                self.rows = []
+
+        db = _DB() if record_audit else None
+        if record_audit:
+            self.audits = db.rows
+        auth = _Auth()
+        ctx = type("Ctx", (), {"db": db, "hub": None, "reg": None,
+                               "cfg": None, "probes": {}, "auth": auth})()
         router = Router()
         api_hy2.register(router, ctx)
         app = App(router, None)
-        app.auth = _Auth()
+        app.auth = auth
         req = Request()
         req.method = method
         req.path = path
@@ -1079,6 +1192,290 @@ class RelayStep1CopyTest(unittest.TestCase):
         # 帮助条目的 name/what + 表单标签 = 4 处；第二个同名下拉（连同它的说明）已删掉
         self.assertEqual(src.count("从我的节点导入"), 4)
         self.assertEqual(src.count("relayHelp('import')"), 2)
+
+
+# ================================= 8) 生成「转发客户端配置」（纠正"多了一个节点"的认知）
+class RelayTargetParseTest(unittest.TestCase):
+    """URI 粘贴解析（纯函数）：hysteria2:// 与 socks5:// 各一条，外加失败路径。
+
+    用户原话："或者我直接丢给你一个节点（把另一个服务器的节点信息放进去），你也可以帮我。"
+    所以"粘贴节点链接"必须能自动解析出 `host:port`，解析不出来要**明确说为什么**。
+    """
+
+    def setUp(self):
+        from pcc import hy2
+        self.hy2 = hy2
+
+    def test_hysteria2_uri_yields_host_and_port(self):
+        v, err = self.hy2.parse_relay_target(
+            "hysteria2://GuTXux@198.51.100.10:59860/?sni=node-a.example.org#rnhy2-1")
+        self.assertEqual(err, [])
+        self.assertEqual(v["target"], "198.51.100.10:59860")
+        self.assertEqual(v["scheme"], "hysteria2")
+        self.assertEqual((v["host"], v["port"]), ("198.51.100.10", 59860))
+        self.assertEqual(v["parsed_from"], "uri")
+        # 链接里的 auth / sni 用不到 —— 说清楚为什么，别让人以为还要填一遍
+        self.assertIn("不解析对面的认证", v["note"])
+
+    def test_hysteria2_uri_without_port_falls_back_to_mport(self):
+        v, err = self.hy2.parse_relay_target(
+            "hysteria2://GuTXux@1.2.3.4/?mport=59860-59875&sni=x.example.org")
+        self.assertEqual(err, [])
+        self.assertEqual(v["target"], "1.2.3.4:59860", "端口跳跃取区间第一个")
+
+    def test_socks5_uri_with_userinfo(self):
+        v, err = self.hy2.parse_relay_target("socks5://user:pass@10.0.0.6:1080")
+        self.assertEqual(err, [])
+        self.assertEqual(v["target"], "10.0.0.6:1080")
+        self.assertEqual(v["scheme"], "socks5")
+
+    def test_socks5_ipv6_is_bracketed(self):
+        v, err = self.hy2.parse_relay_target("socks5h://[::1]:1080")
+        self.assertEqual(err, [])
+        self.assertEqual(v["target"], "[::1]:1080")
+        self.assertEqual(v["host"], "::1")
+
+    def test_bare_host_port_is_accepted(self):
+        for raw, want in (("127.0.0.1:22", "127.0.0.1:22"),
+                          ("10.0.0.6:80", "10.0.0.6:80"),
+                          ("[2001:db8::1]:443", "[2001:db8::1]:443")):
+            v, err = self.hy2.parse_relay_target(raw)
+            self.assertEqual(err, [], raw)
+            self.assertEqual(v["target"], want)
+            self.assertEqual(v["scheme"], "")
+
+    def test_web_uri_is_refused_not_silently_rewritten(self):
+        v, err = self.hy2.parse_relay_target("https://example.com/path")
+        self.assertEqual(v["target"], "")
+        self.assertTrue(err)
+        self.assertIn("只认", err[0])
+        self.assertIn("https://", err[0])
+
+    def test_uri_without_any_port_is_refused(self):
+        _, err = self.hy2.parse_relay_target("hysteria2://abc@host")
+        self.assertEqual(len(err), 1)
+        self.assertIn("没有端口", err[0])
+
+    def test_bad_ports_and_empty_input_are_refused(self):
+        for raw in ("127.0.0.1", "host:70000", "", "host:"):
+            _, err = self.hy2.parse_relay_target(raw)
+            self.assertTrue(err, raw)
+        self.assertIn("1-65535", self.hy2.parse_relay_target("host:70000")[1][0])
+
+
+class RelayClientConfigApiTest(_Base):
+    """`POST /relay/client-config`：生成一份**转发客户端配置**（只读，绝不 apply）。"""
+
+    caps = CAPS_CLIENT_CONFIG
+
+    def gen(self, **body):
+        opts = {k: body.pop(k) for k in ("role", "record_audit") if k in body}
+        return self.call(body, path="/api/client/hysteria2/relay/client-config", **opts)
+
+    def test_generates_the_forwarding_config_and_never_applies(self):
+        status, body = self.gen(node="rnhy2-1", target="127.0.0.1:22",
+                                local_port=18080)
+        self.assertEqual(status, 200, body)
+        cfg = body["config"]
+        # 隧道那一半 = 内核导出原样（PCC 不重写 server/auth/tls/obfs/hop）
+        self.assertIn("server: 198.51.100.10:59860-59875", cfg)
+        self.assertIn("hopInterval: 30s", cfg)
+        self.assertIn("sni: node-a.example.com", cfg)
+        # PCC 只追加 forwarding 段
+        self.assertIn("tcpForwarding:", cfg)
+        self.assertIn("  - listen: 127.0.0.1:18080", cfg)
+        self.assertIn("    remote: 127.0.0.1:22", cfg)
+        self.assertEqual(body["filename"], "client-relay.yaml")
+        self.assertEqual(body["command"], "hysteria client -c client-relay.yaml")
+        self.assertEqual(body["local_addr"], "127.0.0.1:18080")
+        self.assertEqual(body["target"], "127.0.0.1:22")
+        # 内容自证：字节数 + sha256 与实际文本一致（下载下来能核对）
+        self.assertEqual(body["bytes"], len(cfg.encode("utf-8")))
+        self.assertEqual(body["sha256"],
+                         __import__("hashlib").sha256(cfg.encode("utf-8")).hexdigest())
+        # "不是新增节点"必须写进 notes
+        self.assertIn("不是给客户端 App 新增一个节点", "".join(body["notes"]))
+        # 只读：唯一调用是 node export；没有 mapping add / 没有 relay apply
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(any("server node export --name rnhy2-1 --format hysteria"
+                            in c for c in self.calls()), self.calls())
+        self.assertFalse(any("relay apply" in c for c in self.calls()))
+        self.assertFalse(any("ports free" in c for c in self.calls()),
+                         "给了端口就不该再去挑端口")
+
+    def test_pasted_hysteria2_uri_is_parsed_into_the_remote(self):
+        status, body = self.gen(node="rnhy2-1",
+                                target="hysteria2://GuTXux@10.0.0.6:22/?sni=x.example.org")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["target"], "10.0.0.6:22")
+        self.assertEqual(body["target_host"], "10.0.0.6")
+        self.assertEqual(body["target_port"], 22)
+        self.assertIn("remote: 10.0.0.6:22", body["config"])
+
+    def test_pasted_socks5_uri_is_parsed_into_the_remote(self):
+        status, body = self.gen(node="rnhy2-1", target="socks5://u:p@10.0.0.6:1080")
+        self.assertEqual(status, 200, body)
+        self.assertIn("remote: 10.0.0.6:1080", body["config"])
+
+    def test_bad_uri_is_400_and_calls_nothing(self):
+        status, body = self.gen(node="rnhy2-1", target="https://example.com/x")
+        self.assertEqual(status, 400)
+        self.assertIn("只认", body["message"])
+        self.assertEqual(self.calls(), [], "参数错时一次 kctl 都不该调")
+
+    def test_missing_node_and_bad_port_are_400(self):
+        for kwargs in ({"target": "127.0.0.1:22"},
+                       {"node": "rnhy2-1", "target": "127.0.0.1:22", "local_port": "abc"},
+                       {"node": "rnhy2-1", "target": "127.0.0.1:22", "proto": "sctp"}):
+            status, _ = self.gen(**kwargs)
+            self.assertEqual(status, 400, kwargs)
+        self.assertEqual(self.calls(), [])
+
+    def test_local_port_is_auto_picked_by_the_kernel(self):
+        status, body = self.gen(node="rnhy2-1", target="127.0.0.1:22")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["local_port"], 20000)
+        self.assertEqual(body["local_addr"], "127.0.0.1:20000")
+        self.assertEqual(body["local_port_source"], "kernel_ports_free")
+        self.assertIn("ports free --count 1 --min 10000 --max 65000 --proto both",
+                      " ".join(self.calls()))
+        self.assertIn("listen: 127.0.0.1:20000", body["config"])
+        self.assertTrue(any("这台机器" in w for w in body["warnings"]), body["warnings"])
+
+    def test_udp_target_uses_udp_forwarding_with_timeout(self):
+        status, body = self.gen(node="rnhy2-1", target="10.0.0.6:53", local_port=15353,
+                                proto="udp")
+        self.assertEqual(status, 200, body)
+        self.assertIn("udpForwarding:", body["config"])
+        self.assertIn("timeout: 20s", body["config"])
+        self.assertNotIn("tcpForwarding:", body["config"])
+
+    def test_default_is_masked_and_leaks_no_real_credentials(self):
+        status, body = self.gen(node="rnhy2-1", target="127.0.0.1:22", local_port=18080)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["masked"])
+        self.assertFalse(body["contains_credentials"])
+        text = json.dumps(body, ensure_ascii=False)
+        self.assertNotIn(RELAY_TUNNEL_AUTH, text)
+        self.assertNotIn(RELAY_OBFS_SECRET, text)
+        self.assertTrue(any("脱敏前缀" in w for w in body["warnings"]), body["warnings"])
+
+    def test_reveal_requires_admin(self):
+        status, body = self.gen(node="rnhy2-1", target="127.0.0.1:22",
+                                local_port=18080, reveal=True, role="user")
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.calls(), [], "非管理员要在**碰内核之前**就被挡住")
+        self.assertEqual(self.writes(), [])
+
+    def test_reveal_with_admin_asks_the_kernel_for_plaintext(self):
+        status, body = self.gen(node="rnhy2-1", target="127.0.0.1:22",
+                                local_port=18080, reveal=True, record_audit=True)
+        self.assertEqual(status, 200, body)
+        self.assertFalse(body["masked"])
+        self.assertTrue(body["contains_credentials"])
+        self.assertIn(RELAY_TUNNEL_AUTH, body["config"])
+        self.assertIn("--reveal", self.calls()[-1])
+        hits = [a for a in self.audits if a["action"] == "hysteria2.relay.client_config"]
+        self.assertEqual(len(hits), 1, self.audits)
+        self.assertEqual(hits[0]["target"], "hysteria2/relay/rnhy2-1")
+        self.assertTrue(hits[0]["detail"]["reveal"])
+        self.assertEqual(hits[0]["detail"]["local_port"], 18080)
+
+    def test_generation_is_audited_even_when_masked(self):
+        self.gen(node="rnhy2-1", target="127.0.0.1:22", local_port=18080,
+                 record_audit=True)
+        hits = [a for a in self.audits if a["action"] == "hysteria2.relay.client_config"]
+        self.assertEqual(len(hits), 1, self.audits)
+        self.assertFalse(hits[0]["detail"]["reveal"])
+        self.assertEqual(hits[0]["detail"]["target"], "127.0.0.1:22")
+
+    def test_old_kctl_without_export_is_409_with_reason(self):
+        class _NoExport(RelayClientConfigApiTest):
+            caps = CAPS_NO_EXPORT
+        case = _NoExport("test_old_kctl_without_export_is_409_with_reason")
+        case.setUp()
+        try:
+            status, body = case.gen(node="rnhy2-1", target="127.0.0.1:22")
+            self.assertEqual(status, 409, body)
+            self.assertIn("server node export", body["message"])
+            self.assertFalse(any("server node export --name" in c for c in case.calls()))
+        finally:
+            case.tearDown()
+
+
+class RelayWizardThreeQuestionsUiTest(unittest.TestCase):
+    """前端契约（源码断言）：首屏只问三件事 + 结果说清"不是新增节点"。"""
+
+    def setUp(self):
+        self.src = _read(WEB, "components", "Hy2RelayWizard.tsx")
+        self.lib = _read(WEB, "lib", "hy2RelayScenario.ts")
+        self.doc = _read(ROOT, "docs", "14-relay-explained.md")
+
+    def test_first_screen_asks_only_the_three_things(self):
+        for label in ("① 用哪个节点连出去", "② 要访问的地址", "③ 本机端口"):
+            self.assertIn(label, self.src, label)
+        # 节点下拉的数据源 = kctl server nodes（只读），并带地址 + ECH/obfs 徽标
+        self.assertIn("kctl server nodes", self.src)
+        self.assertIn("nodeAddr(n)", self.src)
+        self.assertIn("n.ech?.enabled", self.src)
+        self.assertIn("n.obfs?.enabled", self.src)
+        self.assertIn("<select", self.src)
+        # 两个输入口：host:port 与"直接粘贴节点链接/URI"
+        self.assertIn("粘贴一个节点链接", self.src)
+        self.assertIn("hysteria2://", self.src)
+        self.assertIn("socks5://", self.src)
+        # 本机端口默认自动挑（只读探测），并且能改
+        self.assertIn("/api/client/hysteria2/ports/free", self.src)
+        self.assertIn("重新挑一个", self.src)
+
+    def test_uri_parser_exists_in_the_pure_lib(self):
+        for needle in ("export function parseRelayTarget", "hysteria2", "socks5",
+                       "mport", "只认"):
+            self.assertIn(needle, self.lib, needle)
+
+    def test_generate_calls_the_readonly_preview_endpoint(self):
+        self.assertIn("/api/client/hysteria2/relay/client-config", self.src)
+        self.assertIn("reveal", self.src)
+        # 生成是只读的：「生成」那段只打 client-config，绝不在这里调 apply
+        begin = self.src.index("const generateClientConfig")
+        gen = self.src[begin:self.src.index("}, [pickNode, targetAddr, localPort, push])", begin)]
+        self.assertIn("/api/client/hysteria2/relay/client-config", gen)
+        self.assertNotIn("relay/apply", gen)
+        self.assertNotIn("api.del", gen)
+
+    def test_result_states_what_it_generated_and_that_no_node_is_added(self):
+        self.assertIn("client-relay.yaml", self.src)
+        self.assertIn("在你电脑上运行它", self.src)
+        self.assertIn("127.0.0.1:", self.src)
+        # 任务要求的这句文案（必须逐字出现）
+        self.assertIn("不是新增节点", self.src)
+        self.assertIn("不是给客户端 App 新增一个节点", self.src)
+        self.assertIn("独立的转发进程", self.src)
+        # 下载用文件名 client-relay.yaml
+        self.assertIn(".download", self.src)
+
+    def test_three_point_explainer_is_collapsed(self):
+        self.assertIn("认识这三点", self.src)
+        self.assertIn("生成什么", self.src)
+        self.assertIn("要不要新增节点", self.src)
+        self.assertIn("两套密码", self.src)
+        # 默认折叠（原生 details，没有 open 属性）
+        self.assertNotIn("<details open", self.src)
+
+    def test_advanced_fold_holds_hop_udp_multimap_and_direct_apply(self):
+        self.assertIn("高级", self.src)
+        advanced = self.src[self.src.index("高级（默认折叠"):]
+        self.assertIn("udp", advanced.lower())
+        self.assertIn("映射表", advanced)
+        self.assertIn("应用", advanced)
+        self.assertIn("本机", advanced)
+
+    def test_doc_explains_it_is_a_forwarding_process_not_a_new_node(self):
+        self.assertIn("client-relay.yaml", self.doc)
+        self.assertIn("不是给客户端 App 新增一个节点", self.doc)
+        self.assertIn("转发客户端配置", self.doc)
+        self.assertIn("hysteria2://", self.doc)
+        self.assertIn("socks5://", self.doc)
 
 
 if __name__ == "__main__":

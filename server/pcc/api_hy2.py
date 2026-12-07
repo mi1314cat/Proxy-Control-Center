@@ -56,7 +56,12 @@
     DELETE /api/client/hysteria2/relay/mapping   {index | local}
     POST   /api/client/hysteria2/relay/apply
     POST   /api/client/hysteria2/relay/probe     {host, port, proto}
-         → 唯一路径是 `kctl server relay mapping add|remove` + `kctl server relay apply`；
+    POST   /api/client/hysteria2/relay/client-config {node, target, local_port?, proto, reveal?}
+         → 最后这条是**只读**的：生成「在你电脑上跑」的转发客户端配置（client-relay.yaml）——
+           隧道那一半原样来自 `kctl server node export --format hysteria`，PCC 只追加
+           tcpForwarding / udpForwarding 段；不写文件、不重启、**绝不 apply**。
+           `reveal:true`（完整凭据）= 管理员 + 审计，与 `node export --reveal` 同口径。
+         → 唯一写路径是 `kctl server relay mapping add|remove` + `kctl server relay apply`；
            加/删映射**不重启**（applied:false + apply_hint），只有 apply 会重启中继客户端。
            apply 三态：200 已生效（带 generated 摘要）/ 409 已回滚（带 kernel_error +
            manual_command）/ 500 回滚失败或第一次下发就失败；relay.conf 0 条映射时
@@ -527,6 +532,59 @@ def _register_relay(router, ctx: Ctx) -> None:
         except Exception as e:                   # noqa: BLE001
             raise ApiError(500, "internal",
                            f"探测中继目标失败：{type(e).__name__}: {e}") from None
+        return result
+
+    @router.post("/api/client/hysteria2/relay/client-config")
+    def hysteria2_relay_client_config(req: Request):
+        """生成「在你电脑上跑」的**转发客户端配置**（`client-relay.yaml`，只读）。
+
+        用户原话："选一个节点，然后再选择一个 IP 和端口……它是不是会生成一个新的客户端配置？
+        我是不是还要有，就相当于多了一个新的节点？"
+
+        回答就是这份文件：**不是给客户端 App 新增一个节点**，它是一个独立的转发进程——
+        在本机开一个端口，把流量经 HY2 隧道送到"服务端视角"的目标地址。
+
+        * 隧道那一半**原样**来自 `kctl server node export --format hysteria`
+          （`reveal:true` 才带 `--reveal`：完整凭据 = 管理员操作 + 写审计）；
+        * 没传 `local_port` 时用 `kctl server ports free` 让内核挑一个（只读探测）；
+        * PCC 只追加末尾的 `tcpForwarding` / `udpForwarding` 段；
+        * **不写任何文件、不重启任何服务、绝不调用 `server relay apply`**。
+        """
+        body = req.json({})
+        body = body if isinstance(body, dict) else {}
+        values, errors = hy2.validate_relay_client_config(body)
+        if errors:
+            raise ApiError(400, "bad_request", "；".join(errors),
+                           {"errors": errors,
+                            "values": {k: values.get(k) for k in
+                                       ("node", "target", "proto", "local_port")}})
+        if values["reveal"]:
+            # 完整凭据（节点口令明文）：与 `node export --reveal` 同一口径
+            ctx.auth.require_admin(req)
+        ops = hy2.export_availability()
+        if not ops["ops"]["export"]:
+            raise ApiError(409 if ops.get("kctl") else 503, "unsupported",
+                           ops["reason"] or "这台机器的 kctl 不支持 `server node export`",
+                           {"ops": ops})
+        from . import kernelcli
+        try:
+            result = hy2.relay_client_config(values)
+        except kernelcli.CliError as e:
+            raise _relay_api_error(e, "生成转发客户端配置") from None
+        except Exception as e:                   # noqa: BLE001
+            raise ApiError(500, "internal",
+                           f"生成转发客户端配置失败：{type(e).__name__}: {e}") from None
+        _audit(ctx, req, "hysteria2.relay.client_config",
+               target=f"hysteria2/relay/{values['node']}",
+               detail={"ok": True, "node": values["node"],
+                       "target": result.get("target"),
+                       "proto": result.get("proto"),
+                       "local_port": result.get("local_port"),
+                       "local_port_source": result.get("local_port_source"),
+                       "reveal": bool(values["reveal"]),
+                       "masked": result.get("masked"),
+                       "sha256": (result.get("sha256") or "")[:16],
+                       "command": result.get("kctl", {}).get("args")})
         return result
 
 
