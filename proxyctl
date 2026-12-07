@@ -68,6 +68,100 @@ detect_lan_addrs() {
   printf '%s\n' "$out" | grep -v '^[[:space:]]*$' || true
 }
 
+# ---------------------------------------------------------------- 访问入口 vs 监听地址
+# 与 install.sh 完全同款（用户反馈："他的入口不是公网地址" —— 0.0.0.0 是监听地址，
+# 不是能在浏览器里敲的入口）。回退顺序：PCC_ACCESS_HOST → PCC_PUBLIC_IP →
+# 联网探测（api.ipify.org / ifconfig.me）→ `ip route get` 的 src → 本机网卡地址。
+# PCC_NO_NET_PROBE=1 跳过联网/路由探测（离线环境、单元测试用）。
+PCC_PUBLIC_IP_CACHE=""
+PCC_PUBLIC_IP_PROBED=0
+is_ipv4() { [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+
+detect_public_ipv4() {
+  if [[ "${PCC_PUBLIC_IP_PROBED:-0}" == 1 ]]; then printf '%s' "${PCC_PUBLIC_IP_CACHE:-}"; return 0; fi
+  local ip=""
+  if [[ -n "${PCC_PUBLIC_IP:-}" ]]; then
+    ip="${PCC_PUBLIC_IP}"
+  elif [[ "${PCC_NO_NET_PROBE:-0}" != 1 ]] && have curl; then
+    local url
+    for url in "https://api.ipify.org" "https://ifconfig.me/ip"; do
+      ip="$(curl -4 -fsS --max-time "${PCC_NET_PROBE_TIMEOUT:-5}" "$url" 2>/dev/null || true)"
+      ip="${ip//[[:space:]]/}"
+      is_ipv4 "$ip" && break
+      ip=""
+    done
+  fi
+  if [[ -z "$ip" ]] && [[ "${PCC_NO_NET_PROBE:-0}" != 1 ]] && have ip; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null \
+          | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+    is_private_addr "$ip" && ip=""
+  fi
+  is_ipv4 "$ip" || ip=""
+  is_loopback "$ip" && ip=""
+  PCC_PUBLIC_IP_CACHE="$ip"; PCC_PUBLIC_IP_PROBED=1
+  printf '%s' "$ip"
+}
+
+entry_host_for() { # $1=bind $2=scope -> 给人用的访问入口主机（空串=探测不到）
+  local bind="${1:-}" scope="${2:-}" ip
+  if [[ -n "${PCC_ACCESS_HOST:-}" ]]; then printf '%s' "$PCC_ACCESS_HOST"; return 0; fi
+  case "$bind" in
+    0.0.0.0|"::"|"[::]"|"*"|"")
+      ip="$(detect_public_ipv4)"
+      [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+      ip="$(primary_lan_addr 2>/dev/null || true)"
+      [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+      printf ''
+      ;;
+    *) printf '%s' "$bind" ;;
+  esac
+}
+
+listen_scope_desc() { # $1=bind $2=scope
+  local bind="${1:-}" scope="${2:-}"
+  if is_wildcard "$bind"; then printf '所有网卡'
+  elif [[ "$scope" == loopback ]]; then printf '仅本机回环'
+  elif [[ "$scope" == lan ]]; then printf '局域网可访问'
+  elif [[ "$scope" == public ]]; then printf '公网可达'
+  else printf '未确定'
+  fi
+}
+
+print_entry_block() { # $1=proto $2=bind $3=port $4=base $5=scope [$6=缩进]
+  local proto="${1:-http}" bind="${2:-}" port="${3:-?}" base="${4:-}" scope="${5:-}"
+  local ind="${6:-  }" host note listen fqdn
+  host="$(entry_host_for "$bind" "$scope")"
+  case "$scope" in
+    loopback) note="（仅本机）" ;;
+    lan)      note="（局域网可访问）" ;;
+    public)   note="（公网可达）" ;;
+    *)        note="" ;;
+  esac
+  local unknown=0
+  # 通配绑定 + 拿不到公网 IP（也没显式覆盖）→ 必须明说"未能确定"，哪怕已经
+  # 回落到网卡地址（用户反馈：不要编一个看起来像入口的地址）
+  if [[ -z "${PCC_ACCESS_HOST:-}" ]] && is_wildcard "$bind"; then
+    [[ -z "$(detect_public_ipv4)" ]] && unknown=1
+  fi
+  if [[ -z "$host" ]]; then host="<你的公网IP或域名>"; unknown=1; fi
+  say "${ind}Web 入口 : ${A}${proto}://${host}:${port}${base}${R}${note}"
+  listen="$(listen_scope_desc "$bind" "$scope")"
+  if [[ "$scope" == public ]]; then
+    say "${ind}监听地址 : ${bind}:${port}（${listen}）  ${E}⚠ 公网可达${R}"
+  else
+    say "${ind}监听地址 : ${bind}:${port}（${listen}）"
+  fi
+  if [[ "$unknown" == 1 ]]; then
+    say "${ind}  ${W}未能确定公网地址，请用你实际的公网 IP 或域名访问${R}"
+  fi
+  fqdn="$(hostname -f 2>/dev/null || true)"
+  if [[ -n "$fqdn" && "$fqdn" != "localhost" && "$fqdn" == *.* && "$fqdn" != "$host" ]]; then
+    if ! have getent || getent hosts "$fqdn" >/dev/null 2>&1; then
+      say "${ind}  ${C_DIM}（如已配置域名/反代，用你的域名访问）${C_RESET}"
+    fi
+  fi
+}
+
 # ---------------------------------------------------------------- role layout（真实路径）
 ROLE_OVERRIDE="${PCC_CTL_ROLE:-}"   # --role / PCC_CTL_ROLE / 菜单角色设置
 ROLE=""
@@ -368,37 +462,18 @@ primary_lan_addr() {
 }
 
 access_host() { # $1=bind $2=scope -> 展示/命令里用的主机名
-  local bind="${1:-}" scope="${2:-}" ip
-  if [[ -n "${PCC_ACCESS_HOST:-}" ]]; then printf '%s' "$PCC_ACCESS_HOST"; return 0; fi
-  case "$bind" in
-    127.*|"::1"|"[::1]"|localhost|"") 
-      if [[ "$scope" == "lan" ]]; then
-        ip="$(primary_lan_addr)"
-        [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
-      fi
-      if [[ "$scope" == "public" ]]; then printf '<公网IP或域名>'
-      else printf '<服务器IP或域名>'; fi
-      ;;
-    0.0.0.0|"::")
-      if [[ "$scope" == "lan" ]]; then
-        ip="$(primary_lan_addr)"
-        [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
-      fi
-      printf '<公网IP或域名>'
-      ;;
-    *) printf '%s' "$bind" ;;
-  esac
+  local bind="${1:-}" scope="${2:-}" h
+  h="$(entry_host_for "$bind" "$scope")"
+  [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+  [[ "$scope" == "public" ]] && printf '<公网IP或域名>' || printf '<服务器IP或域名>'
 }
 
 panel_scheme_of() { local c; c="$(env_val "$1" PCC_TLS_CERT)"; [[ -n "$c" ]] && printf https || printf http; }
 
-panel_url() { # $1=envfile -> 入口 URL（通配绑定显示主机名，与安装时打印一致）
+panel_url() { # $1=envfile -> 入口 URL（通配绑定时给探测到的具体地址，与安装时打印一致）
   local envf="$1" bind port base host
   bind="$(env_val "$envf" PCC_BIND)"; port="$(env_val "$envf" PCC_PORT)"; base="$(env_val "$envf" PCC_BASE_PATH)"
-  case "$bind" in
-    0.0.0.0|"::"|"") host="$(hostname -f 2>/dev/null || hostname)" ;;
-    *) host="$bind" ;;
-  esac
+  host="$(access_host "$bind" "$(env_val "$envf" PCC_BIND_SCOPE || true)")"
   printf '%s://%s:%s%s' "$(panel_scheme_of "$envf")" "$host" "${port:-?}" "$base"
 }
 
@@ -420,17 +495,16 @@ panel_access_report() { # $1=role：打印可用的访问方式（三种绑定�
   say ""
   say "  ${C_BOLD}$(role_label_of "$role") 面板${C_RESET}"
   say "  运行状态 : $(unit_state_label "$role")   ${C_DIM}(systemctl is-active $unit)${C_RESET}"
-  say "  监听地址 : $bind:$port   ${C_DIM}$(bind_scope_label "$scope")${C_RESET}"
+  # 「入口」与「监听地址」分开：入口给人敲，监听地址是技术事实（三处口径一致）
+  print_entry_block "$scheme" "$bind" "$port" "$base" "$scope"
   case "$scope" in
     loopback)
-      say "  本机地址 : ${C_ACC}$scheme://127.0.0.1:$port$base${C_RESET}"
-      say "  远程访问 : 在你自己的电脑上开一条 SSH 隧道，然后浏览器打开上面的地址"
+      say "  远程访问 : 在你自己的电脑上开一条 SSH 隧道，然后浏览器打开上面的入口"
       say "    ${C_ACC}ssh -N -L $port:127.0.0.1:$port root@$host${C_RESET}"
       say "    ${C_DIM}把 $host 换成你 SSH 登录用的地址；隧道保持前台运行，Ctrl-C 结束${C_RESET}"
       ;;
     lan)
-      say "  局域网地址 : ${C_ACC}$scheme://$host:$port$base${C_RESET}"
-      say "    ${C_DIM}同一局域网内的手机/电脑直接打开；跨网访问请用 SSH 隧道或反代 + TLS${C_RESET}"
+      say "    ${C_DIM}同一局域网内的手机/电脑直接打开上面的入口；跨网访问请用 SSH 隧道或反代 + TLS${C_RESET}"
       ;;
     public)
       say "  公网地址 : ${C_ACC}$scheme://$host:$port$base${C_RESET}"
@@ -438,9 +512,6 @@ panel_access_report() { # $1=role：打印可用的访问方式（三种绑定�
       say "    ⚠ 这是对外暴露的地址：请务必配置 TLS（或前置 Nginx/Caddy 反代终止 TLS"
       say "      到 127.0.0.1:$port），否则密码与会话 Cookie 在链路上明文传输。"
       printf '%s' "$C_RESET"
-      ;;
-    *)
-      say "  入口 : $scheme://$host:$port$base"
       ;;
   esac
   if [[ -f "$(pcc_etc_path "$role")/initial-admin" ]]; then
@@ -596,12 +667,18 @@ backup_data() {
   ok "已备份到 $out ($(du -h "$out" | cut -f1))"
 }
 
+#: 调安装器（status / diag / update / uninstall 共用）。
+#: 关键点：`proxyctl status`、`proxyctl diag` 这类命令**不经过 require_role**，
+#: 所以这里不能假设 `$ROOT` 已经设置好（以前 `set -u` 下直接 `ROOT: unbound variable`，
+#: 实测 `proxyctl status` 直接崩）。按"就近优先"自己探安装器：
+#:   安装根（安装时会把 install.sh 一起放进去）→ proxyctl 旁边 → 默认安装路径 → 联网拉取
 run_installer() {
   local here; here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  if [[ -f "$ROOT/install.sh" ]]; then bash "$ROOT/install.sh" "$@"
-  elif [[ -f "$here/install.sh" ]]; then bash "$here/install.sh" "$@"
-  else bash <(curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/main/install.sh") "$@"
-  fi
+  local cand
+  for cand in "${ROOT:-}" "$(pcc_root_path server)" "$(pcc_root_path client)" "$here"; do
+    [[ -n "$cand" && -f "$cand/install.sh" ]] && { bash "$cand/install.sh" "$@"; return $?; }
+  done
+  bash <(curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/main/install.sh") "$@"
 }
 
 restart_svc() {
@@ -622,6 +699,26 @@ uninstall_self() {
   [[ -n "${ROLE_OVERRIDE:-}" ]] && extra=(--role "$ROLE_OVERRIDE")
   [[ "${1:-}" == "--purge" ]] && extra+=(--purge)
   run_installer --mode uninstall ${extra[@]+"${extra[@]}"}
+}
+
+# ---------------------------------------------------------------- oplog（安装日志 / 操作日志）
+# 用户问题（原话）："从我们安装开始就有那个日志吗？还是说我要进到 WEB 界面才会有？"
+# 答案：install.sh 第一步就写文件日志，装完再并进 oplog；这里是同一套能力的 CLI 入口，
+# Web 挂了也能在 SSH 里查（装完/更新后 install.sh 也会自己调它做 seed）。
+#
+#   proxyctl oplog list [--limit N] [--json]   历史安装/更新日志（新→旧）
+#   proxyctl oplog show <id> [--max-bytes N]   打印某一份的原文（默认上限 1 MiB）
+#   proxyctl oplog seed --file F ...           把一份日志的摘要并进 oplog
+#   proxyctl oplog prune [--keep N]            按保留策略清理（只删文件，不动 oplog 行）
+oplog_cmd() {
+  need_root
+  require_role "安装日志"
+  local sub="${1:-list}"
+  shift 2>/dev/null || true
+  local helper="$ROOT/server/pcc/oplog.py"
+  [[ -f "$helper" ]] || die "找不到 $helper（PCC 似乎没装在这台机器上）"
+  ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" PYTHONPATH="$ROOT/server" \
+      python3 -m pcc.oplog "$sub" --data-dir "$DATA" "$@" )
 }
 
 # ---------------------------------------------------------------- kctl（四内核 CLI 适配层）
@@ -984,6 +1081,10 @@ proxyctl - Proxy Control Center 管理入口
   proxyctl port pick <START>        从 START 起找可用端口
   proxyctl kctl status              四内核 kctl.sh 的分发状态（只读：该在哪、在不在、
                                     与发布版 vendor/kctl 对不对得上；--json / --probe）
+  proxyctl oplog list               安装/更新日志（从 install.sh 第一步就开始记；Web 挂了也能查）
+  proxyctl oplog show <id>          打印某一份安装日志原文（默认上限 1 MiB，自动脱敏）
+  proxyctl oplog seed --file F      把一份安装日志的摘要并进操作日志（install.sh 装完自己会调）
+  proxyctl oplog prune [--keep N]   清理旧的安装日志文件（默认保留最近 20 份）
   proxyctl egress status            查看 PCC 自身出口、整机代理与候选
   proxyctl egress off               一键恢复直连（删系统代理文件 + 撤 systemd 环境；
                                     Web 挂了、文件写坏了都能跑；会顺带测一次直连 github）
@@ -1033,6 +1134,7 @@ case "$cmd" in
   port)        port_cmd "${1:-show}" "${2:-}" ;;
   egress)      require_role "出口管理"; run_py egress "${1:-status}" "${2:-}" "${3:-}" ;;
   kctl)        kctl_cmd "${@:-status}" ;;
+  oplog)       oplog_cmd "${@:-list}" ;;
   logs)        show_logs "${1:-150}" ;;
   restart)     restart_svc ;;
   backup)      backup_data ;;

@@ -50,6 +50,33 @@ FORCE_ROLE_SWITCH=0
 WITH_KERNELS=0
 MODE=""
 PCC_SRC="${PCC_SRC:-}"
+# 管理员密码的结局：沿用（kept）/ 本次重设（reset）/ 本次新建并打印（GENERATED_PASS）
+ADMIN_PASSWORD_KEPT=0
+ADMIN_PASSWORD_RESET=0
+GENERATED_PASS=""
+
+# ---------------------------------------------------------------- 安装日志（install / update）
+# 用户问题（原话）："我希望这里面都有一个日志……从我们安装开始就有那个日志吗？
+# 还是说我要进到 WEB 界面才会有？"
+#
+# 答案与实现：install.sh **第一步**就写日志 —— 不依赖 Web、不依赖服务启动：
+#   1) 文件层：$DATA/logs/install-<UTC>.log（数据目录还没建时先写 /var/log/pcc-install，
+#      装完再搬过去）。装失败也一定有文件 —— 这恰恰是排障最需要的。
+#   2) DB 层：装完调 CLI 把摘要写进 oplog（kind=install|update），所以**一进 Web 就能看到**。
+# 行格式：结构化事件 = JSON Lines（行首 "{"），其余行 = 原样控制台转录。
+# 字段/保留策略/接口见 docs/23-install-log.md。
+INSTALL_LOG_DIR_FALLBACK="${PCC_INSTALL_LOG_DIR:-/var/log/pcc-install}"
+INSTALL_LOG=""                 # 当前日志文件的绝对路径（空 = 还没开始）
+INSTALL_LOG_ID=""              # install-<UTC 时间戳>，与文件名一致
+INSTALL_LOG_MODE=""            # install | update
+INSTALL_LOG_ARGV=""            # 掩码后的命令行（--admin-pass 的值绝不落盘）
+INSTALL_LOG_OPEN=0             # tee 是否已接管 stdout/stderr
+INSTALL_LOG_CLOSED=0           # 已收尾（防止 EXIT trap 重复写）
+INSTALL_LOG_STEP=""            # 当前阶段名（失败时写进日志）
+INSTALL_LOG_STEP_EPOCH=""
+INSTALL_LOG_LAST_STEP=""
+INSTALL_LOG_TEE_PID=""
+INSTALL_LOG_SECRET_FD=1        # 密码这类只给屏幕看的内容走这个 fd（3 = 原始终端）
 
 # 旧架构遗留（仅用于清理）
 AGT_ROOT="${PCC_AGENT_PREFIX:-/opt/proxy-control-center-agent}"
@@ -68,8 +95,18 @@ say()  { printf '%s\n' "$*"; }
 info() { printf '%s[信息]%s %s\n' "$C_ACC" "$C_RESET" "$*"; }
 ok()   { printf '%s[完成]%s %s\n' "$C_OK" "$C_RESET" "$*"; }
 warn() { printf '%s[注意]%s %s\n' "$C_WARN" "$C_RESET" "$*"; }
-die()  { printf '%s[错误]%s %s\n' "$C_ERR" "$C_RESET" "$*" >&2; exit 1; }
+die()  {
+  printf '%s[错误]%s %s\n' "$C_ERR" "$C_RESET" "$*" >&2
+  # 失败原文 + 失败步骤进日志（安装日志的核心用途：用户描述不清时靠它定位）
+  install_log_fail "$*"
+  exit 1
+}
 step() { printf '\n%s▸ %s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
+
+#: 只给屏幕看、**绝不进安装日志**的内容（初始密码 / 重设的新密码）。
+#: 日志文件是会被下载、会被贴给维护者的，不能赌"反正没人看"：日志走 fd1（tee），
+#: 这里直接写安装开始时保存下来的原始终端 fd3（没开日志时就是普通 stdout）。
+say_secret() { local fd="${INSTALL_LOG_SECRET_FD:-1}"; printf '%s\n' "$*" >&"$fd"; }
 
 banner() {
   printf '%s' "$C_HEAD"
@@ -87,18 +124,404 @@ EOF
 need_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "请用 root 运行（sudo bash install.sh）"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# 确认框也用数字：1=是，2=否（默认否）。旧脚本喂 "y" 仍然认，但不再宣传。
-confirm() {
-  [[ "$ASSUME_YES" == 1 ]] && return 0
-  local prompt="${1:-继续？}" ans
-  say "  $prompt"
-  say "   ${C_ACC}[1]${C_RESET} 是    ${C_ACC}[2]${C_RESET} 否（默认）"
-  printf '  请选择 [1/2]: '
-  read -r ans || return 1
-  case "$ans" in
-    1|y|Y|yes) return 0 ;;
-    *) return 1 ;;
-  esac
+# 确认框只要 Y/N（默认 N，回车即取消）。
+#
+# 用户反馈原话："你让我确认，我一般就是 Y 跟 N，不要让我输特别多。像我这种防呆
+# 的东西，要确认的就一个 Y/N 就好了，一般这东西就能防止错误。"
+# 所以：不再要求输入 PUBLIC / DELETE-KERNELS 这类长字符串，也不再让用户在
+# 1/2 编号和 y/n 之间猜。非法输入重问（最多 3 次），用完仍非法 → 当作"否"
+# （安全侧默认：拿不准就不做）。
+confirm_yn() { # $1=问题文本（建议以"？"结尾） -> 0=是 1=否
+  [[ "${ASSUME_YES:-0}" == 1 ]] && return 0
+  local prompt="${1:-继续？}" ans="" tries=0
+  while (( tries < 3 )); do
+    tries=$((tries + 1))
+    printf '  %s[y/N]: ' "$prompt"
+    read -r ans || { say ""; return 1; }
+    ans="${ans//[[:space:]]/}"
+    case "$ans" in
+      y|Y|yes|YES|Yes|yEs) return 0 ;;
+      n|N|no|NO|No|"")     return 1 ;;
+      *) (( tries < 3 )) && warn "请输入 y 或 n（回车 / 其它任意输入一律按「否」处理）" ;;
+    esac
+  done
+  return 1
+}
+
+# 兼容旧调用名：语义不变，只是确认方式统一成 Y/N。
+confirm() { confirm_yn "${1:-继续？}"; }
+
+# ================================================================ 安装日志（install / update）
+# 为什么装在 shell 里做，而不是等 Web 起来再采集：
+#   用户原话："从我们安装开始就有那个日志吗？还是说我要进到 WEB 界面才会有？"
+#   而 oplog 表是**服务端**采集 tasks/audit 生成的 —— 服务没起来之前一片空白。
+#   所以在 install.sh 里先写文件（不依赖任何进程），装完再把摘要并进 oplog。
+#
+# 日志行两种形态（详见 docs/23-install-log.md）：
+#   1) 结构化事件：**JSON Lines**，行首是 "{"，字段 ts/level/mode/role/event/step/msg/detail
+#   2) 其余行：原样保留的控制台转录（命令输出、错误原文）
+# 失败也一定有日志：EXIT trap 会补一条 abort 事件（退出码 + 失败步骤 + 排障建议）。
+install_log_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+install_log_ms()  { date +%s%3N 2>/dev/null || date +%s000; }
+
+#: JSON 字符串转义（事件行是 JSON Lines，值里的引号/换行必须先转义）
+_json_str() {
+  local s="${1-}"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+#: 数字/布尔/null 原样输出，其它一律按字符串加引号
+_json_val() {
+  local v="${1-}"
+  if [[ "$v" == "true" || "$v" == "false" || "$v" == "null" \
+        || "$v" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+    printf '%s' "$v"
+  else
+    printf '"%s"' "$(_json_str "$v")"
+  fi
+}
+#: 拼 detail 对象：参数成对出现（k v k v …）
+_json_obj() {
+  local out="" k v
+  while [[ $# -ge 2 ]]; do
+    k="$1"; v="$2"; shift 2
+    [[ -n "$out" ]] && out+=","
+    out+="\"$(_json_str "$k")\":$(_json_val "$v")"
+  done
+  printf '{%s}' "$out"
+}
+
+install_log_event() { # $1=level $2=step $3=event $4=msg [$5=detail_json]
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  local level="${1:-info}" step="${2-}" event="${3-}" msg="${4-}" detail="${5-}"
+  [[ -n "$detail" ]] || detail="{}"
+  printf '{"ts":%s,"at":"%s","level":"%s","mode":"%s","role":"%s","event":"%s","step":"%s","msg":"%s","detail":%s}\n' \
+    "$(date +%s)" "$(install_log_utc)" "$(_json_str "$level")" \
+    "$(_json_str "${INSTALL_LOG_MODE:-}")" "$(_json_str "${ROLE:-}")" \
+    "$(_json_str "$event")" "$(_json_str "$step")" "$(_json_str "$msg")" \
+    "$detail" >>"$INSTALL_LOG" 2>/dev/null || true
+}
+
+# 阶段（phase）：成对写开始/结束 + 真实耗时。用"下一步开始时自动收上一步"的写法，
+# 避免漏写 end（安装脚本是多分支的，漏一个 end 会让摘要一直显示"未收尾"）。
+install_log_phase_begin() { # $1=阶段名
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  [[ -n "${INSTALL_LOG_STEP:-}" ]] && install_log_phase_end "$INSTALL_LOG_STEP" 0
+  INSTALL_LOG_STEP="$1"
+  INSTALL_LOG_STEP_EPOCH="$(install_log_ms)"
+  install_log_event info "$1" phase "阶段开始：$1" "$(_json_obj phase start)"
+}
+
+install_log_phase_end() { # $1=阶段名 [$2=rc]
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  local step="${1:-}" rc="${2:-0}" res="ok" ms=0
+  [[ -z "$step" ]] && return 0
+  if [[ -n "${INSTALL_LOG_STEP_EPOCH:-}" ]]; then
+    ms=$(( $(install_log_ms) - INSTALL_LOG_STEP_EPOCH ))
+    (( ms < 0 )) && ms=0
+  fi
+  (( rc != 0 )) && res="failed"
+  install_log_event "$([[ "$res" == "failed" ]] && echo error || echo info)" \
+    "$step" phase "阶段结束：$step" \
+    "$(_json_obj phase end result "$res" duration_ms "$ms" rc "$rc")"
+  INSTALL_LOG_LAST_STEP="$step"
+  [[ "${INSTALL_LOG_STEP:-}" == "$step" ]] && INSTALL_LOG_STEP=""
+  INSTALL_LOG_STEP_EPOCH=""
+}
+
+#: die() 调用：把**错误原文**和失败步骤写进日志（用户描述不准时靠这条定位）
+INSTALL_LOG_ERROR=""
+install_log_fail() { # $1=错误原文
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  INSTALL_LOG_ERROR="$1"
+  install_log_event error "${INSTALL_LOG_STEP:-fail}" error "失败：$1" \
+    "$(_json_obj failed_step "${INSTALL_LOG_STEP:-}" \
+        last_step "${INSTALL_LOG_LAST_STEP:-}" message "$1")"
+}
+
+#: 当前上下文下的真实 Web 入口（与 print_entry_block 同一口径，不另外编一个地址）
+install_entry_url() {
+  local proto="http" scope="${BIND_SCOPE:-}" host
+  [[ "${WANT_TLS:-off}" != "off" && -n "${TLS_CERT:-}" ]] && proto="https"
+  [[ -z "$scope" ]] && scope="$(bind_scope_of "${BIND:-}")"
+  host="$(entry_host_for "${BIND:-}" "$scope")"
+  [[ -n "$host" ]] || host="<未确定公网地址>"
+  printf '%s://%s:%s%s' "$proto" "$host" "${PORT:-?}" "${BASE_PATH:-}"
+}
+
+#: 安装/更新上下文：角色 / 版本 / commit / 监听 / 入口 / 目录 —— 排障第一眼要看的
+install_log_context() {
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  local commit=""
+  if [[ -n "${SRC_DIR:-}" && -d "${SRC_DIR}/.git" ]]; then
+    commit="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  fi
+  if [[ -z "$commit" && -n "${ROOT:-}" && -f "${ROOT:-}/BUILD_INFO" ]]; then
+    commit="$(env_val "$ROOT/BUILD_INFO" commit)"
+  fi
+  install_log_event info context context "上下文：角色/版本/入口/目录" \
+    "$(_json_obj role "${ROLE:-}" version "$PCC_VERSION" commit "$commit" \
+        bind "${BIND:-}" bind_scope "${BIND_SCOPE:-$(bind_scope_of "${BIND:-}")}" \
+        entry_url "$(install_entry_url)" unit "${UNIT:-}" \
+        data_dir "${DATA:-}" etc_dir "${ETC:-}" root "${ROOT:-}" \
+        mode "${INSTALL_LOG_MODE:-install}" src "${SRC_DIR:-}")"
+}
+
+#: 失败时的**可复制**排障建议（写进日志，也打到屏幕上）
+install_log_hints() {
+  local unit="${UNIT:-pcc-server.service}" port="${PORT:-8788}"
+  local -a tips=(
+    "bash install.sh --mode diag          # 本机完整诊断（角色/端口/服务/kctl 分发状态）"
+    "systemctl status $unit --no-pager    # 服务状态与最近输出"
+    "journalctl -u $unit -n 80 --no-pager # 启动失败的真实原因"
+    "ss -lntp | grep :$port               # 端口是否被别的进程占用"
+    "proxyctl admin show-initial          # 还没改过初始密码时查初始凭据"
+  )
+  local tip
+  for tip in "${tips[@]}"; do
+    install_log_event warn hint hint "$tip" "$(_json_obj unit "$unit" port "$port")"
+    warn "$tip"
+  done
+  say "  ${C_DIM}完整安装日志（可直接复制）：${C_RESET}${INSTALL_LOG}"
+}
+
+#: 开始记录（幂等）。$1=mode(install|update)
+#: 数据目录已存在就直接写 $DATA/logs；否则先写 /var/log/pcc-install，收尾时再搬。
+install_log_begin() {
+  local mode="${1:-install}"
+  if [[ -n "${INSTALL_LOG:-}" ]]; then
+    [[ -n "${INSTALL_LOG_MODE:-}" ]] || INSTALL_LOG_MODE="$mode"
+    return 0
+  fi
+  local ts dir
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  INSTALL_LOG_ID="install-$ts"
+  dir="$INSTALL_LOG_DIR_FALLBACK"
+  mkdir -p "$dir" 2>/dev/null || dir="/tmp/pcc-install"
+  mkdir -p "$dir" 2>/dev/null || dir="/tmp"
+  if ! : >"$dir/$INSTALL_LOG_ID.log" 2>/dev/null; then
+    dir="/tmp"
+    if ! : >"$dir/$INSTALL_LOG_ID.log" 2>/dev/null; then
+      warn "安装日志创建失败（/var/log 与 /tmp 都不可写）——本次仍继续，但排障信息会少一份"
+      return 0
+    fi
+  fi
+  INSTALL_LOG="$dir/$INSTALL_LOG_ID.log"
+  chmod 700 "$dir" 2>/dev/null || true
+  chmod 600 "$INSTALL_LOG" 2>/dev/null || true
+  INSTALL_LOG_MODE="$mode"
+  INSTALL_LOG_OPEN=1
+  # fd3/fd4 保存"原始终端"：密码这类内容只给屏幕看，绝不进可下载的日志。
+  exec 3>&1 4>&2
+  INSTALL_LOG_SECRET_FD=3
+  local fifo
+  fifo="$(mktemp -u "${TMPDIR:-/tmp}/pcc-install-log.XXXXXX" 2>/dev/null \
+          || echo "/tmp/pcc-install-log.$$")"
+  if mkfifo "$fifo" 2>/dev/null; then
+    tee -a "$INSTALL_LOG" <"$fifo" &          # 屏幕 + 文件双写
+    INSTALL_LOG_TEE_PID=$!
+    exec >"$fifo" 2>&1
+    rm -f "$fifo"
+  else
+    # 拿不到 FIFO 就不接管 stdout：宁可少转录，也不能让交互安装"静默"
+    INSTALL_LOG_OPEN=0
+    exec 3>&- 4>&-
+    INSTALL_LOG_SECRET_FD=1
+  fi
+  trap install_log_on_exit EXIT
+  # 开始时间 + 系统信息（发行版/内核/架构/python/CPU/内存）—— 排障的基线
+  local distro="unknown" kernel="" arch="" python="" cores="" mem="" host=""
+  if [[ -r /etc/os-release ]]; then
+    distro="$( . /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-${ID:-unknown}}" )"
+  fi
+  kernel="$(uname -r 2>/dev/null || true)"
+  arch="$(uname -m 2>/dev/null || true)"
+  host="$(hostname 2>/dev/null || true)"
+  python="$(python3 --version 2>&1 || true)"
+  cores="$(nproc 2>/dev/null || true)"
+  mem="$(free -m 2>/dev/null | awk '/^Mem:/{print $2}' || true)"
+  install_log_event info begin begin "安装日志开始（install.sh 第一步）" \
+    "$(_json_obj mode "$mode" version "$PCC_VERSION" pid "$$" \
+        argv "${INSTALL_LOG_ARGV:-}" script "${BASH_SOURCE[0]:-install.sh}" \
+        distro "$distro" kernel "$kernel" arch "$arch" python "$python" \
+        hostname "$host" cores "$cores" mem_mb "$mem" started_at "$(date +%s)")"
+  info "安装日志：${INSTALL_LOG}"
+  [[ "$INSTALL_LOG" == "$dir"/* ]] && info "（装完会搬到数据目录 logs/，可在 Web「运维中心 → 操作日志」按来源=安装/更新查）"
+}
+
+#: 把摘要写进 oplog（CLI 入口在 oplog.py，装完立刻跑，不需要 Web 已启动）
+install_log_seed() { # $1=退出码
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  local rc="${1:-0}" result="ok" root="${ROOT:-}" data="${DATA:-}" out="" src_rc=0
+  (( rc != 0 )) && result="failed"
+  local -a extra=()
+  [[ -n "$data" ]] && extra=(--data-dir "$data" --log-path "$(install_log_final_path)")
+  if [[ ! -d "$root/server/pcc" ]]; then root="${SRC_DIR:-$root}"; fi
+  install_log_event info seed seed "写入 oplog（安装日志摘要）" \
+    "$(_json_obj log "$(install_log_final_path)" result "$result" role "${ROLE:-}")"
+  if [[ ! -d "$root/server/pcc" ]]; then
+    install_log_event warn seed seed "跳过 oplog 摄入：找不到 pcc 包（日志文件本身已写好）" '{}'
+    return 0
+  fi
+  out="$( cd "$root" 2>/dev/null && PCC_ENV_FILE="${ENVFILE:-}" PYTHONPATH="$root/server" \
+      python3 -m pcc.oplog seed --file "$INSTALL_LOG" --role "${ROLE:-}" \
+        --mode "${INSTALL_LOG_MODE:-install}" --result "$result" --exit-code "$rc" \
+        ${extra[@]+"${extra[@]}"} 2>&1 )"
+  src_rc=$?
+  if [[ $src_rc -ne 0 && -n "${SRC_DIR:-}" && "$root" != "$SRC_DIR" && -d "$SRC_DIR/server/pcc" ]]; then
+    # 已安装的那份 pcc 还是旧版（没有 seed 子命令）时，用源码目录里的那份再试一次
+    out="$( cd "$SRC_DIR" 2>/dev/null && PCC_ENV_FILE="${ENVFILE:-}" \
+        PYTHONPATH="$SRC_DIR/server" python3 -m pcc.oplog seed --file "$INSTALL_LOG" \
+        --role "${ROLE:-}" --mode "${INSTALL_LOG_MODE:-install}" --result "$result" \
+        --exit-code "$rc" ${extra[@]+"${extra[@]}"} 2>&1 )"
+    src_rc=$?
+  fi
+  if [[ $src_rc -ne 0 ]]; then
+    install_log_event warn seed seed "oplog 摄入失败（rc=$src_rc）：${out:0:400}" \
+      "$(_json_obj rc "$src_rc" output "${out:0:400}")"
+    warn "oplog 摄入失败（日志文件仍然完整：$INSTALL_LOG）"
+  else
+    install_log_event info seed seed "已写入 oplog：${out:0:400}" '{}'
+  fi
+  return 0
+}
+
+#: 这份日志**收尾后会落在哪**（供 oplog 记录"完整日志路径"；搬迁前就先算出来）
+install_log_final_path() {
+  local target="${DATA:-}"
+  [[ -n "$target" && -n "${INSTALL_LOG:-}" ]] || { printf '%s' "${INSTALL_LOG:-}"; return 0; }
+  target="$target/logs"
+  case "$INSTALL_LOG" in "$target"/*) printf '%s' "$INSTALL_LOG"; return 0 ;; esac
+  mkdir -p "$target" 2>/dev/null || { printf '%s' "$INSTALL_LOG"; return 0; }
+  printf '%s/%s' "$target" "$(basename "$INSTALL_LOG")"
+}
+
+#: 数据目录可用了就把日志搬过去（$DATA/logs/install-*.log）
+install_log_adopt() {
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  local target="${DATA:-}"
+  [[ -n "$target" ]] || return 0
+  target="$target/logs"
+  case "$INSTALL_LOG" in "$target"/*) return 0 ;; esac
+  mkdir -p "$target" 2>/dev/null || return 0
+  local dest="$target/$(basename "$INSTALL_LOG")"
+  if mv -f "$INSTALL_LOG" "$dest" 2>/dev/null \
+     || { cp -f "$INSTALL_LOG" "$dest" 2>/dev/null && rm -f "$INSTALL_LOG"; }; then
+    INSTALL_LOG="$dest"
+    chmod 600 "$INSTALL_LOG" 2>/dev/null || true
+  fi
+  return 0
+}
+
+#: 恢复终端、等 tee 落盘、搬文件（幂等）
+install_log_close() {
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  if [[ "${INSTALL_LOG_OPEN:-0}" == 1 ]]; then
+    INSTALL_LOG_OPEN=0
+    exec 1>&3 2>&4
+    exec 3>&- 4>&-
+    INSTALL_LOG_SECRET_FD=1
+    if [[ -n "${INSTALL_LOG_TEE_PID:-}" ]]; then
+      local tee_pid="$INSTALL_LOG_TEE_PID" killer=""
+      INSTALL_LOG_TEE_PID=""
+      # 写端已关 → tee 读到 EOF 后自己退出；wait 立刻返回。兜底 2 秒后强杀，
+      # 避免某些子进程继承 fd1 时把安装卡在这里。
+      ( sleep 2; kill -TERM "$tee_pid" 2>/dev/null ) &
+      killer=$!
+      wait "$tee_pid" 2>/dev/null || true
+      kill "$killer" 2>/dev/null || true
+      wait "$killer" 2>/dev/null || true
+    fi
+  fi
+  install_log_adopt
+  return 0
+}
+
+#: 收尾（幂等）：失败补 abort + 排障建议，然后写 oplog、关日志、打印路径
+install_log_finalize() { # $1=退出码
+  local rc="${1:-0}"
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  [[ "${INSTALL_LOG_CLOSED:-0}" == 1 ]] && return 0
+  INSTALL_LOG_CLOSED=1
+  local failed="${INSTALL_LOG_STEP:-${INSTALL_LOG_LAST_STEP:-}}"
+  if (( rc != 0 )); then
+    [[ -n "${INSTALL_LOG_STEP:-}" ]] && install_log_phase_end "$INSTALL_LOG_STEP" 1
+    local why="${INSTALL_LOG_ERROR:-}"
+    [[ -n "$why" ]] || why="（没有捕获到错误原文，见上方转录）"
+    install_log_event error abort abort \
+      "中止：退出码 $rc；最后一步 ${failed:-未知}；原因：$why" \
+      "$(_json_obj exit_code "$rc" failed_step "$failed" \
+          last_step "${INSTALL_LOG_LAST_STEP:-}" reason "$why" role "${ROLE:-}")"
+    install_log_hints
+  else
+    [[ -n "${INSTALL_LOG_STEP:-}" ]] && install_log_phase_end "$INSTALL_LOG_STEP" 0
+    install_log_event info done done "完成" \
+      "$(_json_obj exit_code 0 entry_url "$(install_entry_url)" role "${ROLE:-}" \
+          unit "${UNIT:-}" result ok)"
+  fi
+  install_log_seed "$rc"
+  install_log_close
+  say ""
+  say "  ${C_DIM}安装日志${C_RESET} : ${INSTALL_LOG}"
+  say "  ${C_DIM}查看${C_RESET}     : ${C_ACC}proxyctl oplog list${C_RESET} / ${C_ACC}proxyctl oplog show ${INSTALL_LOG_ID}${C_RESET}"
+  say "  ${C_DIM}Web${C_RESET}      : 运维中心 → 操作日志（来源=安装/更新）可展开看摘要与下载原文"
+  return 0
+}
+
+#: EXIT trap：装失败/被打断也一定有收尾记录（退出码 + 失败步骤 + 最后转录）
+install_log_on_exit() {
+  local rc=$?
+  trap - EXIT
+  install_log_finalize "$rc"
+}
+
+#: 命令行里可能带 --admin-pass SECRET：写日志前先掩码
+install_log_argv_masked() {
+  local out="" a mask=0
+  for a in "$@"; do
+    if (( mask == 1 )); then out+=" ***"; mask=0; continue; fi
+    case "$a" in
+      --admin-pass)    out+=" --admin-pass"; mask=1 ;;
+      --admin-pass=*)  out+=" --admin-pass=***" ;;
+      *)               out+=" $a" ;;
+    esac
+  done
+  printf '%s' "${out# }"
+}
+
+#: kctl 分发的**逐核结果**（四核各一行；读操作，不写文件）
+install_log_kctl_state() { # $1=role $2=manifests $3=vendor $4=helper
+  [[ -n "${INSTALL_LOG:-}" ]] || return 0
+  local role="$1" mdir="$2" vdir="$3" helper="$4" pid state label dest n=0
+  while IFS=$'\t' read -r pid state label dest; do
+    [[ -z "$pid" ]] && continue
+    n=$((n + 1))
+    install_log_event info kctl kctl "kctl ${pid}：${label}" \
+      "$(_json_obj project "$pid" result "$state" dest "$dest" role "$role")"
+  done < <(python3 - "$helper" "$mdir" "$vdir" "$role" <<'PY' 2>/dev/null
+import importlib.util, sys
+helper, mdir, vdir, role = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+LABELS = {"uptodate": "已是最新", "stale": "落后于发布版",
+          "missing": "缺失（该装但没装）", "present": "已安装（无发布版可比）",
+          "not-installed": "未安装", "no-install-dir": "manifest 未声明"}
+try:
+    spec = importlib.util.spec_from_file_location("pcc_kctldist", helper)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    doc = mod.status(mdir, vdir)
+except Exception:
+    raise SystemExit(0)
+for pid, item in (doc.get("projects") or {}).items():
+    row = next((r for r in item.get("installs") or [] if r.get("role") == role), None)
+    if row is None:
+        continue
+    state = str(row.get("state") or "")
+    print("%s\t%s\t%s\t%s" % (pid, state, LABELS.get(state, state), row.get("path") or ""))
+PY
+  )
+  (( n == 0 )) && install_log_event warn kctl kctl "拿不到 kctl 逐核状态（见上方分发输出）" '{}'
+  return 0
 }
 
 # ---------------------------------------------------------------- 监听地址（暴露面）
@@ -106,7 +529,7 @@ confirm() {
 #   - 交互式安装：必须明确选「仅本机 / 局域网 / 公网」，不选就用最安全的默认值；
 #   - 非交互安装：默认回环，PCC_BIND 可覆盖；对外地址（0.0.0.0 / :: / 公网 IP）
 #     必须由 --allow-public 显式放行，否则**拒绝安装**并说明；
-#   - 公网选项：红色危险提示 + 输入 PUBLIC 二次确认。
+#   - 公网选项：红色危险提示 + 一个 Y/N 二次确认（不再要求输入 PUBLIC）。
 is_wildcard() { [[ "$1" == "0.0.0.0" || "$1" == "::" || "$1" == "[::]" || "$1" == "*" ]]; }
 is_loopback() { [[ "$1" == 127.* || "$1" == "::1" || "$1" == "[::1]" || "$1" == localhost ]]; }
 
@@ -160,6 +583,118 @@ detect_interactive() {
   if [[ "${ASSUME_YES:-0}" == 1 || ! -t 0 ]]; then INTERACTIVE=0; else INTERACTIVE=1; fi
 }
 
+# ---------------------------------------------------------------- 访问入口 vs 监听地址
+# 用户反馈原话："他的入口不是公网地址" —— `0.0.0.0` 是**监听地址**（技术事实：所有
+# 网卡），不是用户能在浏览器里敲的**访问入口**。两个概念从此分开打印：
+#
+#   Web 入口 : http://203.0.113.9:8788（公网可达）      ← 给人用，必须是具体地址
+#   监听地址 : 0.0.0.0:8788（所有网卡）  ⚠ 公网可达     ← 技术事实，可以是通配地址
+#
+# 入口主机按顺序回退（探测不到就明说"未能确定"，绝不瞎编一个 0.0.0.0）：
+#   1) PCC_ACCESS_HOST（显式覆盖，运维/测试用）
+#   2) PCC_PUBLIC_IP（显式指定公网地址）
+#   3) 联网探测公网 IPv4：api.ipify.org → ifconfig.me（curl --max-time 5）
+#   4) `ip route get 1.1.1.1` 的 src（本机路由）—— 私有地址按"网卡地址"对待
+#   5) 本机网卡地址（primary_lan_addr）
+#   6) 都拿不到 → 占位符 + "未能确定公网地址" 提示
+# PCC_NO_NET_PROBE=1 跳过 3)/4) 两步（离线环境、单元测试用，避免测试去连外网）。
+PCC_PUBLIC_IP_CACHE=""
+PCC_PUBLIC_IP_PROBED=0
+
+is_ipv4() { [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+
+detect_public_ipv4() { # -> 公网 IPv4（拿不到就输出空串）
+  if [[ "${PCC_PUBLIC_IP_PROBED:-0}" == 1 ]]; then printf '%s' "${PCC_PUBLIC_IP_CACHE:-}"; return 0; fi
+  local ip=""
+  if [[ -n "${PCC_PUBLIC_IP:-}" ]]; then
+    ip="${PCC_PUBLIC_IP}"
+  elif [[ "${PCC_NO_NET_PROBE:-0}" != 1 ]] && have curl; then
+    local url
+    for url in "https://api.ipify.org" "https://ifconfig.me/ip"; do
+      ip="$(curl -4 -fsS --max-time "${PCC_NET_PROBE_TIMEOUT:-5}" "$url" 2>/dev/null || true)"
+      ip="${ip//[[:space:]]/}"
+      is_ipv4 "$ip" && break
+      ip=""
+    done
+  fi
+  if [[ -z "$ip" ]] && [[ "${PCC_NO_NET_PROBE:-0}" != 1 ]] && have ip; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null \
+          | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+    # 路由 src 拿到的是私有地址（NAT/云内网）时不算"公网"：交给网卡地址回退
+    is_private_addr "$ip" && ip=""
+  fi
+  is_ipv4 "$ip" || ip=""
+  is_loopback "$ip" && ip=""
+  PCC_PUBLIC_IP_CACHE="$ip"
+  PCC_PUBLIC_IP_PROBED=1
+  printf '%s' "$ip"
+}
+
+entry_host_for() { # $1=bind $2=scope -> 给人用的访问入口主机（空串=完全探测不到）
+  local bind="${1:-}" scope="${2:-}" ip
+  if [[ -n "${PCC_ACCESS_HOST:-}" ]]; then printf '%s' "$PCC_ACCESS_HOST"; return 0; fi
+  case "$bind" in
+    0.0.0.0|"::"|"[::]"|"*"|"")
+      ip="$(detect_public_ipv4)"
+      [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+      # 探测不到公网：用本机网卡地址（至少比 0.0.0.0 可操作）
+      ip="$(primary_lan_addr 2>/dev/null || true)"
+      [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+      printf ''
+      ;;
+    *) printf '%s' "$bind" ;;   # 绑定具体地址（回环 / 内网 / 公网 IP）就直接用它
+  esac
+}
+
+listen_scope_desc() { # $1=bind $2=scope -> 监听地址的人类可读说明
+  local bind="${1:-}" scope="${2:-}"
+  if is_wildcard "$bind"; then printf '所有网卡'
+  elif [[ "$scope" == loopback ]]; then printf '仅本机回环'
+  elif [[ "$scope" == lan ]]; then printf '局域网可访问'
+  elif [[ "$scope" == public ]]; then printf '公网可达'
+  else printf '未确定'
+  fi
+}
+
+# 三处输出（安装完成摘要 / 菜单「进入我的面板」/ proxyctl status）共用这一段，
+# 保证"我到底该在浏览器里敲什么"永远只有一个答案。
+# $1=proto $2=bind $3=port $4=base $5=scope [$6=缩进]
+print_entry_block() {
+  local proto="${1:-http}" bind="${2:-}" port="${3:-?}" base="${4:-}" scope="${5:-}"
+  local ind="${6:-  }" host note listen fqdn
+  host="$(entry_host_for "$bind" "$scope")"
+  case "$scope" in
+    loopback) note="（仅本机）" ;;
+    lan)      note="（局域网可访问）" ;;
+    public)   note="（公网可达）" ;;
+    *)        note="" ;;
+  esac
+  local unknown=0
+  # 通配绑定 + 拿不到公网 IP（也没显式覆盖）→ 必须明说"未能确定"，哪怕已经
+  # 回落到网卡地址（用户反馈：不要编一个看起来像入口的地址）
+  if [[ -z "${PCC_ACCESS_HOST:-}" ]] && is_wildcard "$bind"; then
+    [[ -z "$(detect_public_ipv4)" ]] && unknown=1
+  fi
+  if [[ -z "$host" ]]; then host="<你的公网IP或域名>"; unknown=1; fi
+  say "${ind}Web 入口 : ${C_ACC}${proto}://${host}:${port}${base}${C_RESET}${note}"
+  listen="$(listen_scope_desc "$bind" "$scope")"
+  if [[ "$scope" == public ]]; then
+    say "${ind}监听地址 : ${bind}:${port}（${listen}）  ${C_ERR}⚠ 公网可达${C_RESET}"
+  else
+    say "${ind}监听地址 : ${bind}:${port}（${listen}）"
+  fi
+  if [[ "$unknown" == 1 ]]; then
+    say "${ind}  ${C_WARN}未能确定公网地址，请用你实际的公网 IP 或域名访问${C_RESET}"
+  fi
+  # 机器有域名（hostname -f 有值、不是 localhost、能解析）时额外给一行提示
+  fqdn="$(hostname -f 2>/dev/null || true)"
+  if [[ -n "$fqdn" && "$fqdn" != "localhost" && "$fqdn" == *.* && "$fqdn" != "$host" ]]; then
+    if ! have getent || getent hosts "$fqdn" >/dev/null 2>&1; then
+      say "${ind}  ${C_DIM}（如已配置域名/反代，用你的域名访问）${C_RESET}"
+    fi
+  fi
+}
+
 warn_public_exposure() { # $1=地址
   local addr="${1:-$BIND}"
   printf '%s' "$C_ERR"
@@ -210,10 +745,17 @@ finalize_bind() { # $1=地址
         die "$(public_refusal_text "${BIND_SOURCE:-env}")"
       fi
       warn_public_exposure "$BIND"
-      say "  确认要公网监听？请输入 PUBLIC 继续（其它任意输入 = 取消）："
-      local ans=""
-      read -r -p "  > " ans || ans=""
-      if [[ "$ans" != "PUBLIC" ]]; then
+      # 二次确认只要一个 Y/N（不再要求输入 PUBLIC）。
+      local proto_word="明文 HTTP"
+      [[ "$WANT_TLS" != "off" && -n "${TLS_CERT:-}" ]] && proto_word="HTTPS（自签/已有证书）"
+      local shown_port="${PORT:-${DEFAULT_PORT:-8788}}"
+      printf '%s' "$C_ERR"
+      say "  ⚠ 公网可达：${BIND}:${shown_port} 将对整个互联网开放（${proto_word}）"
+      say "    需要配置 TLS/反代 + 强密码"
+      printf '%s' "$C_RESET"
+      if confirm_yn "确认继续？"; then
+        ALLOW_PUBLIC=1
+      else
         info "已取消公网监听 —— 改用最安全的默认值：仅监听本机 127.0.0.1"
         BIND="127.0.0.1"; BIND_SCOPE="loopback"
         return 0
@@ -591,37 +1133,18 @@ primary_lan_addr() {
 }
 
 access_host() { # $1=bind $2=scope -> 展示/命令里用的主机名
-  local bind="${1:-}" scope="${2:-}" ip
-  if [[ -n "${PCC_ACCESS_HOST:-}" ]]; then printf '%s' "$PCC_ACCESS_HOST"; return 0; fi
-  case "$bind" in
-    127.*|"::1"|"[::1]"|localhost|"") 
-      if [[ "$scope" == "lan" ]]; then
-        ip="$(primary_lan_addr)"
-        [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
-      fi
-      if [[ "$scope" == "public" ]]; then printf '<公网IP或域名>'
-      else printf '<服务器IP或域名>'; fi
-      ;;
-    0.0.0.0|"::")
-      if [[ "$scope" == "lan" ]]; then
-        ip="$(primary_lan_addr)"
-        [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
-      fi
-      printf '<公网IP或域名>'
-      ;;
-    *) printf '%s' "$bind" ;;
-  esac
+  local bind="${1:-}" scope="${2:-}" h
+  h="$(entry_host_for "$bind" "$scope")"
+  [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+  [[ "$scope" == "public" ]] && printf '<公网IP或域名>' || printf '<服务器IP或域名>'
 }
 
 panel_scheme_of() { local c; c="$(env_val "$1" PCC_TLS_CERT)"; [[ -n "$c" ]] && printf https || printf http; }
 
-panel_url() { # $1=envfile -> 入口 URL（通配绑定显示主机名，与安装时打印一致）
+panel_url() { # $1=envfile -> 入口 URL（通配绑定时给探测到的具体地址，与安装时打印一致）
   local envf="$1" bind port base host
   bind="$(env_val "$envf" PCC_BIND)"; port="$(env_val "$envf" PCC_PORT)"; base="$(env_val "$envf" PCC_BASE_PATH)"
-  case "$bind" in
-    0.0.0.0|"::"|"") host="$(hostname -f 2>/dev/null || hostname)" ;;
-    *) host="$bind" ;;
-  esac
+  host="$(access_host "$bind" "$(env_val "$envf" PCC_BIND_SCOPE || true)")"
   printf '%s://%s:%s%s' "$(panel_scheme_of "$envf")" "$host" "${port:-?}" "$base"
 }
 
@@ -643,17 +1166,16 @@ panel_access_report() { # $1=role：打印可用的访问方式（三种绑定�
   say ""
   say "  ${C_BOLD}$(role_label_of "$role") 面板${C_RESET}"
   say "  运行状态 : $(unit_state_label "$role")   ${C_DIM}(systemctl is-active $unit)${C_RESET}"
-  say "  监听地址 : $bind:$port   ${C_DIM}$(bind_scope_label "$scope")${C_RESET}"
+  # 「入口」与「监听地址」分开：入口给人敲，监听地址是技术事实（三处口径一致）
+  print_entry_block "$scheme" "$bind" "$port" "$base" "$scope"
   case "$scope" in
     loopback)
-      say "  本机地址 : ${C_ACC}$scheme://127.0.0.1:$port$base${C_RESET}"
-      say "  远程访问 : 在你自己的电脑上开一条 SSH 隧道，然后浏览器打开上面的地址"
+      say "  远程访问 : 在你自己的电脑上开一条 SSH 隧道，然后浏览器打开上面的入口"
       say "    ${C_ACC}ssh -N -L $port:127.0.0.1:$port root@$host${C_RESET}"
       say "    ${C_DIM}把 $host 换成你 SSH 登录用的地址；隧道保持前台运行，Ctrl-C 结束${C_RESET}"
       ;;
     lan)
-      say "  局域网地址 : ${C_ACC}$scheme://$host:$port$base${C_RESET}"
-      say "    ${C_DIM}同一局域网内的手机/电脑直接打开；跨网访问请用 SSH 隧道或反代 + TLS${C_RESET}"
+      say "    ${C_DIM}同一局域网内的手机/电脑直接打开上面的入口；跨网访问请用 SSH 隧道或反代 + TLS${C_RESET}"
       ;;
     public)
       say "  公网地址 : ${C_ACC}$scheme://$host:$port$base${C_RESET}"
@@ -661,9 +1183,6 @@ panel_access_report() { # $1=role：打印可用的访问方式（三种绑定�
       say "    ⚠ 这是对外暴露的地址：请务必配置 TLS（或前置 Nginx/Caddy 反代终止 TLS"
       say "      到 127.0.0.1:$port），否则密码与会话 Cookie 在链路上明文传输。"
       printf '%s' "$C_RESET"
-      ;;
-    *)
-      say "  入口 : $scheme://$host:$port$base"
       ;;
   esac
   if [[ -f "$(pcc_etc_path "$role")/initial-admin" ]]; then
@@ -736,6 +1255,17 @@ port_pick() { # $1=preferred $2=range_end(optional) -> echoes port
 
 resolve_port() {
   local want="${PORT:-$DEFAULT_PORT}" end=""
+  # 重装/升级：如果目标端口正是**本机这个角色的服务**此刻在监听的端口，那不算冲突
+  # —— 我们马上要重启的就是它。不做这一步的话，每次重装都会因为"端口被自己占着"
+  # 自动挪到下一个空端口（8788 → 8789 → …），用户的书签/反代/防火墙全部失效。
+  local own
+  own="$(sed -n 's/^PCC_PORT=//p' "$ENVFILE" 2>/dev/null | head -1)"
+  if [[ "$want" == "${own:-}" && -n "${own:-}" ]] \
+     && [[ "$(systemctl is-active "$UNIT" 2>/dev/null || true)" == "active" ]]; then
+    PORT="$want"
+    info "沿用当前端口 $PORT（本机 $UNIT 正监听着它，重装会重启该服务）"
+    return 0
+  fi
   if [[ -n "$PORT_RANGE" ]]; then
     want="${PORT_RANGE%%-*}"
     end="${PORT_RANGE##*-}"
@@ -805,8 +1335,9 @@ read_admin_pass() {
 write_env() {
   local proto="http"
   [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
-  local shown="$BIND"
-  [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && shown="$(hostname -f 2>/dev/null || hostname)"
+  # 对外地址用**访问入口**（通配绑定时是探测到的具体地址），不是 0.0.0.0
+  local shown; shown="$(entry_host_for "$BIND" "${BIND_SCOPE:-$(bind_scope_of "$BIND")}")"
+  [[ -n "$shown" ]] || shown="<你的公网IP或域名>"
   local default_url="$proto://${shown}:${PORT}${BASE_PATH}"
   local url="${PUBLIC_URL:-$default_url}"
   {
@@ -865,6 +1396,8 @@ kctl_distribute() { # $1=server|client
   done
   if [[ -z "$helper" ]]; then
     warn "kctl 分发：找不到分发模块 server/pcc/kctldist.py —— 跳过（PCC 不受影响）"
+    install_log_event warn kctl kctl "kctl 分发跳过：找不到 kctldist.py" \
+      "$(_json_obj result skipped reason missing-kctldist)"
     return 0
   fi
   for c in "$ROOT/vendor/kctl" "$SRC_DIR/vendor/kctl"; do
@@ -872,6 +1405,8 @@ kctl_distribute() { # $1=server|client
   done
   if [[ -z "$vdir" ]]; then
     warn "kctl 分发：发布版目录 vendor/kctl 缺失 —— 跳过（PCC 不受影响）"
+    install_log_event warn kctl kctl "kctl 分发跳过：vendor/kctl 缺失" \
+      "$(_json_obj result skipped reason missing-vendor)"
     return 0
   fi
   mdir="$ROOT/manifests"
@@ -884,9 +1419,13 @@ kctl_distribute() { # $1=server|client
   if [[ $rc -ne 0 ]]; then
     warn "kctl 分发执行失败（rc=$rc）—— 不影响 PCC 安装："
     printf '%s\n' "$out" | sed 's/^/    /' >&2
+    install_log_event warn kctl kctl "kctl 分发执行失败（rc=$rc）" \
+      "$(_json_obj result failed rc "$rc")"
     return 0
   fi
   printf '%s\n' "$out"
+  # 逐核结果（四核各一行）进日志：用户问"kctl 到底下发到哪几个内核了"
+  install_log_kctl_state "$role" "$mdir" "$vdir" "$helper"
   return 0
 }
 
@@ -894,6 +1433,7 @@ kctl_distribute() { # $1=server|client
 install_role() {
   need_root; detect_os
   role_paths
+  install_log_begin install      # ★ 第一步就记日志（不依赖 Web/服务）
   step "安装 $ROLE_LABEL"
 
   # 角色互斥
@@ -904,17 +1444,28 @@ install_role() {
 
   # 监听地址：必须在任何写盘动作之前定下来（交互询问 / 非交互默认回环 / 通配拒绝）
   step "选择访问方式"
+  install_log_phase_begin "bind"
   resolve_bind
+  install_log_phase_end "bind"
   info "监听地址 $BIND（$(bind_scope_label)），端口待检测"
+  install_log_context        # 角色/版本/commit/入口/目录：排障第一眼要看的
 
+  install_log_phase_begin "source"
   resolve_src
+  install_log_phase_end "source"
+
+  install_log_phase_begin "prepare_dirs"
   mkdir -p "$ROOT" "$DATA" "$ETC" "$DATA/state"
   chmod 755 "$ROOT"; chmod 700 "$DATA" "$ETC"
+  install_log_phase_end "prepare_dirs"
 
+  install_log_phase_begin "port"
   resolve_port
   info "使用端口 $PORT（已通过真实 bind 验证）"
+  install_log_phase_end "port"
 
   # 备份旧配置
+  install_log_phase_begin "backup_config"
   if [[ -d "$ETC" ]]; then
     local bdir="/root/pcc-install-backup-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$bdir"
@@ -922,7 +1473,9 @@ install_role() {
     [[ -f "/etc/systemd/system/$UNIT" ]] && cp -a "/etc/systemd/system/$UNIT" "$bdir/" 2>/dev/null || true
     info "已备份旧配置到 $bdir"
   fi
+  install_log_phase_end "backup_config"
 
+  install_log_phase_begin "copy_files"
   info "复制程序文件到 $ROOT"
   rm -rf "$ROOT/server" "$ROOT/web"
   cp -a "$SRC_DIR/server" "$ROOT/server"
@@ -933,15 +1486,22 @@ install_role() {
     warn "未找到已构建前端（web/dist），Web UI 将不可用"
   fi
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  # 把安装器自己也放到安装根：`proxyctl status|diag` 会调 `install.sh --mode ...`，
+  # 必须用**本机这一份**，不能去 GitHub 拉 main（离线/版本不一致都会出事）。
+  install -m 0755 "$SRC_DIR/install.sh" "$ROOT/install.sh" 2>/dev/null || true
   install_vendor
   find "$ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  install_log_phase_end "copy_files"
 
+  install_log_phase_begin "build_info"
   local commit=""
   [[ -d "$SRC_DIR/.git" ]] && commit="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
   printf 'version=%s\nrole=%s\ncommit=%s\ninstalled_at=%s\n' \
     "$PCC_VERSION" "$ROLE" "$commit" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+  install_log_phase_end "build_info"
 
   # TLS：默认不生成自签。只有显式 --self-signed 才生成。
+  install_log_phase_begin "tls"
   case "$WANT_TLS" in
     existing)
       [[ -n "$TLS_CERT" && -n "$TLS_KEY" ]] || die "--tls-existing 需要 --cert 与 --key"
@@ -962,11 +1522,17 @@ install_role() {
       ;;
     *) die "未知 --tls 取值: $WANT_TLS" ;;
   esac
+  install_log_phase_end "tls"
 
+  install_log_phase_begin "write_env"
   write_env
+  install_log_phase_end "write_env"
 
+  install_log_phase_begin "render_unit"
   render_unit
+  install_log_phase_end "render_unit"
 
+  install_log_phase_begin "start_service"
   systemctl daemon-reload
   systemctl enable "$UNIT" >/dev/null 2>&1 || true
   systemctl restart "$UNIT"
@@ -976,19 +1542,25 @@ install_role() {
     die "$UNIT 启动失败（见上方日志）"
   fi
   ok "$UNIT 已启动"
+  install_log_phase_end "start_service"
 
   # 端口文件（供其它组件与排障读取）
   mkdir -p "/run/pcc-$ROLE" 2>/dev/null || true
   echo "$PORT" > "$DATA/port" 2>/dev/null || true
   echo "$PORT" > "/run/pcc-$ROLE/port" 2>/dev/null || true
 
+  install_log_phase_begin "bootstrap_admin"
   bootstrap_admin
+  install_log_phase_end "bootstrap_admin"
   write_tag "$ROLE"
 
   # 四内核 kctl.sh 下发（manifest 解析落点；失败只 warn，见 kctl_distribute）
   step "内核 CLI 适配层（kctl.sh）"
+  install_log_phase_begin "kctl_distribute"
   kctl_distribute "$ROLE"
+  install_log_phase_end "kctl_distribute"
 
+  install_log_phase_begin "install_info"
   cat > "$ETC/install-info" <<EOF
 version=$PCC_VERSION
 role=$ROLE
@@ -1001,18 +1573,102 @@ base_path=$BASE_PATH
 tls=${WANT_TLS}
 unit=$UNIT
 EOF
+  install_log_phase_end "install_info"
+
+  install_log_phase_begin "summary"
   print_summary
+  install_log_phase_end "summary"
+  # 收尾：写 oplog 摘要 → 关日志 → 打印日志路径（菜单模式下也能马上回到菜单）
+  install_log_finalize 0
+}
+
+# ---------------------------------------------------------------- 管理员密码状态
+# 用户反馈原话："我一开始选择了删除然后重新安装，但它没有告知我密码，导致我现在
+# 还要去那边找密码。" —— 根因不是"没生成密码"，而是**已有管理员时安装器什么都没说**。
+# 所以：任何一次安装结束，输出都必须能回答"我现在到底该用哪个密码"。
+print_admin_state_kept() { # 沿用原密码（本次未改动）
+  local user="${1:-${ADMIN_USER:-admin}}"
+  say ""
+  say "  ${C_BOLD}管理员账户${C_RESET}   : ${user}（已存在，沿用原密码 —— 本次未改动）"
+  say "  重置密码     : ${C_ACC}sudo proxyctl admin reset-password${C_RESET}"
+  say "  如忘记密码   : 同上命令可重置（会立即吊销所有会话）"
+  if [[ -f "$ETC/initial-admin" ]]; then
+    say "  当前密码     : 仍是首次安装时打印的那一个（${C_ACC}sudo proxyctl admin show-initial${C_RESET} 可再看）"
+  else
+    say "  当前密码     : 是你上次在 Web/CLI 里改过的那个（初始密码文件已销毁，无法找回）"
+  fi
+}
+
+reset_admin_password() {
+  # $1=可选新密码。空则：交互式 → 让用户输两次；非交互 → 生成随机并打印一次。
+  local pw="${1:-}" pw2="" tries=0 confirmed=0
+  [[ -z "$pw" && -n "${ADMIN_PASS:-}" ]] && pw="$ADMIN_PASS"
+  if [[ -z "$pw" && "${INTERACTIVE:-0}" == 1 && -t 0 ]]; then
+    while (( tries < 3 )); do
+      tries=$((tries + 1))
+      say "  ${C_DIM}密码要求：至少 10 位，且至少两种字符类型（大小写/数字/符号）${C_RESET}"
+      printf '  新密码: '
+      if ! read -rs pw; then say ""; warn "已取消重设密码（没有读到输入）"; return 1; fi
+      say ""
+      printf '  再输一次: '
+      if ! read -rs pw2; then say ""; warn "已取消重设密码（没有读到输入）"; return 1; fi
+      say ""
+      if [[ -z "$pw" ]]; then warn "密码不能为空"; continue; fi
+      if [[ "$pw" != "$pw2" ]]; then warn "两次输入不一致，请重试"; continue; fi
+      confirmed=1
+      break
+    done
+    [[ "$confirmed" == 1 ]] || { warn "已取消重设密码（3 次都没输对）"; return 1; }
+  fi
+  local generated=0
+  [[ -z "$pw" ]] && { pw="$(gen_password)"; generated=1; }
+  if ! ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py admin reset-password \
+            --admin-user "$ADMIN_USER" --admin-pass "$pw" ); then
+    warn "重设密码失败（多半是不满足密码强度要求，详见上面的输出）"
+    return 1
+  fi
+  ADMIN_PASSWORD_RESET=1
+  say ""
+  say "  ${C_OK}新密码已生效：所有会话已吊销，需要用新密码重新登录${C_RESET}"
+  say "  管理员账户   : ${ADMIN_USER}"
+  # 新密码只给屏幕看：安装/更新日志是会被下载的，不能把密码写进去
+  say_secret "  新密码       : ${C_WARN}${pw}${C_RESET}   ${C_DIM}(只显示这一次，请立刻保存)${C_RESET}"
+  [[ "$generated" == 1 ]] && say "  ${C_DIM}（这是随机生成的；以后可用 sudo proxyctl admin reset-password 再改）${C_RESET}"
+  say "  再次修改     : ${C_ACC}sudo proxyctl admin reset-password${C_RESET}"
+  return 0
 }
 
 bootstrap_admin() {
   local created=0
-  # 已有管理员时：默认**保留原密码**，避免升级把用户密码冲掉
+  # 已有管理员时：默认**保留原密码**，避免重装/升级把用户密码冲掉
   local existing=0
   existing="$( ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py admin count 2>/dev/null ) || echo 0 )"
   existing="${existing//[^0-9]/}"
-  if [[ -n "$existing" && "$existing" -gt 0 && "${RESET_ADMIN_PASSWORD:-0}" != 1 ]]; then
-    info "已存在管理员账户，保留原密码不变"
-    info "如需重置：proxyctl admin reset-password"
+  if [[ -n "$existing" && "$existing" -gt 0 ]]; then
+    if [[ "${RESET_ADMIN_PASSWORD:-0}" == 1 ]]; then
+      # --reset-admin-password：显式要求重设 → 直接走 admin reset-password 并把新密码
+      # 打印一次。以前这条路径会落到 `init`，输出还写着"本次新建"，对已有账户是误导。
+      info "已有管理员账户（$ADMIN_USER）：按 --reset-admin-password 重设密码"
+      reset_admin_password && return 0
+      warn "重设没有完成 —— 继续沿用原密码"
+      ADMIN_PASSWORD_KEPT=1
+      print_admin_state_kept
+      return 0
+    fi
+    # ★ 核心修复：这里原来只 say 一句"保留原密码不变"，用户装完仍然不知道密码是哪个。
+    if [[ "${INTERACTIVE:-0}" == 1 && "${ASSUME_YES:-0}" != 1 ]]; then
+      say ""
+      info "检测到已有管理员账户（$ADMIN_USER）：数据库里已有密码，安装不会改动它。"
+      if confirm_yn "是否现在重设一个新密码？"; then
+        reset_admin_password && return 0
+        warn "重设没有完成 —— 继续沿用原密码"
+      fi
+    else
+      # 非交互（--yes / 无 TTY）：不问，但**必须**把密码状态讲清楚
+      info "检测到已有管理员账户（$ADMIN_USER）：非交互安装，不改动密码。"
+    fi
+    ADMIN_PASSWORD_KEPT=1
+    print_admin_state_kept
     return 0
   fi
   read_admin_pass
@@ -1025,13 +1681,16 @@ bootstrap_admin() {
   if ! ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py init \
           --admin-user "$ADMIN_USER" --admin-pass "$ADMIN_PASS" --must-change ); then
     warn "管理员初始化失败（可能已存在）。可用 proxyctl admin reset-password 重置。"
+    ADMIN_PASSWORD_KEPT=1
+    print_admin_state_kept
     return 0
   fi
+  # 全新初始化（含 --purge 之后的重装）：密码只在这里出现一次，必须打印 + 落盘
+  local shown; shown="$(entry_host_for "$BIND" "${BIND_SCOPE:-$(bind_scope_of "$BIND")}")"
+  [[ -n "$shown" ]] || shown="<你的公网IP或域名>"
+  local proto="http"
+  [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
   if [[ "$created" == 1 ]]; then
-    local proto="http"
-    [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
-    local shown="$BIND"
-    [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && shown="$(hostname -f 2>/dev/null || hostname)"
     umask 077
     cat > "$ETC/initial-admin" <<EOF
 username=$ADMIN_USER
@@ -1042,6 +1701,18 @@ url=$proto://${shown}:${PORT}${BASE_PATH}
 EOF
     chmod 600 "$ETC/initial-admin"
     chown root:root "$ETC/initial-admin" 2>/dev/null || true
+    say ""
+    say "  ${C_BOLD}管理员账户${C_RESET}   : ${ADMIN_USER}（本次新建）"
+    say_secret "  初始密码     : ${C_WARN}${ADMIN_PASS}${C_RESET}   ${C_DIM}(首次登录强制修改)${C_RESET}"
+    say "  凭据文件     : ${ETC}/initial-admin（0600，仅 root 可读）"
+    say "  再次查看     : ${C_ACC}sudo proxyctl admin show-initial${C_RESET}"
+    say "  ${C_DIM}首次登录会被强制要求改密码；改完这个文件自动销毁。${C_RESET}"
+  else
+    # 密码由用户自己给（--admin-pass / --admin-pass-stdin）：不落盘，但必须说清用哪个
+    say ""
+    say "  ${C_BOLD}管理员账户${C_RESET}   : ${ADMIN_USER}（本次新建，密码由你指定）"
+    say "  密码         : 就是你在安装时给出的那一个（安装器不打印、不落盘）"
+    say "  如忘记密码   : ${C_ACC}sudo proxyctl admin reset-password${C_RESET}（会立即吊销所有会话）"
   fi
   # 服务端重启让 must_change 生效（init 已直接写库，其实立即生效）
   systemctl restart "$UNIT" >/dev/null 2>&1 || true
@@ -1053,23 +1724,21 @@ print_summary() {
   [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
   local scope="${BIND_SCOPE:-}"
   [[ -z "$scope" ]] && scope="$(bind_scope_of "$BIND")"
-  # 入口地址按**实际绑定**显示：回环 / 局域网 / 公网三种文案必须可区分
-  local shown="$BIND"
-  local entry_note=""
-  case "$scope" in
-    loopback) entry_note="（仅本机）" ;;
-    lan)      entry_note="（局域网可访问）" ;;
-    public)   entry_note="（公网可达 —— 请务必配置 TLS/反代）" ;;
-  esac
   say ""
   say "──────────────────────────────────────────────"
   say "${C_BOLD}$ROLE_LABEL 已就绪${C_RESET}"
-  say "  Web 入口 : ${C_ACC}$proto://${shown}:${PORT}${BASE_PATH}${C_RESET}${entry_note}"
-  say "  监听地址 : $BIND   ${C_DIM}$(bind_scope_label "$scope")${C_RESET}"
+  # 「访问入口」与「监听地址」分开打印，与菜单/proxyctl status 用同一段实现
+  print_entry_block "$proto" "$BIND" "$PORT" "$BASE_PATH" "$scope"
   say "  管理员   : ${C_BOLD}$ADMIN_USER${C_RESET}"
+  # 密码状态必须显式写出来（用户反馈：重装后不知道密码是哪个）
   if [[ -n "${GENERATED_PASS:-}" ]]; then
-    say "  初始密码 : ${C_WARN}$GENERATED_PASS${C_RESET}   ${C_DIM}(首次登录必须修改)${C_RESET}"
-    say "  查询命令 : ${C_ACC}sudo proxyctl admin show-initial${C_RESET}"
+    say_secret "  初始密码 : ${C_WARN}$GENERATED_PASS${C_RESET}   ${C_DIM}(首次登录强制修改)${C_RESET}"
+    say "  再次查看 : ${C_ACC}sudo proxyctl admin show-initial${C_RESET}   ${C_DIM}(改密后该文件销毁)${C_RESET}"
+  elif [[ "${ADMIN_PASSWORD_RESET:-0}" == 1 ]]; then
+    say "  密码状态 : ${C_OK}已按你的选择重设新密码${C_RESET}   ${C_DIM}(上面打印的新密码；所有会话已吊销)${C_RESET}"
+  elif [[ "${ADMIN_PASSWORD_KEPT:-0}" == 1 ]]; then
+    say "  密码状态 : ${C_WARN}沿用原密码（本次安装未改动）${C_RESET}"
+    say "  重置密码 : ${C_ACC}sudo proxyctl admin reset-password${C_RESET}   ${C_DIM}(会立即吊销所有会话)${C_RESET}"
   fi
   say "  数据目录 : $DATA"
   say "  服务单元 : $UNIT"
@@ -1081,13 +1750,13 @@ print_summary() {
       say "    反代示例：docs/03-operations.md 1.5「反向代理」"
       ;;
     lan)
-      say "${C_WARN}  局域网内其它设备可直接访问（http://$BIND:$PORT$BASE_PATH）。${C_RESET}"
+      say "${C_WARN}  局域网内其它设备可直接访问上面的 Web 入口。${C_RESET}"
       say "    请只在可信网络里这么做；跨网访问仍建议 Nginx 反代 + TLS。"
       say "    改为仅本机：编辑 $ENVFILE 的 PCC_BIND=127.0.0.1 后重启 $UNIT。"
       ;;
     public)
       printf '%s' "$C_ERR"
-      say "  ⚠  公网可达警告：$BIND:$PORT 对整个互联网开放。"
+      say "  ⚠  公网可达警告：${BIND}:${PORT} 对整个互联网开放。"
       say "     - 必须配置 TLS（或反代到 443 终止 TLS），否则密码/会话明文传输；"
       say "     - 必须使用强密码，并尽快修改初始密码；"
       say "     - 面板会被扫描器探测，请关注登录失败日志。"
@@ -1144,14 +1813,27 @@ EOF
 update_role() {
   need_root; role_paths
   [[ -f "/etc/systemd/system/$UNIT" ]] || die "$ROLE_LABEL 未安装（找不到 $UNIT）"
+  install_log_begin update        # ★ 更新也有一份日志（source=update）
   op_title "更新" "$ROLE"
+  # 更新不改监听/端口，但日志里必须能回答"这台机器现在是什么状态"
+  BIND="$(env_val "$ENVFILE" PCC_BIND)"
+  PORT="$(env_val "$ENVFILE" PCC_PORT)"
+  BIND_SCOPE="$(env_val "$ENVFILE" PCC_BIND_SCOPE)"
+  [[ -n "$BIND_SCOPE" ]] || BIND_SCOPE="$(bind_scope_of "$BIND")"
+  TLS_CERT="$(env_val "$ENVFILE" PCC_TLS_CERT)"
+  WANT_TLS="off"; [[ -n "$TLS_CERT" ]] && WANT_TLS="existing"
+  install_log_phase_begin "source"
   resolve_src
+  install_log_phase_end "source"
   step "更新 $ROLE_LABEL"
+  install_log_phase_begin "backup_config"
   local bdir="/root/pcc-update-backup-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$bdir"
   cp -a "$ETC/." "$bdir/etc" 2>/dev/null || true
   [[ -f "$DATA/pcc.db" ]] && cp -a "$DATA/pcc.db" "$bdir/pcc.db" 2>/dev/null || true
+  install_log_phase_end "backup_config"
 
+  install_log_phase_begin "copy_files"
   rm -rf "$ROOT/server" "$ROOT/web"
   cp -a "$SRC_DIR/server" "$ROOT/server"
   # ★ 必须先删再拷：cp -a src dst 在 dst 存在时会变成 dst/src，
@@ -1160,15 +1842,33 @@ update_role() {
   cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || true
   [[ -d "$SRC_DIR/web/dist" ]] && { mkdir -p "$ROOT/web"; cp -a "$SRC_DIR/web/dist" "$ROOT/web/dist"; }
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  # 把安装器自己也放到安装根：`proxyctl status|diag` 会调 `install.sh --mode ...`，
+  # 必须用**本机这一份**，不能去 GitHub 拉 main（离线/版本不一致都会出事）。
+  install -m 0755 "$SRC_DIR/install.sh" "$ROOT/install.sh" 2>/dev/null || true
   install_vendor
   find "$ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
-  printf 'version=%s\nrole=%s\nupdated_at=%s\n' "$PCC_VERSION" "$ROLE" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+  install_log_phase_end "copy_files"
+
+  install_log_phase_begin "build_info"
+  # commit 也写进 BUILD_INFO：安装/操作日志里"这次更到哪个提交"才对得上。
+  # 源码目录不是 git 仓库（--src 指向打包目录）时保留旧 commit，别把已知信息抹成空。
+  local ucommit="" prev_commit=""
+  prev_commit="$(env_val "$ROOT/BUILD_INFO" commit)"
+  [[ -d "$SRC_DIR/.git" ]] && ucommit="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  [[ -n "$ucommit" ]] || ucommit="$prev_commit"
+  printf 'version=%s\nrole=%s\ncommit=%s\nupdated_at=%s\n' \
+    "$PCC_VERSION" "$ROLE" "$ucommit" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+  install_log_phase_end "build_info"
+  install_log_context          # 角色/版本/commit/监听/入口/目录
 
   # 重新渲染单元：让加固项/环境变量的变更也能到达已安装的实例
   cp -a "/etc/systemd/system/$UNIT" "$bdir/unit.before" 2>/dev/null || true
+  install_log_phase_begin "render_unit"
   render_unit
   systemctl daemon-reload
+  install_log_phase_end "render_unit"
 
+  install_log_phase_begin "start_service"
   systemctl restart "$UNIT"
   sleep 1.5
   if ! systemctl is-active --quiet "$UNIT"; then
@@ -1176,10 +1876,15 @@ update_role() {
     die "更新后启动失败。备份在 $bdir"
   fi
   ok "已更新并重启 $UNIT（备份：$bdir）"
+  install_log_phase_end "start_service"
 
   # 四内核 kctl.sh 下发（PCC 服务已在跑，这一步失败也不影响它 —— 只 warn）
   step "内核 CLI 适配层（kctl.sh）"
+  install_log_phase_begin "kctl_distribute"
   kctl_distribute "$ROLE"
+  install_log_phase_end "kctl_distribute"
+
+  install_log_finalize 0
 }
 
 # ---------------------------------------------------------------- uninstall
@@ -1289,10 +1994,9 @@ PYEOF
     return 0
   fi
   warn "这会删除这些内核的配置与节点（包含你手工建的内容）。"
-  printf "  如果确认，请输入 ${C_ERR}DELETE-KERNELS${C_RESET} ："
-  local ans=""
-  read -r ans || ans=""
-  [[ "$ans" == "DELETE-KERNELS" ]] || { info "已取消内核清理（PCC 本身已卸载）"; return 0; }
+  # 只要 Y/N（原来是手打 DELETE-KERNELS —— 用户明确反对让人输长字符串）
+  confirm_yn "确认删除上面列出的内核？" \
+    || { info "已取消内核清理（PCC 本身已卸载）"; return 0; }
 
   local kb="/root/pcc-kernel-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
   local -a exist=()
@@ -1358,18 +2062,24 @@ status_all() {
     ROLE="$r"; role_paths
     if [[ -f "/etc/systemd/system/$UNIT" ]]; then
       any=1
-      local st port bind role_v
+      local st port bind role_v scope
       st="$(systemctl is-active "$UNIT" 2>/dev/null || true)"
       [[ -z "$st" ]] && st="unknown"
       port="$(sed -n 's/^PCC_PORT=//p' "$ENVFILE" 2>/dev/null)"
       bind="$(sed -n 's/^PCC_BIND=//p' "$ENVFILE" 2>/dev/null)"
       role_v="$(sed -n 's/^PCC_ROLE=//p' "$ENVFILE" 2>/dev/null)"
+      scope="$(sed -n 's/^PCC_BIND_SCOPE=//p' "$ENVFILE" 2>/dev/null)"
+      [[ -z "$scope" ]] && scope="$(bind_scope_of "$bind")"
       say ""
-      say "  ${C_BOLD}$r${C_RESET}  unit=$UNIT  state=$st"
-      say "    listen=$bind:${port:-?}（$(bind_scope_label "$(bind_scope_of "$bind")")）  role=${role_v:-?}"
+      say "  ${C_BOLD}$r${C_RESET}  unit=$UNIT  state=$st  role=${role_v:-?}"
+      # 与安装完成摘要 / 菜单「进入我的面板」同一段实现：入口 ≠ 监听地址
+      print_entry_block "$(panel_scheme_of "$ENVFILE")" "$bind" "${port:-?}" \
+                        "$(sed -n 's/^PCC_BASE_PATH=//p' "$ENVFILE" 2>/dev/null)" "$scope" "    "
       say "    data=$DATA  etc=$ETC"
       if [[ -f "$ETC/initial-admin" ]]; then
-        say "    ${C_WARN}初始密码尚未修改${C_RESET}（proxyctl admin show-initial）"
+        say "    ${C_WARN}初始密码尚未修改${C_RESET}（现在该用的密码：${C_ACC}proxyctl admin show-initial${C_RESET}）"
+      else
+        say "    ${C_DIM}初始密码已被修改（initial-admin 已销毁）—— 用你最后一次设置的密码；忘了就 reset-password${C_RESET}"
       fi
     fi
   done
@@ -1725,7 +2435,7 @@ Proxy Control Center 安装管理器 v$PCC_VERSION（双角色）
   bash install.sh --mode uninstall [--purge] [--with-kernels]
                         --purge         连 PCC 的数据/配置一起删
                         --with-kernels  同时停止并删除本项目清单里登记的内核
-                                        （会逐条列出并要求输入 DELETE-KERNELS 确认）
+                                        （会逐条列出，然后只要一个 y/N 确认）
   bash install.sh --mode status | diag
 
   兼容保留（已从菜单移除）：--mode cleanup-agent
@@ -1857,5 +2567,13 @@ if [[ -n "$BASE_PATH" ]]; then
   [[ "$BASE_PATH" == /* ]] || BASE_PATH="/$BASE_PATH"
   BASE_PATH="${BASE_PATH%/}"
 fi
+
+# 安装/更新：**第一步**就开始写日志（比任何安装动作都早；失败也有）。
+# 菜单模式（MODE 为空）不在这里开始：用户可能只是逛菜单，进 install_role/update_role 时再开。
+INSTALL_LOG_ARGV="$(install_log_argv_masked "$@")"
+case "$MODE" in
+  server|client)                         install_log_begin install ;;
+  update|update-server|update-client)    install_log_begin update ;;
+esac
 
 dispatch_main

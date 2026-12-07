@@ -9,18 +9,19 @@ import { api, fmtBytes, fmtTime, timeAgo, type TaskRow } from '../lib/api'
 import { withBase } from '../lib/base'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, EmptyState, Field, KV, Modal, PageHeader, Progress,
+  Badge, Card, CardHeader, EmptyState, KV, Modal, PageHeader, Progress,
   ProjectMark, Spinner, StatusPill, Tabs, useToast,
 } from '../components/ui'
 import { TaskDrawer } from '../components/ActionRunner'
 
 const STATES = ['all', 'running', 'succeeded', 'failed', 'queued', 'cancelled']
 
-type TabKey = 'tasks' | 'oplog' | 'kernellogs' | 'lan'
+type TabKey = 'tasks' | 'oplog' | 'installlogs' | 'kernellogs' | 'lan'
 
 const TABS: { id: TabKey; label: React.ReactNode }[] = [
   { id: 'tasks', label: '任务' },
   { id: 'oplog', label: '操作日志' },
+  { id: 'installlogs', label: '安装日志' },
   { id: 'kernellogs', label: '内核日志' },
   { id: 'lan', label: '局域网入口' },
 ]
@@ -37,6 +38,9 @@ const TABS: { id: TabKey; label: React.ReactNode }[] = [
  *     以及清空（危险动作：二次确认 + 影响说明 + 建议先下载）。
  *  C) **局域网入口**：端口优先来自**真实监听**（ss），配置文件只兜底；没装就如实说
  *     "未安装"并给安装入口（只给入口，PCC 不执行安装）。
+ *  D) **安装日志**：用户问"从我们安装开始就有那个日志吗？还是说我要进到 WEB 界面
+ *     才会有？" → install.sh 第一步就写文件日志，装完并进操作日志（来源=安装/更新）。
+ *     这一页列历史安装/更新日志文件、摘要与失败步骤，并可下载原文（≤1 MiB 截断）。
  */
 export default function Operations() {
   const [tab, setTab] = useState<TabKey>('tasks')
@@ -49,6 +53,7 @@ export default function Operations() {
       <Tabs tabs={TABS} value={tab} onChange={setTab} />
       {tab === 'tasks' && <TasksPanel />}
       {tab === 'oplog' && <OplogPanel />}
+      {tab === 'installlogs' && <InstallLogsPanel />}
       {tab === 'kernellogs' && <KernelLogsPanel />}
       {tab === 'lan' && <LanPanel />}
     </div>
@@ -205,7 +210,8 @@ interface OplogItem {
 }
 interface OplogResp {
   items: OplogItem[]; total: number; limit: number; offset: number
-  facets: { kernels: string[]; actions: string[]; results: string[]; actors: string[] }
+  facets: { kernels: string[]; actions: string[]; results: string[]; actors: string[]
+    sources?: string[]; source_labels?: Record<string, string> }
 }
 interface OplogStats {
   rows: number; errors: number; bytes: number; avg_row_bytes: number
@@ -222,6 +228,15 @@ const RESULT_TEXT: Record<string, string> = {
   ok: '成功', failed: '失败', timeout: '超时', rollback: '回滚',
   cancelled: '取消', running: '进行中', queued: '排队',
 }
+//: 来源筛选：op = 面板操作（任务 + 审计），install/update = install.sh 的安装日志记录
+const SOURCE_OPTIONS = [
+  { value: '', label: '全部来源' },
+  { value: 'op', label: '操作' },
+  { value: 'install', label: '安装' },
+  { value: 'update', label: '更新' },
+]
+const INSTALL_KINDS = new Set(['install', 'update'])
+
 const RANGE_OPTIONS = [
   { value: '1h', label: '近 1 小时' },
   { value: '24h', label: '近 24 小时' },
@@ -241,6 +256,7 @@ function OplogPanel() {
   const [actor, setActor] = useState('')
   const [q, setQ] = useState('')
   const [range, setRange] = useState('24h')
+  const [source, setSource] = useState('')
   const [openId, setOpenId] = useState<number | null>(null)
 
   const qs = useMemo(() => {
@@ -251,8 +267,9 @@ function OplogPanel() {
     if (actor.trim()) p.set('actor', actor.trim())
     if (q.trim()) p.set('q', q.trim())
     if (range) p.set('range', range)
+    if (source) p.set('source', source)
     return p
-  }, [kernel, action, result, actor, q, range])
+  }, [kernel, action, result, actor, q, range, source])
 
   const load = async () => {
     setLoading(true)
@@ -294,6 +311,9 @@ function OplogPanel() {
 
       <Card>
         <div className="flex flex-col gap-2 p-3 lg:flex-row lg:flex-wrap lg:items-center">
+          <select className="input w-auto" value={source} onChange={(e) => setSource(e.target.value)}>
+            {SOURCE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
           <select className="input w-auto" value={kernel} onChange={(e) => setKernel(e.target.value)}>
             <option value="">全部内核</option>
             {(facets?.kernels ?? []).map((k) => <option key={k} value={k}>{k}</option>)}
@@ -371,7 +391,13 @@ function OplogPanel() {
                               </span>
                             : <span className="text-muted">—</span>}
                         </td>
-                        <td className="td font-mono text-[10.5px]">{item.action}</td>
+                        <td className="td font-mono text-[10.5px]">
+                          {item.action}
+                          {INSTALL_KINDS.has(item.kind) && (
+                            <div className="mt-0.5"><Badge tone="info">
+                              {item.kind === 'update' ? '更新记录' : '安装记录'}</Badge></div>
+                          )}
+                        </td>
                         <td className="td text-[10.5px] text-muted">
                           {item.phase === 'start' ? '开始' : item.phase === 'finish' ? '结束' : '单点'}
                         </td>
@@ -395,6 +421,9 @@ function OplogPanel() {
                       {open && (
                         <tr>
                           <td className="td bg-elevated/30" colSpan={8}>
+                            {INSTALL_KINDS.has(item.kind) && (
+                              <InstallSummaryBlock params={asInstallParams(item.params)} />
+                            )}
                             <div className="grid gap-2 lg:grid-cols-2">
                               <div>
                                 <div className="label">参数摘要（脱敏后）</div>
@@ -440,6 +469,218 @@ function OplogPanel() {
   )
 }
 
+/* ================================================================== 安装/更新记录摘要 */
+interface KctlLine { project: string; result: string; dest: string; message?: string }
+interface StepLine { step: string; result: string; duration_ms?: number | null; msg?: string }
+interface InstallParams {
+  source?: string; mode?: string; role?: string; version?: string; commit?: string
+  bind?: string; bind_scope?: string; entry_url?: string; unit?: string
+  data_dir?: string; log_id?: string; log_path?: string; log_file?: string
+  failed_step?: string; exit_code?: number | null; result?: string
+  kctl?: KctlLine[]; steps?: StepLine[]; system?: Record<string, string>
+  hints?: string[]
+}
+
+/** 参数摘要里带 log_id/log_path 的才当安装/更新记录渲染（其余照旧显示 JSON）。 */
+function asInstallParams(params: unknown): InstallParams {
+  if (!params || typeof params !== 'object') return {}
+  const p = params as Record<string, unknown>
+  if (!p.log_id && !p.log_path) return {}
+  return p as InstallParams
+}
+
+function InstallSummaryBlock({ params }: { params: InstallParams }) {
+  const kctl = params.kctl ?? []
+  const steps = params.steps ?? []
+  return (
+    <div className="mb-2 rounded-lg border border-line bg-elevated/40 p-2.5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+        <Badge tone="info">安装/更新记录</Badge>
+        <span><span className="text-muted">角色 </span><span className="mono">{params.role || '—'}</span></span>
+        <span><span className="text-muted">版本 </span><span className="mono">{params.version || '—'}</span></span>
+        <span><span className="text-muted">commit </span>
+          <span className="mono">{(params.commit || '—').slice(0, 12)}</span></span>
+        <span><span className="text-muted">监听 </span>
+          <span className="mono">{params.bind || '—'}{params.bind_scope ? `（${params.bind_scope}）` : ''}</span></span>
+        {params.failed_step
+          ? <Badge tone="bad">失败步骤 {params.failed_step}</Badge>
+          : <Badge tone="ok">没有失败步骤</Badge>}
+        {params.exit_code != null && (
+          <Badge tone={params.exit_code === 0 ? 'ok' : 'bad'}>退出码 {params.exit_code}</Badge>)}
+      </div>
+      {params.entry_url && (
+        <div className="mt-1 text-[10.5px] text-muted">Web 入口：
+          <span className="mono">{params.entry_url}</span></div>)}
+      {kctl.length > 0 && (
+        <div className="mt-1.5 text-[10.5px]">
+          <div className="text-muted">kctl 分发结果（四核各一行）</div>
+          {kctl.map((k) => (
+            <div key={k.project} className="font-mono">
+              {k.project}：{k.result}{k.dest ? `  ${k.dest}` : ''}
+            </div>
+          ))}
+        </div>
+      )}
+      {steps.length > 0 && (
+        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px]">
+          {steps.map((s) => (
+            <span key={s.step}
+              className={s.result === 'ok' ? 'text-muted' : 'tone-danger'}>
+              {s.step}{s.duration_ms != null ? ` ${s.duration_ms}ms` : ''}
+              {s.result !== 'ok' ? `（${s.result}）` : ''}
+            </span>
+          ))}
+        </div>
+      )}
+      {params.log_id && (
+        <a className="btn-outline btn-sm mt-2 inline-flex"
+          href={withBase(`/api/oplog/install-logs/${encodeURIComponent(params.log_id)}`)}
+          rel="noopener">
+          <Download size={12} /> 下载完整安装日志
+        </a>
+      )}
+      {params.log_path && (
+        <div className="mt-1 break-all font-mono text-[10px] text-muted">{params.log_path}</div>)}
+    </div>
+  )
+}
+
+/* ================================================================== 安装日志 */
+interface InstallLogItem {
+  id: string; name: string; path: string; bytes: number; mtime: number
+  mode: string; role: string; version: string; commit: string
+  result: string; result_label: string; failed_step: string
+  started_at: number | null; finished_at: number | null
+  duration_ms: number | null; steps: number; kctl: KctlLine[]
+  download_url: string
+}
+interface InstallLogsResp {
+  dir: string; items: InstallLogItem[]; count: number; total_files: number
+  limit: number; keep: number; note: string
+}
+interface InstallLogDetail {
+  id: string; name: string; path: string; bytes: number
+  returned_bytes: number; truncated: boolean; text: string; note: string
+  filename: string; summary?: InstallParams
+}
+
+function InstallLogsPanel() {
+  const { push } = useToast()
+  const [data, setData] = useState<InstallLogsResp | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [open, setOpen] = useState<InstallLogDetail | null>(null)
+  const [busyId, setBusyId] = useState('')
+
+  const load = async () => {
+    setLoading(true)
+    try {
+      setData(await api.get<InstallLogsResp>('/api/oplog/install-logs?limit=50'))
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setLoading(false) }
+  }
+  useEffect(() => { void load() }, [])
+
+  const showDetail = async (id: string) => {
+    setBusyId(id)
+    try { setOpen(await api.get<InstallLogDetail>(`/api/oplog/install-logs/${encodeURIComponent(id)}`)) }
+    catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
+    finally { setBusyId('') }
+  }
+
+  const items = data?.items ?? []
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader title="安装 / 更新日志" icon={<FileText size={13} />}
+          subtitle={data?.note || 'install.sh 第一步就开始记录；装完会并进操作日志'} />
+        <div className="flex flex-wrap items-center gap-2 px-4 py-2 text-[10.5px] text-muted">
+          <span>目录：<span className="mono">{data?.dir || '—'}</span></span>
+          <span>共 {data?.total_files ?? 0} 份（单独保留最近 {data?.keep ?? 20} 份）</span>
+          <button className="btn-outline btn-sm ml-auto" onClick={() => void load()} disabled={loading}>
+            {loading ? <Spinner /> : <RefreshCw size={13} />} 刷新
+          </button>
+        </div>
+        {items.length === 0 ? (
+          <EmptyState icon={<FileText size={18} />}
+            title={loading ? '加载中…' : '还没有安装/更新日志'}
+            hint="下一次用 install.sh 安装或更新（--mode update）就会生成，失败也会有。" />
+        ) : (
+          <div className="table-wrap">
+            <table className="w-full min-w-[900px]">
+              <thead className="bg-elevated/40">
+                <tr>
+                  <th className="th w-36">时间</th>
+                  <th className="th">结果</th>
+                  <th className="th">模式</th>
+                  <th className="th">角色 / 版本</th>
+                  <th className="th">失败步骤</th>
+                  <th className="th">阶段 / kctl</th>
+                  <th className="th">大小</th>
+                  <th className="th">文件</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((it) => (
+                  <tr key={it.id} className="row cursor-pointer" onClick={() => void showDetail(it.id)}>
+                    <td className="td font-mono text-[10.5px] text-muted">
+                      {it.started_at ? fmtTime(it.started_at) : fmtTime(it.mtime)}
+                    </td>
+                    <td className="td">
+                      <Badge tone={it.result === 'ok' ? 'ok' : 'bad'}>
+                        {it.result_label || it.result}
+                      </Badge>
+                    </td>
+                    <td className="td text-[11px]">{it.mode === 'update' ? '更新' : it.mode === 'install' ? '安装' : (it.mode || '—')}</td>
+                    <td className="td text-[11px]">
+                      {it.role || '—'} <span className="text-muted">v{it.version || '?'}</span>
+                    </td>
+                    <td className="td text-[10.5px]">
+                      {it.failed_step ? <span className="tone-danger">{it.failed_step}</span>
+                        : <span className="text-muted">—</span>}
+                    </td>
+                    <td className="td text-[10.5px] text-muted">
+                      {it.steps} 个阶段 / {it.kctl.length} 核 kctl
+                    </td>
+                    <td className="td font-mono text-[10.5px]">{fmtBytes(it.bytes)}</td>
+                    <td className="td max-w-[20rem]">
+                      <div className="truncate font-mono text-[10px]">{it.id}</div>
+                      {busyId === it.id && <Spinner />}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Modal open={!!open} onClose={() => setOpen(null)} width="xl"
+        title={<span className="inline-flex items-center gap-1.5">
+          <FileText size={14} /> {open?.name || '安装日志'}</span>}
+        footer={<>
+          <button className="btn-outline btn-sm" onClick={() => setOpen(null)}>关闭</button>
+          {open && (
+            <a className="btn-primary btn-sm inline-flex" rel="noopener"
+              href={withBase(`/api/oplog/install-logs/${encodeURIComponent(open.id)}`)}>
+              <Download size={13} /> 下载原文
+            </a>
+          )}
+        </>}>
+        {open && (
+          <div className="space-y-3">
+            <InstallSummaryBlock params={open.summary ?? {}} />
+            <div className="text-[10.5px] text-muted">{open.note}</div>
+            <pre className="code-block max-h-[52vh] overflow-auto rounded-lg p-2 font-mono text-[10.5px] leading-relaxed">
+{open.text || '（空）'}
+            </pre>
+          </div>
+        )}
+      </Modal>
+    </div>
+  )
+}
+
 /* ================================================================== 内核日志 */
 interface LogSource {
   id: string; kind: 'journal' | 'file'; unit: string; path: string; label: string
@@ -476,7 +717,9 @@ function KernelLogsPanel() {
   const [tail, setTail] = useState<TailResp | null>(null)
   const [loading, setLoading] = useState(false)
   const [clearing, setClearing] = useState<{ source: LogSource } | null>(null)
-  const [confirmText, setConfirmText] = useState('')
+  // 危险操作确认：勾选框 + 主按钮（后端仍要求 confirm=来源 id，由前端自动填，
+  // 用户只点一次；不再让人手打 CLEAR / 来源 id）
+  const [ackClear, setAckClear] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const loadInv = async () => {
@@ -524,10 +767,10 @@ function KernelLogsPanel() {
     try {
       const r = await api.post<{ ok: boolean; note?: string }>(
         `/api/kernels/logs/${encodeURIComponent(kernel)}/clear`,
-        { source: clearing.source.id, confirm: confirmText.trim(), dry_run: dryRun, backup: true })
+        { source: clearing.source.id, confirm: clearing.source.id, dry_run: dryRun, backup: true })
       push('ok', r.note || (dryRun ? '预览完成' : '已处理'))
       if (!dryRun) {
-        setClearing(null); setConfirmText('')
+        setClearing(null); setAckClear(false)
         await loadInv(); await loadTail()
       }
     } catch (e) {
@@ -536,8 +779,7 @@ function KernelLogsPanel() {
   }
 
   const journal = inv?.journal
-  const confirmOk = !!clearing && (confirmText.trim() === clearing.source.id
-    || confirmText.trim() === 'CLEAR')
+  const confirmOk = !!clearing && ackClear
   return (
     <div className="space-y-4">
       {journal && (
@@ -589,7 +831,7 @@ function KernelLogsPanel() {
           <button className="btn-danger-ghost btn-sm" onClick={() => {
             const src = sources.find((s) => s.id === sourceId) || sources[0]
             if (!src) { push('err', '这个内核没有可清空的日志来源'); return }
-            setClearing({ source: src }); setConfirmText('')
+            setClearing({ source: src }); setAckClear(false)
           }} disabled={!sources.length}>
             <Eraser size={13} /> 清空
           </button>
@@ -675,7 +917,7 @@ function KernelLogsPanel() {
         </pre>
       </Card>
 
-      <Modal open={!!clearing} onClose={() => setClearing(null)}
+      <Modal open={!!clearing} onClose={() => { setClearing(null); setAckClear(false) }}
         title={<span className="inline-flex items-center gap-1.5 text-danger">
           <AlertTriangle size={14} /> 清空日志（危险操作）</span>}
         footer={<>
@@ -710,11 +952,16 @@ function KernelLogsPanel() {
                 <li>建议：先点「下载」留一份，再清空</li>
               </ul>
             </div>
-            <Field label="输入确认" hint={`输入来源 id（${clearing.source.id}）或 CLEAR 才能提交`}>
-              <input className="input" value={confirmText}
-                onChange={(e) => setConfirmText(e.target.value)}
-                placeholder="CLEAR" />
-            </Field>
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line px-2.5 py-2">
+              <input type="checkbox" className="mt-0.5" checked={ackClear}
+                onChange={(e) => setAckClear(e.target.checked)} />
+              <span>
+                我已了解：清空后上面的历史日志不可恢复
+                {clearing.source.kind === 'journal'
+                  ? '（journald 只做视图级清空，旧日志仍在磁盘上）'
+                  : '（PCC 会先在同目录备份成 *.pcc-bak-时间戳）'}
+              </span>
+            </label>
             <button className="btn-outline btn-sm" onClick={download}>
               <Download size={13} /> 先下载再清空
             </button>

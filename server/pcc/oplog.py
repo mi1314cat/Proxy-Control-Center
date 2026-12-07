@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 
@@ -96,13 +97,22 @@ _SECRET_KV_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}")
 #: 形如 `-a user:pass@host` 的代理参数
 _PROXY_ARG_RE = re.compile(r"(?i)\b(https?|socks5h?|socks4a?)://[^\s\"']*:[^\s\"']*@")
+#: 环境变量形态的凭据：``PCC_ADMIN_PASS=xxx`` / ``MYSQL_ROOT_PASSWORD=xxx`` /
+#: ``*_SECRET=`` / ``*_TOKEN=`` / ``*_PSK=``。安装日志的转录里很容易出现这种行
+#: （脚本回显、``env`` 输出、容器启动日志），普通 KV 正则只认 password/token 这些
+#: 完整单词，抓不到 ``_PASS`` 这种后缀写法。``_KEY`` 故意不在此列：它常是**路径**
+#: （``PCC_TLS_KEY=/etc/…``），抹掉它只会让排障更难。
+_ENV_SECRET_RE = re.compile(
+    r"(?i)\b([A-Z][A-Z0-9_]*(?:_PASS|_PASSWD|_PASSWORD|_SECRET|_TOKEN|_PSK))\s*[:=]\s*"
+    r"(\"[^\"]{0,200}\"|'[^']{0,200}'|\S{1,200})")
 #: 裸词形态：``token abc123`` / ``password hunter2``（日志里很常见，KV 正则抓不到）。
 #: 只抹长度 >=6 的值，避免把 "token bucket" 这种正常词抹掉。
 _BARE_SECRET_RE = re.compile(
     r"(?i)\b(passw(?:or)?d|passphrase|token|secret|api[_-]?key|psk)\s+([^\s,;\"']{7,})")
-#: 命令行形态：``--password xxx`` / ``-token xxx``
+#: 命令行形态：``--password xxx`` / ``-token xxx`` / ``--admin-pass xxx``。
+#: 允许 flag 带前缀，否则 ``--admin-pass``（install.sh 自己的参数）会漏掉。
 _CLI_SECRET_RE = re.compile(
-    r"(?i)(--?(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|key|auth|psk))"
+    r"(?i)(--?[a-z0-9-]*(?:pass(?:w(?:or)?d)?|passphrase|secret|token|api[_-]?key|key|auth|psk))"
     r"(\s+|=)(\"[^\"]{0,200}\"|'[^']{0,200}'|\S{1,200})")
 
 
@@ -118,6 +128,7 @@ def sanitize_text(text, max_chars: int = 0) -> str:
     s = _PEM_RE.sub("***PRIVATE-KEY***", s)
     s = _URL_USERINFO_RE.sub(r"\1***:***@", s)
     s = _PROXY_ARG_RE.sub(lambda m: f"{m.group(1)}://***:***@", s)
+    s = _ENV_SECRET_RE.sub(r"\1=***", s)
     s = _SECRET_KV_RE.sub(r"\1=***", s)
     s = _CLI_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", s)
     s = _BARE_SECRET_RE.sub(lambda m: f"{m.group(1)} ***", s)
@@ -347,9 +358,34 @@ def sync(db, task_limit: int = 500, audit_limit: int = 500) -> dict:
 
 
 # ================================================================ 查询 / 导出
+#: 页面上的「来源」筛选 → 实际的 ``oplog.kind`` 取值。
+#:
+#: 为什么不加一列 ``source``：``oplog`` 表的 DDL 在 ``db.py``（既有表结构，
+#: 本轮不改它）。``kind`` 本来就是"这条记录从哪来"（task / audit），把安装、
+#: 更新两类安装器记录也放进 ``kind`` 语义一致；对外接口仍然叫 ``source``，
+#: 映射集中在这里，前端/文档只认 ``?source=op|install|update``。
+SOURCE_KINDS = {
+    "op": ("task", "audit"),      # 面板上的操作（任务 + 审计）
+    "install": ("install",),      # install.sh --mode server|client
+    "update": ("update",),        # install.sh --mode update
+}
+SOURCE_LABEL = {"op": "操作", "install": "安装", "update": "更新"}
+
+
 def _filters(kernel: str = "", action: str = "", result: str = "", actor: str = "",
-             q: str = "", since=None, until=None) -> tuple[str, list]:
+             q: str = "", since=None, until=None,
+             source: str = "") -> tuple[str, list]:
     where, args = [], []
+    source = (source or "").strip().lower()
+    if source:
+        kinds = SOURCE_KINDS.get(source)
+        if kinds:
+            where.append("kind IN (" + ",".join("?" for _ in kinds) + ")")
+            args.extend(kinds)
+        else:
+            # 未知来源：**不返回全部**（否则用户以为筛住了，其实看到的是全部）
+            where.append("kind = ?")
+            args.append(source)
     if kernel:
         where.append("project_id = ?")
         args.append(kernel)
@@ -398,9 +434,9 @@ def _public(row) -> dict:
 
 
 def query(db, *, kernel: str = "", action: str = "", result: str = "", actor: str = "",
-          q: str = "", since=None, until=None, limit: int = 100,
+          q: str = "", since=None, until=None, source: str = "", limit: int = 100,
           offset: int = 0) -> dict:
-    """按内核/动作/结果/时间/用户名筛选。返回 items + total + facets。"""
+    """按内核/动作/结果/时间/用户名/来源筛选。返回 items + total + facets。"""
     try:
         limit = max(1, min(int(limit), 500))
     except (TypeError, ValueError):
@@ -409,7 +445,7 @@ def query(db, *, kernel: str = "", action: str = "", result: str = "", actor: st
         offset = max(0, int(offset))
     except (TypeError, ValueError):
         offset = 0
-    where, args = _filters(kernel, action, result, actor, q, since, until)
+    where, args = _filters(kernel, action, result, actor, q, since, until, source)
     try:
         total = int(db.scalar(f"SELECT COUNT(*) FROM oplog{where}", args, 0) or 0)
         rows = db.q(f"SELECT * FROM oplog{where} ORDER BY ts DESC, id DESC "
@@ -437,6 +473,10 @@ def facets(db) -> dict:
                        "WHERE result <> '' ORDER BY result"),
         "actors": col("SELECT actor FROM oplog WHERE actor <> '' "
                       "GROUP BY actor ORDER BY COUNT(*) DESC LIMIT 50"),
+        # 来源（oplog.kind）：task/audit → op，install/update 原样
+        "sources": col("SELECT DISTINCT kind FROM oplog "
+                       "WHERE kind <> '' ORDER BY kind"),
+        "source_labels": dict(SOURCE_LABEL),
     }
 
 
@@ -983,3 +1023,651 @@ def clear_log_source(db, kernel: str, source_id: str, *, actor: str = "",
              target=f"{kernel}:{unit}", ip=ip,
              detail={"cleared_at": ts, "physical": False})
     return out
+
+
+# ================================================================ 安装日志（install / update）
+# 用户问题（原话）：
+#
+#     "我希望这里面都有一个日志，你可以查到什么问题……我知道我们现在有那个操作日志，
+#      但我想知道的是：从我们安装开始就有那个日志吗？还是说我要进到 WEB 界面才会有？"
+#
+# 先核实过的事实：``oplog`` 表由**服务端**采集 ``tasks`` + ``audit`` 产生 → 只有 PCC
+# 服务跑起来之后才有记录。而安装阶段（下载源码、写 systemd 单元、初始化 DB、kctl
+# 分发）全都发生在那之前，原来只有 stdout 和 systemd journal，**没有结构化记录**。
+#
+# 这里补的是两层，都不依赖 Web 进程：
+#
+#   1. **文件层**：``install.sh`` 全程写 ``$DATA/logs/install-<UTC>.log``（数据目录还
+#      没建时先写 ``/var/log/pcc-install/``，装完再搬过去；装失败也一定有文件）。
+#      行格式（详见 ``docs/23-install-log.md``）：
+#        * 结构化事件 = **JSON Lines**（行首字符是 ``{``）；
+#        * 其余行 = 原样保留的控制台转录（命令输出、错误原文）。
+#   2. **DB 层**：装完由 ``install.sh`` 调 CLI（``proxyctl oplog seed`` /
+#      ``python3 -m pcc.oplog seed``）把摘要写进 ``oplog``，``kind=install|update``。
+#      于是用户**一进 Web 就能看到**"这台机器什么时候、以什么角色、装到哪一步、
+#      有没有失败"，不用等 Web 起来，也不需要服务先跑过一轮。
+#
+# 安装/更新记录不新增表、不新增列（``db.py`` 是既有结构，本轮不改）：
+# ``oplog.kind`` 本来就是"这条记录从哪来"（task / audit），安装/更新沿用同一语义；
+# 对外接口统一叫 ``source=op|install|update``，映射见 ``SOURCE_KINDS``。
+INSTALL_LOG_SUBDIR = "logs"
+INSTALL_LOG_PREFIX = "install-"
+INSTALL_LOG_GLOB = INSTALL_LOG_PREFIX + "*.log"
+#: 安装日志单独保留**最近 20 份**（超出按时间从旧到新删文件，不动 oplog 行）
+INSTALL_LOG_KEEP = 20
+INSTALL_LOG_LIST_DEFAULT = 50
+INSTALL_LOG_LIST_MAX = 200
+#: 单次读取/下载上限 1 MiB（与内核日志下载同口径；超了明确标注截断）
+INSTALL_LOG_READ_MAX = DOWNLOAD_MAX_BYTES
+#: 解析时最多读多少字节（防御病态大文件；正常安装日志 < 1 MiB）
+INSTALL_LOG_PARSE_MAX = 8 * 1024 * 1024
+#: 摘要里最多保留多少个阶段
+INSTALL_LOG_MAX_STEPS = 60
+
+INSTALL_RESULT_LABEL = {
+    "ok": "成功", "failed": "失败", "incomplete": "未收尾（可能被中断）",
+    "unknown": "未知",
+}
+
+_NAME_SAFE_RE = re.compile(r"^install-[A-Za-z0-9:._-]+$")
+
+
+def install_log_dir(data_dir: str | None = None) -> str:
+    """安装日志目录：``$PCC_DATA_DIR/logs``（默认 ``/var/lib/proxy-control-center/logs``）。"""
+    base = data_dir or os.environ.get("PCC_DATA_DIR", "")
+    if not base:
+        try:
+            from .config import CONFIG
+            base = CONFIG.data_dir
+        except Exception:                   # noqa: BLE001  （最小桩/单测）
+            base = "/var/lib/proxy-control-center"
+    return os.path.join(base, INSTALL_LOG_SUBDIR)
+
+
+def is_install_log_name(name: str) -> bool:
+    """文件名是否是一份安装/更新日志（白名单，顺带挡住路径穿越）。"""
+    return bool(name) and name.endswith(".log") and bool(_NAME_SAFE_RE.match(name))
+
+
+def _normalize_log_name(log_id: str) -> str:
+    """``install-20261207T150716Z`` / ``install-….log`` → 规范文件名。"""
+    raw = str(log_id or "").strip().strip("/")
+    if not raw:
+        raise util.bad_request("日志 id 不能为空")
+    if os.sep in raw or ".." in raw:
+        raise util.bad_request(f"非法日志 id：{log_id}")
+    name = raw if raw.endswith(".log") else raw + ".log"
+    if not is_install_log_name(name):
+        raise util.not_found(f"未知安装日志：{log_id}")
+    return name
+
+
+def _log_id_of(name: str) -> str:
+    return name[:-4] if name.endswith(".log") else name
+
+
+# ------------------------------------------------------------------ 解析
+def _as_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_install_log(path: str, *,
+                      max_bytes: int = INSTALL_LOG_PARSE_MAX) -> dict:
+    """解析一份安装/更新日志 → 摘要。
+
+    容错优先：**任何一行坏掉都不影响其它行**（安装失败的日志往往就是半截+乱码）。
+    JSON 行当事件解析；非 JSON 行只统计条数并留最近 60 行做"错误原文"取证。
+    """
+    name = os.path.basename(path)
+    out: dict = {
+        "id": _log_id_of(name), "name": name, "path": path, "exists": False,
+        "bytes": 0, "mtime": None,
+        "mode": "", "role": "", "version": "", "commit": "", "bind": "",
+        "bind_scope": "", "entry_url": "", "unit": "", "data_dir": "",
+        "started_at": None, "finished_at": None, "duration_ms": None,
+        "result": "", "exit_code": None, "failed_step": "", "error": "",
+        "steps": [], "kctl": [], "system": {}, "hints": [], "seed": {},
+        "events": 0, "raw_lines": 0, "tail": [],
+    }
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {**out, "result": "unknown"}
+    out.update({"exists": True, "bytes": st.st_size, "mtime": st.st_mtime})
+    open_steps: dict[str, dict] = {}
+    tail: list[str] = []
+    try:
+        fh = open(path, "r", encoding="utf-8", errors="replace")
+    except OSError as e:
+        out.update({"result": "unknown", "error": f"{type(e).__name__}: {e}"})
+        return out
+    with fh:
+        consumed = 0
+        for line in fh:
+            consumed += len(line)
+            if consumed > max_bytes:
+                out["hints"].append("日志超过解析上限，摘要只覆盖前一部分")
+                break
+            text = line.rstrip("\n")
+            if not text.strip():
+                continue
+            ev = None
+            if text.lstrip().startswith("{"):
+                try:
+                    ev = json.loads(text)
+                except ValueError:
+                    ev = None
+            if not isinstance(ev, dict):
+                out["raw_lines"] += 1
+                tail.append(text)
+                if len(tail) > 60:
+                    del tail[0]
+                continue
+            out["events"] += 1
+            _absorb_event(out, ev, open_steps)
+    out["tail"] = tail[-60:]
+    # 收尾：没等到 phase=end 的阶段不算"成功"
+    for step, item in open_steps.items():
+        out["steps"].append({"step": step, "result": "incomplete",
+                             "duration_ms": item.get("duration_ms"),
+                             "msg": item.get("msg") or ""})
+    out["steps"] = out["steps"][:INSTALL_LOG_MAX_STEPS]
+    if out["started_at"] and not out["finished_at"]:
+        out["finished_at"] = out["mtime"]
+    if out["started_at"] and out["finished_at"]:
+        delta = float(out["finished_at"]) - float(out["started_at"])
+        out["duration_ms"] = max(0, int(delta * 1000))
+    if not out["result"]:
+        # 没有 done/abort 事件：有退出码就是失败，否则就是没收尾（中断/老日志）
+        out["result"] = "failed" if out["exit_code"] else "incomplete"
+    if not out["error"] and out["result"] in ("failed", "incomplete"):
+        last = [row for row in out["tail"] if row.strip()]
+        out["error"] = "\n".join(last[-8:])[:ERROR_HEAD_CHARS]
+    out["result_label"] = INSTALL_RESULT_LABEL.get(out["result"], out["result"])
+    out["log_path"] = path
+    for key in ("error", "failed_step"):
+        out[key] = sanitize_text(out.get(key) or "")
+    out["hints"] = [sanitize_text(h)[:400] for h in out["hints"][:12]]
+    return out
+
+
+def _absorb_event(out: dict, ev: dict, open_steps: dict) -> None:
+    """把一条结构化事件并进摘要（事件契约见 docs/23-install-log.md）。"""
+    detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+    ts = _as_float(ev.get("ts"))
+    kind = str(ev.get("event") or "").strip().lower()
+    level = str(ev.get("level") or "info").lower()
+    msg = str(ev.get("msg") or "")
+    if ts is not None:
+        if out["started_at"] is None or ts < float(out["started_at"]):
+            out["started_at"] = ts
+        if ts > float(out["finished_at"] or 0):
+            out["finished_at"] = ts
+    # 公共字段：事件里带什么就吸收什么（不认识的键忽略）
+    for key in ("mode", "role", "version", "commit", "bind", "bind_scope",
+                "entry_url", "unit", "data_dir"):
+        if not out.get(key) and detail.get(key):
+            out[key] = str(detail[key])
+    if kind == "begin":
+        system = {k: str(detail[k]) for k in
+                  ("distro", "kernel", "arch", "python", "hostname",
+                   "cores", "mem_mb", "pid", "argv", "script")
+                  if detail.get(k) not in (None, "")}
+        out["system"].update(system)
+        if not out["mode"] and detail.get("mode"):
+            out["mode"] = str(detail["mode"])
+        if not out["version"] and detail.get("version"):
+            out["version"] = str(detail["version"])
+    elif kind == "phase":
+        step = str(ev.get("step") or detail.get("step") or "step")
+        phase = str(detail.get("phase") or "")
+        if phase == "start":
+            open_steps[step] = {"msg": msg, "ts": ts,
+                                "duration_ms": None}
+        else:
+            started = open_steps.pop(step, None)
+            dur = detail.get("duration_ms")
+            if dur is None and started and started.get("ts") and ts:
+                dur = int(max(0.0, ts - float(started["ts"])) * 1000)
+            row = {"step": step, "result": str(detail.get("result") or "ok"),
+                   "duration_ms": _as_int(dur), "msg": msg}
+            out["steps"].append(row)
+            if row["result"] not in ("ok", "skipped", ""):
+                out["failed_step"] = out["failed_step"] or step
+    elif kind == "context":
+        pass                                # 公共字段已在上面吸收
+    elif kind == "kctl":
+        out["kctl"].append({
+            "project": str(detail.get("project") or ""),
+            "result": str(detail.get("result") or ""),
+            "dest": str(detail.get("dest") or ""),
+            "message": sanitize_text(str(detail.get("message") or ""))[:200],
+        })
+    elif kind == "hint":
+        if msg:
+            out["hints"].append(sanitize_text(msg)[:400])
+    elif kind == "seed":
+        out["seed"].update({k: detail[k] for k in ("ref", "action", "skipped")
+                            if detail.get(k)})
+    elif kind == "abort":
+        out["result"] = "failed"
+        out["error"] = msg or out["error"]
+        if detail.get("exit_code") not in (None, ""):
+            out["exit_code"] = _as_int(detail["exit_code"])
+        if detail.get("failed_step"):
+            out["failed_step"] = str(detail["failed_step"])
+        if detail.get("last_step") and not out["failed_step"]:
+            out["failed_step"] = str(detail["last_step"])
+    elif kind == "done":
+        out["result"] = "failed" if level == "error" else "ok"
+
+
+def _as_int(value):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+# ------------------------------------------------------------------ 摄入（写 oplog）
+def ingest_install_log(db, path: str, *, role: str = "", mode: str = "",
+                       result: str = "", exit_code=None, actor: str = "install.sh",
+                       keep: int = INSTALL_LOG_KEEP, log_path: str = "") -> dict:
+    """把一份安装/更新日志的**摘要**写进 ``oplog``（幂等：``ref=install:<id>``）。
+
+    写进去的字段（用户排障要看的东西，一条都不能少）：
+
+      * ``role`` / ``version`` / ``commit`` / ``bind_scope``
+      * ``kctl``：四核各一行（project / result / dest / message）
+      * ``failed_step``：失败步骤（成功时为空）
+      * ``log_path``：完整日志路径（Web 上可以直接下载原文）
+      * ``steps``：每个阶段的开始/结束/耗时
+      * ``exit_code`` / ``result``：最终状态
+    """
+    summary = parse_install_log(path)
+    mode = (mode or summary.get("mode") or "install").strip().lower()
+    kind = "update" if mode == "update" else "install"
+    final = (result or summary.get("result") or "").strip().lower()
+    if final not in ("ok", "failed", "timeout"):
+        final = "ok" if summary.get("result") == "ok" else "failed"
+    if exit_code is None:
+        exit_code = summary.get("exit_code")
+    role = (role or summary.get("role") or "").strip()
+    log_id = summary.get("id") or _log_id_of(os.path.basename(path))
+    ref = f"{kind}:{log_id}"
+    label = "更新" if kind == "update" else "安装"
+
+    params = {
+        "source": kind,
+        "mode": mode,
+        "role": role,
+        "version": summary.get("version") or "",
+        "commit": summary.get("commit") or "",
+        "bind": summary.get("bind") or "",
+        "bind_scope": summary.get("bind_scope") or "",
+        "entry_url": summary.get("entry_url") or "",
+        "unit": summary.get("unit") or "",
+        "data_dir": summary.get("data_dir") or "",
+        "log_id": log_id,
+        # log_path = 装完后日志的**最终**位置（安装器收尾时会把文件搬进
+        # $DATA/logs）；log_file = 本条摘要实际解析的那份文件。两者一般相同，
+        # 首次安装时读取发生在搬迁之前，所以两个都记，排障时不会"路径不存在"。
+        "log_path": os.path.abspath(log_path or path),
+        "log_file": os.path.abspath(path),
+        "log_bytes": summary.get("bytes") or 0,
+        "result": final,
+        "exit_code": exit_code,
+        "failed_step": summary.get("failed_step") or "",
+        "started_at": summary.get("started_at"),
+        "finished_at": summary.get("finished_at"),
+        "duration_ms": summary.get("duration_ms"),
+        "kctl": summary.get("kctl") or [],
+        "steps": summary.get("steps") or [],
+        "system": summary.get("system") or {},
+        "hints": summary.get("hints") or [],
+    }
+    clean = _deep_sanitize(params)
+    blob = util.dumps(clean)
+    detail_text = (f"{label}{INSTALL_RESULT_LABEL.get(final, final)}"
+                   f"：{role or '角色未知'}"
+                   f" v{summary.get('version') or '?'}"
+                   f"（commit {(summary.get('commit') or '?')[:12]}）")
+    if summary.get("failed_step"):
+        detail_text += f"；失败步骤 {summary['failed_step']}"
+    if summary.get("bind_scope"):
+        detail_text += f"；监听 {summary['bind'] or '?'}（{summary['bind_scope']}）"
+    row = {
+        "ts": summary.get("started_at") or util.now(),
+        "kind": kind,
+        "ref": ref,
+        "task_id": None,
+        "actor": actor,
+        "host_id": "",
+        "project_id": "",
+        "role": role,
+        "action": f"{kind}.run",
+        "phase": "point",
+        "params": sanitize_text(blob, 20000),
+        "result": final,
+        "error_head": error_head(summary.get("error")),
+        "duration_ms": summary.get("duration_ms"),
+        "ip": "",
+        "detail": sanitize_text(detail_text)[:200],
+    }
+    try:
+        inserted = _insert(db, row)
+    except Exception as e:                  # noqa: BLE001  摄入失败不能拖倒安装
+        return {"ok": False, "reason": f"{type(e).__name__}: {e}", "ref": ref,
+                "summary": summary}
+    pruned = {}
+    try:
+        pruned = prune_install_logs(os.path.dirname(os.path.abspath(path)),
+                                    keep=keep, db=db)
+    except Exception:                       # noqa: BLE001
+        pruned = {"error": "prune skipped"}
+    return {"ok": True, "inserted": inserted, "ref": ref, "id": log_id,
+            "action": row["action"], "result": final, "summary": summary,
+            "pruned": pruned}
+
+
+# ------------------------------------------------------------------ 文件列表 / 读取
+def _install_log_files(data_dir: str | None = None) -> list[dict]:
+    """目录里所有安装日志（按 mtime 新→旧；只 stat，不解析）。"""
+    d = install_log_dir(data_dir)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if not is_install_log_name(name):
+            continue
+        path = os.path.join(d, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not os.path.isfile(path):
+            continue
+        out.append({"name": name, "id": _log_id_of(name), "path": path,
+                    "bytes": st.st_size, "mtime": st.st_mtime})
+    out.sort(key=lambda r: (r["mtime"], r["name"]), reverse=True)
+    return out
+
+
+def list_install_logs(data_dir: str | None = None, *,
+                      limit: int = INSTALL_LOG_LIST_DEFAULT,
+                      db=None, prune: bool = True) -> dict:
+    """历史安装/更新日志（列文件 + 摘要 + 原文下载入口）。
+
+    只解析**要返回的那几条**（默认 50，上限 200）：安装日志可能有几 MB，
+    全解析会让页面每次打开都慢一下。
+    """
+    try:
+        limit = max(1, min(int(limit), INSTALL_LOG_LIST_MAX))
+    except (TypeError, ValueError):
+        limit = INSTALL_LOG_LIST_DEFAULT
+    files = _install_log_files(data_dir)
+    pruned = {}
+    if prune:
+        try:
+            pruned = prune_install_logs(data_dir, db=db)
+            if pruned.get("deleted"):
+                files = _install_log_files(data_dir)
+        except Exception:                   # noqa: BLE001
+            pruned = {"error": "prune skipped"}
+    items = []
+    for meta in files[:limit]:
+        summary = parse_install_log(meta["path"])
+        items.append({
+            "id": meta["id"], "name": meta["name"], "path": meta["path"],
+            "bytes": meta["bytes"], "mtime": meta["mtime"],
+            "mode": summary.get("mode") or "",
+            "role": summary.get("role") or "",
+            "version": summary.get("version") or "",
+            "commit": summary.get("commit") or "",
+            "result": summary.get("result") or "unknown",
+            "result_label": summary.get("result_label") or "",
+            "failed_step": summary.get("failed_step") or "",
+            "started_at": summary.get("started_at"),
+            "finished_at": summary.get("finished_at"),
+            "duration_ms": summary.get("duration_ms"),
+            "steps": len(summary.get("steps") or []),
+            "kctl": summary.get("kctl") or [],
+            "download_url": f"/api/oplog/install-logs/{meta['id']}",
+        })
+    return {
+        "dir": install_log_dir(data_dir),
+        "items": items,
+        "count": len(items),
+        "total_files": len(files),
+        "limit": limit,
+        "keep": INSTALL_LOG_KEEP,
+        "pruned": pruned,
+        "role": None,
+        "note": (f"安装/更新日志单独保留最近 {INSTALL_LOG_KEEP} 份；"
+                 "超出部分只删文件、不动 oplog 行"),
+    }
+
+
+def read_install_log(log_id: str, data_dir: str | None = None, *,
+                     max_bytes: int = INSTALL_LOG_READ_MAX) -> dict:
+    """读一份安装日志的**全文**（单次上限 1 MiB，超了明确标注截断）。
+
+    返回的是**脱敏后**文本：日志里不该出现密码，但下载链路不能赌这件事。
+    """
+    name = _normalize_log_name(log_id)
+    path = os.path.join(install_log_dir(data_dir), name)
+    if not os.path.isfile(path):
+        raise util.not_found(f"安装日志不存在：{name}")
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError as e:
+        raise util.ApiError(409, "log_unreadable",
+                            f"读取安装日志失败：{type(e).__name__}: {e}",
+                            {"path": path})
+    truncated = len(raw) > max_bytes or size > max_bytes
+    raw = raw[:max_bytes]
+    text = raw.decode("utf-8", "replace")
+    text = sanitize_text(text)
+    note = ("内容已按上限截断（单次 1 MiB）：完整原文在服务器 "
+            f"{path}，可用 proxyctl oplog show {_log_id_of(name)} 或在服务器上直接查看")
+    if not truncated:
+        note = "完整原文（已脱敏：密码/token/私钥不会出现在下载内容里）"
+    summary = parse_install_log(path)
+    return {
+        "id": _log_id_of(name), "name": name, "path": path, "bytes": size,
+        "returned_bytes": len(raw), "truncated": truncated,
+        "text": text, "note": note,
+        "content_type": "text/plain; charset=utf-8",
+        "filename": name,
+        "summary": {k: summary.get(k) for k in
+                    ("mode", "role", "version", "commit", "result",
+                     "result_label", "failed_step", "started_at",
+                     "finished_at", "duration_ms", "bind", "bind_scope",
+                     "entry_url", "kctl", "steps", "hints")},
+    }
+
+
+# ------------------------------------------------------------------ 保留策略（只删文件）
+def prune_install_logs(data_dir: str | None = None, *,
+                       keep: int = INSTALL_LOG_KEEP,
+                       retention_days: int | None = None,
+                       now: float | None = None, db=None) -> dict:
+    """安装日志保留：**最近 keep 份** + 可选跟随 oplog 的保留天数。
+
+    * 只删 ``install-*.log`` **文件**，绝不动 ``oplog`` 行（行由操作日志的保留策略管）；
+    * 永远不删**最新的一份**（正在写/刚写的那份就是最新的）；
+    * ``retention_days`` 缺省时从既有 oplog 保留设置读（``0`` = 永久，只按份数）。
+    """
+    try:
+        keep = max(1, int(keep))
+    except (TypeError, ValueError):
+        keep = INSTALL_LOG_KEEP
+    if retention_days is None:
+        retention_days = 0
+        if db is not None:
+            try:
+                retention_days = int(settings(db).get("retention_days") or 0)
+            except Exception:               # noqa: BLE001
+                retention_days = 0
+    now = float(now if now is not None else util.now())
+    cutoff = now - retention_days * 86400 if retention_days else None
+    files = _install_log_files(data_dir)
+    deleted: list[str] = []
+    kept: list[str] = []
+    for idx, meta in enumerate(files):
+        too_many = idx >= keep
+        too_old = cutoff is not None and meta["mtime"] < cutoff
+        if idx == 0:                        # 最新一份永不删
+            kept.append(meta["name"])
+            continue
+        if too_many or too_old:
+            try:
+                os.remove(meta["path"])
+                deleted.append(meta["name"])
+            except OSError:
+                kept.append(meta["name"])
+        else:
+            kept.append(meta["name"])
+    return {"keep": keep, "retention_days": retention_days,
+            "deleted": deleted, "kept": len(kept),
+            "deleted_count": len(deleted), "files": len(files)}
+
+
+# ------------------------------------------------------------------ CLI
+def _open_db(data_dir: str | None = None):
+    """打开（但不初始化）安装所在的数据目录里的 ``pcc.db``。"""
+    from .config import CONFIG
+    from .db import Database
+    base = data_dir or CONFIG.data_dir
+    path = os.path.join(base, "pcc.db")
+    return Database(path), path
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    """``python3 -m pcc.oplog``：安装器与 proxyctl 共用的 CLI 入口。
+
+    安装器**装完立刻**跑它（不依赖 Web 进程），所以"一进 Web 就能看到安装过程"。
+
+        seed  --file <log> [--role R] [--mode install|update]
+              [--result ok|failed] [--exit-code N] [--data-dir DIR]
+        list  [--data-dir DIR] [--limit N] [--json]
+        show  <id> [--data-dir DIR] [--max-bytes N]
+        prune [--data-dir DIR] [--keep N]
+    """
+    import argparse
+    ap = argparse.ArgumentParser(prog="pcc-oplog",
+                                 description="PCC 安装/更新日志与操作日志工具")
+    sub = ap.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("seed", help="把一份安装/更新日志的摘要写进 oplog")
+    sp.add_argument("--file", required=True)
+    sp.add_argument("--role", default="")
+    sp.add_argument("--mode", default="")
+    sp.add_argument("--result", default="")
+    sp.add_argument("--exit-code", dest="exit_code", default=None)
+    sp.add_argument("--actor", default="install.sh")
+    sp.add_argument("--log-path", dest="log_path", default="")
+    sp.add_argument("--data-dir", dest="data_dir", default=None)
+
+    lp = sub.add_parser("list", help="列出历史安装/更新日志")
+    lp.add_argument("--data-dir", dest="data_dir", default=None)
+    lp.add_argument("--limit", type=int, default=INSTALL_LOG_LIST_DEFAULT)
+    lp.add_argument("--json", action="store_true")
+
+    shp = sub.add_parser("show", help="打印一份安装日志的原文")
+    shp.add_argument("id")
+    shp.add_argument("--data-dir", dest="data_dir", default=None)
+    shp.add_argument("--max-bytes", dest="max_bytes", type=int,
+                     default=INSTALL_LOG_READ_MAX)
+
+    pp = sub.add_parser("prune", help="按保留策略清理安装日志文件")
+    pp.add_argument("--data-dir", dest="data_dir", default=None)
+    pp.add_argument("--keep", type=int, default=INSTALL_LOG_KEEP)
+
+    args = ap.parse_args(argv)
+    cmd = getattr(args, "cmd", None)
+    if not cmd:
+        ap.print_help()
+        return 1
+
+    if cmd == "list":
+        payload = list_install_logs(args.data_dir, limit=args.limit)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        print(f"安装日志目录：{payload['dir']}")
+        if not payload["items"]:
+            print("  （没有安装/更新日志）")
+        for item in payload["items"]:
+            when = time.strftime("%Y-%m-%d %H:%M:%S",
+                                 time.localtime(item.get("mtime") or 0))
+            print(f"  {when}  {item['result_label'] or item['result']:<8}"
+                  f"  {item['mode'] or '?':<7} {item['role'] or '?':<7}"
+                  f"  {fmt_bytes(item['bytes']):>9}  {item['id']}")
+            if item.get("failed_step"):
+                print(f"      失败步骤：{item['failed_step']}")
+        print(f"共 {payload['total_files']} 份（保留最近 {payload['keep']} 份）")
+        return 0
+
+    if cmd == "show":
+        payload = read_install_log(args.id, args.data_dir, max_bytes=args.max_bytes)
+        print(payload["text"])
+        if payload.get("truncated"):
+            print(f"\n# {payload['note']}")
+        return 0
+
+    if cmd == "prune":
+        result = prune_install_logs(args.data_dir, keep=args.keep)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    # seed：DB 不存在（首次安装还没初始化）就如实跳过，绝不让安装失败
+    try:
+        db, db_path = _open_db(args.data_dir)
+    except Exception as e:                  # noqa: BLE001
+        print(f"[oplog] 打开数据库失败，跳过摄入：{type(e).__name__}: {e}",
+              file=sys.stderr)
+        return 3
+    if not os.path.exists(db_path):
+        print(f"[oplog] 数据库还不存在（{db_path}），跳过摄入；"
+              "安装日志文件本身已经写好", file=sys.stderr)
+        return 3
+    try:
+        db.init()
+    except Exception as e:                  # noqa: BLE001
+        print(f"[oplog] 初始化数据库失败，跳过摄入：{type(e).__name__}: {e}",
+              file=sys.stderr)
+        return 3
+    out = ingest_install_log(
+        db, args.file, role=args.role, mode=args.mode, result=args.result,
+        exit_code=_as_int(args.exit_code) if args.exit_code not in (None, "")
+        else None, actor=args.actor, log_path=args.log_path or "")
+    if not out.get("ok"):
+        print(f"[oplog] 摄入失败：{out.get('reason')}", file=sys.stderr)
+        return 4
+    print(f"[oplog] {out['action']} -> {out['ref']} result={out['result']}")
+    return 0
+
+
+def fmt_bytes(n) -> str:
+    try:
+        n = float(n or 0)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+if __name__ == "__main__":                  # pragma: no cover - CLI 入口
+    import sys as _sys
+    raise SystemExit(cli_main(_sys.argv[1:]))

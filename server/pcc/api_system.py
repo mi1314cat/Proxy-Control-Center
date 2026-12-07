@@ -466,6 +466,9 @@ def register(router, ctx: Ctx) -> None:
 
     def _oplog_filters(req: Request) -> dict:
         return {
+            # 来源：op（面板操作 = 任务 + 审计）/ install / update（install.sh 安装日志）
+            # 实际落在 oplog.kind 上，映射集中在 oplog.SOURCE_KINDS，这里不再重复
+            "source": (req.q("source") or "").strip(),
             "kernel": (req.q("kernel") or "").strip(),
             "action": (req.q("action") or "").strip(),
             "result": (req.q("result") or "").strip(),
@@ -541,6 +544,33 @@ def register(router, ctx: Ctx) -> None:
                                  ("by_age", "by_error_age", "by_cap", "remaining")})
         result["stats"] = oplog.stats(ctx.db)
         return result
+
+    # ================================================================== 安装日志（只读）
+    # 用户问题："从我们安装开始就有那个日志吗？还是说我要进到 WEB 界面才会有？"
+    # 这两条接口读的是 install.sh 写在 $DATA/logs/install-*.log 的文件本身
+    # （装完的摘要同时已并进 oplog，可按 source=install|update 筛），所以
+    # 即使 oplog 行被保留策略清掉、或服务是刚装的，历史安装日志仍然查得到。
+    @router.get("/api/oplog/install-logs")
+    def oplog_install_logs(req: Request):
+        """历史安装/更新日志：文件列表 + 摘要（默认 50，上限 200）。"""
+        payload = oplog.list_install_logs(
+            limit=req.q_int("limit", oplog.INSTALL_LOG_LIST_DEFAULT))
+        payload["role"] = role_mod.current()
+        payload["labels"] = {
+            "results": oplog.INSTALL_RESULT_LABEL,
+            "modes": {"install": "安装", "update": "更新"},
+        }
+        return payload
+
+    @router.get("/api/oplog/install-logs/{log_id}")
+    def oplog_install_log_detail(req: Request, log_id: str):
+        """某一份安装日志的原文（单次上限 1 MiB，超出标注截断；内容已脱敏）。"""
+        payload = oplog.read_install_log(log_id)
+        ctx.db.audit(req.ctx["user"]["username"], "oplog.install_log.read",
+                     target=payload.get("name") or log_id, ip=req.client_ip,
+                     detail={"bytes": payload.get("bytes"),
+                             "truncated": payload.get("truncated")})
+        return payload
 
     # ================================================================== 内核日志
     # 用户问题："我这几个内核它们都有日志吗？就是连接的日志。我们对这个日志有操作，
