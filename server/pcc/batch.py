@@ -11,10 +11,16 @@
   * Sing-box: `conf/batch.sh:258` 无条件重置 `SB_BATCH_CERT_CRT/KEY/DOMAIN`，
            外部注入的证书会被丢弃；只能由它自己的扫描器选择，PCC 事后核验。
   * Mihomo: 支持 `CERTS_DIR`，可用临时目录精确指定证书（不改动原证书）。
-  * Hysteria2: 本机只有 curl 包装器，没有可编排的全协议入口 → 跳过。
+  * Hysteria2: 面板脚本是纯交互菜单，但它有官方的非交互入口 `kctl.sh`：
+       `kctl server node create` → 建节点（单协议，一个节点就是一个协议位）。
+       PCC 只把命令拼出来交给 kctl，**不自己写 /etc/hysteria 里的 yaml**。
+       装完自动建一个**默认节点**（名字自动、端口取端口规划、证书优先用本机已有
+       证书、没有就用内核自签、不开 ECH / obfs / 端口跳跃），并**不自动启动**
+       （kctl 明确回 `started:false`），结果里给「启动 + 放行端口」两个下一步动作。
 """
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import re
@@ -42,6 +48,16 @@ SOURCE_CACHE = "/var/lib/proxy-control-center/projects"
 
 KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
 
+#: HY2 的非交互入口（kctl.sh 自己再把写命令转交 hy2-panel-b.sh 的机器入口）；
+#: 两个文件缺一个都建不了节点，所以 detect 两个都要看。
+HY2_KCTL = "kctl.sh"
+HY2_PANEL = ("hy2-panel-b.sh", "hy2-panel.sh")
+
+#: 默认节点的兜底伪装域名（自签证书的 SNI）。真值来自 hy2.CREATE_DEFAULTS
+#: （源头是面板 hy2-panel-b.sh 的 MASQ_DOMAINS），这里只是取不到时的兜底，
+#: 测试会校验两者一致，避免出现"第二套默认值"。
+HY2_FALLBACK_MASQ_DOMAIN = "bing.com"
+
 
 # --------------------------------------------------------------------------- 数据模型
 @dataclass
@@ -61,6 +77,8 @@ class KernelPlan:
     cert_path: str = ""
     key_path: str = ""
     cert_domain: str = ""
+    #: HY2 专用：自动生成的默认节点名（`kctl server node create --name`）
+    node_name: str = ""
     notes: list[str] = field(default_factory=list)
 
 
@@ -86,6 +104,7 @@ class DeployPlan:
                  "port_start": k.port_start, "port_end": k.port_end,
                  "cert_mode": k.cert_mode, "cert_path": k.cert_path,
                  "cert_domain": k.cert_domain, "notes": k.notes,
+                 "node_name": k.node_name,
                  "env": {kk: vv for kk, vv in k.env.items() if not _is_secret(kk)}}
                 for k in self.kernels
             ],
@@ -102,6 +121,10 @@ class KernelResult:
     validation: dict = field(default_factory=dict)
     duration: float = 0.0
     stdout_tail: str = ""
+    #: HY2 专用：建出来的默认节点（kctl 的 payload 收敛后的字段，未启动）
+    node: dict = field(default_factory=dict)
+    #: "下一步"动作（前端直接画成按钮）：启动节点 / 放行端口
+    next_steps: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -109,6 +132,8 @@ class KernelResult:
             "message": self.message, "exit_code": self.exit_code,
             "validation": self.validation, "duration": round(self.duration, 1),
             "stdout_tail": self.stdout_tail[-2000:],
+            "node": self.node or None,
+            "next_steps": self.next_steps,
         }
 
 
@@ -233,25 +258,35 @@ def detect(kernel: str) -> dict:
         return out
 
     if kernel == "hysteria2":
-        cand = _script_in(d, ["hy2-panel-b.sh"])
-        if cand:
-            out["script"] = cand
+        # 判据是"有没有**非交互**入口"，不是"有没有面板脚本"：
+        #   * kctl.sh           —— 官方 CLI 薄适配层（server node create/firewall/ports）
+        #   * hy2-panel-b.sh    —— kctl 的写命令最终转交给它的机器入口 __node_create
+        # 只有 hy2-panel.sh（甚至只是它的 curl 下载壳）时一律不可编排：那只有一个
+        # 交互菜单，PCC 进去也只能"把菜单画到网页上"，不能算一键装。
+        kctl = _script_in(d, [HY2_KCTL])
+        panel = _script_in(d, list(HY2_PANEL))
+        if kctl and panel:
+            if _is_wrapper(kctl) or _is_wrapper(panel):
+                out["reason"] = "hy2 的 kctl.sh / hy2-panel-b.sh 是 curl 下载壳，不是本地脚本"
+                out["state"] = "no_entry"
+                return out
+            out["script"] = kctl
             out["available"] = True
-            out["notes"].append("HY2 只有单协议，且脚本是全交互菜单；不参与批量")
+            out["state"] = "ready"
+            out["notes"].append(f"非交互入口：{kctl}（写命令转交 {panel} 的机器入口）")
+            out["notes"].append("HY2 是单协议：一次建一个节点 = 一个协议位；"
+                                "默认节点建完**不启动**，需要再点「启动」")
+            return out
+        out["state"] = "no_entry"
+        if not kctl:
+            out["reason"] = (f"已安装但缺少非交互入口：{d} 下没有 kctl.sh"
+                             "（HY2 只有交互菜单，没有 kctl 时 PCC 不能自己写 /etc/hysteria）")
+            if panel and _is_wrapper(panel):
+                out["reason"] = ("本机的 hy2-panel.sh 是 curl 下载壳，且没有 kctl.sh："
+                                 "既没有本地脚本也没有非交互入口")
         else:
-            wrapper = _script_in(d, ["hy2-panel.sh"])
-            if wrapper:
-                try:
-                    with open(wrapper, "r", encoding="utf-8", errors="replace") as fh:
-                        head = fh.read(400)
-                except OSError:
-                    head = ""
-                if "curl" in head:
-                    out["reason"] = "本机的 hy2-panel.sh 是 curl 下载壳，不是本地脚本"
-        if not out["reason"]:
-            out["reason"] = "HY2 没有可编排的全协议入口（单协议 + 纯交互）"
-        out["available"] = False
-        out["state"] = "no_entry" if d else "not_installed"
+            out["reason"] = (f"有 {kctl} 但缺 {' / '.join(HY2_PANEL)}：kctl 的写命令要转交"
+                             "面板机器入口（__node_create），面板缺失时建不了节点")
         return out
 
     out["reason"] = f"未知内核: {kernel}"
@@ -348,6 +383,11 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
         if not cert_dir:
             p.warnings.extend(cert_notes)
 
+    # 服务器标识（节点名前缀）：多台服务器用同一套脚本时靠它区分节点名，
+    # 避免两台服务器的节点同名、导入同一客户端后互相覆盖。
+    # HY2 是"每次 create 一个节点"，前缀要在拼命令时就带上（见 _hy2_node_name）。
+    name = (server_name or "").strip()[:32]
+
     for k in wanted:
         kp = KernelPlan(kernel=k)
         det = detect(k)
@@ -368,7 +408,7 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
             kp.cert_domain = cert.get("domain", "")
 
         if kp.available:
-            _fill_command(kp, cert_dir, cert_notes)
+            _fill_command(kp, cert_dir, cert_notes, name)
         p.kernels.append(kp)
 
     # 汇总提示
@@ -377,9 +417,7 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
         p.warnings.append(f"{k.kernel}: {k.reason}")
     if not cert:
         p.warnings.append("未选择证书：依赖 TLS 的协议形态将不会生成（不会创建自签证书）")
-    # 服务器标识（节点名前缀）：多台服务器用同一套脚本时靠它区分节点名，
-    # 避免两台服务器的节点同名、导入同一客户端后互相覆盖。
-    name = (server_name or "").strip()[:32]
+    # 服务器标识：xray / sing-box 走环境变量，mihomo 不支持，HY2 在命令里已带上
     if name:
         for kp in p.kernels:
             if not kp.available:
@@ -399,9 +437,15 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
     return p
 
 
-def _fill_command(kp: KernelPlan, cert_dir: str, cert_notes: list[str]) -> None:
+def _fill_command(kp: KernelPlan, cert_dir: str, cert_notes: list[str],
+                  server_name: str = "") -> None:
     """把计划翻译成该内核原生脚本的实际 argv/env。"""
     k = kp.kernel
+
+    if k == "hysteria2":
+        _fill_hy2(kp, server_name)
+        return
+
     if k == "mihomo":
         kp.argv = ["bash", kp.script, "--quick"]
         kp.env = {
@@ -455,6 +499,76 @@ def _fill_command(kp: KernelPlan, cert_dir: str, cert_notes: list[str]) -> None:
         return
 
 
+# --------------------------------------------------------------------------- HY2 默认节点
+#: 节点名契约（与 kctl.sh `^[a-z0-9][a-z0-9_-]{0,23}$` 同源）
+_HY2_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+#: 面板 sanitize_node_name 明确拒绝的名字（hy2-panel-b.sh:1469 / PCC hy2.RESERVED_NODE_NAMES）
+_HY2_RESERVED = ("config", "default", "hysteria", "server")
+
+
+def hy2_default_masq_domain() -> str:
+    """自签证书用的默认伪装域名：取内核面板的候选集第一个（不发明新域名）。"""
+    try:
+        from . import hy2 as hy2mod                    # 延迟导入：避免模块级循环依赖
+        doms = hy2mod.CREATE_DEFAULTS.get("masq_domains") or ()
+        if doms:
+            return str(doms[0])
+    except Exception:                                  # noqa: BLE001  - 读不到就兜底
+        pass
+    return HY2_FALLBACK_MASQ_DOMAIN
+
+
+def _hy2_node_name(prefix: str, port: int | None) -> str:
+    """默认节点名：有服务器标识就用 `<标识>-hy2`，否则 `<hy2>-<端口>`。
+
+    必须自己满足 kctl 的名字契约（小写/数字/_/-，1-24 位，首字符非 -），
+    因为内核会**直接拒绝**而不是静默改写（`node_add_noninteractive` 里
+    `sname != name` 就报错），所以这里宁可保守清洗。
+    """
+    base = re.sub(r"[^a-z0-9_-]", "-", (prefix or "").strip().lower()).strip("-_")
+    base = re.sub(r"-{2,}", "-", base)[:20]        # 留出 "-hy2" 的 4 位
+    if base and not base[0].isalnum():
+        base = "pcc-" + base
+    name = f"{base}-hy2" if base else f"hy2-{port or 0}"
+    name = name[:24].strip("-_")
+    if name in _HY2_RESERVED or not _HY2_NAME_RE.match(name):
+        name = f"pcc-hy2-{port or 0}"[:24]
+    return name
+
+
+def _fill_hy2(kp: KernelPlan, server_name: str) -> None:
+    """HY2 的"一键安装"= 装完内核后用 kctl 建一个**默认节点**。
+
+    默认值（用户原话"我们这个节点你就用默认值可以做到吗"）：
+      * 节点名  —— 自动生成（`<服务器标识>-hy2` 或 `hy2-<端口>`）；
+      * 端口    —— 用端口规划挑出来的空闲端口（不是随机，已经 TCP/UDP 双栈校验）；
+      * 证书    —— 选了本机已有证书就 `--cert/--key`（内核默认 cert-mode=auto：
+                   续期目录直引、其它复制）；没选就用 `--domain` 让内核自签；
+      * ECH     —— 不传 `--ech-mode`（内核默认 off，不写 ech 块）；
+      * obfs    —— 不传 `--obfs`（内核默认关）；
+      * 端口跳跃 —— 不传 `--hop/--hop-count`（内核默认关）。
+    建完**不启动**：kctl 回的 `started:false` 是既有语义，启动与放行端口交给
+    结果里的两个下一步动作（`execute()` 的 next_steps）。
+    """
+    port = kp.port_start or 31000
+    kp.node_name = _hy2_node_name(server_name, port)
+    argv = ["bash", kp.script, "server", "node", "create",
+            "--name", kp.node_name, "--port", str(port)]
+    if kp.cert_mode == "real" and kp.cert_path and kp.key_path:
+        argv += ["--cert", kp.cert_path, "--key", kp.key_path]
+        kp.notes.append(f"用本机已有证书建节点：{kp.cert_path}"
+                        "（--cert-mode 走内核默认 auto）")
+    else:
+        dom = hy2_default_masq_domain()
+        argv += ["--domain", dom]
+        kp.notes.append(f"没有可用证书 → 用内核自签（--domain {dom}，每节点一张证书）")
+    argv += ["--json"]
+    kp.argv = argv
+    kp.env = {}
+    kp.notes.append(f"默认节点 {kp.node_name}（端口 {port}）：不开 ECH、不开 obfs、"
+                    "不开端口跳跃；建完**不自动启动**")
+
+
 # --------------------------------------------------------------------------- 执行
 def _run(argv: list[str], env: dict, cwd: str, timeout: int,
          stdin_data: str = "", log: Callable | None = None) -> dict:
@@ -476,8 +590,30 @@ def _run(argv: list[str], env: dict, cwd: str, timeout: int,
                 "duration": time.time() - t0}
 
 
-def _validate(kernel: str, install_dir: str, timeout: int = 300) -> dict:
+def _validate(kernel: str, install_dir: str, timeout: int = 300,
+              node_name: str = "") -> dict:
     """调用各内核自己的校验器（只读）。"""
+    if kernel == "hysteria2":
+        # HY2 的校验是**按节点**进行的（`kctl server config validate --name N`）；
+        # 没有节点名时不去猜一个，直接说"这次没校验"。
+        if not node_name:
+            return {"cmd": "", "ok": None,
+                    "detail": "HY2 的校验按节点进行，未指定节点名 → 本次未校验"}
+        kctl = os.path.join(install_dir, HY2_KCTL)
+        if not os.path.isfile(kctl):
+            return {"cmd": "", "ok": None, "detail": f"校验器不存在: {kctl}"}
+        argv = ["bash", kctl, "server", "config", "validate", "--name", node_name, "--json"]
+        r = _run(argv, {}, install_dir, timeout)
+        doc = _parse_kctl_json(r["stdout"])
+        data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+        ok = data.get("ok")
+        if ok is None:                       # 内核没回 ok（脚本坏了/版本旧）→ 只报现象
+            ok = r["ok"]
+        errors = data.get("errors") or []
+        detail = "；".join(str(x) for x in errors)[:600] or (r["stderr"] or "")[-600:]
+        return {"cmd": " ".join(argv), "ok": bool(ok) if ok is not None else None,
+                "detail": detail}
+
     cmds = {
         "xray": ["xray", "run", "-test", "-confdir", os.path.join(install_dir, "conf")],
         "mihomo": [os.path.join(install_dir, "mihomo"), "-t", "-d",
@@ -492,6 +628,70 @@ def _validate(kernel: str, install_dir: str, timeout: int = 300) -> dict:
         return {"cmd": " ".join(argv), "ok": None, "detail": f"校验器不存在: {exe}"}
     r = _run(argv, {}, install_dir, timeout)
     return {"cmd": " ".join(argv), "ok": r["ok"], "detail": (r["stderr"] or r["stdout"])[-600:]}
+
+
+def _parse_kctl_json(text: str) -> dict:
+    """从 kctl 的 stdout 里取出 JSON 文档（内核正常时不带任何前缀，但别赌）。"""
+    text = (text or "").strip()
+    if not text:
+        return {}
+    try:
+        doc = json.loads(text)
+    except (ValueError, TypeError):
+        doc = None
+    if isinstance(doc, dict):
+        return doc
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(doc, dict):
+            return doc
+    return {}
+
+
+def _hy2_node_from_payload(data: dict) -> dict:
+    """kctl `server node create` 的 data → 结果卡上要显示的那几项。"""
+    data = data if isinstance(data, dict) else {}
+    return {
+        "name": str(data.get("name") or ""),
+        "port": data.get("port"),
+        "file": str(data.get("file") or ""),
+        "cert": str(data.get("cert") or ""),
+        "key": str(data.get("key") or ""),
+        "sni": str(data.get("sni") or ""),
+        "cert_mode": str(data.get("cert_mode") or ""),
+        "cert_source": str(data.get("cert_source") or ""),
+        "unit": str(data.get("unit") or ""),
+        "unit_template": bool(data.get("unit_template")),
+        "obfs": bool(data.get("obfs")),
+        "ech": bool(data.get("ech")),
+        "hop": str(data.get("hop") or ""),
+        "client_yaml": str(data.get("client_yaml") or ""),
+        # 既有语义：kctl 建完不启动。这里如实转达它回报的状态。
+        "started": bool(data.get("started")),
+    }
+
+
+def _hy2_next_steps(node: dict) -> list[dict]:
+    """建完节点之后的两个下一步动作（前端直接画成按钮，不自己拼 API）。"""
+    name = node.get("name") or ""
+    if not name:
+        return []
+    return [
+        {"id": "hy2.node.start", "label": "启动节点",
+         "hint": "kctl server node start（节点建完不会自动启动）",
+         "method": "POST", "path": "/api/client/hysteria2/node/action",
+         "body": {"action": "start", "node": name}},
+        {"id": "hy2.firewall.allow", "label": "放行端口",
+         "hint": "kctl server firewall allow（宿主侧只需首端口；云安全组要单独放行）",
+         "method": "POST", "path": "/api/client/hysteria2/firewall/allow",
+         "body": {"node": name, "port": node.get("port"), "proto": "udp"}},
+    ]
 
 
 def execute(p: DeployPlan, *, timeout: int | None = None,
@@ -534,12 +734,34 @@ def execute(p: DeployPlan, *, timeout: int | None = None,
         if not run["ok"]:
             r.stage = "run"
             r.message = f"原生脚本退出码 {run['code']}"
+            if kp.kernel == "hysteria2":
+                # 把内核自己的 code/message 原样带出来（端口冲突 / 名字已存在 / 证书不合格
+                # 都是可供用户动手的报错，不能吞成一句"退出码 1"）
+                doc = _parse_kctl_json(run["stdout"])
+                if doc.get("message"):
+                    r.message = f"{doc.get('code') or 'ERROR'}: {doc.get('message')}"
+                    if doc.get("code"):
+                        r.validation = {"cmd": " ".join(kp.argv), "ok": False,
+                                        "detail": str(doc.get("message"))[:600]}
             results.append(r)
             continue
 
+        if kp.kernel == "hysteria2":
+            doc = _parse_kctl_json(run["stdout"])
+            data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+            if not doc.get("ok") or not data.get("created"):
+                # 退出码 0 但内核没回 created:true —— 不算装成功
+                r.stage = "node"
+                r.ok = False
+                r.message = (f"{doc.get('code') or 'NOT_CREATED'}: "
+                             f"{doc.get('message') or '内核没有回报 created:true'}")
+                results.append(r)
+                continue
+            r.node = _hy2_node_from_payload(data)
+
         if log:
             log(f"{kp.kernel}: 校验配置")
-        val = _validate(kp.kernel, kp.install_dir)
+        val = _validate(kp.kernel, kp.install_dir, node_name=kp.node_name)
         r.validation = val
         if val.get("ok") is False:
             r.stage = "validate"
@@ -551,6 +773,12 @@ def execute(p: DeployPlan, *, timeout: int | None = None,
         r.ok = True
         r.stage = "done"
         r.message = "已部署并通过校验" if val.get("ok") else "已部署（该校验器不可用）"
+        if kp.kernel == "hysteria2":
+            r.next_steps = _hy2_next_steps(r.node)
+            tail = ("通过内核校验" if val.get("ok") is True
+                    else f"内核校验未给出结论（{val.get('detail') or '校验器不可用'}）")
+            r.message = (f"已创建默认节点 {r.node.get('name')}"
+                         f"（端口 {r.node.get('port')}，未启动；{tail}）")
         results.append(r)
     return results
 

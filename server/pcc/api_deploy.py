@@ -113,6 +113,14 @@ def register(router, ctx: Ctx) -> None:
                     used[kp.kernel] = batch.used_certificates(kp.install_dir)
                 except Exception:  # noqa: BLE001
                     used[kp.kernel] = []
+        # HY2 的节点配置在 /etc/hysteria（不在安装目录），扫描扫不到；
+        # 用它建节点时**内核自己回报**的 cert 补上，否则"核验"对 HY2 永远是空。
+        for r in results:
+            cert = (r.node or {}).get("cert") if isinstance(r.node, dict) else ""
+            if r.kernel == "hysteria2" and cert:
+                lst = used.setdefault("hysteria2", [])
+                if cert not in lst:
+                    lst.append(cert)
 
         # 注意：证书目录是**持久**的（生成的配置会引用它），不能删。
         # 只清理历史遗留的 /tmp 临时目录。

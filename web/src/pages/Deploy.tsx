@@ -38,16 +38,30 @@ interface PlanKernel {
   kernel: string; available: boolean; reason: string; script: string
   install_dir: string; port_start: number | null; port_end: number | null
   cert_mode: string; cert_path: string; cert_domain: string; notes: string[]
+  node_name?: string
 }
 interface Plan {
   base_port: number; ok: boolean; reason: string
   cert: CertOpt | null; allocations: Alloc[]; warnings: string[]
   kernels: PlanKernel[]
 }
+/** HY2 建出来的默认节点（kctl server node create 的 payload 收敛后） */
+interface RunNode {
+  name: string; port: number | null; file: string; cert: string; key: string
+  sni: string; cert_mode: string; cert_source: string; unit: string
+  obfs: boolean; ech: boolean; hop: string; started: boolean; client_yaml: string
+}
+/** 下一步动作：后端给 method/path/body，前端只负责画按钮与发请求 */
+interface NextStep {
+  id: string; label: string; hint?: string
+  method: 'POST' | 'GET'; path: string; body: Record<string, unknown>
+}
 interface RunResult {
   kernel: string; ok: boolean; stage: string; message: string
   exit_code: number | null; validation: { cmd?: string; ok?: boolean; detail?: string }
   duration: number; stdout_tail: string
+  node?: RunNode | null
+  next_steps?: NextStep[]
 }
 
 export default function Deploy() {
@@ -63,6 +77,8 @@ export default function Deploy() {
   const [planning, setPlanning] = useState(false)
   const [running, setRunning] = useState(false)
   const [results, setResults] = useState<RunResult[] | null>(null)
+  /** 下一步动作的执行状态（每条按钮独立置灰，避免重复点） */
+  const [stepBusy, setStepBusy] = useState<string>('')
 
   const load = useCallback(async () => {
     try {
@@ -134,8 +150,23 @@ export default function Deploy() {
     }
   }
 
-  if (!isServer) {
-    return (
+  /** 执行某个"下一步"动作（启动节点 / 放行端口）。
+   *  method/path/body 全部由后端在 next_steps 里给出——前端不拼内核命令，
+   *  这样"启动"永远是 kctl server node start，"放行"永远是 kctl firewall allow。 */
+  const doStep = async (key: string, s: NextStep) => {
+    setStepBusy(key)
+    try {
+      const r = await api.post<Record<string, unknown>>(s.path, s.body)
+      const changed = (r as { changed?: boolean }).changed
+      push('ok', `${s.label}：完成${changed === false ? '（本来就是这个状态）' : ''}`)
+    } catch (e) {
+      push('err', `${s.label}失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setStepBusy('')
+    }
+  }
+
+  if (!isServer) {    return (
       <Card>
         <CardHeader title="一键全协议部署" subtitle="仅服务端角色可用" />
         <div className="p-4 text-[12.5px] text-muted">
@@ -205,9 +236,9 @@ export default function Deploy() {
             <input className="input" value={serverName} placeholder="例如 hk1 / rn-us"
               onChange={(e) => setServerName(e.target.value)} maxLength={32} />
           </Field>
-          <Field label="证书" hint="只列出扫描到的可用证书；不会申请或生成任何证书">
+          <Field label="证书" hint="只列出扫描到的可用证书。不选证书时：HY2 用内核自签（每节点一张），其它内核跳过 TLS 类协议；PCC 自己不申请也不生成证书">
             <select className="input" value={certDomain} onChange={(e) => setCertDomain(e.target.value)}>
-              <option value="">不使用证书（跳过 TLS 类协议）</option>
+              <option value="">不使用已有证书（HY2 走内核自签）</option>
               {(status?.certs ?? []).filter((c) => c.usable).map((c) => (
                 <option key={c.domain} value={c.domain}>
                   {c.domain} · {c.issuer?.slice(0, 24)} · 剩 {c.days_left ?? '?'} 天
@@ -267,6 +298,7 @@ export default function Deploy() {
                     <span className="text-[12.5px] font-medium">{KERNEL_LABEL[k.kernel] ?? k.kernel}</span>
                     {k.available ? <Badge tone="ok">将执行</Badge> : <Badge tone="warn">跳过</Badge>}
                     {k.port_start && <span className="text-[10.5px] text-muted">端口 {k.port_start}-{k.port_end}</span>}
+                    {k.node_name && <span className="text-[10.5px] text-muted">默认节点 {k.node_name}</span>}
                   </div>
                   <div className="mt-1 truncate font-mono text-[10px] text-muted">{k.script || k.reason}</div>
                   {k.notes.map((n, i) => (
@@ -308,6 +340,39 @@ export default function Deploy() {
                   <span className="ml-auto text-[10.5px] text-muted">{r.duration}s</span>
                 </div>
                 <div className="mt-0.5 text-[11.5px] text-muted">{r.message}</div>
+                {r.node && (
+                  <div className="mt-1.5 rounded-md border border-line/70 px-2 py-1.5">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+                      <span className="font-mono">{r.node.name}</span>
+                      <span className="text-muted">端口 {r.node.port ?? '?'}</span>
+                      <span className="text-muted">证书 {r.node.cert_mode || '—'}</span>
+                      {r.node.unit && <span className="font-mono text-[10px] text-muted">{r.node.unit}</span>}
+                      <Badge tone={r.node.started ? 'ok' : 'neutral'}>
+                        {r.node.started ? '已启动' : '未启动'}
+                      </Badge>
+                      {!r.node.ech && <Badge>无 ECH</Badge>}
+                      {!r.node.obfs && <Badge>无混淆</Badge>}
+                      {!r.node.hop && <Badge>无跳跃</Badge>}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[10px] text-muted">
+                      {r.node.file || '—'}
+                    </div>
+                    {!!(r.next_steps ?? []).length && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                        <span className="text-[10.5px] text-muted">下一步：</span>
+                        {(r.next_steps ?? []).map((s) => (
+                          <button key={s.id} className="btn-ghost btn-sm"
+                            title={s.hint}
+                            disabled={!!stepBusy}
+                            onClick={() => void doStep(`${r.kernel}:${s.id}`, s)}>
+                            {stepBusy === `${r.kernel}:${s.id}` ? <Spinner /> : <Play size={12} />}
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {r.validation?.cmd && (
                   <div className="mt-1 font-mono text-[10px] text-muted">
                     校验：{r.validation.cmd} → {String(r.validation.ok)}
