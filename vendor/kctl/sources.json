@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh 的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-07T04:07:18Z",
+  "generated_at": "2026-12-07T09:13:45Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray-core",
@@ -42,13 +42,13 @@
     "hysteria2": {
       "repo": "https://github.com/mi1314cat/hysteria2-core",
       "worktree": "kernel-projects/hysteria2-core",
-      "commit": "68bf41bf8a23e485864e1a9135e6174f1a067e9e",
-      "commit_short": "68bf41b",
-      "commit_date": "2026-12-07T12:05:56+08:00",
-      "commit_subject": "feat(kctl): 内核升级状态机 `server upgrade`（备份→校验→预检→重启→验证→失败自动回退）",
+      "commit": "5caaed73d9c3edcdfb623970703c120b2b710379",
+      "commit_short": "5caaed7",
+      "commit_date": "2026-12-07T17:13:00+08:00",
+      "commit_subject": "feat(kctl): 客户端局域网监听 `client lan`（备份→校验→写→重启→ss 复核→失败自动回滚）",
       "path": "kctl.sh",
-      "bytes": 397104,
-      "sha256": "3b493e639c1de034666929e020925fafe653e23384d337d92411a835097fcf1e",
+      "bytes": 412921,
+      "sha256": "b6342eafb556d0809136752873fe6921a5f2c62d4fa17246251c1dfecc117af8",
       "schema": 1
     }
   }
