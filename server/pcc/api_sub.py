@@ -64,7 +64,10 @@ def register(router, ctx) -> None:
             mgr.validate_manifest(token)
             return Response(status=200, body=b"",
                             headers=[("Cache-Control", "no-store")])
-        data = mgr.manifest(token, ip=ip, ua=ua, method=req.method)
+        # 子路径挂载：清单里给客户端的内核通道地址也要带"对外前缀"，
+        # 否则客户端拿到 /sub/<token>/<kernel> 会去宿主根取（404）。
+        data = mgr.manifest(token, ip=ip, ua=ua, method=req.method,
+                            prefix=req.ctx.get("mount", ""))
         return Response(status=200, body=data,
                         headers=[("Cache-Control", "no-store"),
                                  ("X-PCC-Ticket-Transport",

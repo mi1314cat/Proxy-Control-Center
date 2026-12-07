@@ -241,6 +241,8 @@ class SubscriptionManager:
                 method: str = "GET", charge: bool | None = None, **kw) -> dict:
         if charge is None:
             charge = (str(method).upper() != "HEAD")
+        # 对外前缀（'' 或 '/pcc'）：清单里每一路内核的地址都要带上它
+        prefix = str(kw.get("prefix") or "").rstrip("/")
 
         sub = self.resolve(token)
         self._access_check(sub)
@@ -303,7 +305,7 @@ class SubscriptionManager:
                 "id": k,
                 "available": False,
                 "format": "",
-                "url": f"/sub/{token}/{k}",
+                "url": f"{prefix}/sub/{token}/{k}",
                 "bytes": 0,
                 "generated_at": now,
                 "count": 0,

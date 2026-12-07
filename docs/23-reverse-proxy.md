@@ -278,7 +278,7 @@ journalctl -u pcc-server -n 50 | grep -E "pty|ws"
 | **登出** | `POST <base>/api/auth/logout`，`Set-Cookie` 用同一个 `Path=<base>/` + `Max-Age=0` 清除（Path 不一致会导致"登出后还在登录状态"）。 |
 | **深链刷新** | `GET <base>/cores`、`<base>/cores/hysteria2` 等由服务端 SPA 回退返回 `index.html`（200）。带扩展名的路径（`/assets/x.js`）**不**回退，避免把 HTML 当 JS 返回。 |
 | **分享链接** | `/share/<token>` 由**独立的 Share-Service 进程**提供（默认 `127.0.0.1:18789` 一类，端口见 `/etc/proxy-share-service/env`），**不经过 PCC**，所以 PCC 的前缀对它**不生效**。UI 里的分享链接按"当前主机 + 分享服务端口"拼绝对地址。要把它们也放到同一个域名下，需要单独给 Share-Service 配 `location /share/`（或它自己的域名）。 |
-| **订阅链接** | `GET <base>/sub/<token>` 由 PCC 提供，链接由 `site.public_url` → `PCC_PUBLIC_BASE_URL` → 自动探测（公网 IP+端口）生成，并**自动补上有效前缀**（`resolve_public_base()`）。改前缀 = 旧链接失效，见 §8.4。 |
+| **订阅链接** | `GET <base>/sub/<token>` 由 PCC 提供，链接由 `site.public_url` → `PCC_PUBLIC_BASE_URL` → 自动探测（公网 IP+端口）生成，并**自动补上有效前缀**（`resolve_public_base()`）。清单（manifest）里"每一路内核"的通道地址（`/sub/<token>/<kernel>`）同样带前缀，客户端不会去宿主根取。改前缀 = 旧链接失效，见 §8.4。 |
 | **下载** | 内核日志/操作日志导出走 `<base>/api/.../download`（前端已用 `withBase()` 拼），浏览器直接下载，不受子路径影响。 |
 | **SSE** | `<base>/api/events`，反代必须 `proxy_buffering off`（否则日志"不刷新"）。 |
 

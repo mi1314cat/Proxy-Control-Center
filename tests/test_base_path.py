@@ -555,6 +555,39 @@ class SubscriptionBaseUrlTests(unittest.TestCase):
                          "https://cc.example.com")
 
 
+class SubscriptionManifestPrefixTests(unittest.TestCase):
+    """订阅清单里"每一路内核"的通道地址也要带前缀（客户端会照着它去取）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-submanifest-")
+        from pcc.db import Database
+        from pcc.subscriptions import SubscriptionManager
+        self.db = Database(os.path.join(self.tmp, "pcc.db"))
+        self.db.init()
+
+        def _provider(kernel):
+            return {"available": True, "content": "x", "format": "plain",
+                    "bytes": 1, "generated_at": 0, "count": 0}
+
+        self.mgr = SubscriptionManager(self.db, content_provider=_provider)
+        res = self.mgr.create(label="t", kernels=["xray"], ttl_seconds=None,
+                              max_syncs=0, created_by="test")
+        self.token = res["token"]
+
+    def test_kernel_urls_carry_prefix(self):
+        data = self.mgr.manifest(self.token, ip="127.0.0.1", ua="t",
+                                 method="GET", prefix="/pcc")
+        urls = [k["url"] for k in data["kernels"]]
+        self.assertTrue(urls)
+        for u in urls:
+            self.assertTrue(u.startswith("/pcc/sub/"), u)
+
+    def test_no_prefix_keeps_old_shape(self):
+        data = self.mgr.manifest(self.token, ip="127.0.0.1", ua="t", method="GET")
+        for k in data["kernels"]:
+            self.assertTrue(k["url"].startswith("/sub/"), k["url"])
+
+
 class OriginHelperTests(unittest.TestCase):
     """Origin 白名单的纯函数测试（反代后面最常见的 403 现场）。"""
 
