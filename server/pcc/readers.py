@@ -972,9 +972,11 @@ def probe_hysteria2(role: str) -> CoreReport:
         rep.service_name = unit if unit_present else ""
         rep.service_status = systemd_state(unit) if unit_present else ""
         rep.unit = rep.service_name
+        # 只看客户端目录里的 hysteria：/usr/local/bin/hysteria 是**服务端**的，
+        # 拿它当"客户端安装痕迹"会把纯服务端机器误判成 half_installed。
         rep.state_health, rep.health_reason = health_state(
             unit=unit, unit_exists=unit_present, unit_state=rep.service_status,
-            binary=_hy2_binary(d), install_dir=d)
+            binary=(_hy2_binary(d) if d else ""), install_dir=d)
         return rep
     rep.unit = unit if unit_present else ""
     # `enabled`：是否开机自启（systemd 不可用时为 None，前端按"未知"渲染，不猜）
