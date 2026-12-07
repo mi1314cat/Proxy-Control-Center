@@ -271,7 +271,39 @@ export interface Dashboard {
 
 
 /* ------------------------------------------------------------------ 站点与账户 */
-export interface SiteInfo { title: string; subtitle: string }
+export type ThemeMode = 'light' | 'dark' | 'system'
+
+export interface ContrastReport {
+  ok: boolean
+  ratio: number
+  on_primary_white: number
+  warning: string | null
+  suggestion: string | null
+}
+
+export interface LogoMeta { file: string; size: number; mime: string }
+
+/** 外观（主色/主题模式/品牌/logo/登录页氛围）。色值由后端算，前端只落 CSS 变量。 */
+export interface Appearance {
+  primary: string
+  primary_hex: string
+  mode: ThemeMode
+  brand: string
+  tagline: string
+  login_ambient: boolean
+  logo_url: string | null
+  logo: LogoMeta | null
+  vars: Record<'light' | 'dark', Record<string, string>>
+  contrast: ContrastReport
+  palettes?: { id: string; label: string; hex: string; dark_hex: string }[]
+}
+
+export interface SiteInfo {
+  title: string
+  subtitle: string
+  public_url?: string
+  appearance: Appearance
+}
 export interface Avatar { preset: string; text: string }
 export interface ProfileResp {
   username: string

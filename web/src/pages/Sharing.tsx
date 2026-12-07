@@ -197,7 +197,7 @@ export default function Sharing() {
                               onClick={() => void act(r, r.state === 'active' ? 'disable' : 'enable')}>
                               {r.state === 'active' ? <Ban size={13} /> : <RefreshCw size={13} />}
                             </button>
-                            <button className="btn-ghost btn-sm text-red-400" title="删除"
+                            <button className="tone-danger btn-ghost btn-sm" title="删除"
                               onClick={() => void act(r, 'delete')}><Trash2 size={13} /></button>
                           </div>
                         </td>
@@ -243,7 +243,7 @@ function MiniStat({ label, value, tone }: { label: string; value: number; tone?:
     <div className="card px-3.5 py-3">
       <div className="text-[11px] text-muted">{label}</div>
       <div className={clsx('mt-1 text-xl font-semibold tabular-nums',
-        tone === 'ok' ? 'text-emerald-400' : tone === 'warn' ? 'text-amber-400' : '')}>{value}</div>
+        tone === 'ok' ? 'tone-ok' : tone === 'warn' ? 'tone-warn' : '')}>{value}</div>
     </div>
   )
 }

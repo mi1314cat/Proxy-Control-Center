@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, CheckCircle2, Info, Server, Terminal, UserRound, Palette } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Info, Link2, Server, Terminal, UserRound } from 'lucide-react'
 import { api, fmtBytes } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, KV, PageHeader, ProjectMark, Spinner, useToast } from '../components/ui'
+import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, KV, PageHeader, ProjectMark, SectionTitle, Spinner, useToast } from '../components/ui'
+import { AppearanceCard } from '../components/AppearanceCard'
 
 interface SystemInfo {
   server: {
@@ -40,6 +41,10 @@ export default function Settings() {
         <ProfileCard />
       </div>
 
+      {/* ------------------------------------------------ 外观与品牌（Task 1） */}
+      <SectionTitle>外观与品牌</SectionTitle>
+      <AppearanceCard />
+
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader title="控制中心" subtitle="服务端运行信息" icon={<Info size={13} />} />
@@ -69,8 +74,8 @@ export default function Settings() {
         <CardHeader title="安装与部署" icon={<Terminal size={13} />}
           subtitle="统一安装脚本：服务端 Web（RN）/ 客户端 Web（CC）" />
         <div className="space-y-3 p-4">
-          <div className="rounded-lg bg-[#08090d] p-3">
-            <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-300">
+          <div className="code-block rounded-lg p-3">
+            <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-code-ok">
 {installCmd}
             </pre>
             <div className="mt-2 flex justify-end"><CopyButton text={installCmd} label="复制" /></div>
@@ -99,7 +104,7 @@ export default function Settings() {
       <Card>
         <CardHeader title="项目清单" subtitle="manifests/projects/*.json — 决定可调用哪些原项目入口" />
         {manifestErrors.length > 0 && (
-          <div className="border-b border-line/70 bg-red-500/8 px-4 py-2 text-[11px] text-red-300">
+          <div className="tone-danger border-b border-line/70 px-4 py-2 text-[11px]">
             <div className="flex items-center gap-1.5"><AlertTriangle size={12} /> 清单加载错误</div>
             {manifestErrors.map((e) => <div key={e} className="mt-1 font-mono">{e}</div>)}
           </div>
@@ -137,10 +142,10 @@ export default function Settings() {
             服务端只记录订阅与分享的请求事实，<b>不需要</b>知道客户端机器的
             CPU、内存、端口或内核状态；客户端只通过 HTTPS 主动拉取配置。
           </p>
-          <p className="flex items-center gap-1.5 text-emerald-400">
+          <p className="tone-ok flex items-center gap-1.5">
             <CheckCircle2 size={13} /> 同一台机器只安装一个角色，两个角色的配置、数据库、端口完全独立。
           </p>
-          <p className="flex items-center gap-1.5 text-emerald-400">
+          <p className="tone-ok flex items-center gap-1.5">
             <CheckCircle2 size={13} /> 初始密码保存在 <span className="mono">initial-admin</span>（0600，仅 root），改密后自动销毁。
           </p>
         </div>
@@ -150,28 +155,22 @@ export default function Settings() {
 }
 
 
-/* ------------------------------------------------------------------ 站点标题 */
+/* ------------------------------------------------------------------ 站点地址 */
 function SiteCard() {
-  const { me, role, refreshMe, site } = useStore()
+  const { me, site } = useStore()
   const { push } = useToast()
-  const [title, setTitle] = useState(site.title)
-  const [subtitle, setSubtitle] = useState(site.subtitle)
-  const [publicUrl, setPublicUrl] = useState((site as any).public_url ?? '')
+  const [publicUrl, setPublicUrl] = useState(site.public_url ?? '')
   const [busy, setBusy] = useState(false)
   const isAdmin = me?.user.role === 'admin'
 
-  useEffect(() => { setTitle(site.title); setSubtitle(site.subtitle) }, [site.title, site.subtitle])
+  useEffect(() => { setPublicUrl(site.public_url ?? '') }, [site.public_url])
 
   const save = async () => {
     setBusy(true)
     try {
-      await api.put('/api/system/settings', { title, subtitle, public_url: publicUrl })
-      await refreshMe()
-      // 立刻刷新页面标题与侧栏
-      const s = await api.get<{ title: string; subtitle: string }>('/api/site')
-      document.title = s.title
-      push('ok', '站点标题已更新')
-      window.location.reload()
+      // 只改对外地址：品牌名/副标题已经归到「外观与品牌」一节
+      await api.put('/api/system/settings', { public_url: publicUrl })
+      push('ok', '对外地址已保存')
     } catch (e) {
       push('err', e instanceof Error ? e.message : String(e))
     } finally { setBusy(false) }
@@ -179,19 +178,11 @@ function SiteCard() {
 
   return (
     <Card>
-      <CardHeader title="站点标题" icon={<Palette size={13} />}
-        subtitle={isAdmin ? '显示在浏览器标签与登录页' : '仅管理员可修改'} />
+      <CardHeader title="站点地址" icon={<Link2 size={13} />}
+        subtitle={isAdmin ? '生成订阅链接用的对外地址' : '仅管理员可修改'} />
       <div className="space-y-3 p-4">
-        <Field label="标题" hint="留空则恢复默认 Proxy Control Center">
-          <input className="input" value={title} disabled={!isAdmin}
-            onChange={(e) => setTitle(e.target.value)} placeholder="Proxy Control Center" />
-        </Field>
-        <Field label="副标题" hint="登录页的一句话说明">
-          <input className="input" value={subtitle} disabled={!isAdmin}
-            onChange={(e) => setSubtitle(e.target.value)} placeholder="统一代理基础设施" />
-        </Field>
         <Field label="对外地址"
-          hint="生成订阅链接用，例如 https://203.0.113.10:18788；留空则自动用公网 IP">
+          hint="例如 https://203.0.113.10:18788；留空则自动用公网 IP">
           <input className="input" value={publicUrl} disabled={!isAdmin}
             onChange={(e) => setPublicUrl(e.target.value)}
             placeholder="https://<公网IP或域名>:<端口>" />
@@ -200,10 +191,9 @@ function SiteCard() {
           <button className="btn-primary btn-sm" disabled={!isAdmin || busy} onClick={() => void save()}>
             {busy ? <Spinner /> : null} 保存
           </button>
-          <button className="btn-ghost btn-sm" disabled={!isAdmin || busy}
-            onClick={() => { setTitle('Proxy Control Center'); setSubtitle('统一代理基础设施') }}>
-            恢复默认
-          </button>
+          <span className="text-[10.5px] leading-relaxed text-faint">
+            品牌名与副标题在下方「外观与品牌」里设置。
+          </span>
         </div>
       </div>
     </Card>

@@ -84,7 +84,7 @@ export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose
               {task.exit_code != null && <span>退出码 {task.exit_code}</span>}
             </div>
             {task.error && (
-              <div className="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11.5px] leading-relaxed text-red-300">
+              <div className="tone-danger tone-panel rounded-md border px-2.5 py-2 text-[11.5px] leading-relaxed">
                 {task.error}
               </div>
             )}
@@ -92,25 +92,25 @@ export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose
         )}
 
         <div ref={boxRef}
-          className="flex-1 overflow-auto scroll-thin bg-[#08090d] px-3 py-2 font-mono text-[11.5px] leading-[1.55]">
+          className="code-block flex-1 overflow-auto scroll-thin px-3 py-2 font-mono text-[11.5px] leading-[1.55]">
           {logs.length === 0 && (
             <div className="p-3 text-muted">{running ? '等待代理输出…' : '没有日志输出'}</div>
           )}
           {logs.map((l) => (
             <div key={l.seq} className={clsx(
               'whitespace-pre-wrap break-all',
-              l.stream === 'stderr' ? 'text-red-400'
-                : l.stream === 'meta' ? 'text-sky-400'
-                  : l.stream === 'progress' ? 'text-violet-400'
-                    : 'text-slate-300')}>
-              <span className="mr-2 select-none text-slate-600">{String(l.seq).padStart(4, '0')}</span>
+              l.stream === 'stderr' ? 'text-code-err'
+                : l.stream === 'meta' ? 'text-code-meta'
+                  : l.stream === 'progress' ? 'text-code-progress'
+                    : 'text-code-ink')}>
+              <span className="mr-2 select-none text-code-dim">{String(l.seq).padStart(4, '0')}</span>
               {l.line}
             </div>
           ))}
-          {running && <div className="mt-1 text-emerald-400">▌</div>}
+          {running && <div className="mt-1 text-code-ok">▌</div>}
         </div>
 
-        {err && <div className="border-t border-line px-4 py-2 text-[11px] text-red-400">{err}</div>}
+        {err && <div className="tone-danger border-t border-line px-4 py-2 text-[11px]">{err}</div>}
 
         <div className="flex items-center justify-between border-t border-line px-4 py-2.5">
           <div className="text-[11px] text-muted">
@@ -235,13 +235,13 @@ export function ActionRunner({
         <ImpactPreview action={action} />
 
         {action.requires_backup && (
-          <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[12px] leading-relaxed text-amber-300">
+          <div className="tone-warn tone-panel flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[12px] leading-relaxed">
             <AlertTriangle size={14} className="mt-0.5 shrink-0" />
             <div>
               这条动作标了「执行前必须先备份」。<b className="text-ink">PCC 会在派发前自动打一次配置快照</b>
               （归档本页所属项目本角色的安装目录与配置目录），快照失败就<b className="text-ink">直接拒绝执行</b>，
               不会带病往下走。归档路径会写进任务日志，恢复入口在「内核 → 配置 → 备份归档」。
-              <span className="mt-1 block text-[11px] text-amber-300/80">
+              <span className="tone-warn mt-1 block text-[11px]">
                 注：这是 PCC 自己的退路，不替代内核脚本自带的备份（多数卸载脚本还会另存到 /root 或 /tmp）。
               </span>
             </div>
@@ -270,7 +270,7 @@ export function ActionRunner({
         )}
 
         {needsConfirm && (
-          <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/8 px-3 py-2.5">
+          <label className="tone-danger tone-panel flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2.5">
             <input type="checkbox" className="mt-0.5" checked={confirmed}
               onChange={(e) => setConfirmed(e.target.checked)} />
             <span className="text-[12px] leading-relaxed">
@@ -281,7 +281,7 @@ export function ActionRunner({
         )}
 
         {err && (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">
+          <div className="tone-danger tone-panel rounded-lg border px-3 py-2 text-[12px]">
             {err}
           </div>
         )}
@@ -301,8 +301,8 @@ export function ImpactPreview({ action }: { action: ActionDef }) {
   const keeps = action.impact?.keeps ?? []
   if (!deletes.length && !keeps.length) return null
   return (
-    <div className="rounded-lg border border-red-500/30 bg-red-500/5">
-      <div className="flex items-center gap-1.5 border-b border-red-500/20 px-3 py-2 text-[12px] font-medium text-red-300">
+    <div className="tone-danger tone-panel rounded-lg border">
+      <div className="tone-danger flex items-center gap-1.5 border-b px-3 py-2 text-[12px] font-medium">
         <AlertTriangle size={13} className="shrink-0" /> 影响预览
         <span className="ml-1 font-normal text-[11px] opacity-75">
           （逐条来自内核自己的卸载入口）
@@ -310,14 +310,14 @@ export function ImpactPreview({ action }: { action: ActionDef }) {
       </div>
       <div className="grid gap-3 p-3 sm:grid-cols-2">
         <div>
-          <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-red-300">
+          <div className="tone-danger mb-1 flex items-center gap-1 text-[11px] font-medium">
             <Trash2 size={11} /> 会删除
           </div>
           {deletes.length ? (
             <ul className="space-y-1">
               {deletes.map((d, i) => (
                 <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
-                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-red-400/70" />
+                  <span className="bg-danger/70 mt-1.5 h-1 w-1 shrink-0 rounded-full" />
                   <span className="min-w-0 break-words">{d}</span>
                 </li>
               ))}
@@ -327,14 +327,14 @@ export function ImpactPreview({ action }: { action: ActionDef }) {
           )}
         </div>
         <div>
-          <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-emerald-300">
+          <div className="tone-ok mb-1 flex items-center gap-1 text-[11px] font-medium">
             <CheckCircle2 size={11} /> 会保留
           </div>
           {keeps.length ? (
             <ul className="space-y-1">
               {keeps.map((k, i) => (
                 <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
-                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-emerald-400/70" />
+                  <span className="bg-ok/70 mt-1.5 h-1 w-1 shrink-0 rounded-full" />
                   <span className="min-w-0 break-words">{k}</span>
                 </li>
               ))}

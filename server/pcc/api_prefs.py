@@ -1,26 +1,62 @@
-"""站点与账户偏好接口：网页标题自定义、用户名/头像修改。"""
+"""站点与账户偏好接口：网页标题、品牌、外观主题、用户名/头像修改。"""
 from __future__ import annotations
+
+import os
 
 from . import prefs, util
 from .context import Ctx
 from .util import ApiError, bad_request, conflict, forbidden
-from .web import Request
+from .web import Request, Response
 
 
 def register(router, ctx: Ctx) -> None:
 
+    # 首屏把外观变量注入 index.html（CSP 不允许内联脚本，故走行内 <style>）
+    router.html_inject = lambda html: prefs.inject_appearance_html(ctx.db, html)
+
     # ------------------------------------------------------------ 站点信息（公开）
     @router.get("/api/site", auth="public")
     def site(req: Request):
-        """登录页也要显示标题，所以是 public；只返回展示用文案。"""
+        """登录页也要显示品牌与主色，所以是 public；只返回展示用文案与色值。"""
         return prefs.site_info(ctx.db)
+
+    # ------------------------------------------------------------ 品牌 Logo（公开）
+    @router.get("/api/site/logo", auth="public")
+    def site_logo(req: Request):
+        """登录页在未登录状态就要显示 logo，所以是 public。
+
+        只按 ``settings`` 里登记的文件名读白名单路径（``logo.png`` / ``logo.svg``），
+        不拼接任何请求参数，避免路径穿越。
+        """
+        path = prefs.logo_file_path(ctx.db)
+        if path is None:
+            raise ApiError(404, "not_found", "no logo uploaded")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        st = os.stat(path)
+        ctype = "image/png" if path.endswith(".png") else "image/svg+xml"
+        headers = [
+            ("Cache-Control", "no-cache"),
+            ("ETag", f'"{int(st.st_mtime)}-{st.st_size}"'),
+        ]
+        if ctype == "image/svg+xml":
+            # SVG 会被浏览器当文档渲染，锁死其可加载的资源（logo 用 <img> 引用）
+            headers.append(("Content-Security-Policy",
+                            "default-src 'none'; style-src 'unsafe-inline'"))
+        return Response(status=200, body=data, content_type=ctype, headers=headers)
 
     # ------------------------------------------------------------ 站点设置（管理员）
     @router.get("/api/system/settings")
     def get_settings(req: Request):
         ctx.auth.require_admin(req)
         info = prefs.site_info(ctx.db)
-        return {"site": info, "avatars": list(prefs.AVATAR_PRESETS)}
+        return {
+            "site": info,
+            "appearance": prefs.appearance_info(ctx.db, with_palettes=True),
+            "palettes": prefs.appearance_info(ctx.db, with_palettes=True)["palettes"],
+            "modes": list(prefs.MODES),
+            "avatars": list(prefs.AVATAR_PRESETS),
+        }
 
     @router.put("/api/system/settings")
     def put_settings(req: Request):
@@ -41,6 +77,89 @@ def register(router, ctx: Ctx) -> None:
         ctx.db.audit(req.ctx["user"]["username"], "system.settings.update",
                      ip=req.client_ip, detail=info)
         return {"ok": True, "site": info}
+
+    # ------------------------------------------------------------ 外观与品牌（管理员）
+    def _audit(req: Request, action: str, detail: dict) -> None:
+        ctx.db.audit(req.ctx["user"]["username"], action,
+                     ip=req.client_ip, detail=util.redact(detail))
+
+    @router.get("/api/system/appearance")
+    def get_appearance(req: Request):
+        ctx.auth.require_admin(req)
+        return {"appearance": prefs.appearance_info(ctx.db, with_palettes=True),
+                "modes": list(prefs.MODES)}
+
+    @router.get("/api/prefs")
+    def get_prefs(req: Request):
+        """admin 读取"站点 + 外观"偏好的稳定入口（运维/验收脚本用）。
+
+        与 ``/api/system/settings`` 同源同数据，只是键名更短；不改默认观感，
+        也不替代公开的 ``/api/site``。
+        """
+        ctx.auth.require_admin(req)
+        return {
+            "site": prefs.site_info(ctx.db),
+            "appearance": prefs.appearance_info(ctx.db, with_palettes=True),
+            "modes": list(prefs.MODES),
+            "palettes": prefs.appearance_info(ctx.db, with_palettes=True)["palettes"],
+        }
+
+    @router.put("/api/system/appearance")
+    def put_appearance(req: Request):
+        """保存主题/品牌。变更即时生效由前端注入 CSS 变量完成，这里只落库。
+
+        warning 非空表示「存下去了但可读性有问题」（对比度 2.0–4.5:1），
+        前端要原样提示用户，不能吞掉。
+        """
+        ctx.auth.require_admin(req)
+        ctx.auth.check_csrf(req)
+        body = req.json()
+        if not isinstance(body, dict):
+            raise bad_request("body 必须是对象")
+        for key in ("brand", "tagline", "mode", "primary", "primary_hex"):
+            if key in body and body[key] is not None and not isinstance(body[key], str):
+                raise bad_request(f"{key} 必须是字符串")
+        if "login_ambient" in body and not isinstance(body["login_ambient"], bool):
+            raise bad_request("login_ambient 必须是布尔值")
+        result = prefs.save_appearance(
+            ctx.db,
+            primary=body.get("primary"),
+            primary_hex=body.get("primary_hex"),
+            mode=body.get("mode"),
+            brand=body.get("brand"),
+            tagline=body.get("tagline"),
+            login_ambient=body.get("login_ambient"),
+        )
+        app = result["appearance"]
+        _audit(req, "prefs.appearance.update", {
+            "primary": app["primary"], "primary_hex": app["primary_hex"],
+            "mode": app["mode"], "brand": app["brand"],
+            "tagline": app["tagline"], "login_ambient": app["login_ambient"],
+            "logo": app.get("logo"),
+        })
+        return {"ok": True, "appearance": app, "warning": result["warning"]}
+
+    @router.post("/api/system/appearance/logo")
+    def post_logo(req: Request):
+        """上传 logo（PNG/SVG ≤200KB）。审计只记文件名/大小，不记二进制。"""
+        ctx.auth.require_admin(req)
+        ctx.auth.check_csrf(req)
+        body = req.json()
+        data = prefs.decode_logo_payload(body if isinstance(body, dict) else {})
+        meta = prefs.save_logo(ctx.db, data)
+        _audit(req, "prefs.appearance.update",
+               {"logo": {"file": meta["file"], "size": meta["size"]}})
+        return {"ok": True, "logo": meta,
+                "appearance": prefs.appearance_info(ctx.db, with_palettes=True)}
+
+    @router.delete("/api/system/appearance/logo")
+    def delete_logo(req: Request):
+        ctx.auth.require_admin(req)
+        ctx.auth.check_csrf(req)
+        prefs.clear_logo(ctx.db)
+        _audit(req, "prefs.appearance.update", {"logo": None})
+        return {"ok": True,
+                "appearance": prefs.appearance_info(ctx.db, with_palettes=True)}
 
     # ------------------------------------------------------------ 个人资料
     @router.get("/api/me/profile")

@@ -381,8 +381,8 @@ const AVATAR_BG: Record<string, string> = {
   warn: 'bg-warn text-white',
   info: 'bg-info text-white',
   danger: 'bg-danger text-white',
-  violet: 'bg-[#7c3aed] text-white',
-  slate: 'bg-slate-500 text-white',
+  violet: 'bg-tag-violet text-white',
+  slate: 'bg-tag-slate text-white',
 }
 
 export function Avatar({ name, avatar, size = 26 }: {

@@ -37,6 +37,24 @@
     --danger-soft: 254 242 242;
     --info: 2 132 199;
     --info-soft: 240 249 255;
+
+    /* 主色 hex（渐变/光斑用；rgb 三元组见 --accent）。
+       运行时由 prefs 的外观变量覆盖，这里只是服务端注入前的默认值。 */
+    --pcc-primary: #4f46e5;
+
+    /* 代码块 / 终端类深色面板：与浅色深色模式无关，始终深色 */
+    --code-bg: 8 9 13;
+    --code-fg: 226 232 240;
+    --code-ok: 52 211 153;
+    --log-dim: 71 85 105;
+    --log-meta: 56 189 248;
+    --log-progress: 167 139 250;
+    --log-err: 252 165 165;
+
+    /* 身份色（头像预设等，和语义色分开；不参与主题切换） */
+    --tag-violet: 124 58 237;
+    --tag-slate: 100 116 139;
+    --tag-red: 239 68 68;
   }
 
   .dark {
@@ -62,6 +80,21 @@
     --danger-soft: 46 22 24;
     --info: 56 189 248;
     --info-soft: 14 36 48;
+
+    --pcc-primary: #818cf8;
+
+    --code-bg: 8 9 13;
+    --code-fg: 226 232 240;
+    --code-ok: 52 211 153;
+    --log-dim: 71 85 105;
+    --log-meta: 56 189 248;
+    --log-progress: 167 139 250;
+    --log-err: 252 165 165;
+
+    /* 身份色（头像预设等，和语义色分开；不参与主题切换） */
+    --tag-violet: 124 58 237;
+    --tag-slate: 100 116 139;
+    --tag-red: 239 68 68;
   }
 
   * { border-color: rgb(var(--line)); }
@@ -182,4 +215,158 @@
 }
 [data-terminal-workspace] .xterm-viewport {
   overscroll-behavior: contain;
+}
+
+/* ===========================================================================
+   语义色收敛（Task 3.3）
+   以前页面里散落 `text-red-300` / `bg-amber-500/10` / `border-emerald-500/30`
+   这类硬编码调色板类，浅色模式下红 300 压在白卡上几乎看不清。
+   现在只保留四个语义类：成功 / 警告 / 错误 / 中性，各自一条 CSS 变量。
+     .tone-ok .tone-warn .tone-danger .tone-neutral   → 文字色（--tone）
+     + .tone-panel                                    → 同时上边框与柔和底色
+     + .tone-dot                                      → 用作状态圆点
+   =========================================================================== */
+@layer components {
+  .tone-ok { --tone: var(--ok); --tone-soft: var(--ok-soft); color: rgb(var(--tone)); }
+  .tone-warn { --tone: var(--warn); --tone-soft: var(--warn-soft); color: rgb(var(--tone)); }
+  .tone-danger { --tone: var(--danger); --tone-soft: var(--danger-soft); color: rgb(var(--tone)); }
+  .tone-neutral { --tone: var(--muted); --tone-soft: var(--elevated); color: rgb(var(--tone)); }
+
+  .tone-panel {
+    border-color: rgb(var(--tone) / 0.32);
+    background-color: rgb(var(--tone-soft) / 0.9);
+  }
+  .tone-dot { background-color: rgb(var(--tone)); }
+  .tone-rule { border-color: rgb(var(--tone) / 0.22); }
+  /* 代码块 / 终端类面板：始终深色，不跟随主题（和 xterm 自身的配色调一致） */
+  .code-block { background-color: rgb(var(--code-bg)); color: rgb(var(--code-fg)); }
+}
+
+/* ===========================================================================
+   登录页氛围（Task 2）
+   - 纯 CSS/SVG：渐变 + 光斑 + 微粒 + 网格，零外链图片、零新依赖
+   - 动效极轻（20–36s 漂移），`prefers-reduced-motion` 下全部静止
+   - 关闭方式：后台「登录页氛围效果」开关，或登录页右下角「关掉背景」
+   =========================================================================== */
+.login-shell {
+  position: relative;
+  display: flex;
+  min-height: 100vh;
+  overflow: hidden;
+  background-color: rgb(var(--bg));
+}
+.login-ambient {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+/* 底色：两层大范围径向渐变，色相全部来自语义变量 → 换主色时一起变 */
+.login-ambient-base {
+  position: absolute;
+  inset: -10%;
+  background:
+    radial-gradient(58% 55% at 16% 18%, rgb(var(--accent) / 0.20), transparent 62%),
+    radial-gradient(48% 48% at 84% 26%, rgb(var(--info) / 0.16), transparent 64%),
+    radial-gradient(52% 50% at 72% 92%, rgb(var(--warn) / 0.10), transparent 60%);
+}
+.login-blob {
+  position: absolute;
+  border-radius: 999px;
+  filter: blur(64px);
+  opacity: .55;
+  will-change: transform;
+}
+.login-blob-a {
+  left: -8%; top: -6%;
+  height: 46vmax; width: 46vmax;
+  background: radial-gradient(circle at 30% 30%, rgb(var(--accent) / 0.55), transparent 68%);
+  animation: pcc-drift-a 34s ease-in-out infinite alternate;
+}
+.login-blob-b {
+  right: -12%; top: 6%;
+  height: 40vmax; width: 40vmax;
+  background: radial-gradient(circle at 60% 40%, rgb(var(--info) / 0.42), transparent 70%);
+  animation: pcc-drift-b 42s ease-in-out infinite alternate;
+}
+.login-blob-c {
+  left: 30%; bottom: -18%;
+  height: 38vmax; width: 38vmax;
+  background: radial-gradient(circle at 50% 50%, rgb(var(--accent-ink) / 0.34), transparent 72%);
+  animation: pcc-drift-c 28s ease-in-out infinite alternate;
+}
+/* 细网格：给"插画"一点结构，靠遮罩淡出，不抢文字 */
+.login-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, rgb(var(--line-strong) / 0.28) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(var(--line-strong) / 0.28) 1px, transparent 1px);
+  background-size: 46px 46px;
+  mask-image: radial-gradient(68% 62% at 22% 24%, #000 0%, transparent 78%);
+  -webkit-mask-image: radial-gradient(68% 62% at 22% 24%, #000 0%, transparent 78%);
+  opacity: .5;
+}
+/* 微粒：内联 SVG（固定坐标，无随机），只做透明度呼吸 */
+.login-dust { position: absolute; inset: 0; opacity: .8; }
+.login-dust circle { animation: pcc-twinkle 6s ease-in-out infinite; }
+.login-dust circle:nth-child(2n) { animation-duration: 7.5s; animation-delay: .6s; }
+.login-dust circle:nth-child(3n) { animation-duration: 9s; animation-delay: 1.2s; }
+.login-dust circle:nth-child(4n) { animation-duration: 5.2s; animation-delay: .3s; }
+
+@keyframes pcc-drift-a {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(6%, 5%, 0) scale(1.10); }
+}
+@keyframes pcc-drift-b {
+  from { transform: translate3d(0, 2%, 0) scale(1.04); }
+  to { transform: translate3d(-7%, -4%, 0) scale(1); }
+}
+@keyframes pcc-drift-c {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(-5%, -7%, 0) scale(1.08); }
+}
+@keyframes pcc-twinkle { 0%, 100% { opacity: .25; } 50% { opacity: .9; } }
+
+.login-card { animation: pcc-rise .42s cubic-bezier(.2, .7, .3, 1) both; }
+@keyframes pcc-rise {
+  from { opacity: 0; transform: translateY(10px) scale(.995); }
+  to { opacity: 1; transform: none; }
+}
+
+/* 尊重系统的「减少动态效果」 */
+@media (prefers-reduced-motion: reduce) {
+  .login-blob, .login-blob-a, .login-blob-b, .login-blob-c,
+  .login-dust circle, .login-card, .animate-in, .live-dot,
+  .pcc-route-progress { animation: none !important; }
+  .login-card { opacity: 1; transform: none; }
+}
+
+/* ------------------------------------------------ 路由级 loading（Task 3.2） */
+.pcc-route-progress {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  z-index: 70;
+  height: 2px;
+  transform-origin: 0 50%;
+  background: linear-gradient(90deg,
+    rgb(var(--accent) / 0.2), rgb(var(--accent)), rgb(var(--accent) / 0.25));
+  animation: pcc-progress 520ms cubic-bezier(.4, 0, .2, 1) both;
+  pointer-events: none;
+}
+@keyframes pcc-progress {
+  0% { transform: scaleX(.04); opacity: 1; }
+  60% { transform: scaleX(.72); opacity: 1; }
+  100% { transform: scaleX(1); opacity: 0; }
+}
+.skel {
+  border-radius: 8px;
+  background: linear-gradient(90deg,
+    rgb(var(--elevated)) 25%, rgb(var(--line) / 0.55) 37%, rgb(var(--elevated)) 63%);
+  background-size: 400% 100%;
+  animation: pcc-skel 1.3s ease-in-out infinite;
+}
+@keyframes pcc-skel {
+  from { background-position: 100% 50%; }
+  to { background-position: 0 50%; }
 }

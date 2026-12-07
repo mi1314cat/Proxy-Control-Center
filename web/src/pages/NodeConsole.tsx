@@ -66,9 +66,9 @@ const STATUS_TEXT: Record<PageStatus, string> = {
 
 const STATUS_CLS: Record<PageStatus, string> = {
   idle: 'bg-muted/40',
-  connecting: 'bg-amber-400',
-  connected: 'bg-emerald-500',
-  closed: 'bg-red-500',
+  connecting: 'bg-warn',
+  connected: 'bg-ok',
+  closed: 'bg-danger',
 }
 
 /* 小控件：顶部工具栏里的「标签 + 下拉」 */
@@ -439,7 +439,7 @@ export default function NodeConsole() {
       <div className="flex h-full items-center justify-center p-4">
         <div className="w-full max-w-lg rounded-xl border border-line bg-surface p-4">
           <div className="mb-2 text-sm font-semibold">无法加载交互终端</div>
-          <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] leading-relaxed text-red-300">
+          <div className="tone-danger tone-panel mb-3 rounded-lg border px-3 py-2 text-[12px] leading-relaxed">
             {loadErr}
           </div>
           <button className="btn-outline btn-sm" onClick={() => void loadActions()}>
@@ -723,8 +723,8 @@ export default function NodeConsole() {
             className={clsx(
               'flex items-start gap-2 border-t px-3 py-1.5 text-[11.5px] leading-relaxed',
               flash.kind === 'ok'
-                ? 'border-emerald-500/20 bg-emerald-500/8 text-emerald-300'
-                : 'border-red-500/25 bg-red-500/10 text-red-300',
+                ? 'tone-ok tone-panel'
+                : 'tone-danger tone-panel',
             )}
           >
             <span className="mt-px shrink-0">{flash.kind === 'ok' ? '✓' : '✕'}</span>
@@ -744,7 +744,7 @@ export default function NodeConsole() {
         {!session && (needsConfirm || legacyParamCount > 0 || openErr) && (
           <div className="border-t border-line/70 bg-bg/40 px-3 py-2">
             {legacyParamCount > 0 && (
-              <div className="mb-2 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-300">
+              <div className="tone-warn tone-panel mb-2 flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] leading-relaxed">
                 <AlertTriangle size={12} className="mt-0.5 shrink-0" />
                 <span className="min-w-0">
                   该交互动作在清单里仍声明了 {legacyParamCount} 个参数。按新规范网页终端不渲染参数表单，
@@ -767,7 +767,7 @@ export default function NodeConsole() {
               </div>
             )}
             {needsConfirm && action && (
-              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/8 px-2.5 py-1.5">
+              <label className="tone-danger tone-panel flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-1.5">
                 <input
                   type="checkbox"
                   className="mt-0.5 h-3.5 w-3.5 accent-red-500"
@@ -781,7 +781,7 @@ export default function NodeConsole() {
               </label>
             )}
             {openErr && (
-              <div className="mt-2 flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-red-300">
+              <div className="tone-danger tone-panel mt-2 flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px] leading-relaxed">
                 <AlertTriangle size={12} className="mt-0.5 shrink-0" />
                 <span className="min-w-0 break-words">{openErr}</span>
               </div>
@@ -791,7 +791,7 @@ export default function NodeConsole() {
       </div>
 
       {/* ============================================================ 终端区域 */}
-      <div data-testid="terminal-area" className="min-h-0 flex-1 overflow-hidden bg-[#0a0c12]">
+      <div data-testid="terminal-area" className="min-h-0 flex-1 overflow-hidden bg-code-bg">
         {session ? (
           <Terminal
             key={session.session_id}
@@ -840,7 +840,7 @@ export default function NodeConsole() {
             )}
 
             {host && !host.online && (
-              <div className="max-w-xl rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-left text-[11.5px] leading-relaxed text-amber-300">
+              <div className="tone-warn tone-panel max-w-xl rounded-lg border px-3 py-2 text-left text-[11.5px] leading-relaxed">
                 <div className="mb-1 flex items-center gap-1.5 font-medium">
                   <AlertTriangle size={12} /> 主机当前标记为不可达
                 </div>
@@ -855,7 +855,7 @@ export default function NodeConsole() {
             )}
 
             {createIntent && project && !createAction && (
-              <div className="max-w-xl rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-left text-[11.5px] leading-relaxed text-amber-300">
+              <div className="tone-warn tone-panel max-w-xl rounded-lg border px-3 py-2 text-left text-[11.5px] leading-relaxed">
                 <div className="mb-1 flex items-center gap-1.5 font-medium">
                   <AlertTriangle size={12} /> 该项目没有登记交互式创建入口
                 </div>
@@ -867,7 +867,7 @@ export default function NodeConsole() {
             )}
 
             {showCreateReady && createAction && (
-              <div className="max-w-xl rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-[11.5px] leading-relaxed text-emerald-300">
+              <div className="tone-ok tone-panel max-w-xl rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed text-code-ok">
                 已定位到「{createAction.title}」菜单：打开终端后会直接运行原项目脚本。
               </div>
             )}
@@ -889,7 +889,7 @@ export default function NodeConsole() {
           </button>
           <button
             type="button"
-            className="btn-outline btn-sm text-red-300 hover:bg-red-500/10"
+            className="tone-danger btn-outline btn-sm hover:bg-danger/10"
             onClick={() => void endCurrent()}
             disabled={!session}
             title="结束服务端 PTY 会话（中断终端里正在运行的原项目菜单）"
@@ -935,7 +935,7 @@ export default function NodeConsole() {
             {session && <span className="font-mono">pid {pid ?? '—'}</span>}
             {size && <span className="font-mono">{size.cols}×{size.rows}</span>}
             {exitCode !== null && (
-              <span className={clsx('font-mono', exitCode === 0 ? 'text-emerald-400' : 'text-red-400')}>
+              <span className={clsx('font-mono', exitCode === 0 ? 'tone-ok' : 'tone-danger')}>
                 退出码 {exitCode}
               </span>
             )}

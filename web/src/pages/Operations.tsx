@@ -154,8 +154,8 @@ function Mini({ label, value, tone }: { label: string; value: number; tone?: str
     <div className="card px-3 py-2.5">
       <div className="text-[10.5px] text-muted">{label}</div>
       <div className={clsx('mt-0.5 text-lg font-semibold tabular-nums',
-        tone === 'ok' ? 'text-emerald-400' : tone === 'bad' ? 'text-red-400'
-          : tone === 'warn' ? 'text-amber-400' : tone === 'info' ? 'text-sky-400' : '')}>{value}</div>
+        tone === 'ok' ? 'tone-ok' : tone === 'bad' ? 'tone-danger'
+          : tone === 'warn' ? 'tone-warn' : tone === 'info' ? 'text-info' : '')}>{value}</div>
     </div>
   )
 }

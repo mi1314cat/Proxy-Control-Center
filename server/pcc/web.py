@@ -169,6 +169,9 @@ class Router:
         self.static_dir: str | None = None
         self.before: list[Callable[[Request], Any]] = []
         self.on_error: Callable | None = None
+        #: ``html -> html``：给 index.html 做首屏注入（外观 CSS 变量、品牌名）。
+        #: 由 api_prefs 注册；None 表示原样返回。
+        self.html_inject: Callable[[str], str] | None = None
         self._lock = threading.Lock()
 
     def route(self, method: str, pattern: str, auth: str = "user"):
@@ -222,7 +225,8 @@ _MIME = {
 }
 
 
-def serve_static(root: str, path: str, method: str) -> Response:
+def serve_static(root: str, path: str, method: str,
+                 inject: Callable[[str], str] | None = None) -> Response:
     rel = urllib.parse.unquote(path).lstrip("/")
     if not rel:
         rel = "index.html"
@@ -237,13 +241,15 @@ def serve_static(root: str, path: str, method: str) -> Response:
         if "." not in posixpath.basename(rel):
             idx = os.path.join(root, "index.html")
             if os.path.isfile(idx):
-                return _file_response(idx, "index.html", method, cache=False)
+                return _file_response(idx, "index.html", method, cache=False,
+                                      inject=inject)
         raise ApiError(404, "not_found", f"not found: {path}")
     cache = bool(re.search(r"/assets/[^/]+-[A-Za-z0-9_-]{8}\.", rel))
-    return _file_response(full, rel, method, cache=cache)
+    return _file_response(full, rel, method, cache=cache, inject=inject)
 
 
-def _file_response(full: str, rel: str, method: str, cache: bool) -> Response:
+def _file_response(full: str, rel: str, method: str, cache: bool,
+                   inject: Callable[[str], str] | None = None) -> Response:
     ext = os.path.splitext(full)[1].lower()
     ctype = _MIME.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
     st = os.stat(full)
@@ -252,11 +258,18 @@ def _file_response(full: str, rel: str, method: str, cache: bool) -> Response:
     if rel.endswith(".html"):
         # 子路径挂载：把 <base href="/"> 改写成 /pcc/，让相对静态资源与 SPA
         # 深层路由都能正确解析。未挂载时保持原样。
+        text = data.decode("utf-8", errors="replace")
         mount = _mount_path()
         if mount:
-            text = data.decode("utf-8", errors="replace")
             text = text.replace('<base href="/"', f'<base href="{mount}/"')
-            data = text.encode("utf-8")
+        # 外观注入（admin 配置的主色/品牌名）：CSP 不允许内联脚本，
+        # 所以在服务端把 CSS 变量与 <title> 写进首屏 HTML，避免闪色。
+        if inject is not None:
+            try:
+                text = inject(text)
+            except Exception:  # noqa: BLE001 - 外观注入失败不能让整页 500
+                pass
+        data = text.encode("utf-8")
     headers = [
         ("Cache-Control", "public, max-age=31536000, immutable" if cache else "no-cache"),
         ("Last-Modified", email.utils.formatdate(st.st_mtime, usegmt=True)),
@@ -578,7 +591,8 @@ class App:
         route, params = self.router.match(method, req.path)
         if route is None:
             if self.router.static_dir and not req.path.startswith("/api/"):
-                return serve_static(self.router.static_dir, req.path, req.method)
+                return serve_static(self.router.static_dir, req.path, req.method,
+                                    inject=getattr(self.router, "html_inject", None))
             raise ApiError(404, "not_found", f"no route for {req.path}")
         req.params = params or {}
         req.route = route

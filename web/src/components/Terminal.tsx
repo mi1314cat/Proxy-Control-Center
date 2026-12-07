@@ -410,16 +410,16 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
   const connecting = status === 'connecting'
 
   return (
-    <div ref={rootRef} className="flex h-full min-h-0 w-full flex-col bg-[#0a0c12]">
+    <div ref={rootRef} className="flex h-full min-h-0 w-full flex-col bg-code-bg">
       {/* 断线/连接横幅：在文档流里，不遮挡终端内容 */}
       {connecting && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-amber-500/20 bg-amber-500/8 px-3 py-1.5 text-[11.5px] text-amber-300">
-          <span className="inline-block h-3 w-3 shrink-0 animate-spin rounded-full border border-amber-400/60 border-t-transparent" />
+        <div className="tone-warn tone-panel flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-[11.5px]">
+          <span className="border-warn/60 inline-block h-3 w-3 shrink-0 animate-spin rounded-full border border-t-transparent" />
           正在连接终端…
         </div>
       )}
       {closed && (
-        <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-red-500/25 bg-red-500/10 px-3 py-1.5 text-[11.5px] leading-relaxed text-red-300">
+        <div className="tone-danger tone-panel flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-1.5 text-[11.5px] leading-relaxed">
           <span className="font-medium">{exitCode === null ? '连接已断开' : '会话已结束'}</span>
           {exitCode !== null && (
             <span className="font-mono text-[11px]">退出码 {exitCode}{signalHint(exitCode)}</span>
@@ -428,7 +428,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
           {onReconnect && (
             <button
               type="button"
-              className="btn-outline btn-sm ml-auto shrink-0 border-red-500/30 text-red-200 hover:bg-red-500/15"
+              className="tone-danger btn-outline btn-sm ml-auto shrink-0 hover:bg-danger/15"
               onClick={onReconnect}
               disabled={reconnectBusy}
               title="结束当前会话并创建一条全新的 PTY 会话"

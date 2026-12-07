@@ -4,11 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark light" />
+    <!-- 主色/主题由服务端注入 :root 变量后，由 theme.ts 同步这个值 -->
+    <meta name="theme-color" content="#4f46e5" />
     <!-- 子路径挂载时服务端会把 href 改写成 /pcc/；开发模式保持 / -->
     <base href="/" />
+    <!-- 服务端会把 title 换成后台配置的品牌名（未配置时就是默认值） -->
     <title>Proxy Control Center</title>
-    <script type="module" crossorigin src="./assets/index-BFtdmkW6.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DOHCMemc.css">
+    <script type="module" crossorigin src="./assets/index-r88kBRto.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/react-vendor-5T-IhJ1s.js">
+    <link rel="modulepreload" crossorigin href="./assets/icons-PmEXAxY8.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-D_uOX14y.css">
   </head>
   <body>
     <div id="root"></div>

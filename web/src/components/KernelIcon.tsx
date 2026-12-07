@@ -17,9 +17,10 @@ const LOGOS: Record<string, { src: string; bg?: string }> = {
   hysteria2: { src: hysteria2Logo },
 }
 
+// 身份色（不是状态语义）：未收录图标的服务用首字母色块，颜色走 --tag-* token
 const FALLBACK_COLORS: Record<string, string> = {
-  'share-service': '#ef4444',
-  default: '#64748b',
+  'share-service': 'rgb(var(--tag-red))',
+  default: 'rgb(var(--tag-slate))',
 }
 
 const SIZES = {

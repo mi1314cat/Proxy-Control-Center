@@ -185,7 +185,7 @@ export default function Deploy() {
                   {k.script || k.install_dir || '—'}
                 </div>
                 {!k.available && (
-                  <div className="mt-1 text-[10.5px] leading-relaxed text-amber-300">{k.reason}</div>
+                  <div className="tone-warn mt-1 text-[10.5px] leading-relaxed">{k.reason}</div>
                 )}
               </div>
             </label>
@@ -232,7 +232,7 @@ export default function Deploy() {
             {plan.warnings.length > 0 && (
               <div className="space-y-1">
                 {plan.warnings.map((w, i) => (
-                  <div key={i} className="flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 text-[11.5px] text-amber-300">
+                  <div key={i} className="tone-warn tone-panel flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px]">
                     <AlertTriangle size={12} className="mt-0.5 shrink-0" /> {w}
                   </div>
                 ))}
@@ -280,7 +280,7 @@ export default function Deploy() {
               <button className="btn-primary btn-sm" onClick={() => void doRun()} disabled={running || !plan.ok}>
                 {running ? <Spinner /> : <Play size={14} />} 确认执行
               </button>
-              <span className="text-[11px] text-amber-300">
+              <span className="tone-warn text-[11px]">
                 会真实修改本机代理配置；默认不覆盖已有节点
               </span>
             </div>
@@ -296,13 +296,13 @@ export default function Deploy() {
             {results.map((r) => (
               <div key={r.kernel} className={clsx(
                 'rounded-lg border px-3 py-2',
-                r.ok ? 'border-emerald-500/30 bg-emerald-500/5'
+                r.ok ? 'tone-ok tone-panel'
                   : r.stage === 'skipped' ? 'border-line'
-                    : 'border-red-500/30 bg-red-500/5')}>
+                    : 'tone-danger tone-panel')}>
                 <div className="flex items-center gap-2">
-                  {r.ok ? <CheckCircle2 size={13} className="text-emerald-400" />
+                  {r.ok ? <CheckCircle2 size={13} className="tone-ok" />
                     : r.stage === 'skipped' ? <CircleSlash size={13} className="text-muted" />
-                      : <XCircle size={13} className="text-red-400" />}
+                      : <XCircle size={13} className="tone-danger" />}
                   <span className="text-[12.5px] font-medium">{KERNEL_LABEL[r.kernel] ?? r.kernel}</span>
                   <Badge tone={r.ok ? 'ok' : r.stage === 'skipped' ? 'neutral' : 'bad'}>{r.stage}</Badge>
                   <span className="ml-auto text-[10.5px] text-muted">{r.duration}s</span>
@@ -314,7 +314,7 @@ export default function Deploy() {
                   </div>
                 )}
                 {r.stdout_tail && (
-                  <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-[#08090d] p-2 font-mono text-[10px] text-muted">
+                  <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded code-block p-2 font-mono text-[10px] text-muted">
                     {r.stdout_tail}
                   </pre>
                 )}

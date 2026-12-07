@@ -1447,7 +1447,7 @@ function LifecycleCard({ name, role, installed, lifecycle, onRun }:
             </button>
           </>}>
           <div className="space-y-3">
-            <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[11.5px] leading-relaxed text-amber-300">
+            <div className="tone-warn tone-panel flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[11.5px] leading-relaxed">
               <AlertTriangle size={14} className="mt-0.5 shrink-0" />
               <div>
                 这次卸载由<b className="text-ink">内核自己的卸载脚本</b>执行：下一步会打开网页终端，

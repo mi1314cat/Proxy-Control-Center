@@ -109,7 +109,7 @@ export default function Subscription() {
         }
       />
       {err && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">{err}</div>
+        <div className="tone-danger tone-panel rounded-lg border px-3 py-2 text-[12px]">{err}</div>
       )}
 
       {/* 通道状态 */}
@@ -121,12 +121,12 @@ export default function Subscription() {
             const c = channels[k]
             return (
               <div key={k} className={clsx('rounded-lg border p-3',
-                c?.available ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-line')}>
+                c?.available ? 'tone-ok tone-panel' : 'border-line')}>
                 <div className="flex items-center justify-between">
                   <span className="text-[12.5px] font-medium">{KERNEL_LABEL[k]}</span>
                   {c?.available
-                    ? <CheckCircle2 size={14} className="text-emerald-400" />
-                    : <AlertTriangle size={14} className="text-amber-400" />}
+                    ? <CheckCircle2 size={14} className="tone-ok" />
+                    : <AlertTriangle size={14} className="tone-warn" />}
                 </div>
                 <div className="mt-1 truncate font-mono text-[10.5px] text-muted">
                   {c?.available ? `${c.format} · ${c.count} 个 · ${c.bytes} B` : (c?.reason || '无产物')}
@@ -196,7 +196,7 @@ export default function Subscription() {
                           </button>
                         )}
                         <button className="btn-ghost btn-sm" title="删除" onClick={() => void act(r, 'delete')}>
-                          <Trash2 size={13} className="text-red-400" />
+                          <Trash2 size={13} className="tone-danger" />
                         </button>
                       </div>
                     </td>
@@ -214,11 +214,11 @@ export default function Subscription() {
 
       <Modal open={!!justCreated} onClose={() => setJustCreated(null)} title="订阅已创建">
         <div className="space-y-3">
-          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-300">
+          <div className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11.5px]">
             完整链接只显示这一次。服务端只保存令牌哈希，无法再次还原。
           </div>
-          <div className="rounded-lg bg-[#08090d] p-3">
-            <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-300">
+          <div className="code-block rounded-lg p-3">
+            <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-code-ok">
               {justCreated?.url}
             </pre>
           </div>
@@ -294,8 +294,8 @@ function CreateModal({ open, onClose, channels, onCreated }: {
                   <input type="checkbox" checked={kernels.includes(k)} onChange={() => toggle(k)} />
                   <span className="flex-1">{KERNEL_LABEL[k]}</span>
                   {c?.available
-                    ? <span className="text-[10px] text-emerald-400">可用</span>
-                    : <span className="text-[10px] text-amber-400">缺产物</span>}
+                    ? <span className="tone-ok text-[10px]">可用</span>
+                    : <span className="tone-warn text-[10px]">缺产物</span>}
                 </label>
               )
             })}

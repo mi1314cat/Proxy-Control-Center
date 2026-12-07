@@ -115,7 +115,7 @@ export default function Security() {
               <p>· Agent 密钥以服务端主密钥派生的密钥流包装后存库，不落明文。</p>
               <p>· Agent 只能执行清单中登记的动作，参数按清单 schema 校验，命令以 argv 数组执行，从不拼接 shell 字符串。</p>
               <p>· 所有敏感字段在日志与 API 输出中脱敏。</p>
-              <p className="text-amber-400/90">· 默认只监听回环地址；请通过反向代理或 VPN 暴露管理入口。</p>
+              <p className="tone-warn">· 默认只监听回环地址；请通过反向代理或 VPN 暴露管理入口。</p>
             </div>
           </Card>
         </div>

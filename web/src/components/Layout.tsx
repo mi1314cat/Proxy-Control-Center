@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { Suspense, useEffect, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import {
@@ -7,6 +7,8 @@ import {
 } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
 import { Avatar, Badge } from './ui'
+import { BrandMark } from './BrandMark'
+import { PageSkeleton, RouteProgress } from './Loading'
 
 interface NavItem { to: string; icon: LucideIcon; text: string; end?: boolean }
 interface NavGroup { label?: string; items: NavItem[] }
@@ -46,7 +48,7 @@ const CLIENT_NAV: NavGroup[] = [
 ]
 
 export default function Layout() {
-  const { me, connected, logout, role, site } = useStore()
+  const { me, connected, logout, role, site, appearance } = useStore()
   const { theme, toggle } = useTheme()
   const [open, setOpen] = useState(false)
   const loc = useLocation()
@@ -65,14 +67,12 @@ export default function Layout() {
         'fixed inset-y-0 left-0 z-40 flex w-[228px] shrink-0 flex-col border-r border-line bg-surface',
         'transition-transform duration-200 lg:static lg:translate-x-0',
         open ? 'translate-x-0' : '-translate-x-full')}>
-        {/* 品牌 */}
+        {/* 品牌（logo 来自数据目录；没有则用主色字母块） */}
         <div className="flex h-14 items-center gap-2.5 border-b border-line px-4">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent text-[13px] font-black text-white">
-            P
-          </div>
+          <BrandMark size={28} className="rounded-lg" />
           <div className="min-w-0 flex-1 leading-tight">
             <div className="truncate text-[12.5px] font-semibold" title={site.title}>
-              {site.title || 'Proxy Control Center'}
+              {appearance.brand || site.title || 'Proxy Control Center'}
             </div>
             <div className="truncate text-[10.5px] text-muted">
               {isServer ? 'Server · 服务端' : 'Client · 客户端'}
@@ -120,6 +120,13 @@ export default function Layout() {
           </div>
         </nav>
 
+        {/* 副标题/一句话说明（登录页与侧栏下方同一份文案） */}
+        {appearance.tagline && (
+          <div className="px-3.5 pb-2 text-[10px] leading-relaxed text-faint">
+            {appearance.tagline}
+          </div>
+        )}
+
         {/* 底部账户 */}
         <div className="border-t border-line px-3 py-2.5">
           <div className="mb-2 flex items-center gap-1.5 text-[10.5px] text-faint">
@@ -143,6 +150,8 @@ export default function Layout() {
       </aside>
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* 页面切换：细进度条（不白屏） */}
+        <RouteProgress />
         <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-3 border-b border-line bg-bg/85 px-4 backdrop-blur sm:px-6">
           <button className="btn-ghost btn-sm lg:hidden" onClick={() => setOpen(true)} aria-label="打开菜单">
             <Menu size={17} />
@@ -162,7 +171,10 @@ export default function Layout() {
           key={loc.pathname}
         >
           <div className={fullBleed ? 'flex min-h-0 flex-1 flex-col' : 'mx-auto w-full max-w-[1400px]'}>
-            <Outlet />
+            {/* 拆包后的页面 chunk 还没到时给骨架屏，而不是空白 */}
+            <Suspense fallback={<PageSkeleton />}>
+              <Outlet />
+            </Suspense>
           </div>
         </main>
       </div>

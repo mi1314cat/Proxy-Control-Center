@@ -341,7 +341,7 @@ export default function Egress() {
   return (
     <div className="space-y-4">
       {/* ------------------------------------------------ 顶部：红线 + 救命通道 */}
-      <div className="flex flex-wrap items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-[11.5px] leading-relaxed text-amber-300">
+      <div className="tone-warn tone-panel flex flex-wrap items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
         <AlertTriangle size={14} className="mt-0.5 shrink-0" />
         <span className="min-w-0 flex-1">
           安全红线：整机出网只写 <code className="font-mono">environment.d</code> /
@@ -376,7 +376,7 @@ export default function Egress() {
                 {st.candidate.host}:{st.candidate.port}
               </span>
             )}
-            {sys?.url && <span className="font-mono text-[11px] text-emerald-400">{sys.url}</span>}
+            {sys?.url && <span className="tone-ok font-mono text-[11px]">{sys.url}</span>}
             {sys && (
               sys.healthy
                 ? <Badge tone="ok" dot>文件格式正常</Badge>
@@ -409,7 +409,7 @@ export default function Egress() {
           </div>
 
           {(sys?.problems ?? []).length > 0 && (
-            <ul className="space-y-1 rounded-lg border border-red-500/30 bg-red-500/8 p-2 text-[11px] text-red-300">
+            <ul className="tone-danger tone-panel space-y-1 rounded-lg border p-2 text-[11px]">
               {(sys?.problems ?? []).map((p) => (
                 <li key={p} className="flex items-start gap-1.5"><XCircle size={12} className="mt-0.5 shrink-0" />{p}</li>
               ))}
@@ -419,7 +419,7 @@ export default function Egress() {
           {/* 最近一次应用 + 自检 */}
           {last && (
             <div className={clsx('rounded-lg border p-2 text-[11px]',
-              last.rolled_back ? 'border-red-500/30 bg-red-500/8' : 'border-line')}>
+              last.rolled_back ? 'tone-danger tone-panel' : 'border-line')}>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-muted">最近一次：</span>
                 <Badge tone={last.rolled_back ? 'bad' : last.applied ? 'ok' : 'warn'}>
@@ -451,7 +451,7 @@ export default function Egress() {
               {doctor.checks.map((c) => (
                 <div key={c.id} className="flex items-start gap-1.5 text-[11px]">
                   <span className={clsx('mt-1 h-1.5 w-1.5 shrink-0 rounded-full',
-                    c.level === 'ok' ? 'bg-emerald-400' : c.level === 'warn' ? 'bg-amber-400' : 'bg-red-400')} />
+                    c.level === 'ok' ? 'bg-ok' : c.level === 'warn' ? 'bg-warn' : 'bg-danger')} />
                   <span className="w-28 shrink-0 text-muted">{c.title}</span>
                   <span className="min-w-0 flex-1 break-words text-fg">{c.detail}</span>
                 </div>
@@ -504,7 +504,7 @@ export default function Egress() {
                 <code key={ip} className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10.5px]">{ip}</code>
               ))}
             <span className="text-faint">·</span>
-            <span className="text-amber-300">公网不要暴露（别把端口映射到公网）</span>
+            <span className="tone-warn">公网不要暴露（别把端口映射到公网）</span>
           </div>
           <div className="text-[10.5px] text-faint">
             局域网设备填 <code className="font-mono">socks5://&lt;本机 LAN IP&gt;:&lt;端口&gt;</code>
@@ -517,7 +517,7 @@ export default function Egress() {
           ))}
 
           {lanMsg && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 p-2 text-[11px] text-amber-200">
+            <div className="tone-warn tone-panel rounded-lg border p-2 text-[11px]">
               <div className="mb-1 flex items-center gap-1.5 font-medium">
                 <ShieldAlert size={12} /> {LABEL[lanMsg.kernel] ?? lanMsg.kernel}：{lanMsg.text}
               </div>
@@ -529,7 +529,7 @@ export default function Egress() {
                   </div>
                 ))}
               </div>
-              {lanMsg.todo && <div className="mt-1 text-[10.5px] text-amber-300/80">{lanMsg.todo}</div>}
+              {lanMsg.todo && <div className="tone-warn mt-1 text-[10.5px]">{lanMsg.todo}</div>}
             </div>
           )}
 
@@ -588,14 +588,14 @@ export default function Egress() {
                       <td className="py-1.5">
                         {res
                           ? (res.ok
-                            ? <span className="flex items-center gap-1 text-emerald-400"><CheckCircle2 size={11} />通</span>
-                            : <span className="flex items-center gap-1 text-red-400"><XCircle size={11} />不通</span>)
+                            ? <span className="tone-ok flex items-center gap-1"><CheckCircle2 size={11} />通</span>
+                            : <span className="tone-danger flex items-center gap-1"><XCircle size={11} />不通</span>)
                           : <span className="text-faint">未测</span>}
                       </td>
                       <td className="py-1.5 text-muted">{res?.ok ? `${res.latency_ms} ms` : '—'}</td>
                       <td className="py-1.5 min-w-0 max-w-[280px]">
                         <span className={clsx('line-clamp-2 text-[10.5px]',
-                          res && !res.ok ? 'text-red-300/90' : 'text-muted')}>
+                          res && !res.ok ? 'tone-danger' : 'text-muted')}>
                           {res ? (res.ok ? `${res.passed ?? 2}/${res.total ?? 2} 个目标通过` : `${STAGE_LABEL[res.stage] ?? res.stage}：${res.detail}`) : c.source}
                         </span>
                       </td>
@@ -624,7 +624,7 @@ export default function Egress() {
 
           {testAll && (
             <div className="mt-2 text-[11px] text-muted">
-              本轮实测：<b className={testAll.ok_count ? 'text-emerald-400' : 'text-red-400'}>
+              本轮实测：<b className={testAll.ok_count ? 'tone-ok' : 'tone-danger'}>
                 {testAll.ok_count}/{testAll.total}
               </b> 个端口能真正上 GitHub。
             </div>
@@ -717,7 +717,7 @@ function LanCard({ e, busy, onOpen }: { e: LanEntry; busy: string | null; onOpen
             {busy === 'lan-' + e.kernel ? <Spinner /> : <Wifi size={12} />} 开放到局域网
           </button>
           {e.action.needs_kernel_support && (
-            <span className="text-[10.5px] text-amber-300">
+            <span className="tone-warn text-[10.5px]">
               需要内核侧补 <code className="font-mono">{e.action.capability}</code> 能力
             </span>
           )}
@@ -725,7 +725,7 @@ function LanCard({ e, busy, onOpen }: { e: LanEntry; busy: string | null; onOpen
       )}
 
       {e.lan_open && (
-        <div className="mt-1 text-[10px] text-amber-300/80">{e.warning}</div>
+        <div className="tone-warn mt-1 text-[10px]">{e.warning}</div>
       )}
     </div>
   )

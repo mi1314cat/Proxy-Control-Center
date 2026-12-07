@@ -284,3 +284,47 @@ manifest 里的协议清单本身就少于项目实际能力。按各项目 `con
 - 未实现「配置原文查看」（无对应 API，见 API 缺口）。
 - 未实现 Mihomo Provider/策略组、Sing-box 订阅来源的结构化面板（后端只有 manifest 动作/PTY）。
 - 深色模式沿用旧配色，未与浅色逐项对齐（任务要求浅色优先）。
+
+---
+
+# 2.1 · 主题与品牌可配置 / 登录页重做 / 丝滑体验（2026-12 第 3 轮）
+
+> 基线：`2377a4f` · 分支：`pcc/2.1-optimization`
+> 详情见 [PCC_THEME_BRANDING.md](./PCC_THEME_BRANDING.md)（色板清单、对比度规则、拆包数据、回滚）。
+
+## A. 外观与品牌（设置页新开一节）
+
+- 主色：7 个预设色板（indigo/emerald/rose/amber/violet/cyan/slate）+ 自定义 hex，
+  走 CSS 变量（`--accent` / `--accent-soft` / `--accent-ink`），**`indigo` 与原有默认值逐字节一致**。
+- 自定义 hex 带对比度校验：< 4.5:1 提示"文字可能看不清"并给建议值；< 2.0:1 直接拒绝。
+- 主题模式：浅色 / 深色 / 跟随系统（默认仍是浅色）。
+- 品牌名（侧栏顶部 + 登录页 + 浏览器标签）、副标题（登录页 + 侧栏底部）、Logo（PNG/SVG ≤200KB，
+  存数据目录，不进仓库；SVG 拒绝脚本与外链）。
+- 仅 admin 可改；审计 `prefs.appearance.update`（只记文件名/大小/色值，不记二进制）。
+- 变更**即时生效**（`documentElement` 落变量），失败整体回滚并 toast。
+
+## B. 登录页
+
+- 纯 CSS/SVG 氛围插画（渐变 + 模糊光斑 + 细网格 + 微粒），零外链图片、零新依赖；
+  构图参考常见"氛围插画 + 居中卡片"登录页，只借鉴思路。
+- 极轻动效（卡片 0.42s 淡入、光斑 28–42s 漂移），`prefers-reduced-motion` 下静止。
+- 默认开启，可在「外观与品牌」关闭（站点级），登录页右下角也能单设备关掉。
+- 375px 不破版；登录/首次部署/强制改密逻辑与 CSRF 未改，改密页复用同一外壳。
+
+## C. 丝滑体验三点
+
+1. **首屏拆包**：`manualChunks`（react-vendor / icons / xterm / qrcode / vendor）+ 页面全部
+   `React.lazy`。入口 gzip **195,086 B → 18,626 B**；登录首屏（含 react/vendor/css）
+   **202,921 B → 88,679 B**，目标 ≤160KB 达成；xterm/qrcode 只在对应页面加载。
+2. **路由级 loading**：顶部 2px 进度条 + 内容区骨架屏 + 外壳骨架屏，切换不再白屏。
+3. **语义色收敛**：`web/src/**/*.tsx` 里 Tailwind 调色板类 **145 → 0**，
+   收敛为 `.tone-ok/.tone-warn/.tone-danger/.tone-neutral`（+ `.tone-panel` / `.tone-dot`）；
+   写死 hex 30 → 21（剩余全在 xterm 主题对象，xterm 只接受具体颜色值）。观感不变。
+
+## D. 测试
+
+- `python3 -m unittest discover -s tests`：**1191 通过**（基线 1156 + 新增 35，
+  `tests/test_appearance.py`）。
+- `npx tsc --noEmit` 通过；`npm run build` 通过。
+- RN（`pcc-server`，18788）真机：`install.sh --mode update --role server` 后 health 200；
+  `GET /api/prefs` 读到默认主题；设自定义主色后 `GET /` 200 且 HTML 含注入变量与新 chunk。

@@ -24,6 +24,17 @@ export default {
         'danger-soft': 'rgb(var(--danger-soft) / <alpha-value>)',
         info: 'rgb(var(--info) / <alpha-value>)',
         'info-soft': 'rgb(var(--info-soft) / <alpha-value>)',
+        // 代码块 / 终端类深色面板（固定深色，不跟随主题）
+        'code-bg': 'rgb(var(--code-bg) / <alpha-value>)',
+        'code-ink': 'rgb(var(--code-fg) / <alpha-value>)',
+        'code-dim': 'rgb(var(--log-dim) / <alpha-value>)',
+        'code-meta': 'rgb(var(--log-meta) / <alpha-value>)',
+        'code-progress': 'rgb(var(--log-progress) / <alpha-value>)',
+        'code-ok': 'rgb(var(--code-ok) / <alpha-value>)',
+        'code-err': 'rgb(var(--log-err) / <alpha-value>)',
+        // 身份色：头像预设（不是状态语义）
+        'tag-violet': 'rgb(var(--tag-violet) / <alpha-value>)',
+        'tag-slate': 'rgb(var(--tag-slate) / <alpha-value>)',
       },
       fontFamily: {
         sans: ['Inter', 'ui-sans-serif', 'system-ui', '-apple-system', 'Segoe UI', 'sans-serif'],

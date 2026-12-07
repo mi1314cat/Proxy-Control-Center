@@ -1,6 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, setCsrf, type Host, type ProjectDef, type PccRole, type SiteInfo } from './api'
+import { api, setCsrf, type Appearance, type Host, type ProjectDef, type PccRole, type SiteInfo } from './api'
 import { withBase } from './base'
+import {
+  DEFAULT_BRAND, FALLBACK_APPEARANCE, applyAppearance, readOverride, resolveMode,
+  watchSystemMode, writeOverride, type ModeOverride, type ResolvedMode,
+} from './theme'
 
 export interface Me {
   user: { id: number; username: string; role: string }
@@ -16,11 +20,22 @@ export interface Me {
   avatar?: { preset: string; text: string }
 }
 
+/** 外观补丁：只带要改的字段；`primary`/`primary_hex` 走同一接口。 */
+export interface AppearancePatch {
+  primary?: string
+  primary_hex?: string
+  mode?: Appearance['mode']
+  brand?: string
+  tagline?: string
+  login_ambient?: boolean
+}
+
 interface Store {
   me: Me | null
   loading: boolean
   role: PccRole | null
   site: SiteInfo
+  appearance: Appearance
   projects: ProjectDef[]
   hosts: Host[]
   manifestErrors: string[]
@@ -34,10 +49,31 @@ interface Store {
   refreshProjects: () => Promise<void>
   refreshHosts: () => Promise<void>
   refreshAll: () => Promise<void>
+  refreshSite: () => Promise<void>
+  /** 保存外观：乐观生效；失败回滚到上一个值并抛出（调用方提示）。返回后端 warning。 */
+  updateAppearance: (patch: AppearancePatch) => Promise<string | null>
+  setLocalAppearance: (a: Appearance) => void
 }
 
 const Ctx = createContext<Store>({} as Store)
 export const useStore = () => useContext(Ctx)
+
+const FALLBACK_SITE: SiteInfo = {
+  title: DEFAULT_BRAND,
+  subtitle: '统一代理基础设施',
+  appearance: FALLBACK_APPEARANCE,
+}
+
+/** 品牌名/副标题/模式/氛围开关可以在本地立刻生效；主色变量要等后端算好。 */
+function optimisticAppearance(prev: Appearance, patch: AppearancePatch): Appearance | null {
+  const next: Appearance = { ...prev }
+  let touched = false
+  if (patch.brand !== undefined) { next.brand = patch.brand.trim() || DEFAULT_BRAND; touched = true }
+  if (patch.tagline !== undefined) { next.tagline = patch.tagline; touched = true }
+  if (patch.mode !== undefined) { next.mode = patch.mode; touched = true }
+  if (patch.login_ambient !== undefined) { next.login_ambient = patch.login_ambient; touched = true }
+  return touched ? next : null
+}
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [me, setMe] = useState<Me | null>(null)
@@ -47,8 +83,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [manifestErrors, setManifestErrors] = useState<string[]>([])
   const [connected, setConnected] = useState(false)
   const [events, setEvents] = useState<Store['events']>([])
-  const [site, setSite] = useState<SiteInfo>({ title: 'Proxy Control Center', subtitle: '统一代理基础设施' })
+  const [site, setSite] = useState<SiteInfo>(FALLBACK_SITE)
+  const siteRef = useRef<SiteInfo>(FALLBACK_SITE)
   const esRef = useRef<EventSource | null>(null)
+
+  const commitSite = useCallback((next: SiteInfo, override: ModeOverride = readOverride()) => {
+    siteRef.current = next
+    setSite(next)
+    applyAppearance(next.appearance, override)
+  }, [])
 
   const refreshMe = useCallback(async () => {
     try {
@@ -101,10 +144,44 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const refreshSite = useCallback(async () => {
     try {
       const s = await api.get<SiteInfo>('/api/site')
-      setSite(s)
-      document.title = s.title || 'Proxy Control Center'
+      const merged: SiteInfo = {
+        title: s.title || DEFAULT_BRAND,
+        subtitle: s.subtitle || '',
+        public_url: s.public_url ?? '',
+        appearance: s.appearance ?? FALLBACK_APPEARANCE,
+      }
+      commitSite(merged)
     } catch { /* 站点信息失败不影响使用 */ }
-  }, [])
+  }, [commitSite])
+
+  const setLocalAppearance = useCallback((a: Appearance) => {
+    const next: SiteInfo = { ...siteRef.current, title: a.brand, subtitle: a.tagline,
+      appearance: a }
+    commitSite(next)
+  }, [commitSite])
+
+  const updateAppearance = useCallback(async (patch: AppearancePatch) => {
+    const prev = siteRef.current
+    const optimistic = optimisticAppearance(prev.appearance, patch)
+    const overrideNext = patch.mode !== undefined ? null : readOverride()
+    if (optimistic) {
+      // 品牌/模式/氛围立刻生效（不用等网络），失败再整体回滚
+      if (overrideNext === null) writeOverride(null)
+      commitSite({ ...prev, title: optimistic.brand, subtitle: optimistic.tagline,
+        appearance: optimistic }, overrideNext)
+    }
+    try {
+      const r = await api.put<{ appearance: Appearance; warning: string | null }>(
+        '/api/system/appearance', patch)
+      if (patch.mode !== undefined) writeOverride(null)
+      commitSite({ ...prev, title: r.appearance.brand, subtitle: r.appearance.tagline,
+        appearance: r.appearance }, patch.mode !== undefined ? null : readOverride())
+      return r.warning ?? null
+    } catch (e) {
+      commitSite(prev, readOverride())
+      throw e
+    }
+  }, [commitSite])
 
   // boot
   useEffect(() => {
@@ -120,6 +197,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!me) return
     void refreshAll()
   }, [me, refreshAll])
+
+  // 跟随系统：系统切换时重算并重落变量
+  useEffect(() => {
+    return watchSystemMode(() => {
+      if (siteRef.current.appearance.mode === 'system' && !readOverride()) {
+        applyAppearance(siteRef.current.appearance, null)
+      }
+    })
+  }, [])
 
   // live event stream
   useEffect(() => {
@@ -167,22 +253,55 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     me, loading,
     role: me?.role ?? null,
     site,
+    appearance: site.appearance,
     projects, hosts, manifestErrors, connected, events,
     can: (capability: string) => Boolean(me?.capabilities?.includes(capability)),
     login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll,
+    refreshSite, updateAppearance, setLocalAppearance,
   }), [me, loading, site, projects, hosts, manifestErrors, connected, events,
-    login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll])
+    login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll,
+    refreshSite, updateAppearance, setLocalAppearance])
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }
 
 /* ------------------------------------------------------------------ theme */
+/**
+ * 设备级主题开关（侧栏）。
+ *
+ * - 站点默认值来自 admin 的「主题模式」（`appearance.mode`）；
+ * - 侧栏开关写 localStorage 覆盖，只影响这台设备的浏览器；
+ * - `system` 时跟随 `prefers-color-scheme` 实时变化。
+ */
 export function useTheme() {
-  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
-    (localStorage.getItem('pcc-theme') as 'dark' | 'light') ?? 'light')
+  const { appearance } = useStore()
+  const [override, setOverride] = useState<ModeOverride>(() => readOverride())
+  const [tick, setTick] = useState(0)
+
+  const theme: ResolvedMode = resolveMode(appearance.mode, override)
+
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark')
-    localStorage.setItem('pcc-theme', theme)
-  }, [theme])
-  return { theme, setTheme, toggle: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')) }
+    applyAppearance(appearance, override)
+  }, [appearance, override, tick])
+
+  useEffect(() => {
+    if (appearance.mode !== 'system' || override) return
+    return watchSystemMode(() => setTick((v) => v + 1))
+  }, [appearance.mode, override])
+
+  const setMode = useCallback((mode: ModeOverride) => {
+    writeOverride(mode)
+    setOverride(mode)
+  }, [])
+
+  const toggle = useCallback(() => {
+    setOverride((cur) => {
+      const now = resolveMode(appearance.mode, cur)
+      const next: ModeOverride = now === 'dark' ? 'light' : 'dark'
+      writeOverride(next)
+      return next
+    })
+  }, [appearance.mode])
+
+  return { theme, mode: appearance.mode, setMode, toggle, following: !override }
 }
