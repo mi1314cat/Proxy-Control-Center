@@ -50,10 +50,12 @@ def register(router, ctx: Ctx) -> None:
     def get_settings(req: Request):
         ctx.auth.require_admin(req)
         info = prefs.site_info(ctx.db)
+        app = prefs.appearance_info(ctx.db, with_palettes=True)
         return {
             "site": info,
-            "appearance": prefs.appearance_info(ctx.db, with_palettes=True),
-            "palettes": prefs.appearance_info(ctx.db, with_palettes=True)["palettes"],
+            "appearance": app,
+            "palettes": app["palettes"],
+            "mask_presets": app["mask_presets"],
             "modes": list(prefs.MODES),
             "avatars": list(prefs.AVATAR_PRESETS),
         }
@@ -97,11 +99,14 @@ def register(router, ctx: Ctx) -> None:
         也不替代公开的 ``/api/site``。
         """
         ctx.auth.require_admin(req)
+        app = prefs.appearance_info(ctx.db, with_palettes=True)
         return {
             "site": prefs.site_info(ctx.db),
-            "appearance": prefs.appearance_info(ctx.db, with_palettes=True),
+            "appearance": app,
             "modes": list(prefs.MODES),
-            "palettes": prefs.appearance_info(ctx.db, with_palettes=True)["palettes"],
+            "palettes": app["palettes"],
+            # 伪装预设清单：前端下拉直接渲染，不在前端再维护一份取值
+            "mask_presets": app["mask_presets"],
         }
 
     @router.put("/api/system/appearance")
@@ -116,11 +121,13 @@ def register(router, ctx: Ctx) -> None:
         body = req.json()
         if not isinstance(body, dict):
             raise bad_request("body 必须是对象")
-        for key in ("brand", "tagline", "mode", "primary", "primary_hex"):
+        for key in ("brand", "tagline", "mode", "primary", "primary_hex",
+                    "mask_preset", "login_hint"):
             if key in body and body[key] is not None and not isinstance(body[key], str):
                 raise bad_request(f"{key} 必须是字符串")
-        if "login_ambient" in body and not isinstance(body["login_ambient"], bool):
-            raise bad_request("login_ambient 必须是布尔值")
+        for key in ("login_ambient", "login_mascot"):
+            if key in body and not isinstance(body[key], bool):
+                raise bad_request(f"{key} 必须是布尔值")
         result = prefs.save_appearance(
             ctx.db,
             primary=body.get("primary"),
@@ -129,12 +136,19 @@ def register(router, ctx: Ctx) -> None:
             brand=body.get("brand"),
             tagline=body.get("tagline"),
             login_ambient=body.get("login_ambient"),
+            mask_preset=body.get("mask_preset"),
+            login_mascot=body.get("login_mascot"),
+            login_hint=body.get("login_hint"),
         )
         app = result["appearance"]
+        # 审计只记"选择项"（谁把哪一项改成什么），不记 logo 二进制、不记色值以外的细节
         _audit(req, "prefs.appearance.update", {
             "primary": app["primary"], "primary_hex": app["primary_hex"],
             "mode": app["mode"], "brand": app["brand"],
             "tagline": app["tagline"], "login_ambient": app["login_ambient"],
+            "mask_preset": app["mask_preset"],
+            "login_mascot": app["login_mascot"],
+            "login_hint": app["login_hint"],
             "logo": app.get("logo"),
         })
         return {"ok": True, "appearance": app, "warning": result["warning"]}

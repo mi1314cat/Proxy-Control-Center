@@ -5,24 +5,105 @@
  *   - 主色的唯一真源在后端 `prefs.PALETTES`，前端只消费 `appearance.vars`；
  *   - 设备级覆盖写 `pcc-theme`（侧栏开关），站点默认值来自 `appearance.mode`；
  *   - 首屏变量由服务端注入 index.html（CSP 禁内联脚本），这里只做"变更即时生效"。
+ *
+ * 注意：本文件会被 store.tsx 同步引入 → **必然进首屏 chunk**，所以这里不放
+ * "暴露词清单"之类会自我打脸的常量（那份清单放在懒加载的 AppearanceCard 里）。
+ *
+ * 伪装（Task 4）：默认品牌/副标题/登录页文案的中性取值与后端 `prefs.MASK_PRESETS`
+ * 保持一致；这里的常量只是"接口还没回来时不闪"的兜底，真源仍在后端。
  */
 import type { Appearance, ThemeMode } from './api'
 
 export const THEME_KEY = 'pcc-theme'
 export const AMBIENT_OFF_KEY = 'pcc-ambient-off'
-export const DEFAULT_BRAND = 'Proxy Control Center'
+
+/* ------------------------------------------------------------------ 中性默认文案 */
+/** 默认品牌名：一个普通内部管理后台的名字，不带任何业务语义。 */
+export const DEFAULT_BRAND = 'Console'
+/** 默认副标题（侧栏底部/左侧插画位）。 */
+export const DEFAULT_TAGLINE = '内部管理后台'
+/** 默认登录页那一句说明：只说"怎么登录"，不说"这是什么"。 */
+export const DEFAULT_LOGIN_HINT = '请使用分配给你的账号登录'
+
+/** 伪装预设（id 与顺序由后端 `prefs.MASK_PRESETS` 定义，这里只做类型与兜底）。 */
+export type MaskPreset = 'neutral' | 'ops' | 'blank'
+
+export interface MaskPresetInfo {
+  id: MaskPreset
+  label: string
+  hint: string
+  brand: string
+  tagline: string
+  login_hint: string
+}
+
+/** 后端接口还没回来时下拉里先显示这份（取值与后端逐字一致）。 */
+export const MASK_PRESETS_FALLBACK: MaskPresetInfo[] = [
+  { id: 'neutral', label: '内部后台', hint: '最像普通内部系统的默认口径',
+    brand: 'Console', tagline: '内部管理后台', login_hint: '请使用分配给你的账号登录' },
+  { id: 'ops', label: '运维平台', hint: '运维/巡检口径，适合本来就有一套内部系统的环境',
+    brand: 'Ops Console', tagline: '运维平台', login_hint: '请使用运维账号登录' },
+  { id: 'blank', label: '极简无文案', hint: '只留品牌名，不写任何说明',
+    brand: 'Console', tagline: '', login_hint: '' },
+]
+
+/**
+ * `Appearance` 在 `api.ts` 里只声明了 Task 1 的字段；Task 4 新增的三个字段
+ * （伪装预设 / 登录页角色 / 登录页文案）由后端同一份 payload 返回，
+ * 前端在本地补一层类型，避免为了三个字段去改公共类型文件。
+ */
+export interface AppearanceExtras {
+  mask_preset?: MaskPreset
+  login_mascot?: boolean
+  /** 登录页实际显示的那一句（留空回退到预设后仍会有值） */
+  login_hint?: string
+  /** 管理员自己填的那一行；空串 = 用预设（设置页输入框回显用） */
+  login_hint_custom?: string
+}
+
+export type AppearanceFull = Appearance & AppearanceExtras
+
+/** 登录页角色默认开（只有显式 false 才关）。 */
+export function mascotEnabled(appearance: Appearance | null | undefined): boolean {
+  return (appearance as AppearanceExtras | null | undefined)?.login_mascot !== false
+}
+
+/** 当前生效的伪装预设（未知值按默认 neutral）。 */
+export function maskPresetOf(appearance: Appearance | null | undefined): MaskPreset {
+  const id = (appearance as AppearanceExtras | null | undefined)?.mask_preset
+  return id && MASK_PRESETS_FALLBACK.some((p) => p.id === id) ? id : 'neutral'
+}
+
+/**
+ * 登录页那一句文案：存的非空就用存的；留空回落到预设那一句
+ * （`blank` 预设本身就是空 → 什么都不显示）。与后端 `appearance_info` 同规则。
+ */
+export function loginHintOf(appearance: Appearance | null | undefined): string {
+  const saved = (appearance as AppearanceExtras | null | undefined)?.login_hint
+  if (saved && saved.trim()) return saved.trim()
+  const preset = MASK_PRESETS_FALLBACK.find((p) => p.id === maskPresetOf(appearance))
+  return preset ? preset.login_hint : DEFAULT_LOGIN_HINT
+}
+
+/** 侧栏/登录页用的副标题：留空就是留空，不乱补默认值。 */
+export function taglineOf(appearance: Appearance | null | undefined): string {
+  return (appearance?.tagline ?? '').trim()
+}
 
 /**
  * 首屏兜底外观：与后端默认主题（indigo / 浅色）逐字节一致。
  * 真正生效的那份由 `GET /api/site` 返回；这里只是"接口还没回来时不闪"。
  */
-export const FALLBACK_APPEARANCE: Appearance = {
+export const FALLBACK_APPEARANCE: AppearanceFull = {
   primary: 'indigo',
   primary_hex: '#4f46e5',
   mode: 'light',
   brand: DEFAULT_BRAND,
-  tagline: '统一代理基础设施',
+  tagline: DEFAULT_TAGLINE,
   login_ambient: true,
+  login_mascot: true,
+  login_hint: DEFAULT_LOGIN_HINT,
+  mask_preset: 'neutral',
   logo_url: null,
   logo: null,
   vars: {

@@ -8,6 +8,10 @@ import { AuthScene } from '../components/AuthScene'
 /**
  * 修改密码。`forced` 为真时是「首次登录强制改密」流程：
  * 后端在改密前只放行 /api/me 与 /api/me/password，其余一律 403。
+ *
+ * Task 4（反侦察）：这一屏同样是"未登录/首次登录"可见的，所以页脚原来那句
+ * "在服务器上运行某条 CLI 命令"已经去掉——命令名本身就暴露了这是什么产品。
+ * 重置办法改到部署文档里（见 docs/ui/PCC_UI_CHANGELOG.md）。
  */
 export default function ChangePassword({ forced = false }: { forced?: boolean }) {
   const { me, logout } = useStore()
@@ -95,7 +99,7 @@ export default function ChangePassword({ forced = false }: { forced?: boolean })
 
       {forced && (
         <div className="mt-4 text-center text-[11px] text-muted">
-          忘记密码？在服务器上运行 <code className="font-mono">proxyctl admin reset-password</code>
+          忘记密码？请联系部署这台服务器的管理员。
         </div>
       )}
     </AuthScene>

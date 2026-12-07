@@ -10,6 +10,9 @@
     副标题 = ``site.subtitle``；清空品牌名回退默认。
   * Logo 落盘到数据目录 ``branding/``，``settings`` 里只记文件名/大小/MIME，
     绝不把二进制写进库或仓库。
+  * **伪装（Task 4）**：默认品牌/副标题/登录页文案一律中性，未登录可见的地方
+    不出现"代理/节点/内核/订阅"这类词；三套预设可一键替换（``MASK_PRESETS``）。
+    只影响"未登录可见"的品牌文案，管理页内部的业务术语保持原样。
 """
 from __future__ import annotations
 
@@ -17,14 +20,77 @@ import base64
 import json
 import os
 import re
+import urllib.parse
 
 from .config import CONFIG
 
 SITE_TITLE = "site.title"
 SITE_SUBTITLE = "site.subtitle"
 PUBLIC_URL = "site.public_url"
-DEFAULT_TITLE = "Proxy Control Center"
-DEFAULT_SUBTITLE = "统一代理基础设施"
+
+#: 伪装预设：一套预设 = 品牌名 + 副标题 + 登录页那一句中性文案。
+#: 所有取值都中性，不含任何能反推出"这是干什么用的"的词。
+#:   neutral —— 默认：像普通内部管理后台
+#:   ops     —— 运维平台口径（内部系统里最常见的一种命名）
+#:   blank   —— 极简：只留品牌名，副标题与登录页说明都留空
+MASK_PRESETS: dict[str, dict] = {
+    "neutral": {
+        "label": "内部后台",
+        "hint": "最像普通内部系统的默认口径",
+        "brand": "Console",
+        "tagline": "内部管理后台",
+        "login_hint": "请使用分配给你的账号登录",
+    },
+    "ops": {
+        "label": "运维平台",
+        "hint": "运维/巡检口径，适合本来就有一套内部系统的环境",
+        "brand": "Ops Console",
+        "tagline": "运维平台",
+        "login_hint": "请使用运维账号登录",
+    },
+    "blank": {
+        "label": "极简无文案",
+        "hint": "只留品牌名，不写任何说明",
+        "brand": "Console",
+        "tagline": "",
+        "login_hint": "",
+    },
+}
+DEFAULT_MASK = "neutral"
+
+DEFAULT_TITLE = MASK_PRESETS[DEFAULT_MASK]["brand"]
+DEFAULT_SUBTITLE = MASK_PRESETS[DEFAULT_MASK]["tagline"]
+DEFAULT_LOGIN_HINT = MASK_PRESETS[DEFAULT_MASK]["login_hint"]
+
+#: 旧版默认文案（2.1 及之前的品牌名/副标题）。**它们只出现在这张迁移表里**，
+#: 不会被渲染：读取时映射成中性默认值，用户重新保存一次即可改回自己的名字。
+_LEGACY_TITLE = "Proxy Control Center"
+_LEGACY_SUBTITLE = "统一代理基础设施"
+
+#: 旧默认 → 中性默认。**只在读取时映射**（不写库）：
+#: 老装机里存着的老默认值会被当成"没配过"，升级后登录页不会再挂出暴露词。
+_LEGACY_NEUTRALIZE = {
+    _LEGACY_TITLE: DEFAULT_TITLE,
+    _LEGACY_SUBTITLE: DEFAULT_SUBTITLE,
+}
+
+#: 未登录可见文案里**不允许**出现的词。回归测试用同一份清单，避免两套标准。
+#: 只约束"未登录可见"的品牌文案；管理页内部的术语不受影响。
+EXPOSED_TERMS = (
+    "proxy", "代理", "节点", "内核", "订阅", "control center", "翻墙",
+    "机场", "vpn", "clash", "xray", "sing-box", "mihomo", "hysteria",
+)
+
+
+def exposed_terms_in(*texts: str | None) -> list[str]:
+    """返回命中的暴露词（按 ``EXPOSED_TERMS`` 顺序）。测试与自检共用。"""
+    blob = " ".join(t for t in texts if t).lower()
+    return [t for t in EXPOSED_TERMS if t.lower() in blob]
+
+
+def _neutralized(value: str) -> str:
+    """把历史默认文案换成中性默认值；其它值原样返回。"""
+    return _LEGACY_NEUTRALIZE.get((value or "").strip(), value)
 
 #: 允许的头像：预设色块 + emoji/首字母（不落图片文件，避免存储与安全问题）
 AVATAR_PRESETS = (
@@ -40,6 +106,10 @@ APPEARANCE_HEX = "appearance.primary_hex"
 APPEARANCE_MODE = "appearance.mode"
 APPEARANCE_AMBIENT = "appearance.login_ambient"
 APPEARANCE_LOGO = "appearance.logo"
+#: 伪装预设 id / 登录页角色开关 / 登录页文案（留空 = 用预设那一句）
+APPEARANCE_MASK = "appearance.mask_preset"
+APPEARANCE_MASCOT = "appearance.login_mascot"
+APPEARANCE_LOGIN_HINT = "appearance.login_hint"
 
 MODES = ("light", "dark", "system")
 DEFAULT_MODE = "light"
@@ -113,8 +183,10 @@ def set_setting(db, key: str, value: str) -> None:
 
 def site_info(db) -> dict:
     return {
-        "title": get_setting(db, SITE_TITLE, DEFAULT_TITLE) or DEFAULT_TITLE,
-        "subtitle": get_setting(db, SITE_SUBTITLE, DEFAULT_SUBTITLE) or "",
+        "title": (_neutralized(get_setting(db, SITE_TITLE, DEFAULT_TITLE))
+                  or DEFAULT_TITLE),
+        "subtitle": (_neutralized(get_setting(db, SITE_SUBTITLE, DEFAULT_SUBTITLE))
+                     or ""),
         "public_url": get_setting(db, PUBLIC_URL, ""),
         "appearance": appearance_info(db),
     }
@@ -298,15 +370,32 @@ def appearance_info(db, *, with_palettes: bool = False) -> dict:
         hex_value = palette["light"][0]
 
     ambient = get_setting(db, APPEARANCE_AMBIENT, "") != "0"
+    mascot = get_setting(db, APPEARANCE_MASCOT, "") != "0"
     logo = _logo_meta(db)
+
+    mask = (get_setting(db, APPEARANCE_MASK, "") or DEFAULT_MASK).strip().lower()
+    if mask not in MASK_PRESETS:
+        mask = DEFAULT_MASK
+    preset = MASK_PRESETS[mask]
+    # 登录页文案：存了就用存的；留空 = 回落到预设那一句（blank 预设本身就是空）
+    hint_custom = get_setting(db, APPEARANCE_LOGIN_HINT, "").strip()
+    hint = hint_custom or preset["login_hint"]
 
     info = {
         "primary": primary,
         "primary_hex": hex_value,
         "mode": mode,
-        "brand": (get_setting(db, SITE_TITLE, DEFAULT_TITLE) or DEFAULT_TITLE),
-        "tagline": get_setting(db, SITE_SUBTITLE, DEFAULT_SUBTITLE) or "",
+        "brand": (_neutralized(get_setting(db, SITE_TITLE, DEFAULT_TITLE))
+                  or DEFAULT_TITLE),
+        "tagline": (_neutralized(get_setting(db, SITE_SUBTITLE, DEFAULT_SUBTITLE))
+                    or ""),
         "login_ambient": ambient,
+        # Task 4：伪装预设 / 登录页角色开关 / 登录页中性文案
+        "mask_preset": mask,
+        "login_mascot": mascot,
+        "login_hint": hint.strip()[:96],
+        # 后台输入框回显用：用户自己写的那一行（留空 = 用预设，所以这里是空串）
+        "login_hint_custom": hint_custom[:96],
         "logo_url": f"/api/site/logo?file={logo['file']}" if logo else None,
         "logo": logo,
         "vars": vars_,
@@ -318,13 +407,22 @@ def appearance_info(db, *, with_palettes: bool = False) -> dict:
              "dark_hex": p["dark"][0]}
             for pid, p in PALETTES.items()
         ]
+        info["mask_presets"] = [
+            {"id": mid, "label": p["label"], "hint": p["hint"],
+             "brand": p["brand"], "tagline": p["tagline"],
+             "login_hint": p["login_hint"]}
+            for mid, p in MASK_PRESETS.items()
+        ]
     return info
 
 
 def save_appearance(db, *, primary: str | None = None, primary_hex: str | None = None,
                     mode: str | None = None, brand: str | None = None,
                     tagline: str | None = None,
-                    login_ambient: bool | None = None) -> dict:
+                    login_ambient: bool | None = None,
+                    mask_preset: str | None = None,
+                    login_mascot: bool | None = None,
+                    login_hint: str | None = None) -> dict:
     """写外观。返回 ``{"appearance": ..., "warning": str|None}``。
 
     规则：
@@ -332,6 +430,8 @@ def save_appearance(db, *, primary: str | None = None, primary_hex: str | None =
       * 自定义主色对比度 < ``CONTRAST_HARD_MIN`` → 抛 400（附建议值，可读性问题）；
         ``CONTRAST_MIN`` .. ``CONTRAST_HARD_MIN`` 之间 → 保存 + 返回 warning。
       * 品牌名清空 → 回退 ``DEFAULT_TITLE``。
+      * ``mask_preset`` 会**一键替换**品牌名/副标题/登录页文案；同一次请求里
+        显式给了 ``brand`` / ``tagline`` / ``login_hint`` 的以显式值为准（仍可手改）。
     """
     from .util import bad_request
 
@@ -344,6 +444,13 @@ def save_appearance(db, *, primary: str | None = None, primary_hex: str | None =
         mode = str(mode).strip().lower()
         if mode not in MODES:
             raise bad_request(f"未知主题模式: {mode}（只支持 {' / '.join(MODES)}）")
+
+    if mask_preset is not None:
+        mask_preset = str(mask_preset).strip().lower()
+        if mask_preset not in MASK_PRESETS:
+            raise bad_request(
+                f"未知伪装预设: {mask_preset}"
+                f"（只支持 {' / '.join(MASK_PRESETS)}）")
 
     if primary is not None:
         primary = str(primary).strip().lower()
@@ -386,14 +493,28 @@ def save_appearance(db, *, primary: str | None = None, primary_hex: str | None =
         set_setting(db, APPEARANCE_MODE, mode)
     if login_ambient is not None:
         set_setting(db, APPEARANCE_AMBIENT, "1" if login_ambient else "0")
+    if login_mascot is not None:
+        set_setting(db, APPEARANCE_MASCOT, "1" if login_mascot else "0")
+    # 预设先落：同请求里显式给的 brand/tagline/login_hint 后落，覆盖预设（仍可手改）
+    if mask_preset is not None:
+        chosen = MASK_PRESETS[mask_preset]
+        set_setting(db, APPEARANCE_MASK, mask_preset)
+        if brand is None:
+            set_setting(db, SITE_TITLE, chosen["brand"])
+        if tagline is None:
+            set_setting(db, SITE_SUBTITLE, chosen["tagline"])
+        if login_hint is None:
+            set_setting(db, APPEARANCE_LOGIN_HINT, chosen["login_hint"])
     if primary is not None:
         set_setting(db, APPEARANCE_PRIMARY, primary)
     if primary_hex is not None:
         set_setting(db, APPEARANCE_HEX, primary_hex)
     if brand is not None:
-        set_setting(db, SITE_TITLE, str(brand).strip()[:64] or DEFAULT_TITLE)
+        set_setting(db, SITE_TITLE, _neutralized(str(brand).strip()[:64]) or DEFAULT_TITLE)
     if tagline is not None:
-        set_setting(db, SITE_SUBTITLE, str(tagline).strip()[:96])
+        set_setting(db, SITE_SUBTITLE, _neutralized(str(tagline).strip()[:96]))
+    if login_hint is not None:
+        set_setting(db, APPEARANCE_LOGIN_HINT, str(login_hint).strip()[:96])
 
     return {"appearance": appearance_info(db, with_palettes=True), "warning": warning}
 
@@ -507,13 +628,13 @@ def appearance_style(db) -> str:
 
 
 def inject_appearance_html(db, html: str) -> str:
-    """把外观变量、品牌名、主题类注入 index.html（首屏无闪色）。"""
+    """把外观变量、品牌名、favicon、主题类注入 index.html（首屏无闪色）。"""
     info = appearance_info(db)
     style = appearance_style(db)
     brand = _escape_html(info["brand"] or DEFAULT_TITLE)
     out = html
     if "</head>" in out:
-        out = out.replace("</head>", style + "</head>", 1)
+        out = out.replace("</head>", style + _head_meta(info, brand) + "</head>", 1)
     else:
         out = style + out
     # 浏览器标签用品牌名（登录页/未登录状态也正确，不用等 JS）
@@ -523,6 +644,36 @@ def inject_appearance_html(db, html: str) -> str:
         out = re.sub(r"<html([^>]*)>", r'<html\1 class="dark pcc-mode-dark">',
                      out, count=1)
     return out
+
+
+#: 中性几何标记：圆角方块 + 一个同心圆。不画任何业务符号（不改就不误导）。
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="8" fill="{hex}"/>'
+    '<circle cx="16" cy="16" r="7.4" fill="none" stroke="#ffffff"'
+    ' stroke-width="2.4" opacity="0.92"/>'
+    '<circle cx="16" cy="16" r="2.1" fill="#ffffff"/></svg>'
+)
+
+
+def favicon_data_uri(hex_value: str) -> str:
+    """主色 + 中性几何图形 → ``data:`` 内联 SVG favicon（无外链、无第三方素材）。"""
+    # hex 只可能来自 ``to_hex``（#rrggbb），整体再 percent-encode 一遍即可安全进 href
+    svg = _FAVICON_SVG.format(hex=hex_value or "#4f46e5")
+    return "data:image/svg+xml," + urllib.parse.quote(svg, safe="")
+
+
+def _head_meta(info: dict, brand: str) -> str:
+    """``</head>`` 前追加的静态元信息：favicon + 中性 description。
+
+    都是"未登录可见"的东西，所以文案只用品牌名/副标题，不写任何功能说明。
+    """
+    parts = []
+    icon = favicon_data_uri(info.get("primary_hex") or "#4f46e5")
+    parts.append(f'<link rel="icon" type="image/svg+xml" href="{icon}">')
+    desc = info.get("tagline") or brand
+    parts.append(f'<meta name="description" content="{_escape_html(desc)}">')
+    return "".join(parts)
 
 
 def _escape_html(text: str) -> str:

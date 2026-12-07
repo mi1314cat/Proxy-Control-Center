@@ -328,3 +328,59 @@ manifest 里的协议清单本身就少于项目实际能力。按各项目 `con
 - `npx tsc --noEmit` 通过；`npm run build` 通过。
 - RN（`pcc-server`，18788）真机：`install.sh --mode update --role server` 后 health 200；
   `GET /api/prefs` 读到默认主题；设自定义主色后 `GET /` 200 且 HTML 含注入变量与新 chunk。
+
+---
+
+# Task 4 追加：登录页去特征化（伪装）与会动的角色
+
+> 基线 `77da5be` · 分支 `pcc/2.1-optimization` · 完整说明见 `docs/ui/PCC_LOGIN_MASK.md`。
+
+## A. 默认品牌文案中性化（一次到位，但仍可配置）
+
+| 位置 | 旧 | 新默认 |
+|---|---|---|
+| 品牌名 | `Proxy Control Center` | `Console` |
+| 副标题 | `统一代理基础设施` | `内部管理后台` |
+| 登录页说明 | `登录以管理你的代理基础设施` | `请使用分配给你的账号登录` |
+| 登录页页脚 | "…本平台不是第五个代理内核。" | **整句删除** |
+| 左侧插画 | "服务端管四个内核、一键部署与统一订阅" + 四个产品名标签 | **整段删除** |
+| 改密页页脚 | `proxyctl admin reset-password` | 改为"联系部署这台服务器的管理员" |
+| favicon | 无 | 内联 data: SVG 中性几何标记（跟随主色） |
+| `<meta description>` | 无 | 副标题 |
+
+- 老装机里存着的旧默认值在**读取时**映射成新值（`prefs._LEGACY_NEUTRALIZE`，不写库），
+  升级后不会把旧文案挂出来；用户自己起的名字不动。
+- 管理页内部的业务术语**一个字没改**——只处理"未登录可见"的部分。
+
+## B. 三套伪装预设（设置 → 外观与品牌）
+
+`neutral 内部后台（默认）` / `ops 运维平台` / `blank 极简无文案`。
+选中即一键替换品牌名/副标题/登录页文案（真源在 `prefs.MASK_PRESETS`，前端只渲染下拉）；
+之后仍可手改，预设 id 会记住当前选择。
+
+## C. 登录页角色（纯 SVG/CSS，零版权风险）
+
+抽象小角色：圆头 + 胶囊身体 + 面部面板 + 头顶光点，全部是基础几何图形，
+没有任何第三方形象/位图/外链/新依赖。动效只有漂浮 6s、呼吸 5.2s、眨眼 7.6s，
+`prefers-reduced-motion` 下全部静止。默认 on，后台「登录页角色」可关；
+只在 `lg` 以上左侧插画位渲染，375px 下不进 DOM（不可能遮挡表单）。
+
+## D. 设置项 / 接口 / 审计
+
+`PUT /api/system/appearance` 新增 `mask_preset` / `login_mascot` / `login_hint`
+（均仅 admin，非 admin 403，类型错误 400）；审计 `prefs.appearance.update` 只记选择项。
+`appearance` 回包新增 `mask_preset` / `login_mascot` / `login_hint` / `login_hint_custom`
+（极简预设下 `login_hint` 为空串）。
+
+## E. 体积与测试
+
+- 入口 chunk gzip **18,608 B → 19,935 B**（+1,327 B）；登录首屏（HTML + 入口 + react +
+  icons + css）**89,281 B → 90,658 B**（+1,377 B，远低于 +10KB 上限）。
+  角色是纯 SVG/CSS，没有一个字节的图片。
+- `python3 -m unittest discover -s tests`：**1221 通过**（基线 1191 + 新增 30，
+  全在 `tests/test_appearance.py`：预设应用/暴露词 grep/角色开关/文案回退/非 admin 403/
+  favicon/首屏 HTML）。
+- `npx tsc --noEmit` 与 `npm run build` 均通过。
+- RN（`pcc-server`，18788）真机：`install.sh --mode update --role server` 后
+  health **200**、`GET /` **200**、`<title>Console</title>`、favicon 为 data: SVG、
+  **首页 HTML 暴露词 0 命中**；`/api/site` 返回全中性文案。

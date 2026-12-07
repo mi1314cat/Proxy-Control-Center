@@ -4,7 +4,7 @@ import { api } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Spinner, useToast } from '../components/ui'
 import { AuthScene } from '../components/AuthScene'
-import { DEFAULT_BRAND } from '../lib/theme'
+import { DEFAULT_BRAND, loginHintOf } from '../lib/theme'
 
 const REMEMBER_KEY = 'pcc-remember-user'
 
@@ -17,6 +17,10 @@ const REMEMBER_KEY = 'pcc-remember-user'
  *   - 首次登录强制改密由 App.tsx 拦到 ChangePassword，不在这里判断；
  *   - CSRF：登录写 cookie，csrf token 由 store 保存给后续请求。
  * 视觉上是纯 CSS/SVG 氛围插画（可关）+ 紧凑表单，没有引入任何图片/依赖。
+ *
+ * Task 4（反侦察）：本页**不写功能说明**。标题只有「登录 + 品牌名」，副标题是
+ * 后台可配的一句中性文案（默认「请使用分配给你的账号登录」）；页脚那句
+ * "本平台是什么/不是什么"的说明已经删掉——未登录可见的地方不该有任何业务语义。
  */
 export default function Login() {
   const { login, setup, site, appearance } = useStore()
@@ -79,6 +83,8 @@ export default function Login() {
   }
 
   const brand = site.title || appearance.brand || DEFAULT_BRAND
+  // 登录页只说"怎么登录"，不说"这是什么"（文案可由后台设置覆盖，留空则用预设）
+  const hint = needsSetup ? '' : loginHintOf(appearance)
 
   return (
     <AuthScene wide>
@@ -90,7 +96,7 @@ export default function Login() {
           <div className="mt-0.5 text-[11.5px] leading-relaxed text-muted">
             {needsSetup
               ? '数据库中还没有账户，第一个账户即管理员。'
-              : (appearance.tagline || '登录以管理你的代理基础设施')}
+              : hint}
           </div>
         </div>
 
@@ -161,10 +167,6 @@ export default function Login() {
           </div>
         )}
       </form>
-
-      <div className="mt-4 text-center text-[10.5px] leading-relaxed text-faint">
-        所有操作均通过 Adapter 调用原项目，本平台不是第五个代理内核。
-      </div>
     </AuthScene>
   )
 }

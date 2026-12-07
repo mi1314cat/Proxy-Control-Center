@@ -1,5 +1,5 @@
 /**
- * 「外观与品牌」设置卡（Task 1）。
+ * 「外观与品牌」设置卡（Task 1 + Task 4）。
  *
  * 设计要点：
  *   - 主色 = 7 个预设色板（Tailwind 语义色名）+ 自定义 hex；色板值是后端的
@@ -9,12 +9,20 @@
  *   - 变更即时生效：点色板/切模式/开关氛围立刻落 CSS 变量（store 里做乐观更新），
  *     失败自动回滚并 toast；品牌名/副标题要显式「保存」。
  *   - Logo 存数据目录，仓库里不留文件；上传前先在浏览器侧卡大小与类型。
+ *   - **伪装（Task 4）**：伪装预设一键替换品牌名/副标题/登录页文案；登录页角色
+ *     开关；登录页文案单行输入（留空 = 用预设）。取值真源在后端
+ *     `prefs.MASK_PRESETS`，这里只渲染下拉、不维护第二套文案。
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ImagePlus, Palette, RotateCcw, Sparkles, Trash2, TriangleAlert } from 'lucide-react'
+import {
+  Check, Eye, ImagePlus, Palette, RotateCcw, Sparkles, Trash2, TriangleAlert,
+} from 'lucide-react'
 import { api, type Appearance, type ThemeMode } from '../lib/api'
-import { useStore } from '../lib/store'
-import { previewContrast } from '../lib/theme'
+import { useStore, type AppearancePatch } from '../lib/store'
+import {
+  mascotEnabled, maskPresetOf, previewContrast,
+  MASK_PRESETS_FALLBACK, type AppearanceFull, type MaskPreset, type MaskPresetInfo,
+} from '../lib/theme'
 import { withBase } from '../lib/base'
 import { Badge, Card, CardHeader, Field, Spinner, Toggle, useToast } from './ui'
 
@@ -27,24 +35,64 @@ const MAX_LOGO = 200 * 1024
 
 interface Palette { id: string; label: string; hex: string; dark_hex: string }
 
+/**
+ * 未登录可见文案里不应该出现的词（与后端 `prefs.EXPOSED_TERMS` 同一份清单）。
+ * **故意写在设置卡里**：这张卡只属于懒加载的 Settings chunk，不会跟着登录页
+ * 首屏下发——否则"暴露词清单"本身就会把一串敏感词塞进登录 bundle。
+ * 只用来提醒管理员，不改写输入；验收以后端与 tests/test_appearance.py 为准。
+ */
+const EXPOSED_TERMS = [
+  'proxy', '代理', '节点', '内核', '订阅', 'control center', '翻墙',
+  '机场', 'vpn', 'clash', 'xray', 'sing-box', 'mihomo', 'hysteria',
+]
+
+/** 返回这些文案里命中的暴露词。 */
+function findExposedTerms(...texts: (string | null | undefined)[]): string[] {
+  const blob = texts.filter(Boolean).join(' ').toLowerCase()
+  return EXPOSED_TERMS.filter((t) => blob.includes(t.toLowerCase()))
+}
+
+/** 登录页文案输入框的回显值：管理员自己填的那一行（空串 = 用预设）。 */
+function savedHint(a: Appearance): string {
+  return (a as AppearanceFull).login_hint_custom ?? ''
+}
+
+/**
+ * 补丁类型：`AppearancePatch` 只声明了 Task 1 的字段；Task 4 的三个字段走后端
+ * 同一个接口（`PUT /api/system/appearance`）。就三个字段，不值得去改公共类型。
+ */
+type ExtraPatch = AppearancePatch & {
+  mask_preset?: MaskPreset
+  login_mascot?: boolean
+  login_hint?: string
+}
+
 export function AppearanceCard() {
   const { me, appearance, updateAppearance, setLocalAppearance } = useStore()
   const { push } = useToast()
   const isAdmin = me?.user.role === 'admin'
 
   const [palettes, setPalettes] = useState<Palette[]>([])
+  const [maskPresets, setMaskPresets] = useState<MaskPresetInfo[]>(MASK_PRESETS_FALLBACK)
   const [hex, setHex] = useState(appearance.primary_hex)
   const [brand, setBrand] = useState(appearance.brand)
   const [tagline, setTagline] = useState(appearance.tagline)
+  // 登录页文案：编辑的是"管理员自己填的那一行"（空 = 用预设）
+  const [hint, setHint] = useState(savedHint(appearance))
   const [busy, setBusy] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement | null>(null)
 
-  // 色板清单只有管理员接口给；拿不到就用当前主色凑一个（不影响保存）
+  // 色板/预设清单只有管理员接口给；拿不到就用兜底清单（不影响保存）
   useEffect(() => {
     if (!isAdmin) return
     let alive = true
-    api.get<{ appearance: Appearance; modes: string[] }>('/api/system/appearance')
-      .then((r) => { if (alive) setPalettes(r.appearance.palettes ?? []) })
+    api.get<{ appearance: Appearance & { mask_presets?: MaskPresetInfo[] } }>(
+      '/api/system/appearance')
+      .then((r) => {
+        if (!alive) return
+        setPalettes(r.appearance.palettes ?? [])
+        if (r.appearance.mask_presets?.length) setMaskPresets(r.appearance.mask_presets)
+      })
       .catch(() => { /* 设置页其它信息照常显示 */ })
     return () => { alive = false }
   }, [isAdmin])
@@ -52,11 +100,23 @@ export function AppearanceCard() {
   useEffect(() => { setHex(appearance.primary_hex) }, [appearance.primary_hex])
   useEffect(() => { setBrand(appearance.brand) }, [appearance.brand])
   useEffect(() => { setTagline(appearance.tagline) }, [appearance.tagline])
+  // 后端回包里的"自定义值"变了才同步（含"清空后回到预设"）
+  const savedHintValue = savedHint(appearance)
+  useEffect(() => { setHint(savedHintValue) }, [appearance.brand, savedHintValue])
+
+  const mask = maskPresetOf(appearance)
+  const mascotOn = mascotEnabled(appearance)
+  const preset = maskPresets.find((p) => p.id === mask) ?? MASK_PRESETS_FALLBACK[0]
+  const resolvedHint = (appearance as AppearanceFull).login_hint ?? ''
+  // 未登录可见的三段文案里有没有暴露词（只在设置页提醒，不改写用户输入）
+  const leaked = useMemo(
+    () => findExposedTerms(brand, tagline, resolvedHint),
+    [brand, tagline, resolvedHint])
 
   // 本地即时对比度预览（和后端 prefs.contrast_report 同一规则）
   const preview = useMemo(() => previewContrast(hex, appearance.mode), [hex, appearance.mode])
 
-  const guard = async (label: string, patch: Parameters<typeof updateAppearance>[0],
+  const guard = async (label: string, patch: ExtraPatch,
     okMsg: string) => {
     setBusy(label)
     try {
@@ -76,9 +136,19 @@ export function AppearanceCard() {
   const pickPalette = (id: string) => guard(`primary:${id}`, { primary: id }, '主色已更新')
   const applyHex = () => guard('hex', { primary: 'custom', primary_hex: hex }, '自定义主色已应用')
   const pickMode = (mode: ThemeMode) => guard('mode', { mode }, `主题已切换为${MODE_LABEL[mode]}`)
-  const applyBrand = () => guard('brand', { brand, tagline }, '品牌信息已保存')
+  const applyBrand = () => guard('brand', { brand, tagline, login_hint: hint },
+    '品牌信息与登录页文案已保存')
   const toggleAmbient = (v: boolean) => guard('ambient', { login_ambient: v },
     v ? '登录页氛围效果已打开' : '登录页氛围效果已关闭')
+  const toggleMascot = (v: boolean) => guard('mascot', { login_mascot: v },
+    v ? '登录页角色已显示' : '登录页角色已关闭')
+
+  /** 伪装预设：一键替换品牌名/副标题/登录页文案（后端落库，仍可再手改）。 */
+  const pickMask = async (id: MaskPreset) => {
+    const presetLabel = MASK_PRESETS_FALLBACK.find((p) => p.id === id)?.label ?? id
+    // 三个输入框靠 store 回包里的 appearance.* 变化自动同步，这里不用手动清空
+    await guard(`mask:${id}`, { mask_preset: id }, `已套用「${presetLabel}」预设`)
+  }
 
   const reset = async () => {
     setBusy('reset')
@@ -234,12 +304,12 @@ export function AppearanceCard() {
           <Field label="品牌名" hint="侧栏顶部、登录页标题、浏览器标签都用它；留空恢复默认">
             <input className="input" value={brand} disabled={!isAdmin}
               onChange={(e) => setBrand(e.target.value)}
-              placeholder="Proxy Control Center" maxLength={64} />
+              placeholder="Console" maxLength={64} />
           </Field>
           <Field label="副标题 / 一句话说明" hint="显示在登录页与侧栏底部；可留空">
             <input className="input" value={tagline} disabled={!isAdmin}
               onChange={(e) => setTagline(e.target.value)}
-              placeholder="统一代理基础设施" maxLength={96} />
+              placeholder="内部管理后台" maxLength={96} />
           </Field>
         </div>
         <div className="flex items-center gap-2">
@@ -248,8 +318,73 @@ export function AppearanceCard() {
             {busy === 'brand' ? <Spinner /> : null} 保存品牌信息
           </button>
           <span className="text-[10.5px] text-faint">
-            清空品牌名 → 自动回退「Proxy Control Center」
+            清空品牌名 → 自动回退「Console」
           </span>
+        </div>
+
+        {/* ------------------------------------------------ 伪装（Task 4） */}
+        <div className="border-t border-line pt-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium">
+                <Eye size={12} className="text-accent" /> 登录页伪装
+              </div>
+              <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                选一套预设就替换下面三段文案。目的是让**没登录的人**只看到一个普通内部
+                管理后台；管理页内部的术语不受影响。
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {busy === 'mask' && <Spinner />}
+              <Badge tone="neutral">{preset.label}</Badge>
+            </div>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            {maskPresets.map((p) => (
+              <button key={p.id} type="button" disabled={!isAdmin}
+                onClick={() => void pickMask(p.id)}
+                title={p.hint}
+                className={`rounded-lg border px-3 py-1.5 text-[11.5px] transition-colors
+                  disabled:opacity-60
+                  ${mask === p.id
+                    ? 'border-accent bg-accent-soft text-accent-ink'
+                    : 'border-line text-muted hover:border-line-strong hover:text-ink'}`}>
+                {p.label}
+                {mask === p.id && <Check size={11} className="ml-1.5 inline text-accent" />}
+                {busy === `mask:${p.id}` && <Spinner className="ml-1.5 inline" />}
+              </button>
+            ))}
+          </div>
+          <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
+            {preset.hint}（品牌名 <span className="mono">{preset.brand}</span>
+            {preset.tagline ? ` · 副标题 ${preset.tagline}` : ' · 无副标题'}）
+          </div>
+
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <Field label="登录页文案（单行）"
+              hint="登录页标题下面那一句；留空就用预设里的那一句">
+              <input className="input" value={hint} disabled={!isAdmin}
+                onChange={(e) => setHint(e.target.value)}
+                placeholder={preset.login_hint || '（极简：不显示这一句）'} maxLength={96} />
+            </Field>
+            <div className="flex flex-col justify-end gap-1 pb-0.5">
+              <div className="text-[11.5px] font-medium text-muted">登录页实际显示</div>
+              <div className="rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11.5px]
+                leading-relaxed text-muted">
+                {resolvedHint || '（不显示说明文字）'}
+              </div>
+            </div>
+          </div>
+
+          {leaked.length > 0 && (
+            <div className="tone-warn tone-panel mt-2.5 rounded-lg border px-2.5 py-2
+              text-[11px] leading-relaxed">
+              <TriangleAlert size={11} className="mr-1 inline" />
+              未登录可见的文案里有 <b>{leaked.join(' / ')}</b>，
+              看到登录页就能猜出用途。建议换掉（不会自动改写你的输入）。
+            </div>
+          )}
         </div>
 
         {/* ------------------------------------------------ Logo */}
@@ -304,6 +439,28 @@ export function AppearanceCard() {
             </Badge>
             <Toggle checked={appearance.login_ambient} label="登录页氛围效果"
               onChange={(v) => { if (isAdmin) void toggleAmbient(v) }} />
+          </div>
+        </div>
+
+        {/* ------------------------------------------------ 登录页角色 */}
+        <div className="flex items-start justify-between gap-3 border-t border-line pt-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[12px] font-medium">
+              <Sparkles size={12} className="text-accent" /> 登录页角色
+            </div>
+            <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+              纯 SVG/CSS 画的抽象小角色（漂浮 + 呼吸 + 偶尔眨眼，无外链图片、
+              无第三方素材、无新依赖）。默认打开；关掉就回到纯氛围背景。
+              只在桌面宽屏左侧插画位出现，手机端不渲染，不会遮挡表单。
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {busy === 'mascot' && <Spinner />}
+            <Badge tone={mascotOn ? 'ok' : 'neutral'}>
+              {mascotOn ? '已开启' : '已关闭'}
+            </Badge>
+            <Toggle checked={mascotOn} label="登录页角色"
+              onChange={(v) => { if (isAdmin) void toggleMascot(v) }} />
           </div>
         </div>
       </div>
