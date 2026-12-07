@@ -324,5 +324,38 @@ class SourceWiringTest(unittest.TestCase):
         self.assertIn("这个内核支持什么出口", comp)
 
 
+class WorkspaceInformationArchitectureTest(unittest.TestCase):
+    """工作区的 IA 三条硬规则（详细断言在 `test_workspace_ia.py`，这里只钉住导航相关的那一半）。
+
+    用户反馈："我无法分别是安装的是**我的那个项目**的东西，还是安装这个**内核**" ——
+    所以「安装/更新」必须在界面上被拆成三块，而不是一句混在一起的"安装更新"。
+    """
+
+    def setUp(self):
+        self.src = _read(WEB, "pages", "KernelWorkspace.tsx")
+
+    def test_install_and_update_are_split_into_three_blocks(self):
+        for title in ("① 这个内核", "② 内核工具（kctl）", "③ PCC 自身"):
+            self.assertIn(title, self.src, f"缺区块标题：{title}")
+        # ③ 必须自己说清"不影响内核"
+        self.assertIn("不影响内核", self.src)
+
+    def test_update_kernel_button_exists_with_explicit_wording(self):
+        # 用户原话："比如更新内核这个按钮我好像没找到"
+        self.assertIn("更新内核（当前", self.src)
+        self.assertIn("最新版本由内核脚本决定", self.src)
+        self.assertIn("core.update_kernel", self.src)
+
+    def test_advanced_tab_is_last_and_not_the_default(self):
+        self.assertIn("{ id: 'advanced', label: '高级'", self.src)
+        self.assertIn("useState<TabId>('overview')", self.src)
+        self.assertNotIn("useState<TabId>('advanced')", self.src)
+
+    def test_console_url_helpers_are_still_the_single_source(self):
+        """IA 改造没有把「跳终端」拉回手写 URL（这条是上一轮的回归护栏）。"""
+        self.assertIn("consoleUrl(menuTarget(", self.src)
+        self.assertNotIn("/console?", self.src)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,10 +2,11 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Activity, AlertTriangle, Boxes, ChevronLeft, Download, FileCode2, Info, Layers,
-  ListTree, Play, RefreshCw, ScrollText, ServerCog, Settings2, Trash2, Plus, Search,
+  Activity, AlertTriangle, ArrowUpCircle, Boxes, ChevronLeft, ChevronRight, Download, FileCode2,
+  Info, Layers, ListTree, Play, Power, RefreshCw, RotateCw, ScrollText, ServerCog,
+  Settings2, ShieldCheck, SlidersHorizontal, Square, Trash2, Plus, Search,
   TerminalSquare, Share2, ExternalLink, Wrench, Network, Route,
-  type LucideIcon, Archive,
+  type LucideIcon, Archive, PackageCheck,
 } from 'lucide-react'
 import {
   api, fmtTime, KERNEL_LABEL, STATE_LABEL,
@@ -46,7 +47,7 @@ interface ConfigDoc {
 const READONLY: ReadonlySet<string> = new Set<string>()
 
 type TabId = 'overview' | 'nodes' | 'hy2nodes' | 'hy2shunt' | 'structure' | 'protocols' | 'share'
-  | 'config' | 'service' | 'logs' | 'native'
+  | 'config' | 'service' | 'logs' | 'native' | 'advanced'
 
 interface PanelInfo {
   kernel: string
@@ -59,6 +60,65 @@ interface PanelInfo {
   password?: string
   credential_source?: string
   reason: string
+}
+
+/* ====================================================================== 三区块的语义
+ * 用户原话："你那上面显示的安装更新，我无法分别是安装的是我的那个项目的东西，
+ * 还是安装这个内核。" —— 混在一起的是**三件完全不同的事**：
+ *
+ *   ① 这个内核        内核本体：版本 / 是否安装 / 单元状态 / 安装·重装·更新·卸载
+ *   ② 内核工具(kctl)  PCC 调内核用的适配层（vendor/kctl → <install_dir>/kctl.sh），
+ *                     不是内核本体，重新分发只覆盖一个 .sh 文件
+ *   ③ PCC 自身        PCC 控制台（server/web/manifests），更新**不影响内核**
+ *
+ * 三者各有自己的标题、自己的"这会动什么"，按钮互不串台。
+ */
+
+/** `GET /api/kernels/cli` 里本内核的那一条（只读；`?refresh=1` = 清缓存重探）。 */
+interface KctlInfo {
+  available: boolean
+  /** kctl.sh 的实际落点路径（后端 find_kctl 找到的第一个） */
+  kctl: string
+  role?: string
+  vendor?: {
+    distributable?: boolean
+    installed?: boolean
+    /** uptodate | stale | present | missing | not-installed */
+    state?: string
+    role?: string
+    installed_path?: string
+    vendor_sha256?: string
+    vendor_commit?: string
+  }
+}
+
+/** PCC 自身的版本（`GET /api/system` 的 server.version）。 */
+interface PccVersion {
+  version: string; codename: string; commit: string; protocol_version: number
+}
+
+/** 危险动作的二次确认：**同一份**弹窗实现，供停止 / 更新内核 / 卸载共用。
+ *  以前卸载有一份自己的 Modal、停止直接就跑，用户看不到"会影响什么"。 */
+interface DangerSpec {
+  title: string
+  danger: boolean
+  /** 会做什么 */
+  what: string[]
+  /** 不会动什么 */
+  keep: string[]
+  action: ActionDef
+  /** 交给内核自己的执行入口（PTY 会跳网页终端）时的一句说明 */
+  how?: string
+}
+
+/** 「这个动作要在机器上执行」的说明弹窗（重新分发 kctl / 更新 PCC）。
+ *  网页没有对应的写入口时，不给假按钮，给一句准确的话 + 可复制的命令。 */
+interface CommandSpec {
+  title: string
+  what: string[]
+  keep: string[]
+  commands: { cmd: string; why: string }[]
+  warn?: string
 }
 
 /** 只在 mihomo **客户端**出现的 Tab：内核真实的 provider / 策略组结构 */
@@ -85,16 +145,398 @@ const HY2_TAB: { id: TabId; label: string; icon: LucideIcon } =
 const HY2_SHUNT_TAB: { id: TabId; label: string; icon: LucideIcon } =
   { id: 'hy2shunt', label: '出站与分流', icon: Route }
 
+/** 日常项（默认都在）。用户原话："简单的操作放上面，精细化的操作专门找一个高级设置界面。"
+ *
+ *  所以条上只留日常动作：概览 / 节点 /（HY2 的中继、分流）/ 协议 / 分享 / 日志。
+ *  **配置（全文）/ 服务详情 / 原生功能全集** 这三块是精细操作，全部收进末尾的
+ *  「高级」Tab（见 `AdvancedSection`）；「高级」永远最后、且默认不选中。 */
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: '概览', icon: Info },
   { id: 'nodes', label: '节点', icon: ListTree },
   { id: 'protocols', label: '协议', icon: Boxes },
   { id: 'share', label: '分享', icon: Share2 },
-  { id: 'config', label: '配置', icon: Settings2 },
-  { id: 'service', label: '服务', icon: ServerCog },
   { id: 'logs', label: '日志', icon: ScrollText },
-  { id: 'native', label: '原生功能', icon: Wrench },
 ]
+
+/** 「高级」Tab：证书 / ECH / 拥塞 / 跳跃 / 分流原文、unit、路径、kctl 命令回显。
+ *  单独一个常量是因为它必须固定在**最后**、并且测试要钉住"默认不选中"。 */
+const ADVANCED_TAB: { id: TabId; label: string; icon: LucideIcon } =
+  { id: 'advanced', label: '高级', icon: SlidersHorizontal }
+
+/* ---------------------------------------------------------------- 去重清单的落点 */
+/** 顶部「常用操作」条**独占**的服务动词（base id；client 角色自动加 `.client`）。
+ *
+ *  用户反馈"上面有很多按钮，有些重复"：同一件事以前在三个地方各有一个按钮
+ *  （页头、概览的「常用操作」卡、服务 Tab）。现在只有一条：顶部操作条。
+ *  其它地方一律**过滤掉**这几个动作（见 `excludeQuickVerbs`），
+ *  `tests/test_console_nav.py::QuickBarDedupeTest` 会扫源码钉住这一点。 */
+const QUICK_VERBS = ['service.start', 'service.stop', 'service.restart'] as const
+
+/** 本角色的动作 id：服务端用 base，客户端用 `<base>.client`（清单里就是这么登记的）。 */
+function roleActionId(base: string, role: 'server' | 'client'): string {
+  return role === 'client' ? `${base}.client` : base
+}
+
+/** 这个动作是不是"已在顶部操作条里"的服务动词（服务 Tab / 概览要把它去掉）。 */
+function isQuickVerb(id: string): boolean {
+  return QUICK_VERBS.some((base) => id === base || id === `${base}.client`)
+}
+
+/** 过滤掉顶部操作条已经负责的动作 —— **唯一**的去重实现，各处共用。 */
+function excludeQuickVerbs(list: ActionDef[]): ActionDef[] {
+  return list.filter((a) => !isQuickVerb(a.id))
+}
+
+/* ---------------------------------------------------------------- 危险动作的文案 */
+type DangerKind = 'stop' | 'update' | 'uninstall'
+
+interface DangerCtx {
+  name: string; roleLabel: string; unit: string; version: string; installDir: string
+}
+
+/** 把"停止 / 更新内核 / 卸载"各自会影响什么、不会影响什么，说清楚。
+ *  纯函数（不碰 React），测试可以直接断言文案口径。 */
+function buildDanger(kind: DangerKind, action: ActionDef, c: DangerCtx): DangerSpec {
+  if (kind === 'stop') {
+    return {
+      title: `停止 ${c.name}（${c.roleLabel}）`,
+      danger: false,
+      action,
+      what: [
+        `停掉 systemd 单元 ${c.unit}`,
+        '已经连着的客户端会立刻断开，需要重连（配置没变，再点「启动」就回来）',
+      ],
+      keep: [
+        '配置文件：PCC 不写任何 yaml / json',
+        `内核二进制与安装目录 ${c.installDir}`,
+        'kctl.sh（那是 ② 内核工具，与停止无关）',
+        '开机自启设置：只是停，不是禁用 —— 机器重启后它还会起来（想彻底别起请用内核自己的 disable）',
+      ],
+      how: '走内核自己的服务停止入口（非交互，结果进任务日志）',
+    }
+  }
+  if (kind === 'update') {
+    return {
+      title: `更新 ${c.name}（${c.roleLabel}）内核`,
+      danger: false,
+      action,
+      what: [
+        `把 ${c.name} 换到内核脚本自己判定的最新版：当前 ${c.version || '未知'} → 最新版本由内核脚本决定（PCC 不指定版本号）`,
+        '更新过程中服务单元会被重启一次，连接会断一下',
+        '要不要迁移配置、要不要备份，由内核自己的脚本决定，PCC 不代劳',
+      ],
+      keep: [
+        '节点与证书：PCC 不写配置目录，也不会删文件',
+        'PCC 自身（③）和 kctl.sh（②）都不在这个动作里 —— 更新内核不等于更新 PCC',
+      ],
+      how: '会打开网页终端执行内核自己的更新菜单（PCC 不代跑、不预填答案）',
+    }
+  }
+  return {
+    title: `卸载 ${c.name}（${c.roleLabel}）`,
+    danger: true,
+    action,
+    what: [
+      '由内核自己的卸载脚本删除这个内核（下一步在网页终端里还会再确认一次）',
+      ...(action.impact?.deletes ?? []),
+    ],
+    keep: action.impact?.keeps?.length
+      ? action.impact.keeps
+      : ['PCC 自身与其它内核', '本机的 kctl.sh（② 内核工具）'],
+    how: '会打开网页终端，脚本会再列一遍清单并要求输入确认字样；PCC 不做任何删除',
+  }
+}
+
+/* ---------------------------------------------------------------- ② / ③ 的命令弹窗 */
+/** ② 「重新分发」：网页没有分发写入口（server 侧只给只读状态），所以给准确命令。
+ *  语义要钉住：**只覆盖 kctl.sh 一个文件**，不是更新内核。 */
+function kctlRedistributeSpec(o: { name: string; role: 'server' | 'client'; installDir: string }): CommandSpec {
+  const dest = o.installDir && !o.installDir.startsWith('（')
+    ? `${o.installDir}/kctl.sh`
+    : '<内核安装目录>/kctl.sh'
+  return {
+    title: `重新分发 kctl.sh（${o.name}）`,
+    what: [
+      `把发布版 vendor/kctl 里的 kctl.sh 覆盖到落点 ${dest}（四个内核各一份，原子写入）`,
+      '只覆盖这一个 .sh 文件：不用重启内核的服务单元，下一次调用就生效',
+    ],
+    keep: [
+      '内核二进制与 systemd 单元：这个动作不碰',
+      '节点 / 证书 / 配置文件：不碰',
+      'PCC 自身：不碰（更新 PCC 是 ③ 的事）',
+    ],
+    commands: [
+      { cmd: 'proxyctl kctl status', why: '先看该在哪 / 在不在 / 与发布版是否一致（只读）' },
+      {
+        cmd: `python3 <PCC 安装根>/server/pcc/kctldist.py dist --role ${o.role}`,
+        why: '重新分发（只覆盖 kctl.sh；失败只 warn，不会把安装带下来）',
+      },
+    ],
+    warn: '注意语义：kctl.sh 是 PCC 调内核用的适配层，重新分发它 ≠ 更新内核。'
+      + '安装/更新 PCC（`install.sh --mode update`）也会顺带做这一步。',
+  }
+}
+
+/** ③ 「更新 PCC」：自我更新必须在那台机器上执行（进程换不掉自己的文件），
+ *  所以这里只给命令 + 会动什么，并**明确写"不影响内核"**。 */
+function pccUpdateSpec(o: { version: string; role: 'server' | 'client' }): CommandSpec {
+  return {
+    title: '更新 PCC 自身（不影响内核）',
+    what: [
+      '把 PCC 的 server / web / manifests 换成本仓库当前这版，然后重启 pcc 控制台服务',
+      `当前版本 ${o.version ? `v${o.version}` : '未知'}；更新到哪个版本由你执行的这份仓库决定`,
+    ],
+    keep: [
+      '所有内核：二进制、systemd 单元、监听端口、yaml 配置都不动 —— 这就是"不影响内核"',
+      'kctl.sh：会被顺带更新到发布版（它落后了可以在 ②「内核工具」里单独看）',
+      '数据：pcc.db、日志、备份都在数据目录里，更新覆盖不到',
+    ],
+    commands: [
+      { cmd: `bash install.sh --mode update --role ${o.role}`, why: '在 PCC 安装根执行（解包当前仓库并重装 web 产物）' },
+      { cmd: 'curl -fsS http://127.0.0.1:<PCC 端口>/api/health', why: '更新后自查：返回 200/json 就说明控制台起来了' },
+    ],
+    warn: '这是唯一一条网页里点不了的动作：PCC 不能替换自己正在运行的文件。'
+      + '所以给命令，不装假按钮、也不假装已经在跑。',
+  }
+}
+
+/* ---------------------------------------------------------------- 顶部常用操作条 */
+/** 操作条里的一格。`reason` 非空 = 置灰并把它写进 tooltip（**必须**有原因，
+ *  不许出现"点了没反应"的按钮）。 */
+interface QuickAction {
+  id: 'start' | 'stop' | 'restart' | 'update' | 'menu'
+  label: string
+  icon: LucideIcon
+  action: ActionDef | null
+  reason: string
+  /** 非空 = 点之前先弹二次确认（危险动作） */
+  danger: DangerKind | null
+  primary?: boolean
+}
+
+/** 五个日常动词的可用性判定（纯函数，测试直接断言）。
+ *
+ *  用户原话："上面有很多按钮，有些重复，需要优化。比如更新内核这个按钮我好像没找到。"
+ *  所以这一条**固定**是：启动 · 停止 · 重启 · 更新内核 · 原生菜单 ——
+ *  「更新内核」在这里有名字、有位置，不再需要用户去别处翻。 */
+function quickActionsFor(o: {
+  role: 'server' | 'client'; installed: boolean; readonly: boolean
+  actions: ActionDef[]; hasMenu: boolean
+}): QuickAction[] {
+  const find = (base: string) => o.actions.find((a) => a.id === roleActionId(base, o.role)) ?? null
+  const start = find('service.start')
+  const stop = find('service.stop')
+  const restart = find('service.restart')
+  const update = o.actions.find((a) => a.id === 'core.update_kernel') ?? null
+  const why = (a: ActionDef | null, what: string): string => {
+    if (o.readonly) return '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'
+    if (!o.installed) return `还没安装：先在上面 ①「这个内核」里点「安装」，装好才有${what}`
+    if (!a) return `内核清单没有登记「${what}」入口（清单未登记就不能假装能执行）`
+    return ''
+  }
+  return [
+    { id: 'start', label: '启动', icon: Power, action: start, reason: why(start, '启动服务'),
+      danger: null, primary: true },
+    { id: 'stop', label: '停止', icon: Square, action: stop, reason: why(stop, '停止服务'),
+      danger: 'stop' },
+    { id: 'restart', label: '重启', icon: RotateCw, action: restart, reason: why(restart, '重启服务'),
+      danger: null },
+    { id: 'update', label: '更新内核', icon: ArrowUpCircle, action: update,
+      reason: o.readonly ? '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'
+        : !update
+          ? (o.role === 'client'
+            ? '客户端角色没有独立的「更新内核」入口：客户端内核随服务端一起更新'
+            : '内核清单没有登记「更新内核」入口（core.update_kernel 缺失）')
+          : '',
+      danger: 'update' },
+    { id: 'menu', label: '原生菜单', icon: TerminalSquare, action: null,
+      reason: o.hasMenu ? '' : '没有可用的原生菜单入口', danger: null },
+  ]
+}
+
+/** 顶部**固定**（吸顶）的常用操作条：状态徽标 + 五个日常动词。
+ *  「简单操作放上面」的落点：任何 Tab 下它都在，不必回概览找按钮。 */
+function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
+                          onRun, onAskDanger }:
+  { role: 'server' | 'client'; installed: boolean; status: string
+    actions: ActionDef[]; readonly: boolean; menuHref: string
+    onRun: (a: ActionDef) => void
+    onAskDanger: (kind: DangerKind, a: ActionDef) => void }) {
+  const items = quickActionsFor({ role, installed, readonly, actions, hasMenu: !!menuHref })
+  const running = ['active', 'running', 'enabled'].includes((status || '').toLowerCase())
+  return (
+    <div className="sticky top-12 z-10 -mx-1 rounded-xl border border-line bg-surface/95 px-2.5 py-2
+      shadow-sm backdrop-blur">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="pl-1 text-[10.5px] font-medium uppercase tracking-wide text-faint">常用操作</span>
+        <StatusPill state={installed ? status : 'n/a'} />
+        <span className="text-[11px] text-muted">{installed ? (running ? '运行中' : '已停止') : '未安装'}</span>
+        <span className="mx-1 h-4 w-px bg-line" />
+        {items.map((it) => {
+          const disabled = !!it.reason
+          const onClick = () => {
+            if (it.id === 'menu') return
+            if (!it.action) return
+            if (it.danger) { onAskDanger(it.danger, it.action); return }
+            onRun(it.action)
+          }
+          const cls = it.id === 'menu'
+            ? 'btn-ghost btn-sm'
+            : disabled ? 'btn-outline btn-sm opacity-50'
+              : it.primary ? 'btn-primary btn-sm'
+                : it.danger === 'stop' ? 'btn-outline btn-sm text-danger'
+                  : 'btn-outline btn-sm'
+          const title = it.reason
+            || (it.id === 'menu'
+              ? `进入本机 ${role === 'client' ? '客户端' : '服务端'}的原生菜单（PCC 已按角色部署，不用在终端里再选）`
+              : it.id === 'update'
+                ? '调用内核自己的更新入口；当前版本 → 最新版本由内核脚本决定（PCC 不指定版本号）'
+                : it.danger ? `执行前会先展示影响预览并二次确认` : it.action?.title || '')
+          const label = <span><it.icon size={13} className="inline" /> {it.label}</span>
+          return it.id === 'menu' && !disabled ? (
+            <Link key={it.id} to={menuHref} className={cls} title={title}>{label}</Link>
+          ) : (
+            <span key={it.id} title={title} className="inline-flex">
+              <button className={cls} disabled={disabled} onClick={onClick}>{label}</button>
+            </span>
+          )
+        })}
+        <span className="ml-auto hidden text-[10.5px] text-faint sm:inline">
+          这五个动词只有这一处入口；① 里的「更新内核」是同一动作（同一实现、同一确认）
+        </span>
+      </div>
+    </div>
+  )
+}
+
+/** 危险动作的二次确认：**一个**弹窗实现，停止 / 更新内核 / 卸载共用。
+ *  「影响预览」既有清单（`ImpactPreview`）就摆在里面，不靠一句话吓人。 */
+function DangerModal({ spec, onClose, onConfirm }:
+  { spec: DangerSpec | null; onClose: () => void; onConfirm: (a: ActionDef) => void }) {
+  if (!spec) return null
+  return (
+    <Modal open onClose={onClose} width="lg"
+      title={<span className="flex items-center gap-2">
+        {spec.danger
+          ? <Trash2 size={14} className="text-danger" />
+          : <AlertTriangle size={14} className="text-warn" />}
+        {spec.title}
+      </span>}
+      footer={<>
+        <button className="btn-outline" onClick={onClose}>取消</button>
+        <button className={spec.danger ? 'btn-danger' : 'btn-primary'}
+          onClick={() => { onConfirm(spec.action); onClose() }}>
+          {spec.danger ? '去原生终端卸载' : '确认执行'}
+        </button>
+      </>}>
+      <div className="space-y-3">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border border-warn/30 bg-warn-soft/60 p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-warn">
+              <AlertTriangle size={12} /> 会做什么
+            </div>
+            <ul className="space-y-1">
+              {spec.what.filter(Boolean).map((t, i) => (
+                <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-current opacity-60" />
+                  <span className="min-w-0 break-words">{t}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="rounded-lg border border-line bg-elevated/60 p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-muted">
+              <ShieldCheck size={12} /> 不会动什么
+            </div>
+            <ul className="space-y-1">
+              {spec.keep.map((t, i) => (
+                <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-current opacity-40" />
+                  <span className="min-w-0 break-words">{t}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+        <ImpactPreview action={spec.action} />
+        {spec.action.description && (
+          <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5 text-[11.5px] leading-relaxed text-muted">
+            {spec.action.description}
+          </div>
+        )}
+        {spec.how && (
+          <div className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-faint">
+            <TerminalSquare size={12} className="mt-0.5 shrink-0" />{spec.how}
+          </div>
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+/** 「这条命令要在机器上执行」：PCC 没有对应写入口时**不装假按钮**，
+ *  给出会动什么 / 不会动什么 + 可直接复制的准确命令。
+ *  ② 的「重新分发」与 ③ 的「更新 PCC」共用这一个弹窗。 */
+function CommandModal({ spec, onClose }:
+  { spec: CommandSpec | null; onClose: () => void }) {
+  if (!spec) return null
+  return (
+    <Modal open onClose={onClose} width="lg"
+      title={<span className="flex items-center gap-2">
+        <TerminalSquare size={14} className="text-accent" />{spec.title}
+      </span>}
+      footer={<button className="btn-outline" onClick={onClose}>关闭</button>}>
+      <div className="space-y-3">
+        <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+          网页里不执行写操作（PCC 不能在运行中替换自己的文件并重启）。请在那台机器上
+          （SSH / 控制台）原样执行下面的命令。
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border border-warn/30 bg-warn-soft/60 p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-warn">
+              <AlertTriangle size={12} /> 会做什么
+            </div>
+            <ul className="space-y-1">
+              {spec.what.map((t, i) => (
+                <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-current opacity-60" />
+                  <span className="min-w-0 break-words">{t}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="rounded-lg border border-line bg-elevated/60 p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-muted">
+              <ShieldCheck size={12} /> 不会动什么
+            </div>
+            <ul className="space-y-1">
+              {spec.keep.map((t, i) => (
+                <li key={i} className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-current opacity-40" />
+                  <span className="min-w-0 break-words">{t}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+        <div className="space-y-2">
+          {spec.commands.map((c, i) => (
+            <div key={i} className="rounded-lg border border-line">
+              <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-1.5">
+                <span className="text-[11px] text-muted">{c.why}</span>
+                <CopyButton text={c.cmd} label="复制命令" />
+              </div>
+              <code className="block overflow-x-auto px-3 py-2 font-mono text-[11.5px] text-ink">{c.cmd}</code>
+            </div>
+          ))}
+        </div>
+        {spec.warn && (
+          <div className="text-[11px] leading-relaxed text-faint">{spec.warn}</div>
+        )}
+      </div>
+    </Modal>
+  )
+}
 
 export default function KernelWorkspace() {
   const { projectId = '' } = useParams()
@@ -114,6 +556,16 @@ export default function KernelWorkspace() {
   /** 交互式（PTY）动作的 id 集合：这些动作不能进任务队列，只能开网页终端。
    *  清单的 to_public() 不暴露 exec，所以用既有的 /api/pty/actions 取这份名单。 */
   const [ptyIds, setPtyIds] = useState<Set<string>>(new Set())
+  /** ② 内核工具(kctl) 的只读状态：`GET /api/kernels/cli` 里本内核那一条。
+   *  缺接口 / 失败一律 null（界面写"读不到"，不编）。 */
+  const [kctl, setKctl] = useState<KctlInfo | null>(null)
+  const [kctlLoading, setKctlLoading] = useState(false)
+  /** ③ PCC 自身的版本（`GET /api/system` → server.version） */
+  const [pcc, setPcc] = useState<PccVersion | null>(null)
+  /** 危险动作的一次性确认（停止 / 更新内核 / 卸载共用同一个弹窗） */
+  const [danger, setDanger] = useState<DangerSpec | null>(null)
+  /** "这条命令要在机器上执行"的说明弹窗（重新分发 kctl / 更新 PCC） */
+  const [cmdSpec, setCmdSpec] = useState<CommandSpec | null>(null)
 
   const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   /** 入口文案用角色名，而不是"服务端 / 客户端"二选一 —— 这台机器是什么角色，
@@ -128,9 +580,12 @@ export default function KernelWorkspace() {
     const extra: { id: TabId; label: string; icon: LucideIcon }[] = []
     if (isHy2) extra.push(HY2_TAB, HY2_SHUNT_TAB)
     if (showStructure) extra.push(STRUCTURE_TAB)
-    if (!extra.length) return TABS
-    const at = TABS.findIndex((t) => t.id === 'nodes')
-    return [...TABS.slice(0, at + 1), ...extra, ...TABS.slice(at + 1)]
+    const base = extra.length
+      ? [...TABS.slice(0, TABS.findIndex((t) => t.id === 'nodes') + 1), ...extra,
+        ...TABS.slice(TABS.findIndex((t) => t.id === 'nodes') + 1)]
+      : TABS
+    // 「高级」永远最后一个：日常项在前，精细化操作要主动点进去
+    return [...base, ADVANCED_TAB]
   }, [showStructure, isHy2])
   /** 切到别的心核时，只属于上一个内核的 Tab 不存在，回落到概览而不是空白 */
   const activeTab: TabId =
@@ -164,6 +619,30 @@ export default function KernelWorkspace() {
 
   useEffect(() => { void load() }, [load])
 
+  /** ② kctl 的只读状态。`refresh=true` 走 `GET /api/kernels/cli?refresh=1`
+   *  （后端清能力缓存重探 —— 就是"检查"按钮，不新增任何写接口）。 */
+  const loadKctl = useCallback(async (refresh = false) => {
+    setKctlLoading(true)
+    try {
+      const r = await api.get<{ kernels: Record<string, KctlInfo> }>(
+        `/api/kernels/cli${refresh ? '?refresh=1' : ''}`)
+      setKctl((r.kernels ?? {})[projectId] ?? null)
+    } catch {
+      setKctl(null)          // 老后端没有这个接口：写"读不到"，不猜
+    } finally {
+      setKctlLoading(false)
+    }
+  }, [projectId])
+
+  useEffect(() => { void loadKctl() }, [loadKctl])
+
+  /** ③ PCC 自身的版本。失败就显示"未知"，绝不影响内核那两块。 */
+  useEffect(() => {
+    api.get<{ server: { version: PccVersion } }>('/api/system')
+      .then((r) => setPcc(r.server?.version ?? null))
+      .catch(() => setPcc(null))
+  }, [])
+
   /** 交互式动作名单（GET /api/pty/actions 只列 kind=pty 的动作）。 */
   useEffect(() => {
     api.get<{ actions: { project_id: string; action_id: string }[] }>('/api/pty/actions')
@@ -193,12 +672,17 @@ export default function KernelWorkspace() {
   /** 分享动作（group = sharing） */
   const shareActions = useMemo(() => byGroup('sharing'), [byGroup])
 
-  /** 单内核生命周期：安装 / 重装 / 卸载（只取本角色的那一条） */
-  const lifecycle = useMemo(() => {
+  /** 单内核生命周期：安装 / 重装 / **更新内核** / 卸载（只取本角色的那一条）。
+   *
+   *  `update` 是 `core.update_kernel`（服务端角色才有）；它是①「这个内核」与顶部
+   *  操作条共用的**唯一**更新入口 —— 两处都调 `askDanger` + `runAction`，
+   *  不再各写一份按钮逻辑。 */
+  const lifecycle = useMemo<LifecycleActions>(() => {
     const find = (id: string) => actions.find((a) => a.id === id) ?? null
     return {
       install: find(`core.install.${currentRole}`),
       installBatch: find(`core.install.${currentRole}.batch`),
+      update: find('core.update_kernel'),
       uninstall: find(`core.uninstall.${currentRole}`),
     }
   }, [actions, currentRole])
@@ -251,6 +735,20 @@ export default function KernelWorkspace() {
     if (pick) { runAction(pick); return }
     push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
   }, [readonly, projectId, structuredOf, nodeActions, runAction, push])
+
+  /** ① / 顶部操作条共用的上下文（内核名、单元名、版本、安装目录）。 */
+  const dangerCtx = useMemo<DangerCtx>(() => ({
+    name: project?.name ?? KERNEL_LABEL[projectId] ?? projectId,
+    roleLabel,
+    unit: core?.service_name || '（清单未登记单元名）',
+    version: core?.project_version || core?.engine_version || '',
+    installDir: core?.install_dir || '（未检出安装目录）',
+  }), [project, projectId, core, roleLabel])
+
+  /** 危险动作的二次确认：**一个**入口，顶部操作条与 ① 都调它。 */
+  const askDanger = useCallback((kind: DangerKind, action: ActionDef) => {
+    setDanger(buildDanger(kind, action, dangerCtx))
+  }, [dangerCtx])
 
   if (loading) {
     return <div className="flex h-56 items-center justify-center gap-2.5 text-[13px] text-muted"><Spinner /> 加载内核工作区…</div>
@@ -311,17 +809,22 @@ export default function KernelWorkspace() {
                 <ExternalLink size={13} /> 无 Web 面板
               </button>
             ) : null}
-            {!readonly && (
-              <Link
-                to={consoleUrl(menuTarget(hostId, projectId, currentRole))}
-                className="btn-primary btn-sm"
-                title={`PCC 已按角色部署：直接进入本机 ${roleLabel} 的原生菜单，`
-                  + `不需要在终端里再选服务端 / 客户端`}>
-                <TerminalSquare size={13} /> 进入{roleLabel}原生菜单
-              </Link>
-            )}
           </>
         }
+      />
+
+      {/* 常用操作条：吸顶在页头下面。用户反馈"上面有很多按钮，有些重复"——
+          服务类动词（启动/停止/重启）与「更新内核」「原生菜单」全部收在这一条，
+          页头不再重复一个"进入原生菜单"主按钮，概览里也不再有一张「常用操作」卡。 */}
+      <QuickActionBar
+        role={currentRole}
+        installed={installed}
+        status={core?.service_status ?? ''}
+        actions={actions}
+        readonly={readonly}
+        menuHref={readonly ? '' : consoleUrl(menuTarget(hostId, projectId, currentRole))}
+        onRun={runAction}
+        onAskDanger={askDanger}
       />
 
       {/* HY2：解除只读（D-006 修订）后仍然要让用户知道它跟另外三家不一样：
@@ -354,9 +857,36 @@ export default function KernelWorkspace() {
       <div className="pt-1">
         {activeTab === 'overview' && (
           <div className="space-y-3">
+            {/* 三个区块：这个内核 / 内核工具(kctl) / PCC 自身。
+                用户原话："我无法分别是安装的是我的那个项目的东西，还是安装这个内核。"
+                所以三件事各占一格，标题与"这会动什么"都写死在卡上。 */}
+            <InstallSemantics
+              name={dangerCtx.name}
+              projectId={projectId}
+              role={currentRole}
+              roleLabel={roleLabel}
+              core={core}
+              installed={installed}
+              lifecycle={lifecycle}
+              readonly={readonly}
+              kctl={kctl}
+              kctlLoading={kctlLoading}
+              pcc={pcc}
+              installedDir={dangerCtx.installDir}
+              onRun={runAction}
+              onAskDanger={askDanger}
+              onCheckKctl={() => {
+                void loadKctl(true)
+                push('info', '正在重探 kctl 能力（后端清缓存后重读 kctl.sh）')
+              }}
+              onRedistribute={() => setCmdSpec(kctlRedistributeSpec({
+                name: dangerCtx.name, role: currentRole, installDir: dangerCtx.installDir }))}
+              onUpdatePcc={() => setCmdSpec(pccUpdateSpec({
+                version: pcc?.version ?? '', role: currentRole }))}
+            />
             <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
-              actions={serviceActions} onRun={runAction} currentRole={currentRole}
-              panel={panel} lifecycle={lifecycle} />
+              onRun={runAction} currentRole={currentRole}
+              panel={panel} />
             {/* HY2：9 项功能的逐条中文说明（端口跳跃 / obfs / ECH / 带宽 / congestion /
                 中转 / relay / 分流 / masquerade）。文案转写自内核自己的 FEATURES.zh.md，
                 每一项都标章节号 —— 概览页就是"我知道我在点什么"的入口。 */}
@@ -382,23 +912,47 @@ export default function KernelWorkspace() {
           <ShareTab kernel={projectId} role={currentRole} hostId={hostId}
             actions={shareActions} readonly={readonly} onRun={runAction} />
         )}
-        {activeTab === 'config' && (
-          <ConfigTab project={project} actions={byGroup('config', 'lifecycle')} readonly={readonly}
-            onRun={runAction} core={core} hostId={hostId} currentRole={currentRole}
-            projectId={projectId} />
-        )}
-        {activeTab === 'service' && (
-          <ServiceTab project={project} core={core} actions={serviceActions}
-            logs={logActions} readonly={readonly} onRun={runAction} />
-        )}
         {activeTab === 'logs' && (
           <LogsTab project={project} actions={logActions} readonly={readonly} onRun={runAction} />
         )}
-      </div>
-
-        {activeTab === 'native' && (
-          <NativeTab actions={actions} readonly={readonly} onRun={runAction} />
+        {activeTab === 'advanced' && (
+          <div className="space-y-3">
+            <AdvancedTab
+              name={dangerCtx.name}
+              projectId={projectId}
+              role={currentRole}
+              core={core}
+              hostId={hostId}
+              kctl={kctl}
+              pcc={pcc}
+              readonly={readonly}
+              actions={byGroup('config')}
+              onRun={runAction}
+              onCheckKctl={() => { void loadKctl(true) }}
+            />
+            {/* 原本三个独立 Tab 的精细内容：留在同一个「高级」页里折叠，
+                路由不变、能力不减，只是不再占着日常 Tab 条。 */}
+            <AdvancedSection title="配置全文（选文件 / 显示敏感值 / 备份与恢复）"
+              hint="内核真实落盘的原文 + 备份归档；PCC 只读不改写">
+              {/* 只给 config 组的动作：安装 / 更新 / 卸载 归 ① 那个区块，
+                  不在「配置」里再摆一遍（同一动作同一页面只出现一次）。 */}
+              <ConfigTab project={project}
+                actions={byGroup('config')} readonly={readonly}
+                onRun={runAction} core={core} hostId={hostId} currentRole={currentRole}
+                projectId={projectId} />
+            </AdvancedSection>
+            <AdvancedSection title="服务详情（单元状态 / 其余服务动作 / 日志动作）"
+              hint="启动 / 停止 / 重启 只在顶部常用操作条，这里不重复">
+              <ServiceTab project={project} core={core} actions={serviceActions}
+                logs={logActions} readonly={readonly} onRun={runAction} />
+            </AdvancedSection>
+            <AdvancedSection title="原生功能全集（清单里登记了什么就能执行什么）"
+              hint="清单的完整索引：界面上任何找不到的入口都在这里">
+              <NativeTab actions={actions} readonly={readonly} onRun={runAction} />
+            </AdvancedSection>
+          </div>
         )}
+      </div>
 
       {project && (
         <ActionRunner
@@ -412,6 +966,10 @@ export default function KernelWorkspace() {
           onDispatched={(id) => { setTaskId(id); void load() }}
         />
       )}
+      {/* 危险动作的二次确认（停止 / 更新内核 / 卸载）与"要在机器上执行"的命令说明
+          （重新分发 kctl / 更新 PCC）：各一份实现，四个入口共用。 */}
+      <DangerModal spec={danger} onClose={() => setDanger(null)} onConfirm={runAction} />
+      <CommandModal spec={cmdSpec} onClose={() => setCmdSpec(null)} />
       <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)} />
     </div>
   )
@@ -421,15 +979,15 @@ export default function KernelWorkspace() {
 interface LifecycleActions {
   install: ActionDef | null
   installBatch: ActionDef | null
+  /** 更新内核：`core.update_kernel`（服务端角色才有）。缺失时 ① 的按钮**置灰写原因**。 */
+  update: ActionDef | null
   uninstall: ActionDef | null
 }
 
-function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRole, panel,
-                       lifecycle }:
+function OverviewTab({ project, core, nodes, readonly, onRun, currentRole, panel }:
   { project: ProjectDef | null; core: CoreState | null; nodes: NodeRow[]
-    readonly: boolean; actions: ActionDef[]; onRun: (a: ActionDef) => void
-    currentRole: 'server' | 'client'; panel?: PanelInfo | null
-    lifecycle: LifecycleActions }) {
+    readonly: boolean; onRun: (a: ActionDef) => void
+    currentRole: 'server' | 'client'; panel?: PanelInfo | null }) {
   const protocols = project?.roles?.[currentRole]?.protocols ?? []
   return (
     <div className="grid gap-3 lg:grid-cols-3">
@@ -535,23 +1093,187 @@ function OverviewTab({ project, core, nodes, readonly, actions, onRun, currentRo
         </Card>
 
         {!readonly && (
-          <LifecycleCard name={project?.name ?? ''} role={currentRole}
-            installed={Boolean(core?.installed)} lifecycle={lifecycle} onRun={onRun} />
+          <Card>
+            <CardHeader title="服务与安装" icon={<Play size={13} />} dense
+              subtitle="安装 / 更新 / 卸载在下面 ① 区块，日常启停请用页面顶部的「常用操作」条" />
+            <div className="space-y-1.5 p-3 text-[11.5px] leading-relaxed text-muted">
+              <div>启动 / 停止 / 重启 只在顶部操作条出现一次（任何 Tab 都在，不用回概览找）。</div>
+              <div className="text-faint">
+                这个内核自己的安装、更新、卸载有独立区块 —— 往下滚到「① 这个内核」，
+                那里的按钮只影响这一个内核。
+              </div>
+            </div>
+          </Card>
         )}
+      </div>
+    </div>
+  )
+}
 
-        <Card>
-          <CardHeader title="常用操作" icon={<Play size={13} />} dense />
-          <div className="space-y-1.5 p-3">
-            {readonly ? (
-              <div className="text-[11.5px] text-muted">只读内核，无可用操作</div>
-            ) : actions.length ? actions.map((a) => (
-              <ActionRow key={a.id} action={a} onRun={onRun} />
-            )) : (
-              <div className="text-[11.5px] text-faint">该项目没有登记服务类动作</div>
+/* ------------------------------------------------------- 三区块：安装/更新的语义 */
+/** 「这会动什么 / 不会动什么」两行。三块都挂一块，用户不用记。 */
+function TouchNote({ what, keep }: { what: string; keep: string }) {
+  return (
+    <div className="rounded-lg border border-line bg-elevated/60 px-2.5 py-2 text-[11px] leading-relaxed">
+      <div><span className="font-medium text-warn">会动：</span>
+        <span className="text-muted">{what}</span></div>
+      <div className="mt-1"><span className="font-medium text-ok">不会动：</span>
+        <span className="text-faint">{keep}</span></div>
+    </div>
+  )
+}
+
+/** `vendor.state` → 中文口径。**不编**：不认识的取值原样显示。 */
+function kctlStateView(state: string): { label: string; tone: 'ok' | 'warn' | 'info' | 'neutral' } {
+  switch (state) {
+    case 'uptodate': return { label: '与发布版一致', tone: 'ok' }
+    case 'stale': return { label: '落后于发布版（需要重新分发）', tone: 'warn' }
+    case 'missing': return { label: '该装但没装 kctl.sh', tone: 'warn' }
+    case 'present': return { label: '有 kctl.sh，但发布版比对不可用', tone: 'info' }
+    case 'not-installed': return { label: '这个内核没装（无落点）', tone: 'neutral' }
+    default: return { label: state || '读不到', tone: 'neutral' }
+  }
+}
+
+/** **安装/更新的三区块**（用户反馈的核心）。
+ *
+ *  三件完全不同的事必须分开，各有标题与"这会动什么"：
+ *    ① 这个内核        内核本体（版本 / 安装 / 单元 / 安装·重装·更新·卸载）
+ *    ② 内核工具(kctl)  PCC 的适配层（修订 / 与发布版是否一致 / 检查·重新分发）
+ *    ③ PCC 自身        控制台（版本 / 更新 PCC），**不影响内核**
+ *
+ *  以前这些混在「内核与服务安装」这一类卡片里，用户原话：
+ *  "我无法分别是安装的是我的那个项目的东西，还是安装这个内核。"
+ */
+function InstallSemantics({ name, projectId, role, roleLabel, core, installed, lifecycle,
+                            readonly, kctl, kctlLoading, pcc, installedDir, onRun,
+                            onAskDanger, onCheckKctl, onRedistribute, onUpdatePcc }:
+  { name: string; projectId: string; role: 'server' | 'client'; roleLabel: string
+    core: CoreState | null; installed: boolean; lifecycle: LifecycleActions
+    readonly: boolean; kctl: KctlInfo | null; kctlLoading: boolean; pcc: PccVersion | null
+    installedDir: string
+    onRun: (a: ActionDef) => void
+    onAskDanger: (kind: DangerKind, a: ActionDef) => void
+    onCheckKctl: () => void; onRedistribute: () => void; onUpdatePcc: () => void }) {
+  const { install, installBatch, update, uninstall } = lifecycle
+  const version = core?.project_version || core?.engine_version || ''
+  const engine = core?.engine_version || ''
+  const unit = core?.service_name || ''
+  const ks = kctlStateView(kctl?.vendor?.state ?? '')
+  /** 更新内核不可用的原因：必须写清"为什么灰"，不是禁用就算。 */
+  const updateReason = lifecycle.update ? ''
+    : role === 'client'
+      ? '客户端角色没有独立的「更新内核」入口：客户端内核随服务端一起更新'
+      : '清单没有登记 core.update_kernel，网页里无法调用（请用内核原生菜单）'
+  return (
+    <div className="grid gap-3 lg:grid-cols-3">
+      {/* ---------------------------------------------------------- ① 这个内核 */}
+      <Card>
+        <CardHeader title="① 这个内核" icon={<Boxes size={13} />} dense
+          subtitle={`${name}（${roleLabel}）· 内核本体`} />
+        <div className="space-y-2 p-3">
+          <KV k="内核版本" v={version || '未检出'} mono />
+          {engine && engine !== version && <KV k="引擎版本" v={engine} mono />}
+          <KV k="是否安装" v={installed
+            ? <Badge tone="ok">已安装</Badge>
+            : <Badge tone="warn">未检出</Badge>} />
+          <KV k="单元状态" v={<span className="flex items-center justify-end gap-1.5">
+            <StatusPill state={installed ? (core?.service_status ?? '') : 'n/a'} />
+          </span>} />
+          {unit && <KV k="服务单元" v={unit} mono />}
+          <TouchNote
+            what={`${installedDir} 下的内核文件与 systemd 单元 ${unit || '（未登记）'}`}
+            keep="PCC 自身（③）与 kctl.sh（②）；PCC 不写 yaml" />
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            {install && (
+              <button className={installed ? 'btn-outline btn-sm' : 'btn-primary btn-sm'}
+                disabled={readonly} onClick={() => onRun(install)}
+                title={install.title}>
+                <Download size={12} /> {installed ? '重装' : '安装'}
+              </button>
+            )}
+            {installBatch && installBatch.id !== install?.id && (
+              <button className="btn-ghost btn-sm" disabled={readonly}
+                onClick={() => onRun(installBatch)} title={installBatch.title}>
+                <Play size={12} /> 非交互安装
+              </button>
+            )}
+            {/* 「更新内核」：必须存在、文案必须明确（用户："这个按钮我好像没找到"） */}
+            <span className="inline-flex" title={updateReason || update?.title || ''}>
+              <button className="btn-outline btn-sm" disabled={readonly || !update}
+                onClick={() => { if (update) onAskDanger('update', update) }}>
+                <ArrowUpCircle size={12} /> 更新内核（当前 {version || '未知'} → 最新版本由内核脚本决定）
+              </button>
+            </span>
+            {uninstall && (
+              <button className="btn-danger btn-sm" disabled={readonly}
+                onClick={() => onAskDanger('uninstall', uninstall)} title={uninstall.title}>
+                <Trash2 size={12} /> 卸载…
+              </button>
             )}
           </div>
-        </Card>
-      </div>
+          {updateReason && (
+            <div className="text-[10.5px] leading-relaxed text-faint">
+              「更新内核」置灰的原因：{updateReason}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* ---------------------------------------------------- ② 内核工具(kctl) */}
+      <Card>
+        <CardHeader title="② 内核工具（kctl）" icon={<PackageCheck size={13} />} dense
+          subtitle="PCC 调用内核的适配层，不是内核本体" />
+        <div className="space-y-2 p-3">
+          <KV k="发布版修订" v={kctl?.vendor?.vendor_commit || '未知'} mono />
+          <KV k="落点" v={kctl?.vendor?.installed_path || kctl?.kctl || '未找到 kctl.sh'} mono />
+          <KV k="与发布版" v={<Badge tone={ks.tone}>{ks.label}</Badge>} />
+          <KV k="是否可用" v={kctl?.available
+            ? <Badge tone="ok">可用</Badge>
+            : <Badge tone="warn">不可用</Badge>} />
+          <TouchNote
+            what={`${installedDir}/kctl.sh 这一个文件（重新分发只覆盖它）`}
+            keep="内核二进制、systemd 单元、节点/证书/配置，以及 PCC 自身" />
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <button className="btn-outline btn-sm" onClick={onCheckKctl} disabled={kctlLoading}
+              title="重新读取 kctl 状态并让后端清能力缓存重探（只读，不写文件）">
+              {kctlLoading ? <Spinner /> : <RefreshCw size={12} />} 检查
+            </button>
+            <button className="btn-outline btn-sm" onClick={onRedistribute}
+              title="重新分发要在这台机器上执行（网页不开写入口）；点开看会动什么 + 可复制的命令">
+              <Download size={12} /> 重新分发…
+            </button>
+            <Badge tone="neutral" title="这条动作需要在机器上执行命令，网页只给命令与影响说明">
+              需在机器上执行
+            </Badge>
+          </div>
+        </div>
+      </Card>
+
+      {/* -------------------------------------------------------- ③ PCC 自身 */}
+      <Card>
+        <CardHeader title="③ PCC 自身" icon={<ServerCog size={13} />} dense
+          subtitle="PCC 控制台（server / web / manifests）· 与上面两者完全分开" />
+        <div className="space-y-2 p-3">
+          <KV k="当前版本" v={pcc ? `v${pcc.version}（${pcc.codename}）` : '未知'} />
+          <KV k="提交" v={pcc?.commit || '未知'} mono />
+          <KV k="对内核的影响" v={<Badge tone="ok">无：更新 PCC 不影响内核</Badge>} />
+          <TouchNote
+            what="PCC 自己的 server / web / manifests，然后重启控制台服务"
+            keep="所有内核的二进制、单元、端口、配置；数据目录（pcc.db / 日志 / 备份）" />
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <button className="btn-outline btn-sm" onClick={onUpdatePcc}
+              title="自我更新必须在那台机器上执行（PCC 不能替换自己正在运行的文件）；点开看影响与命令">
+              <ArrowUpCircle size={12} /> 更新 PCC…
+            </button>
+            <Badge tone="neutral">需在机器上执行</Badge>
+          </div>
+          <div className="text-[10.5px] leading-relaxed text-faint">
+            这三块互不替代：装/更新内核在 ①，kctl 落后在 ②，换 PCC 版本在 ③。
+            {projectId === 'hysteria2' && ' HY2 的客户端内核不单独安装，走 ① 的服务端那一套。'}
+          </div>
+        </div>
+      </Card>
     </div>
   )
 }
@@ -973,21 +1695,30 @@ function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRol
 function ServiceTab({ project, core, actions, logs, readonly, onRun }:
   { project: ProjectDef | null; core: CoreState | null; actions: ActionDef[]
     logs: ActionDef[]; readonly: boolean; onRun: (a: ActionDef) => void }) {
-  const svc = actions
+  /** 启动 / 停止 / 重启 已在顶部「常用操作」条里，这里**不再重复一遍**
+   *  （同一动作在同一页面只出现一次 —— 用户抱怨的"按钮重复"）。 */
+  const svc = excludeQuickVerbs(actions)
+  const moved = actions.length - svc.length
   return (
     <div className="grid gap-3 lg:grid-cols-2">
       <Card>
-        <CardHeader title="服务控制" icon={<ServerCog size={13} />} dense
+        <CardHeader title="服务详情" icon={<ServerCog size={13} />} dense
           subtitle={core?.service_name || '原项目自己的 systemd 单元'} />
         <div className="p-4">
           <div className="mb-3 flex items-center gap-2">
             <StatusPill state={core?.installed ? (core?.service_status ?? '') : 'n/a'} />
             <span className="text-[11.5px] text-faint">{STATE_LABEL[(core?.service_status ?? '').toLowerCase()] ?? ''}</span>
           </div>
+          {moved > 0 && (
+            <div className="mb-3 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+              启动 / 停止 / 重启 只在页面顶部的「常用操作」条出现一次（{moved} 个动作已收上去），
+              这里不再重复。下面的清单是**其余**服务相关动作。
+            </div>
+          )}
           <div className="space-y-1.5">
             {readonly ? <div className="text-[11.5px] text-muted">只读内核，无服务控制</div>
               : svc.length ? svc.map((a) => <ActionRow key={a.id} action={a} onRun={onRun} />)
-                : <div className="text-[11.5px] text-faint">没有登记服务动作</div>}
+                : <div className="text-[11.5px] text-faint">没有登记其它服务动作</div>}
           </div>
         </div>
       </Card>
@@ -1371,103 +2102,317 @@ function NativeTab({ actions, readonly, onRun }:
   )
 }
 
-/* ------------------------------------------------------------------ 单内核安装 / 卸载 */
-/** 只影响当前内核 + 当前角色的一张卡。
+/* ------------------------------------------------------------------ 高级（精细操作） */
+/** 「高级」Tab 里的**原文摘录**清单。
  *
- *  设计口径（与用户要求一致）：
- *    * 安装 / 重装 → 直接调用内核自己的安装入口（交互式的会进网页终端）；
- *    * 卸载 → 先在 Web 里做一次**影响预览 + 显式确认**，再跳去原生终端，
- *      由内核自己的卸载脚本执行删除（PCC 从不自己 rm）。
- *    * 一键部署页仍然保留，这里只是"为了一个内核不用跑全套"。
+ *  为什么是"摘录"而不是又一个文件浏览器：配置 Tab 已经能看全文；这一页要回答的是
+ *  "ECH / 带宽 / 拥塞 / 跳跃区间 / 分流规则到底写成了什么"，所以按关键词把相关行
+ *  摘出来，并给一键复制 —— 用户改之前能先对一眼原文。
  */
-function LifecycleCard({ name, role, installed, lifecycle, onRun }:
-  { name: string; role: 'server' | 'client'; installed: boolean
-    lifecycle: LifecycleActions; onRun: (a: ActionDef) => void }) {
-  const [confirming, setConfirming] = useState(false)
-  const { install, installBatch, uninstall } = lifecycle
-  if (!install && !uninstall) return null
-  const roleLabel = role === 'server' ? '服务端' : '客户端'
+const ADV_EXCERPTS: { id: string; title: string; note: string; match: RegExp }[] = [
+  { id: 'cert', title: '证书与私钥', note: 'cert / key 指向哪个文件 —— 直引还是副本看上面「证书」区',
+    match: /^\s*(cert|key):/i },
+  { id: 'ech', title: 'ECH 参数', note: 'ech: 块（开关、密钥、公钥名）',
+    match: /^\s*ech(-key|-public-name)?:/i },
+  { id: 'bandwidth', title: '带宽（bandwidth）', note: '填了带宽就是 Brutal 硬发，congestion 管不到它',
+    match: /^\s*bandwidth:/i },
+  { id: 'congestion', title: '拥塞控制（congestion）', note: 'congestion: bbr / reno（profile 只跟 bbr 配）',
+    match: /^\s*(congestion|bbr-profile):/i },
+  { id: 'hop', title: '端口跳跃原始区间', note: 'listen 上的端口 / 区间原始写法',
+    match: /^\s*listen:/i },
+  { id: 'acl', title: '分流原始配置（ACL / 出站）', note: 'acl: / outbounds: / inbounds: 的原始行',
+    match: /^\s*(acl|outbounds|inbounds):/i },
+  { id: 'masquerade', title: '伪装（masquerade）', note: 'masquerade: 的类型与参数',
+    match: /^\s*masquerade:/i },
+  { id: 'obfs', title: 'obfs 混淆', note: 'obfs: 的类型（salamander）与口令是否存在',
+    match: /^\s*obfs:/i },
+]
+
+/** 从配置文件原文里按正则摘行（去注释、去空行、限量）。 */
+function pickLines(text: string, re: RegExp, max = 12): string[] {
+  if (!text) return []
+  return text.split('\n')
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim() && !l.trim().startsWith('#') && re.test(l))
+    .slice(0, max)
+}
+
+/** 各内核 kctl.sh 真实存在的命令（W 里"原始命令回显"只列真的能跑的那几条）。 */
+const KCTL_COMMANDS: Record<string, string[]> = {
+  xray: ['version --json', 'capabilities --json', 'status --json', 'server nodes --json', 'service status --json'],
+  mihomo: ['version --json', 'capabilities --json', 'status --json', 'server nodes --json', 'service status --json'],
+  'sing-box': ['version --json', 'capabilities --json', 'status --json', 'server nodes --json', 'service status --json'],
+  hysteria2: ['version --json', 'capabilities --json', 'server nodes --json', 'server certs --json',
+    'server firewall --json', 'server relay list --json', 'server doctor --json'],
+}
+
+/** HY2 节点的证书 / ECH / 跳跃摘要（来自 `GET /api/client/hysteria2/overview`，只读）。 */
+interface AdvHy2Node {
+  name: string
+  listen?: string
+  unit?: string
+  cert?: string
+  cert_mode?: string
+  cert_source?: string
+  cert_stale?: boolean | null
+  ech?: { enabled?: boolean; public_name?: string; parse_ok?: boolean | null }
+  hop?: { enabled?: boolean; range?: string; first_port?: number; range_length?: number }
+}
+
+/** 「高级」页里的折叠段落：原本占着日常 Tab 条的精细内容（配置全文 / 服务详情 /
+ *  原生功能全集）挪到这里，**能力不减、路由不变**，只是不再挤日常 Tab。
+ *
+ *  用原生 `<details>`：无 JS 状态、键盘可操作、默认收起。 */
+function AdvancedSection({ title, hint, children }:
+  { title: string; hint?: string; children: React.ReactNode }) {
   return (
-    <>
+    <details className="card overflow-hidden">
+      <summary className="flex cursor-pointer list-none items-center gap-2 border-b border-line
+        px-4 py-2.5 text-[13px] font-semibold hover:bg-elevated [&::-webkit-details-marker]:hidden">
+        <ChevronRight size={13} className="shrink-0 text-muted" />
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="shrink-0 text-[10.5px] font-normal text-faint">展开 / 收起</span>
+      </summary>
+      {hint && (
+        <div className="border-b border-line px-4 py-1.5 text-[10.5px] leading-relaxed text-faint">
+          {hint}
+        </div>
+      )}
+      <div className="p-3">{children}</div>
+    </details>
+  )
+}
+
+/** 「高级」Tab：把**精细化操作**从日常界面里拿出来的地方。
+ *
+ *  用户原话："简单的操作放上面，精细化的操作专门找一个高级设置界面。"
+ *  * 默认 Tab 只有概览 / 节点 / 分流 / 中继 / 日志这些日常项；
+ *  * 这里放证书、ECH、拥塞、跳跃原始区间、分流原文、unit、路径、kctl 命令回显；
+ *  * 一律**只读摘录 + 可复制命令**（PCC 不写内核配置），所以顶部那句
+ *    "这里会直接改内核配置，改前请先备份" 配一个真实的备份按钮（清单里的 config.backup）。
+ */
+function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly, actions,
+                       onRun, onCheckKctl }:
+  { name: string; projectId: string; role: 'server' | 'client'
+    core: CoreState | null; hostId: string; kctl: KctlInfo | null; pcc: PccVersion | null
+    readonly: boolean; actions: ActionDef[]
+    onRun: (a: ActionDef) => void; onCheckKctl: () => void }) {
+  const [doc, setDoc] = useState<ConfigDoc | null>(null)
+  const [docPath, setDocPath] = useState('')
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [hy2, setHy2] = useState<{ nodes: AdvHy2Node[]; egress?: any } | null>(null)
+
+  const backup = actions.find((a) => a.id === 'config.backup') ?? null
+  const kctlPath = kctl?.kctl || kctl?.vendor?.installed_path || ''
+  const cmds = (KCTL_COMMANDS[projectId] ?? KCTL_COMMANDS.xray).map((c) => `${kctlPath || '<kctl.sh>' } ${c}`)
+
+  const load = useCallback(async () => {
+    setBusy(true); setReason('')
+    try {
+      const res = await api.get<{ files: ConfigFileRow[]; reason?: string }>(
+        `/api/hosts/${hostId}/configs?project_id=${encodeURIComponent(projectId)}&role=${encodeURIComponent(role)}`)
+      const files = res.files ?? []
+      const pick = files.find((f) => /\.(yaml|yml)$/i.test(f.name))
+        ?? files.find((f) => /\.json$/i.test(f.name)) ?? files[0]
+      if (!pick) { setDoc(null); setReason(res.reason || '没有找到配置文件'); return }
+      setDocPath(pick.path)
+      const d = await api.get<ConfigDoc>(
+        `/api/hosts/${hostId}/config?project_id=${encodeURIComponent(projectId)}`
+        + `&role=${encodeURIComponent(role)}&redact=1&path=${encodeURIComponent(pick.path)}`)
+      setDoc(d)
+    } catch (e) {
+      setReason(e instanceof Error ? e.message : String(e))
+    } finally { setBusy(false) }
+  }, [hostId, projectId, role])
+
+  useEffect(() => { void load() }, [load])
+
+  /** HY2 的证书 / ECH / 跳跃摘要与分流原文（只读。其它内核算这一类没有这个接口）。 */
+  useEffect(() => {
+    if (projectId !== 'hysteria2') { setHy2(null); return }
+    api.get<{ nodes: AdvHy2Node[]; egress?: any }>('/api/client/hysteria2/overview')
+      .then((v) => setHy2({ nodes: v.nodes ?? [], egress: v.egress }))
+      .catch(() => setHy2(null))
+  }, [projectId])
+
+  const certCommand = `${kctlPath || '<kctl.sh>'} server node create --name <节点名> --port <端口> `
+    + `--cert <证书路径> --key <私钥路径> --cert-mode link|copy|auto`
+
+  return (
+    <div className="space-y-3">
+      {/* 顶部一句话说明 + 可执行的备份（不是免责声明式的空话） */}
+      <div className="rounded-lg border border-warn/30 bg-warn-soft/60 px-3 py-2.5">
+        <div className="flex items-start gap-2">
+          <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warn" />
+          <div className="min-w-0 flex-1 text-[11.5px] leading-relaxed text-warn">
+            <b>这里会直接改内核配置，改前请先备份。</b>
+            <span className="text-muted">
+              这一页的每一项都对应内核自己的配置文件或 kctl.sh 的真实参数；
+              PCC 只做只读摘录与命令回显，写操作仍然交给内核自己的脚本。
+            </span>
+          </div>
+          {backup && (
+            <button className="btn-outline btn-sm shrink-0" disabled={readonly}
+              onClick={() => onRun(backup)} title="调用内核自己的备份入口（PCC 不写文件）">
+              <Archive size={12} /> 先备份
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid gap-3 lg:grid-cols-2">
+        {/* ------------------------------------------------ 路径 / 单元 / 版本 */}
+        <Card>
+          <CardHeader title="路径与单元" icon={<FileCode2 size={13} />} dense
+            subtitle="这些值就是内核实际在用的，别按猜的路径改" />
+          <div className="p-4">
+            <KV k="内核" v={name} />
+            <KV k="unit 名称" v={core?.service_name || '—'} mono />
+            <KV k="安装路径" v={core?.install_dir || '—'} mono />
+            <KV k="配置路径" v={core?.config_path || '—'} mono />
+            <KV k="配置文件（本页摘录自）" v={docPath || '—'} mono />
+            <KV k="内核版本 / 引擎" v={`${core?.project_version || '—'} / ${core?.engine_version || '—'}`} mono />
+            <KV k="PCC 版本" v={pcc ? `v${pcc.version}（${pcc.codename}）` : '—'} />
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <CopyButton text={core?.service_name || ''} label="复制 unit 名" />
+              <CopyButton text={core?.install_dir || ''} label="复制安装路径" />
+              <CopyButton text={core?.config_path || ''} label="复制配置路径" />
+            </div>
+          </div>
+        </Card>
+
+        {/* ------------------------------------------------ kctl 原始命令回显 */}
+        <Card>
+          <CardHeader title="kctl 原始命令回显" icon={<TerminalSquare size={13} />} dense
+            subtitle="PCC 调这个内核时实际会跑的命令（可直接复制去机器上跑）"
+            right={<button className="btn-ghost btn-sm" onClick={onCheckKctl}>
+              <RefreshCw size={12} /> 检查
+            </button>} />
+          <div className="space-y-1.5 p-3">
+            {cmds.map((c) => (
+              <div key={c} className="flex items-center justify-between gap-2 rounded-lg border border-line px-2.5 py-1.5">
+                <code className="min-w-0 truncate font-mono text-[11px]">{c}</code>
+                <CopyButton text={c} label="复制" />
+              </div>
+            ))}
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[10.5px] leading-relaxed text-faint">
+                kctl.sh 落点：{kctlPath || '未找到'} · 与发布版
+                {kctlStateView(kctl?.vendor?.state ?? '').label}
+              </span>
+              <CopyButton text={cmds.join('\n')} label="一键复制全部命令" />
+            </div>
+          </div>
+        </Card>
+      </div>
+
+      {/* ------------------------------------------------------ 原文摘录（参数） */}
       <Card>
-        <CardHeader title="安装 / 卸载" icon={<Download size={13} />} dense
-          subtitle={`只动 ${name || '本内核'} 的${roleLabel}这一个，不连带其它内核`} />
-        <div className="space-y-2 p-3">
-          {install && (
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[12px] font-medium">{installed ? '重新安装' : '安装'}</div>
-                <div className="truncate text-[10.5px] text-faint" title={install.title}>
-                  {install.title}
+        <CardHeader title="内核配置原文摘录" icon={<Settings2 size={13} />} dense
+          subtitle={busy ? '读取中…' : doc ? `${doc.path} · 敏感值已脱敏 · 只读` : (reason || '没有读到配置文件')}
+          right={<button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>
+            {busy ? <Spinner /> : <RefreshCw size={12} />} 重读
+          </button>} />
+        <div className="grid gap-2 p-3 sm:grid-cols-2">
+          {ADV_EXCERPTS.map((g) => {
+            const lines = pickLines(doc?.text ?? '', g.match)
+            return (
+              <div key={g.id} className="rounded-lg border border-line">
+                <div className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
+                  <div className="min-w-0">
+                    <div className="truncate text-[11.5px] font-medium">{g.title}</div>
+                    <div className="truncate text-[10px] text-faint" title={g.note}>{g.note}</div>
+                  </div>
+                  {lines.length > 0 && <CopyButton text={lines.join('\n')} label="复制" />}
+                </div>
+                <div className="p-2">
+                  {lines.length ? (
+                    <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-muted">
+{lines.join('\n')}
+                    </pre>
+                  ) : (
+                    <div className="text-[10.5px] text-faint">配置文件里没有这一项（或没读到）</div>
+                  )}
                 </div>
               </div>
-              <button className="btn-outline btn-sm shrink-0" onClick={() => onRun(install)}>
-                <Download size={12} /> {installed ? '重装' : '安装'}
-              </button>
-            </div>
-          )}
-          {installBatch && installBatch.id !== install?.id && (
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[12px] font-medium">非交互安装</div>
-                <div className="truncate text-[10.5px] text-faint" title={installBatch.title}>
-                  {installBatch.title}
-                </div>
-              </div>
-              <button className="btn-ghost btn-sm shrink-0" onClick={() => onRun(installBatch)}>
-                <Play size={12} /> 执行
-              </button>
-            </div>
-          )}
-          {uninstall && (
-            <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
-              <div className="min-w-0">
-                <div className="text-[12px] font-medium text-danger">卸载</div>
-                <div className="truncate text-[10.5px] text-faint" title={uninstall.title}>
-                  {uninstall.title}
-                </div>
-              </div>
-              <button className="btn-danger btn-sm shrink-0" onClick={() => setConfirming(true)}>
-                <Trash2 size={12} /> 卸载…
-              </button>
-            </div>
-          )}
+            )
+          })}
+        </div>
+        <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-faint">
+          完整文件请去「配置」Tab（那里能选文件、切"显示敏感值"）；这一页只摘与上面几项相关的行。
         </div>
       </Card>
 
-      {uninstall && (
-        <Modal open={confirming} onClose={() => setConfirming(false)} width="lg"
-          title={<span className="flex items-center gap-2">
-            <Trash2 size={14} className="text-danger" /> 卸载 {name}（{roleLabel}）
-          </span>}
-          footer={<>
-            <button className="btn-outline" onClick={() => setConfirming(false)}>取消</button>
-            <button className="btn-danger" onClick={() => { setConfirming(false); onRun(uninstall) }}>
-              去原生终端卸载
-            </button>
-          </>}>
-          <div className="space-y-3">
-            <div className="tone-warn tone-panel flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[11.5px] leading-relaxed">
-              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-              <div>
-                这次卸载由<b className="text-ink">内核自己的卸载脚本</b>执行：下一步会打开网页终端，
-                脚本会再列一遍清单并要求你输入 <span className="kbd">yes</span>（部分内核要输 DELETE / DEL 等字面量）。
-                PCC 不做任何删除，也不会替你回答确认。
+      {/* ------------------------------------------------- HY2：证书 / ECH / 跳跃 / 分流 */}
+      {projectId === 'hysteria2' && (
+        <Card>
+          <CardHeader title="证书 / ECH / 跳跃 / 分流（逐节点原文数）" icon={<ShieldCheck size={13} />} dense
+            subtitle="数据来自 kctl server nodes / server certs（只读；PCC 不解析 /etc/hysteria）" />
+          <div className="space-y-2 p-3">
+            {!hy2 ? (
+              <div className="text-[11.5px] text-faint">没读到 HY2 概览（kctl 不可用或还没装节点）。</div>
+            ) : !hy2.nodes.length ? (
+              <div className="text-[11.5px] text-faint">还没有节点。</div>
+            ) : hy2.nodes.map((n) => {
+              const mode = n.cert_mode || n.cert || ''
+              const link = mode === 'link'
+              return (
+                <div key={n.name} className="rounded-lg border border-line px-2.5 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[12px] font-medium">{n.name}</span>
+                    <Badge tone={link ? 'ok' : 'warn'} title={link
+                      ? '直引（link）：证书续期后自动跟随，不用重建节点'
+                      : '副本（copy）：续期后要重新复制，否则会继续用旧证书'}>
+                      {link ? '直引 link' : mode === 'copy' ? '副本 copy' : (mode || '证书模式未知')}
+                    </Badge>
+                    {n.cert_stale === true && <Badge tone="bad">副本已落后于源证书</Badge>}
+                    <span className="font-mono text-[10.5px] text-faint">{n.unit || ''}</span>
+                  </div>
+                  <div className="mt-1 grid gap-1 text-[10.5px] leading-relaxed text-muted sm:grid-cols-2">
+                    <div>证书：<span className="font-mono break-all">{n.cert_source || '—'}</span></div>
+                    <div>listen：<span className="font-mono">{n.listen || '—'}</span></div>
+                    <div>ECH：{n.ech?.enabled
+                      ? <span>已开（{n.ech?.public_name || '公钥名未读到'}）</span>
+                      : <span>未开</span>}</div>
+                    <div>端口跳跃原始区间：<span className="font-mono">{n.hop?.enabled ? (n.hop?.range || '已开（区间未读到）') : '未开'}</span></div>
+                  </div>
+                </div>
+              )
+            })}
+            {hy2?.nodes?.length ? (
+              <div className="rounded-lg border border-line bg-elevated/60 px-2.5 py-2">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium">直引 / 副本怎么切</span>
+                  <CopyButton text={certCommand} label="复制命令" />
+                </div>
+                <code className="block break-all font-mono text-[10.5px] text-muted">{certCommand}</code>
+                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
+                  kctl 没有"原地切换证书模式"的命令：模式是建节点时用
+                  <span className="font-mono"> --cert-mode </span>
+                  定的。要切换请用同一端口/域名重建该节点；副本落后时也可以只换证书副本并重启该节点。
+                </div>
               </div>
-            </div>
-            <ImpactPreview action={uninstall} />
-            {uninstall.description && (
-              <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5 text-[11.5px] leading-relaxed text-muted">
-                {uninstall.description}
+            ) : null}
+            {hy2?.egress?.rules?.length ? (
+              <div className="rounded-lg border border-line">
+                <div className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
+                  <span className="text-[11.5px] font-medium">分流原始配置（ACL 原文）</span>
+                  <CopyButton text={(hy2.egress.rules as any[]).map((r) => r.raw).join('\n')} label="复制" />
+                </div>
+                <pre className="max-h-32 overflow-auto p-2 font-mono text-[10.5px] leading-relaxed text-muted">
+{(hy2.egress.rules as any[]).map((r) => r.raw).join('\n')}
+                </pre>
+                <div className="border-t border-line px-2.5 py-1.5 text-[10.5px] text-faint">
+                  默认出口：<span className="font-mono">{hy2.egress.default_outbound || '—'}</span>
+                  （规则顺序就是匹配顺序，改规则请用「出站与分流」Tab，那里有写入校验）
+                </div>
               </div>
-            )}
-            <div className="text-[11px] text-faint">
-              只想停止服务、不想删文件？用「服务」页的「停止服务」（{roleLabel}）。
-            </div>
+            ) : null}
           </div>
-        </Modal>
+        </Card>
       )}
-    </>
+    </div>
   )
 }
 

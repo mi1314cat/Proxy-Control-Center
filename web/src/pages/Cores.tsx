@@ -86,6 +86,16 @@ export default function Cores() {
         <div className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[12px] text-danger">{err}</div>
       )}
 
+      {/* 语义澄清（用户反馈："我无法分别是安装的是我的那个项目的东西，还是安装这个内核"）：
+          这一页与这里的卡片**只**是内核。PCC 自己的版本/更新是另一件事，不在这页。 */}
+      <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+        <Boxes size={12} className="mr-1 inline" />
+        这里列的是<b className="text-ink">内核</b>（xray / mihomo / sing-box / hysteria2）：
+        版本、节点数、配置校验。安装 / 更新 / 卸载内核请进工作区 —— 顶部有常用操作条，
+        概览里有「① 这个内核」区块。<b className="text-ink">PCC 自身的版本与更新不在这页</b>，
+        它在「设置 → 系统」里（更新 PCC 不影响内核）。
+      </div>
+
       <div className="grid gap-3 lg:grid-cols-3">
         {MANAGED.map((k) => {
           const core = byKernel.get(k)
@@ -111,7 +121,7 @@ export default function Cores() {
 
               <div className="mt-3 grid grid-cols-3 gap-2 text-[11px]">
                 <div>
-                  <div className="text-faint">版本</div>
+                  <div className="text-faint">内核版本</div>
                   <div className="truncate tabular-nums" title={core?.project_version ?? ''}>
                     {core?.project_version || '—'}
                   </div>
@@ -169,7 +179,7 @@ export default function Cores() {
 
             <div className="mt-3 grid grid-cols-3 gap-2 text-[11px]">
               <div>
-                <div className="text-faint">版本</div>
+                <div className="text-faint">内核版本</div>
                 <div className="truncate tabular-nums" title={core?.project_version ?? ''}>
                   {core?.project_version || '—'}
                 </div>

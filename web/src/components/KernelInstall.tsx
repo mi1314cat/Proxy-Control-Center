@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
-  CheckCircle2, CircleSlash, Download, RefreshCw, ServerCog, TerminalSquare, Trash2,
+  AlertTriangle, ArrowUpCircle, CheckCircle2, CircleSlash, Download, RefreshCw,
+  ServerCog, ShieldCheck, TerminalSquare, Trash2,
 } from 'lucide-react'
 import { api, fmtTime, KERNEL_LABEL, type ActionDef, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
@@ -21,6 +22,8 @@ interface Row {
   lastCheck: number | null
   action: ActionDef | null
   actionId: string
+  /** 更新内核：`core.update_kernel`（没有就不给按钮，而是置灰写原因） */
+  update: ActionDef | null
   uninstallId: string
 }
 
@@ -54,6 +57,8 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   const [busy, setBusy] = useState<string | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
   const [runner, setRunner] = useState<ActionDef | null>(null)
+  /** 弹窗里那条动作属于哪个内核（更新/重装都可能开弹窗，不能靠 actionId 反查） */
+  const [runnerKernel, setRunnerKernel] = useState('')
   /** kind=pty 的动作只能开网页终端（服务端也会拒绝把它们塞进任务队列） */
   const [ptyIds, setPtyIds] = useState<Set<string>>(new Set())
 
@@ -84,6 +89,9 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           ?? (proj?.actions ?? []).find((a) => a.id.includes('install') && a.role === currentRole)
           ?? null
         const uninstall = (proj?.actions ?? []).find((a) => a.id === `core.uninstall.${currentRole}`)
+        // 更新内核是**另一个**动作（core.update_kernel），不是"重装"：
+        // 用户原话"更新内核这个按钮我好像没找到" —— 所以它必须自己出现在行里。
+        const update = (proj?.actions ?? []).find((a) => a.id === 'core.update_kernel') ?? null
         return {
           kernel: k,
           installed: Boolean(core?.installed),
@@ -93,6 +101,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           lastCheck: core?.last_check ?? null,
           action: want,
           actionId: want?.id ?? '',
+          update,
           uninstallId: uninstall?.id ?? '',
         }
       })
@@ -122,6 +131,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
     if (isPty(r.kernel, r.action)) { openInConsole(r); return false }
     // 有参数 -> 用表单
     if (r.action.params && Object.keys(r.action.params).length > 0) {
+      setRunnerKernel(r.kernel)
       setRunner(r.action)
       return false
     }
@@ -147,6 +157,26 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
       setBusy(null)
     }
   }
+
+  /** 更新内核（`core.update_kernel`）：交互式的直接开网页终端，
+   *  非交互的走既有的任务弹窗。**与"重装"不是一件事**，所以单独一个按钮。 */
+  const runUpdate = useCallback((r: Row) => {
+    if (!r.update) return
+    // 二次确认 + 影响预览（与工作区顶层操作条同一个口径）
+    const ok = window.confirm(
+      `更新 ${KERNEL_LABEL[r.kernel]} 内核？\n\n`
+      + `· 会跑内核自己的更新脚本：当前 ${r.version || '未知'} → 最新版本由内核脚本决定（PCC 不指定版本号）\n`
+      + `· 更新过程中服务单元会重启一次，连接会断一下\n`
+      + `· 不会动 PCC 自身，也不会动 kctl.sh（那是另一个动作）`)
+    if (!ok) return
+    if (isPty(r.kernel, r.update)) {
+      navigate(consoleUrl(actionTarget(localHost?.id ?? 'local', r.kernel,
+        currentRole === 'client' ? 'client' : 'server', r.update.id)))
+      return
+    }
+    setRunnerKernel(r.kernel)
+    setRunner(r.update)
+  }, [isPty, navigate, localHost, currentRole])
 
   const installAll = async () => {
     if (!missing.length) { push('info', '没有缺失的内核'); return }
@@ -181,11 +211,11 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
     <>
       <Card>
         <CardHeader
-          title="内核与服务安装"
+          title="内核安装 / 重装 / 更新（只动内核）"
           icon={<ServerCog size={13} />}
           dense={compact}
           subtitle={allInstalled
-            ? '三个内核都已安装；要重装/卸载单个内核，用每一行的按钮'
+            ? '三个内核都已安装；重装 / 更新 / 卸载用每一行的按钮 —— 都只影响这一个内核'
             : `缺少 ${rows.filter((r) => !r.installed).length} 个内核；安装调用的是各项目自己的安装脚本`}
           right={
             <div className="flex items-center gap-1.5">
@@ -199,6 +229,21 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
             </div>
           }
         />
+        {/* 语义条：用户原话"我无法分别是安装的是我的那个项目的东西，还是安装这个内核"。
+            这张卡**只**装/更新内核；PCC 自身是另一件事，明确指出去哪里看。 */}
+        <div className="grid gap-2 border-b border-line px-4 py-2.5 sm:grid-cols-2">
+          <div className="flex items-start gap-1.5 text-[11px] leading-relaxed text-muted">
+            <ShieldCheck size={12} className="mt-0.5 shrink-0 text-ok" />
+            <span><b className="text-ink">这张卡只会动这三个内核</b>（xray / mihomo / sing-box）：
+              调它们各自的安装脚本装二进制与服务单元。节点、证书、端口配置不在这一层。</span>
+          </div>
+          <div className="flex items-start gap-1.5 text-[11px] leading-relaxed text-faint">
+            <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
+            <span>它<b className="text-ink">不会更新 PCC 自己</b>（server / web / manifests）。
+              PCC 的版本在<Link to="/settings" className="underline">设置 → 系统</Link>里看，
+              更新要在这台机器上跑 <span className="font-mono">install.sh --mode update</span> —— 那条命令不影响内核。</span>
+          </div>
+        </div>
         <div className="divide-y divide-line">
           {rows.map((r) => (
             <div key={r.kernel} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
@@ -226,6 +271,15 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                       {busy === r.kernel ? <Spinner /> : <Download size={12} />} 重装
                     </button>
                   )}
+                  {/* 更新内核：清单里有 core.update_kernel 才给按钮，没有就说明原因 */}
+                  <span className="inline-flex" title={r.update
+                    ? '跑内核自己的更新脚本：当前版本 → 最新版本由内核脚本决定'
+                    : '这个内核的清单没有登记 core.update_kernel，网页里没有更新入口'}>
+                    <button className="btn-outline btn-sm" disabled={!r.update}
+                      onClick={() => runUpdate(r)}>
+                      <ArrowUpCircle size={12} /> 更新内核
+                    </button>
+                  </span>
                   <Link to={`/cores/${r.kernel}`} className="btn-ghost btn-sm"
                     title="卸载要去内核工作区：那里有影响预览 + 二次确认，再由内核自己的卸载脚本执行">
                     <Trash2 size={12} /> 卸载…
@@ -250,15 +304,16 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
         </div>
         <div className="flex items-start gap-1.5 border-t border-line px-4 py-2 text-[10.5px] leading-relaxed text-faint">
           <TerminalSquare size={11} className="mt-0.5 shrink-0" />
-          安装调用各项目自己的安装脚本（部分为交互菜单，会打开原生终端）；PCC 不在本地重新实现安装逻辑。
-          单个内核的卸载在「内核工作区 → 概览 → 安装 / 卸载」里，先看影响预览再确认。
+          安装 / 更新 / 卸载都调用各项目自己的脚本（部分为交互菜单，会打开原生终端）；PCC 不在本地重新实现安装逻辑。
+          单个内核的卸载在「内核工作区 → ① 这个内核」里，先看影响预览再确认；
+          更新内核也在那里与工作区顶部的常用操作条（同一个动作，只有一份实现）。
         </div>
       </Card>
 
       <ActionRunner
         open={!!runner}
         action={runner}
-        projectId={runner ? rows.find((r) => r.actionId === runner.id)?.kernel ?? '' : ''}
+        projectId={runnerKernel}
         role={currentRole}
         hosts={hosts as Host[]}
         defaultHostId={localHost?.id ?? 'local'}
