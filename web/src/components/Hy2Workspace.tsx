@@ -6,6 +6,7 @@ import {
   Trash2, Wifi, XCircle,
 } from 'lucide-react'
 import { api, ApiError, type CoreState, type Role } from '../lib/api'
+import { copyText } from '../lib/clipboard'
 import { lanShareHint, listenRowLabel, parseHy2ClientListen } from '../lib/coreCards'
 import {
   Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, RiskBadge, Spinner,
@@ -304,16 +305,67 @@ function CreateHelp({ field }: { field: keyof typeof CREATE_HELP }) {
 /* ------------------------------------------------------------------ 客户端：局域网接入 */
 /** 「局域网接入」= 客户端角色**唯一**真正对外提供的东西：socks5 / http 两个端口。
  *
- *  用户反馈（客户端角色）："内核管理那边压根看不见内核"。修好检测之后还差一步：
- *  进了 HY2 客户端工作区，必须能一眼看到「这台机器给本机软件开了哪个端口」，
- *  否则工作区等于只有一堆按钮。所以这张卡固定显示四件事：
- *    ① 服务状态（单元 + 运行中/未运行 + 开机自启）
- *    ② 局域网接入端口（从 current.yaml 的 socks5/listen、http/listen 真读出来的）
- *    ③ 启停在哪（顶部常用操作条，唯一实现，不在这里重复一份按钮）
- *    ④ 日志在哪（「日志」Tab）
+ *  用户反馈（客户端角色）："内核管理那边压根看不见内核" / "HY2 客户端和其它三个内核格格不入"。
+ *  修好检测之后还差一步：进了 HY2 客户端工作区，必须能一眼看到
+ *  ① 这台机器给本机软件开了哪个端口 ② 有没有真的让**局域网里的其它设备**能用。
  *
- *  端口来自 `GET /api/cores` 的 `listen` 列（后端 `readers.probe_hysteria2('client')`
- *  读配置时落库），与本卡解析口径同源：`lib/coreCards.parseHy2ClientListen()`。 */
+ *  ★ 2026-12 的真相与修法（写在这里，别再退回"只给命令"）：
+ *    PCC 以前调的是内核占位命令 `client lan on` —— 内核回 UNSUPPORTED，PCC 只能显示一张
+ *    "请你 SSH 去改 current.yaml" 的黄色告警。用户在操作日志里看到 client.lan.open
+ *    **返回 ok 两次**、界面却始终是黄告警，就是这个假成功。
+ *    现在内核补了真命令：`kctl.sh client lan --listen <addr:port> --proto both --json`
+ *    （备份 → 校验 → 写 → 校验配置 → 重启 → 轮询 active → ss 复核 → 失败自动回滚）。
+ *    所以这张卡**真的能开**：成功就绿色显示"已开放到局域网：IP:端口"+ 可复制的 socks5:// URL；
+ *    失败/回滚就红色显示内核原文。只有内核确实太旧（没有 client.lan）时才提示
+ *    "这台机器的内核不支持，请先更新 kctl"。
+ */
+interface Hy2LanEntry {
+  kernel: string
+  installed: boolean
+  lan_open: boolean
+  lan_urls: string[]
+  lan_ips: string[]
+  loopback_urls: string[]
+  warning: string
+  notes: string[]
+  client_lan_capability?: { supported: boolean; since?: number; command?: string; reason?: string }
+  action?: {
+    available?: boolean
+    already_open?: boolean
+    needs_kernel_support?: boolean
+    reason?: string
+    kctl_command?: string
+    suggested_commands?: string[]
+    kernel_side_todo?: string
+  }
+}
+
+/** 「开放到局域网」的返回（后端 `lan.open_to_lan` 的真实契约）。 */
+export interface LanOpenResult {
+  ok: boolean
+  already_open?: boolean
+  unsupported?: boolean
+  needs_kernel_support?: boolean
+  kernel?: string
+  code?: string
+  message?: string
+  reason?: string
+  listen?: { socks5?: string; http?: string }
+  urls?: string[]
+  primary?: string
+  warning?: string
+  close_command?: string
+  kernel_error?: string
+  failed_step?: string
+  rolled_back?: boolean
+  rollback_verified?: boolean
+  restarted?: boolean
+  backup?: string
+  manual_commands?: string[]
+  suggested_commands?: string[]
+  kernel_side_todo?: string
+}
+
 export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
   { core: CoreState | null
     onGotoLogs?: () => void
@@ -323,6 +375,54 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
   const status = (core?.service_status ?? '').toLowerCase()
   const running = ['active', 'running', 'enabled'].includes(status)
   const enabled = core?.enabled
+
+  /** 局域网入口的**只读**视图（含内核能力 / 是否已开放） */
+  const [lan, setLan] = useState<Hy2LanEntry | null>(null)
+  const [lanErr, setLanErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<LanOpenResult | null>(null)
+  const [copied, setCopied] = useState('')
+
+  const loadLan = useCallback(async () => {
+    try {
+      const r = await api.get<{ hysteria2?: Hy2LanEntry }>('/api/client/lan')
+      setLan(r.hysteria2 ?? null)
+      setLanErr('')
+    } catch (e) {
+      setLanErr(e instanceof Error ? e.message : String(e))
+    }
+  }, [])
+  useEffect(() => { void loadLan() }, [loadLan])
+
+  const capSupported = lan?.client_lan_capability?.supported !== false
+  const lanOpen = Boolean(lan?.lan_open)
+  const lanUrls = lan?.lan_urls ?? []
+
+  const open = async () => {
+    setBusy(true)
+    setResult(null)
+    try {
+      const r = await api.post<LanOpenResult>('/api/client/lan/open', { kernel: 'hysteria2' })
+      setResult(r)
+      if (r.ok) {
+        const url = r.primary || r.urls?.[0] || ''
+        setResult({ ...r, message: r.message || (url ? `已开放到局域网：${url.replace(/^\w+:\/\//, '')}` : '已开放到局域网') })
+      }
+      await loadLan()
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : (e instanceof Error ? e.message : String(e))
+      setResult({ ok: false, reason: msg, code: 'ERROR' })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copy = async (text: string) => {
+    const ok = await copyText(text)
+    setCopied(ok ? text : '')
+    setTimeout(() => setCopied(''), 1500)
+  }
+
   return (
     <Card>
       <CardHeader title="局域网接入（socks5 / http）" icon={<Wifi size={13} />} dense
@@ -359,6 +459,109 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
           <div className="text-[10.5px] leading-relaxed text-faint">{lanShareHint(rows)}</div>
         </div>
       </div>
+
+      {/* ---- 局域网开放（真的能开：PCC → kctl client lan → 内核状态机）---- */}
+      <div className="space-y-2 border-t border-line px-3 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11.5px] font-medium text-ink">局域网开放状态</span>
+          {lanOpen
+            ? <Badge tone="ok" dot>已开放到局域网</Badge>
+            : <Badge tone="neutral">仅本机（127.0.0.1）</Badge>}
+          {lanErr && <span className="text-[10.5px] tone-danger">{lanErr}</span>}
+          {!lanOpen && installed && capSupported && (
+            <button className="btn-outline btn-sm ml-auto" disabled={busy} onClick={() => void open()}>
+              {busy ? <Spinner /> : <Wifi size={12} />} 开放到局域网
+            </button>
+          )}
+          {lanOpen && (
+            <button className="btn-outline btn-sm ml-auto" disabled={busy}
+              onClick={() => void loadLan()} title="重新读取真实监听（ss）">
+              <RefreshCw size={12} /> 刷新
+            </button>
+          )}
+        </div>
+
+        {lanOpen && lanUrls.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-[10.5px] text-faint">同一局域网的设备填这些（点一下复制）：</div>
+            {lanUrls.map((u) => (
+              <div key={u} className="flex items-center gap-1.5">
+                <code className="min-w-0 flex-1 truncate rounded bg-elevated px-1.5 py-0.5 font-mono text-[10.5px]">{u}</code>
+                <button className="btn-ghost btn-sm" onClick={() => void copy(u)}>
+                  <Copy size={11} /> {copied === u ? '已复制' : '复制'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {lanOpen && (
+          <div className="text-[10.5px] leading-relaxed tone-warn">
+            这些是给局域网设备填的入口，不是 PCC 的出网；**别**在路由器上把端口映射到公网。
+            {lan?.warning ? ` ${lan.warning}` : ''}
+          </div>
+        )}
+
+        {busy && (
+          <div className="text-[10.5px] leading-relaxed text-muted">
+            正在改配置并重启 hysteria-client，然后等真实监听出现 —— 客户端是**服务端握手成功之后**
+            才建 socks5/http 监听的，通常 3~30 秒（连不上服务端时最多等 30s 就会自动回滚，不会留坏配置）。
+          </div>
+        )}
+
+        {!lanOpen && !capSupported && (
+          <div className="rounded-md border border-warn/30 bg-warn-soft/40 px-2 py-1.5 text-[11px] leading-relaxed tone-warn">
+            <b>这台机器的内核不支持，请先更新 kctl</b>（{lan?.client_lan_capability?.reason
+              || lan?.action?.reason
+              || '内核没有 client.lan：老版把 client * 全写成 UNSUPPORTED'}）。
+            更新后这里会出现「开放到局域网」按钮，一键改配置 + 重启 + 复核。
+            <div className="mt-1 text-[10.5px] text-muted">{lan?.action?.kernel_side_todo}</div>
+          </div>
+        )}
+
+        {/* 结果：成功绿色 / 失败·回滚红色（带内核原文，不美化） */}
+        {result?.ok && (
+          <div className="rounded-md border border-ok/30 bg-ok-soft/40 px-2 py-1.5 text-[11px] leading-relaxed tone-ok">
+            <div className="font-medium">
+              {result.already_open ? '已经开放到局域网' : '已开放到局域网'}
+              {result.listen?.socks5 ? `：${result.listen.socks5}` : ''}
+            </div>
+            {(result.urls ?? []).map((u) => (
+              <div key={u} className="mt-1 flex items-center gap-1.5">
+                <code className="min-w-0 flex-1 truncate rounded bg-elevated px-1.5 py-0.5 font-mono text-[10.5px]">{u}</code>
+                <button className="btn-ghost btn-sm" onClick={() => void copy(u)}>
+                  <Copy size={11} /> {copied === u ? '已复制' : '复制'}
+                </button>
+              </div>
+            ))}
+            {result.warning && <div className="mt-1 tone-warn">{result.warning}</div>}
+            {result.close_command && (
+              <div className="mt-1 text-[10.5px] text-muted">
+                改回仅本机：<code className="font-mono">{result.close_command}</code>
+              </div>
+            )}
+          </div>
+        )}
+        {result && !result.ok && !result.unsupported && !result.needs_kernel_support && (
+          <div className="rounded-md border border-danger/30 bg-danger-soft/40 px-2 py-1.5 text-[11px] leading-relaxed tone-danger">
+            <div className="font-medium">
+              {result.rolled_back
+                ? (result.rollback_verified ? '内核已自动回滚（配置已恢复，服务仍正常）' : '回滚失败，需要人工处理')
+                : (result.code ? `开放失败（${result.code}）` : '开放失败')}
+            </div>
+            <div className="mt-0.5 whitespace-pre-wrap break-words">{result.reason || result.message || '没有给出原因'}</div>
+            {result.kernel_error && (
+              <div className="mt-1 font-mono text-[10px] text-muted">内核原文：{result.kernel_error}</div>
+            )}
+            {(result.manual_commands ?? []).length > 0 && (
+              <div className="mt-1 text-[10.5px] text-muted">
+                手工恢复：<code className="font-mono">{(result.manual_commands ?? []).join(' ; ')}</code>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-2 text-[11px] text-muted">
         <Power size={12} className="text-accent" />
         <span>启停：用上方<b className="text-ink">「常用操作」</b>条的 启动 / 停止 / 重启（只重启
@@ -378,9 +581,6 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
   )
 }
 
-/* ------------------------------------------------------------------ 顶部说明条 */
-/** 「这个内核是干什么的」：3-4 行，招牌式回答"我在干什么"。
- *  解除只读之后仍要保留"单协议 + 没有客户端订阅"的诚实表达（D-006 修订）。 */
 export function Hy2IntroBar({ role }: { role: Role }) {
   return (
     <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">

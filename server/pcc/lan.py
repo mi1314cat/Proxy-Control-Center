@@ -546,35 +546,107 @@ def _install_info(kernel: str, *, installed: bool, unit: dict, d: str,
 
 
 # --------------------------------------------------------------------------- 动作
-def _hy2_action(installed: bool, inbounds: list[dict]) -> dict:
-    port = next((i["bind_port"] for i in inbounds), HY2_DEFAULT_SOCKS_PORT)
-    target = f"0.0.0.0:{port}"
-    suggested = [
-        f"bash /root/catmi/hy2/hy2-panel-b.sh client   # 2 客户端 → 3 代理设置 → SOCKS5 监听改成 {target}",
-        "systemctl restart hysteria-client.service      # 改完配置要重启才生效",
-        f"ss -lntp | grep {port}                        # 自检：应当是 0.0.0.0:{port}",
-    ]
-    if not installed:
-        suggested.insert(0, "bash /root/catmi/hy2/hy2-panel-b.sh client   # 先在客户端面板装内核 / 导入节点")
+#: HY2 的「开放到局域网」现在**真的能开**（内核 >= 2.1.7 / kctl 有 client.lan）。
+#: 能力的事实来源只有一个：`kctl.sh capabilities` 里的 `client.lan`。
+#: 内核太旧（老 kctl 把 client * 全写 UNSUPPORTED）时，如实说"这台机器的内核不支持，
+#: 请先更新 kctl"，并给可复制的更新入口 —— **不再**给一份"你自己去改 yaml"的手工步骤
+#: 假装那是能力（那正是用户看到的黄色告警 + 日志里 client.lan.open 返回 ok 的来源）。
+CLIENT_LAN_KEYS = ("client.lan", "client.lan.set")
+
+
+def _client_lan_capability(kernel: str) -> dict:
+    """读内核声明的 ``client.lan`` 能力（只读；capabilities 本身有 30s 缓存）。"""
+    if kernel != "hysteria2":
+        return {"supported": False, "checked": False, "reason": "",
+                "command": "", "options": [], "since": 0}
+    caps = kernelcli.capabilities(kernel) or {}
+    cmds = (caps or {}).get("commands") or {}
+    cmd = {}
+    for key in CLIENT_LAN_KEYS:
+        cand = cmds.get(key) or {}
+        if cand.get("supported"):
+            cmd = cand
+            break
+    supported = bool(cmd.get("supported"))
     return {
-        "available": False,
+        "supported": supported,
+        "checked": bool(caps),
+        "since": int(cmd.get("since") or 0),
+        "options": list(cmd.get("options") or []),
+        "command": (("bash /root/catmi/hy2_client/kctl.sh client lan "
+                     "--listen <本机局域网IP>:<端口> --proto both --json")
+                    if supported else ""),
+        "reason": "" if supported else (
+            "这台机器的内核不支持 client.lan（kctl 版本过旧：老版把 client * 全写成 "
+            "UNSUPPORTED，只能用面板手工改 current.yaml）" if caps else
+            "这台机器的内核不支持 client.lan（读不到 kctl capabilities：kctl.sh 不存在或不可执行）——请先安装/更新 kctl"),
+    }
+
+
+def _hy2_action(installed: bool, inbounds: list[dict], cap: dict | None = None) -> dict:
+    cap = cap or {}
+    port = next((i["bind_port"] for i in inbounds), HY2_DEFAULT_SOCKS_PORT)
+    ips = local_ips()
+    host = ips[0] if ips else "127.0.0.1"
+    target = f"{host}:{port}"
+    kctl_cmd = (f"bash /root/catmi/hy2_client/kctl.sh client lan --listen {target} "
+                f"--proto both --json")
+    suggested = [
+        kctl_cmd,
+        f"bash /root/catmi/hy2_client/kctl.sh client lan show --json   "
+        f"# 自检：listen / scope 应为 lan，单元应为 active",
+        "bash /root/catmi/hy2_client/kctl.sh client lan --listen "
+        f"127.0.0.1:{port} --proto both --json   # 改回仅本机",
+    ]
+    if not cap.get("supported"):
+        # 内核确实没有这个能力：唯一诚实的答复是"这台机器的内核不支持，请先更新 kctl"，
+        # 同时把"更新之前只能手工做"的那几条命令给全（用户要的是能用，不是免责声明）。
+        checked = bool(cap.get("checked"))
+        reason = ("这台机器的内核不支持 client.lan（kctl 版本过旧：老版把 client * 全写成 "
+                  "UNSUPPORTED）——请先更新 kctl；更新前只能按下面第 1 条在面板里手工改")
+        if not checked:
+            reason = ("这台机器的内核不支持 client.lan（读不到 kctl capabilities：kctl.sh "
+                      "不存在或不可执行）——请先安装/更新 kctl；更新前只能按下面第 1 条在面板里手工改")
+        manual = [
+            f"bash /root/catmi/hy2/hy2-panel-b.sh client   # 2 客户端 → 3 代理设置 → socks5 填 {target}",
+            "systemctl restart hysteria-client.service     # 改完 current.yaml 必须重启才生效",
+            f"ss -lntp | grep {port}                        # 自检：应是 {target}",
+            kctl_cmd,
+        ]
+        return {
+            "available": False,
+            "capability": "client.lan",
+            "supported_by_kernel": False,
+            "needs_kernel_support": True,
+            "reason": reason,
+            "suggested_commands": manual,
+            "manual_steps": [
+                "1) 更新这台机器的内核 CLI（kctl.sh）到含 client.lan 的版本（内核仓库 pcc/2.1-min-fixes）",
+                "2) 回来点「开放到局域网」，PCC 会调内核的 client lan 命令自动改+重启+复核+失败回滚",
+            ],
+            "kernel_side_todo": ("把 hy2 内核更新到 >= 2.1.7（含 client.lan / client.lan.show）："
+                                 "内核仓库分支 pcc/2.1-min-fixes 的 kctl.sh + hy2-panel-b.sh；"
+                                 "PCC 安装时 kctl 会被分发到 /root/catmi/hy2_client/，"
+                                 "面板在 /root/catmi/hy2/ —— kctl 会自己找面板，不用手工放一起"),
+            "kctl_command": kctl_cmd,
+        }
+    if not installed:
+        suggested.insert(0, "bash /root/catmi/hy2/hy2-panel-b.sh client   "
+                            "# 先在客户端面板装内核 / 导入节点")
+    return {
+        "available": True,
         "capability": "client.lan",
-        "supported_by_kernel": False,
-        "needs_kernel_support": True,
-        "reason": ("HY2 的 kctl.sh 把 client * 全部标成 UNSUPPORTED"
-                   "（原文：HY2 由 SSH 手工管理，PCC 仅只读），没有 client lan 能力；"
-                   "而 /root/catmi/hy2_client/current.yaml 在内核"
-                   "\"PCC 不得直改\"清单里，PCC 不会替你改它"),
+        "supported_by_kernel": True,
+        "needs_kernel_support": False,
+        "reason": "",
+        "listen_target": target,
+        "proto": "both",
+        "kctl_command": kctl_cmd,
         "suggested_commands": suggested,
-        "manual_steps": [
-            "1) SSH 到本机，跑内核的客户端面板（hy2-panel-b.sh client）",
-            "2) 代理设置里把 socks5.listen 从 127.0.0.1:<port> 改成 0.0.0.0:<port>",
-            "3) systemctl restart hysteria-client.service",
-            "4) 回来点「刷新」，这里会显示局域网 URL",
-        ],
-        "kernel_side_todo": ("建议内核补一条非交互能力："
-                             "kctl.sh client lan --listen 0.0.0.0:<port> --json "
-                             "（PCC 已按 client.lan 这个键预留调用）"),
+        "manual_steps": [],
+        "kernel_side_todo": "",
+        "note": ("PCC 只调内核能力：备份 → 写 → 校验 → 重启 hysteria-client → 轮询 is-active "
+                 "→ ss 复核新地址；任一步失败内核会**自动回滚**并带原文返回"),
     }
 
 
@@ -656,8 +728,9 @@ def entry(kernel: str) -> dict:
             reachable[url] = False
 
     lan_open = bool(lan_urls)
+    cap = _client_lan_capability(kernel)
     if kernel == "hysteria2":
-        action = _hy2_action(installed, inbounds)
+        action = _hy2_action(installed, inbounds, cap)
     else:
         action = _generic_action(kernel, inbounds)
     if lan_open:
@@ -692,6 +765,7 @@ def entry(kernel: str) -> dict:
         "loopback_urls": loopback_urls,
         "lan_ips": ips,
         "action": action,
+        "client_lan_capability": cap,
         "notes": notes,
         "warning": ("这些是给局域网设备填的入口，不是 PCC 自己的出网。"
                     "公网不要暴露：不要在路由器上把该端口映射到公网"),
@@ -718,11 +792,26 @@ def view() -> dict:
     }
 
 
-def open_to_lan(kernel: str) -> dict:
+def open_to_lan(kernel: str, *, listen: str = "", proto: str = "both",
+                allow_lan: bool | None = None, timeout: float = 180.0) -> dict:
     """「开放到局域网」：**只调内核能力**，绝不自己改内核配置。
 
-    内核声明支持 ``client.lan`` 时才真的执行；否则如实返回"需要内核侧补能力"，
-    并把建议命令原样交给用户。
+    2026-12 起 HY2 的内核补齐了 ``client.lan``（`kctl.sh client lan --listen ...`：
+    备份 → 校验 → 写 → validate → 重启 hysteria-client → 轮询 is-active 稳定 1.5s →
+    ss 复核 → 失败自动回滚）。所以这里真的**执行**，而不是给一份手工命令。
+
+    返回（前端只画，不再猜）：
+      * 成功 ``{ok: true, listen:{socks5,http}, urls:[...], primary, message, data}``
+        —— `urls[0]` 就是"局域网设备该填的那个"（前端显示成绿色 + 可复制）
+      * 失败/回滚 ``{ok: false, code: ROLLED_BACK|ROLLBACK_FAILED|..., reason, kernel_error,
+        rolled_back, rollback_verified, failed_step, backup, manual_commands}``
+        —— `reason` 里带内核原文（前端显示成红色）
+      * 内核没能力 ``{ok: false, unsupported: true, needs_kernel_support: true, reason,
+        suggested_commands, kernel_side_todo}`` —— 文案明说"这台机器的内核不支持，请先更新 kctl"
+
+    ``allow_lan``：只有监听 ``0.0.0.0`` 时才需要（内核的安全闸）。默认（不传）按 true
+    处理，但只在 host 是 0.0.0.0 时才真的加参数 —— PCC 默认写**本机局域网 IP**，
+    比通配地址更窄、更安全。
     """
     kernel = (kernel or "").strip().lower()
     if kernel not in KERNELS:
@@ -731,24 +820,92 @@ def open_to_lan(kernel: str) -> dict:
     if before.get("lan_open"):
         return {"ok": True, "already_open": True, "kernel": kernel,
                 "lan_urls": before["lan_urls"],
-                "note": "该内核已经监听局域网地址，无需再开"}
-    caps = kernelcli.capabilities(kernel)
-    cmd = ((caps or {}).get("commands") or {}).get("client.lan") or {}
-    e = before
-    if not cmd.get("supported"):
-        return {
-            "ok": False, "unsupported": True, "kernel": kernel,
-            "capability": "client.lan",
-            "needs_kernel_support": True,
-            "reason": (e.get("action") or {}).get("reason") or "内核没有 client.lan 能力",
-            "suggested_commands": (e.get("action") or {}).get("suggested_commands") or [],
-            "kernel_side_todo": (e.get("action") or {}).get("kernel_side_todo") or "",
-            "note": "PCC 没有写任何内核配置文件；这一步需要内核侧先提供能力",
-        }
+                "primary": (before["lan_urls"] or [""])[0],
+                "listen": {ib["scheme"]: ib["listen"] for ib in before["inbounds"]
+                           if ib.get("scope") in ("lan", "wildcard")},
+                "message": "该内核已经监听局域网地址，无需再开",
+                "note": "如需收口，把监听改回 127.0.0.1（内核命令见 action.suggested_commands）"}
+
+    cap = before.get("client_lan_capability") or {}
+    if not cap.get("supported"):
+        # ★ 用户要求的口径：不再"只给命令"的黄色告警，而是明确告诉他要更新内核
+        return {"ok": False, "unsupported": True, "kernel": kernel,
+                "capability": "client.lan",
+                "needs_kernel_support": True,
+                "reason": (cap.get("reason")
+                           or "这台机器的内核不支持，请先更新 kctl（内核没有 client.lan）"),
+                "suggested_commands": (before.get("action") or {}).get("suggested_commands") or [],
+                "kernel_side_todo": (before.get("action") or {}).get("kernel_side_todo") or "",
+                "note": "PCC 没有写任何内核配置文件；这一步需要内核侧先提供 client.lan"}
+
+    # ---- 目标监听：默认「本机局域网 IP + 现有 socks5 端口」----
+    ips = local_ips()
+    socks_port = next((ib["bind_port"] for ib in before["inbounds"]
+                       if ib.get("scheme") in ("socks5", "mixed")), 0) or HY2_DEFAULT_SOCKS_PORT
+    target = (listen or "").strip()
+    if not target:
+        if not ips:
+            return {"ok": False, "kernel": kernel, "code": "NO_LAN_IP",
+                    "reason": ("本机没有局域网 IPv4 地址（只有回环/没网卡）：先接通局域网，"
+                               "或直接指定 --listen（0.0.0.0 需要 allow_lan=true）")}
+        target = f"{ips[0]}:{socks_port}"
+    host = target.rpartition(":")[0]
+    wildcard = host in ("0.0.0.0", "*", "::")
+    want_allow = True if allow_lan is None else bool(allow_lan)
+
+    argv = ["client", "lan", "--listen", target, "--proto", proto]
+    if wildcard and want_allow:
+        argv.append("--allow-lan")
+
     try:
-        doc = kernelcli.call(kernel, "client", "lan", "on", timeout=60)
+        doc = kernelcli.call(kernel, *argv, timeout=timeout)
     except kernelcli.CliError as exc:
-        return {"ok": False, "unsupported": exc.code == "UNSUPPORTED",
-                "kernel": kernel, "code": exc.code, "reason": exc.message}
-    return {"ok": True, "kernel": kernel, "capability": "client.lan",
-            "data": doc.get("data"), "after": entry(kernel)}
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        code = str(exc.code or "INTERNAL")
+        kernel_error = str(detail.get("kernel_error") or "")
+        reason = str(exc.message or "")
+        if kernel_error and kernel_error not in reason:
+            reason = f"{reason}｜内核原文：{kernel_error}" if reason else kernel_error
+        return {
+            "ok": False, "kernel": kernel, "capability": "client.lan",
+            "code": code,
+            "unsupported": code == "UNSUPPORTED",
+            "needs_kernel_support": False,
+            "reason": reason or f"内核拒绝了这次改动（{code}）",
+            "kernel_error": kernel_error,
+            "failed_step": str(detail.get("failed_step") or ""),
+            "rolled_back": bool(detail.get("rolled_back")),
+            "rollback_verified": bool(detail.get("rollback_verified")),
+            "restarted": bool(detail.get("restarted")),
+            "backup": str(detail.get("backup") or ""),
+            "failed_config_backup": str(detail.get("failed_config_backup") or ""),
+            "listen": detail.get("listen") or {},
+            "warning": str(detail.get("warning") or ""),
+            "manual_commands": [str(c) for c in (detail.get("manual_commands") or [])][:4],
+            "target": target,
+            "after": entry(kernel),
+        }
+
+    data = doc.get("data") or {}
+    listen_map = data.get("listen") or {}
+    urls = [u for u in (data.get("lan_urls") or []) if u]
+    primary = next((u for u in urls if u.startswith("socks5://")), urls[0] if urls else "")
+    return {
+        "ok": True, "kernel": kernel, "capability": "client.lan", "code": "OK",
+        "message": str(doc.get("message") or ""),
+        "target": target,
+        "proto": proto,
+        "changed": bool(data.get("changed")),
+        "restarted": bool(data.get("restarted")),
+        "listen": listen_map,
+        "urls": urls,
+        "primary": primary,
+        "lan_ips": ips,
+        "warning": str(data.get("warning") or ""),
+        "close_command": str(data.get("close_command") or ""),
+        "data": data,
+        "kctl": {"code": str(doc.get("code") or "OK"),
+                 "message": str(doc.get("message") or ""),
+                 "duration_ms": doc.get("_duration_ms")},
+        "after": entry(kernel),
+    }

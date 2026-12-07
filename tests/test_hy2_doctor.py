@@ -563,9 +563,17 @@ class DoctorCopyTest(unittest.TestCase):
         self.assertIn("check.level === 'unknown'", src)
 
     def test_component_is_wired_at_hY2_workspace_top(self):
+        """体检必须挂在 HY2 工作区里（2026-12 起：服务端在顶部，客户端收进「高级」）。
+
+        为什么改：用户原话"客户端角色的 HY2 工作区和其他三个内核格格不入，多了一些东西"，
+        所以客户端角色的顶部只留与其它内核相同的三块，体检移到「高级」的第一段
+        （能力不减，位置按角色收敛）。两个位置都要求是**同一个** <Hy2Doctor />。
+        """
         src = self._read("web", "src", "pages", "KernelWorkspace.tsx")
         self.assertIn("import { Hy2Doctor } from '../components/Hy2Doctor'", src)
-        self.assertIn("{isHy2 && <Hy2Doctor />}", src)
+        self.assertIn("{isHy2 && currentRole === 'server' && <Hy2Doctor />}", src)
+        self.assertIn("一键体检（14 项）", src, "客户端角色的体检收在「高级」里")
+        self.assertGreaterEqual(src.count("<Hy2Doctor />"), 2)
 
     def test_node_lamp_and_other_tab_chip_use_same_store(self):
         src = self._read("web", "src", "components", "Hy2Workspace.tsx")

@@ -143,17 +143,40 @@ class Hysteria2Tests(_Base):
         self.assertIn("没有找到", " ".join(e["notes"]))
 
     def test_action_says_what_kernel_is_missing(self):
+        """内核**没有** client.lan 时的口径：明说"不支持 + 请先更新 kctl"，并给手工兜底命令。
+
+        PCC 2.1 起 HY2 真的能开（内核补了 client.lan），所以这里只剩"内核太旧"这一种缺能力，
+        文案必须诚实（用户要的是"看得懂为什么不行 + 怎么修"，不是免责声明）。
+        """
         self.kernel_dir("hysteria2", {"current.yaml": HY2_LOOPBACK})
-        e = lan.entry("hysteria2")
+        with mock.patch.object(lan.kernelcli, "capabilities", return_value=None):
+            e = lan.entry("hysteria2")
         act = e["action"]
         self.assertFalse(act["supported_by_kernel"])
         self.assertTrue(act["needs_kernel_support"])
         self.assertEqual(act["capability"], "client.lan")
-        self.assertIn("UNSUPPORTED", act["reason"])
+        self.assertIn("不支持", act["reason"])
+        self.assertIn("更新 kctl", act["reason"])
         self.assertGreaterEqual(len(act["suggested_commands"]), 3)
         self.assertTrue(any("hy2-panel-b.sh client" in c for c in act["suggested_commands"]))
         self.assertTrue(any("hysteria-client.service" in c for c in act["suggested_commands"]))
         self.assertTrue(act["kernel_side_todo"])
+
+    def test_action_is_available_when_kernel_declares_the_capability(self):
+        """内核声明 client.lan 之后，action 必须变成"可执行"，命令里带本机局域网 IP。"""
+        self.kernel_dir("hysteria2", {"current.yaml": HY2_LOOPBACK})
+        caps = {"commands": {"client.lan": {"supported": True, "since": 14,
+                                            "options": ["--listen", "--proto", "--allow-lan"]}}}
+        with mock.patch.object(lan.kernelcli, "capabilities", return_value=caps):
+            e = lan.entry("hysteria2")
+        act = e["action"]
+        self.assertTrue(act["available"])
+        self.assertTrue(act["supported_by_kernel"])
+        self.assertFalse(act["needs_kernel_support"])
+        self.assertEqual(act["listen_target"], "192.0.2.178:26542")
+        self.assertIn("client lan --listen 192.0.2.178:26542", act["kctl_command"])
+        self.assertTrue(any("127.0.0.1:26542" in c for c in act["suggested_commands"]),
+                        "必须给出怎么改回仅本机")
 
     def test_card_contract_keys(self):
         self.kernel_dir("hysteria2", {"current.yaml": HY2_WILDCARD})
@@ -263,25 +286,37 @@ class OpenToLanTests(_Base):
             res = lan.open_to_lan("hysteria2")
         self.assertTrue(res["needs_kernel_support"])
         self.assertTrue(any("hy2-panel-b.sh client" in c for c in res["suggested_commands"]))
+        self.assertIn("不支持", res["reason"])
+        self.assertIn("更新 kctl", res["reason"])
 
     def test_when_kernel_gains_capability_pcc_calls_it(self):
-        """未来内核补了 client.lan：PCC 真的调用它，而不是继续提示"缺能力"。"""
+        """内核有 client.lan：PCC 真的调用它（**新契约**：--listen + --proto，不是旧占位 `on`）。"""
         self.kernel_dir("hysteria2", {"current.yaml": HY2_LOOPBACK})
         caps = {"commands": {"client.lan": {"supported": True, "options": ["--listen"]}}}
+        payload = {"ok": True, "code": "OK", "message": "已写入并确认生效",
+                   "listen": {"socks5": "192.0.2.178:26542",
+                              "http": "192.0.2.178:26543"},
+                   "lan_urls": ["http://192.0.2.178:26543",
+                                "socks5://192.0.2.178:26542"],
+                   "changed": True, "restarted": True}
         with mock.patch.object(lan.kernelcli, "capabilities", return_value=caps), \
              mock.patch.object(lan.kernelcli, "call",
-                               return_value={"ok": True, "data": {"listen": "0.0.0.0:26542"}}) as called:
+                               return_value={"ok": True, "data": payload,
+                                             "_duration_ms": 7}) as called:
             res = lan.open_to_lan("hysteria2")
         self.assertTrue(res["ok"])
-        called.assert_called_once_with("hysteria2", "client", "lan", "on", timeout=60)
+        called.assert_called_once_with(
+            "hysteria2", "client", "lan", "--listen", "192.0.2.178:26542",
+            "--proto", "both", timeout=180.0)
 
     def test_already_open_short_circuits(self):
+        """已经监听局域网地址 → 不发任何写命令（只可能为"显示能力"读一次 capabilities）。"""
         self.kernel_dir("hysteria2", {"current.yaml": HY2_WILDCARD})
-        with mock.patch.object(lan.kernelcli, "capabilities") as caps:
+        with mock.patch.object(lan.kernelcli, "call") as called:
             res = lan.open_to_lan("hysteria2")
         self.assertTrue(res["ok"])
         self.assertTrue(res["already_open"])
-        caps.assert_not_called()
+        called.assert_not_called()
 
     def test_unknown_kernel_rejected(self):
         with self.assertRaises(ValueError):

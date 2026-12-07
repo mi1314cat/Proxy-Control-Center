@@ -9,9 +9,10 @@ import {
   type LucideIcon, Archive, PackageCheck,
 } from 'lucide-react'
 import {
-  api, fmtTime, KERNEL_LABEL, STATE_LABEL,
+  api, fmtBytes, fmtTime, timeAgo, KERNEL_LABEL, STATE_LABEL,
   type ActionDef, type CoreState, type Host, type NodeRow, type ProjectDef,
 } from '../lib/api'
+import { withBase } from '../lib/base'
 import { useStore } from '../lib/store'
 import {
   actionTarget, consoleUrl, HY2_NODE_FORM_TAB, isNodeCreateAction, menuTarget,
@@ -580,9 +581,15 @@ export default function KernelWorkspace() {
   const showStructure = projectId === 'mihomo' && currentRole === 'client'
   /** HY2 的节点 / 中继 / 分流只读聚合：两种角色都给（client 侧的中继就是本机那个） */
   const isHy2 = projectId === 'hysteria2'
+  /** ★ 用户原话："客户端角色的 HY2 工作区和其他三个内核格格不入，多了一些东西"。
+   *  对齐口径：**客户端**角色的 Tab 与 mihomo / sing-box / xray 完全同一套
+   *  （概览 / 节点 / 协议 / 分享 / 日志 / 高级）。HY2 的那两个专属 Tab
+   *  （中继与分流、出站与分流）是**服务端**的日常，客户端把它们连同说明块/体检
+   *  一起收进「高级」—— 能力一个不少，只是不再挤在日常 Tab 条上。 */
+  const showHy2ExtraTabs = isHy2 && currentRole === 'server'
   const tabs = useMemo(() => {
     const extra: { id: TabId; label: string; icon: LucideIcon }[] = []
-    if (isHy2) extra.push(HY2_TAB, HY2_SHUNT_TAB)
+    if (showHy2ExtraTabs) extra.push(HY2_TAB, HY2_SHUNT_TAB)
     if (showStructure) extra.push(STRUCTURE_TAB)
     const base = extra.length
       ? [...TABS.slice(0, TABS.findIndex((t) => t.id === 'nodes') + 1), ...extra,
@@ -590,11 +597,11 @@ export default function KernelWorkspace() {
       : TABS
     // 「高级」永远最后一个：日常项在前，精细化操作要主动点进去
     return [...base, ADVANCED_TAB]
-  }, [showStructure, isHy2])
+  }, [showStructure, showHy2ExtraTabs])
   /** 切到别的心核时，只属于上一个内核的 Tab 不存在，回落到概览而不是空白 */
   const activeTab: TabId =
     ((tab === 'structure' && !showStructure)
-      || ((tab === 'hy2nodes' || tab === 'hy2shunt') && !isHy2)) ? 'overview' : tab
+      || ((tab === 'hy2nodes' || tab === 'hy2shunt') && !showHy2ExtraTabs)) ? 'overview' : tab
   const localHost = useMemo(() => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
   const hostId = localHost?.id ?? 'local'
 
@@ -842,14 +849,12 @@ export default function KernelWorkspace() {
         onAskDanger={askDanger}
       />
 
-      {/* HY2：解除只读（D-006 修订）后仍然要让用户知道它跟另外三家不一样：
-          单协议、没有客户端订阅。这段说明是"我看得懂我在干什么"的入口。 */}
-      {isHy2 && <Hy2IntroBar role={currentRole} />}
-
-      {/* HY2 一键体检：一次调用读全 14 项（服务/端口/防火墙/证书/ECH/obfs/跳跃/IPv6/中继/认证/磁盘/kctl）。
-          默认收起成「体检」按钮 + 一行摘要；点开才是紧凑列表 + 详情 + 修复入口。
-          放在工作区最顶部：任何 Tab 下都能一眼看到"这台机器哪里不对"。 */}
-      {isHy2 && <Hy2Doctor />}
+      {/* HY2 的两块专属内容（"这个内核是干什么的" 说明块 + 一键体检）：
+          **服务端**留在顶部（它是日常入口）；**客户端**收进「高级」——
+          用户原话是客户端的 HY2 工作区"和其他三个内核格格不入，多了一些东西"，
+          对齐之后客户端顶部只留与其它内核相同的三块（安装语义 / 常用操作 / 局域网接入）。 */}
+      {isHy2 && currentRole === 'server' && <Hy2IntroBar role={currentRole} />}
+      {isHy2 && currentRole === 'server' && <Hy2Doctor />}
 
       {readonly && (
         <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
@@ -899,9 +904,12 @@ export default function KernelWorkspace() {
               onUpdatePcc={() => setCmdSpec(pccUpdateSpec({
                 version: pcc?.version ?? '', role: currentRole }))}
             />
-            {/* 客户端角色的 HY2：先把**局域网接入**（socks5/http 端口）+ 服务状态摆出来。
-                放在概览最上面，是因为用户点进工作区想干的第一件事就是"我的代理端口是多少、
-                服务在不在跑"。启停仍归顶部常用操作条（唯一实现），这里只指路。 */}
+            {/* 卡片顺序与另外三个内核**同一套**：① 安装语义 → ② 通用概览（常用操作/服务状态）
+                → ③ 本内核特有的一张卡。HY2 客户端特有卡 = 局域网接入（socks5/http 端口 +
+                真的能开）。9 项功能说明是"精细说明"，按用户要求收进「高级」。 */}
+            <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
+              onRun={runAction} currentRole={currentRole}
+              panel={panel} />
             {isHy2 && currentRole === 'client' && (
               <Hy2ClientAccessCard
                 core={core}
@@ -909,13 +917,7 @@ export default function KernelWorkspace() {
                 onGotoSetup={() => navigate('/setup')}
               />
             )}
-            <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
-              onRun={runAction} currentRole={currentRole}
-              panel={panel} />
-            {/* HY2：9 项功能的逐条中文说明（端口跳跃 / obfs / ECH / 带宽 / congestion /
-                中转 / relay / 分流 / masquerade）。文案转写自内核自己的 FEATURES.zh.md，
-                每一项都标章节号 —— 概览页就是"我知道我在点什么"的入口。 */}
-            {isHy2 && <Hy2FeaturesCard />}
+            {isHy2 && currentRole === 'server' && <Hy2FeaturesCard />}
           </div>
         )}
         {activeTab === 'nodes' && (
@@ -925,8 +927,8 @@ export default function KernelWorkspace() {
               onTask={setTaskId} />
           )
         )}
-        {activeTab === 'hy2nodes' && isHy2 && <Hy2NodesRelayTab />}
-        {activeTab === 'hy2shunt' && isHy2 && <Hy2ShuntTab />}
+        {activeTab === 'hy2nodes' && showHy2ExtraTabs && <Hy2NodesRelayTab />}
+        {activeTab === 'hy2shunt' && showHy2ExtraTabs && <Hy2ShuntTab />}
         {activeTab === 'structure' && showStructure && <MihomoStructureTab />}
         {activeTab === 'protocols' && (
           <ProtocolsTab project={project} actions={nodeActions} readonly={readonly}
@@ -938,7 +940,8 @@ export default function KernelWorkspace() {
             actions={shareActions} readonly={readonly} onRun={runAction} />
         )}
         {activeTab === 'logs' && (
-          <LogsTab project={project} actions={logActions} readonly={readonly} onRun={runAction} />
+          <WorkspaceLogsTab projectId={projectId} role={currentRole}
+            actions={logActions} readonly={readonly} onRun={runAction} />
         )}
         {activeTab === 'advanced' && (
           <div className="space-y-3">
@@ -975,6 +978,33 @@ export default function KernelWorkspace() {
               hint="清单的完整索引：界面上任何找不到的入口都在这里">
               <NativeTab actions={actions} readonly={readonly} onRun={runAction} />
             </AdvancedSection>
+            {/* ---- HY2 客户端：原本"格格不入"的那几块，全部收进这里 ----
+                前置三块（高级 / 配置全文 / 服务详情 / 原生功能全集）与另外三个内核
+                完全一致；HY2 独有的四块固定排在**最后**，日常 Tab 条不再被它们挤占。 */}
+            {isHy2 && currentRole === 'client' && (
+              <>
+                <AdvancedSection title="这个内核是干什么的（说明）"
+                  hint="单协议内核 · 没有多协议可切 · 没有四合一订阅">
+                  <Hy2IntroBar role={currentRole} />
+                </AdvancedSection>
+                <AdvancedSection title="一键体检（14 项）"
+                  hint="服务 / 端口 / 防火墙 / 证书 / ECH / 跳跃 / 中继 / 认证 / 磁盘 / kctl">
+                  <Hy2Doctor />
+                </AdvancedSection>
+                <AdvancedSection title="中继与分流"
+                  hint="客户端侧的 tcpForwarding/udpForwarding 产物（原本是独立 Tab）">
+                  <Hy2NodesRelayTab />
+                </AdvancedSection>
+                <AdvancedSection title="出站与分流"
+                  hint="ACL / outbounds：让指定域名从指定出口出去（原本是独立 Tab）">
+                  <Hy2ShuntTab />
+                </AdvancedSection>
+                <AdvancedSection title="功能说明（9 项，写给非专家）"
+                  hint="端口跳跃 / obfs / ECH / 带宽 / 拥塞 / 中转 / 中继 / 分流 / 伪装，每项带章节号">
+                  <Hy2FeaturesCard />
+                </AdvancedSection>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -2038,32 +2068,317 @@ function ClientLanShare({ kernel, hostId }: { kernel: string; hostId: string }) 
 }
 
 /* ------------------------------------------------------------------ 日志 */
-function LogsTab({ project, actions, readonly, onRun }:
-  { project: ProjectDef | null; actions: ActionDef[]; readonly: boolean
+/** 「日志」Tab = 与「运维中心 → 内核日志」**同一套操作**（刷新 / 下载 / 清空）。
+ *
+ *  用户原话："日志有两个入口 —— 运维中心有完整操作，而每个内核工作区里的日志只能看、
+ *  无法任何操作。" 以前这里只是一列"查看"按钮（点开还是终端），信息密度和操作能力
+ *  都跟运维中心差一截。现在两处走**同一批后端接口**、同一套危险动作语义：
+ *
+ *    GET  /api/kernels/logs                          （来源盘点：类型/大小/轮转/能否清空）
+ *    GET  /api/kernels/logs/<kernel>?lines=          （读尾部）
+ *    GET  /api/kernels/logs/<kernel>/download?lines= （下载，1 MiB 上限并标注截断）
+ *    POST /api/kernels/logs/<kernel>/clear           （清空：admin + 二次确认 + 审计；
+ *                                                     文件日志先备份再 truncate，
+ *                                                     journal 只做视图级并如实标 physical:false）
+ *
+ *  这里不复制后端逻辑、也不另存日志：只是把同一份能力绑到本内核（kernel 锁死 = projectId）。
+ */
+interface KlogRotation { configured: boolean; files: string[]; suggested: boolean; note?: string }
+interface KlogSource {
+  id: string
+  kind: 'journal' | 'file'
+  unit: string
+  path: string
+  label: string
+  size: number | null
+  mtime: number | null
+  exists: boolean
+  status: string
+  clear: string
+  note: string
+  rotation: KlogRotation
+  cleared_at?: number | null
+}
+interface KlogInventory {
+  kernels: Record<string, { kernel: string; label: string; sources: KlogSource[]
+    installed: boolean; bytes: number; note: string }>
+  capabilities?: Record<string, boolean>
+  role?: string
+}
+interface KlogTail {
+  kernel: string
+  source: KlogSource | null
+  lines: { ts: string; host: string; ident: string; pid: number; message: string }[]
+  ok: boolean
+  note?: string
+  command?: string
+  error?: string
+  cleared_at?: number | null
+  truncated?: boolean
+  size?: number
+}
+
+const KLOG_LINES = [100, 200, 500, 1000, 2000]
+
+function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
+  { projectId: string; role: 'server' | 'client'
+    actions: ActionDef[]; readonly: boolean
     onRun: (a: ActionDef) => void }) {
+  const { push } = useToast()
+  const [inv, setInv] = useState<KlogInventory | null>(null)
+  const [sourceId, setSourceId] = useState('')
+  const [lines, setLines] = useState(200)
+  const [tail, setTail] = useState<KlogTail | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [clearing, setClearing] = useState<KlogSource | null>(null)
+  const [confirmText, setConfirmText] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const sources = inv?.kernels?.[projectId]?.sources ?? []
+  const kernelInfo = inv?.kernels?.[projectId] ?? null
+
+  const loadInv = useCallback(async () => {
+    try {
+      setInv(await api.get<KlogInventory>('/api/kernels/logs'))
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    }
+  }, [push])
+
+  const loadTail = useCallback(async () => {
+    setLoading(true)
+    try {
+      const p = new URLSearchParams({ lines: String(lines) })
+      if (sourceId) p.set('source', sourceId)
+      setTail(await api.get<KlogTail>(`/api/kernels/logs/${encodeURIComponent(projectId)}?${p}`))
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [projectId, sourceId, lines, push])
+
+  useEffect(() => { void loadInv() }, [loadInv])
+  useEffect(() => { void loadTail() }, [loadTail])
+
+  const download = () => {
+    const p = new URLSearchParams({ lines: '2000' })
+    if (sourceId) p.set('source', sourceId)
+    const a = document.createElement('a')
+    a.href = withBase(`/api/kernels/logs/${encodeURIComponent(projectId)}/download?${p}`)
+    a.rel = 'noopener'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    push('ok', '已开始下载（单次上限 1 MiB，超出会标注截断）')
+  }
+
+  const doClear = async (dryRun: boolean) => {
+    if (!clearing) return
+    setBusy(true)
+    try {
+      const r = await api.post<{ ok: boolean; note?: string; physical?: boolean }>(
+        `/api/kernels/logs/${encodeURIComponent(projectId)}/clear`,
+        { source: clearing.id, confirm: confirmText.trim(), dry_run: dryRun, backup: true })
+      push('ok', r.note || (dryRun ? '预览完成' : '已处理'))
+      if (!dryRun) {
+        setClearing(null)
+        setConfirmText('')
+        await loadInv()
+        await loadTail()
+      }
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const confirmOk = !!clearing
+    && (confirmText.trim() === clearing.id || confirmText.trim() === 'CLEAR')
+
   return (
-    <Card>
-      <CardHeader title="日志与诊断" icon={<ScrollText size={13} />} dense
-        subtitle="通过原项目入口读取，PCC 不另存日志" />
-      <div className="space-y-1.5 p-3">
-        {actions.length ? actions.map((a) => (
-          <div key={a.id} className="flex items-center justify-between rounded-lg border border-line px-3 py-2">
-            <div className="min-w-0">
-              <div className="truncate text-[12.5px] font-medium">{a.title}</div>
-              <div className="truncate text-[10.5px] text-faint">{a.description || a.id}</div>
+    <div className="space-y-3">
+      <Card>
+        <CardHeader title="日志" icon={<ScrollText size={13} />} dense
+          subtitle={`${KERNEL_LABEL[projectId] ?? projectId} · ${role === 'client' ? '客户端' : '服务端'} · 与「运维中心 → 内核日志」同一套操作`}
+          right={<Badge tone={sources.length ? 'ok' : 'neutral'}>{sources.length} 个来源</Badge>} />
+        <div className="flex flex-wrap items-center gap-2 p-3">
+          <select className="input w-auto min-w-[15rem]" value={sourceId}
+            onChange={(e) => setSourceId(e.target.value)}>
+            <option value="">默认来源</option>
+            {sources.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.label}（{s.kind === 'journal' ? 'journald' : '文件'}）
+              </option>
+            ))}
+          </select>
+          <select className="input w-auto" value={lines}
+            onChange={(e) => setLines(Number(e.target.value))}>
+            {KLOG_LINES.map((n) => <option key={n} value={n}>最近 {n} 行</option>)}
+          </select>
+          <button className="btn-outline btn-sm" disabled={loading}
+            onClick={() => { void loadInv(); void loadTail() }}>
+            {loading ? <Spinner /> : <RefreshCw size={13} />} 刷新
+          </button>
+          <button className="btn-outline btn-sm" onClick={download} disabled={!sources.length}>
+            <Download size={13} /> 下载
+          </button>
+          <button className="btn-danger-ghost btn-sm" disabled={!sources.length || readonly}
+            title={readonly ? '只读内核不能清空日志' : 'admin + 二次确认 + 审计'}
+            onClick={() => {
+              const src = sources.find((s) => s.id === sourceId) || sources[0]
+              if (!src) { push('err', '这个内核没有可清空的日志来源'); return }
+              setClearing(src)
+              setConfirmText('')
+            }}>
+            <Trash2 size={13} /> 清空
+          </button>
+        </div>
+        {kernelInfo?.note && (
+          <div className="border-t border-line px-3 py-1.5 text-[10.5px] leading-relaxed text-muted">
+            {kernelInfo.note}
+          </div>
+        )}
+        <div className="table-wrap border-t border-line">
+          <table className="w-full min-w-[720px]">
+            <thead className="bg-elevated/40">
+              <tr>
+                <th className="th">日志来源</th>
+                <th className="th">类型</th>
+                <th className="th">大小</th>
+                <th className="th">最后写入</th>
+                <th className="th">轮转</th>
+                <th className="th">能清空吗</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sources.length === 0 && (
+                <tr><td className="td text-[11px] text-muted" colSpan={6}>
+                  这个内核在本机没有找到日志来源（可能没安装，或它不写日志）
+                </td></tr>
+              )}
+              {sources.map((s) => (
+                <tr key={s.id} className={clsx('row cursor-pointer', sourceId === s.id && 'bg-accent/5')}
+                  onClick={() => setSourceId(s.id)}>
+                  <td className="td max-w-[22rem]">
+                    <div className="truncate font-mono text-[10.5px]">{s.label}</div>
+                    {s.note && <div className="truncate text-[10px] tone-warn">{s.note}</div>}
+                  </td>
+                  <td className="td text-[10.5px]">
+                    <Badge tone={s.kind === 'journal' ? 'info' : 'neutral'}>
+                      {s.kind === 'journal' ? 'journald' : '文件'}
+                    </Badge>
+                  </td>
+                  <td className="td font-mono text-[10.5px]">{s.size != null ? fmtBytes(s.size) : '—'}</td>
+                  <td className="td text-[10.5px] text-muted">{s.mtime ? timeAgo(s.mtime) : '—'}</td>
+                  <td className="td text-[10.5px]">
+                    {s.kind === 'journal'
+                      ? <Badge tone="neutral">journald 管理</Badge>
+                      : s.rotation?.configured
+                        ? <Badge tone="ok">有</Badge>
+                        : <Badge tone="warn">无（只涨不缩）</Badge>}
+                  </td>
+                  <td className="td text-[10.5px]">
+                    {s.clear === 'truncate'
+                      ? <span>可以（先备份再清空文件）</span>
+                      : <span>只能视图级清空（physical:false）</span>}
+                    {s.cleared_at ? (
+                      <div className="text-[10px] text-muted">上次清空：{fmtTime(s.cleared_at)}</div>
+                    ) : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader title="最近日志" icon={<TerminalSquare size={13} />} dense
+          subtitle={tail?.command || '读取来源的尾部'} />
+        {tail?.note && (
+          <div className="border-b border-line px-3 py-1.5 text-[10.5px] leading-relaxed tone-warn">{tail.note}</div>
+        )}
+        {tail?.error && (
+          <div className="border-b border-line px-3 py-1.5 text-[10.5px] tone-danger">{tail.error}</div>
+        )}
+        <pre className="max-h-[26rem] overflow-auto p-3 font-mono text-[10.5px] leading-relaxed">
+{(tail?.lines ?? []).map((row) => row.ts
+  ? `${row.ts} ${row.ident}${row.pid ? `[${row.pid}]` : ''}: ${row.message}`
+  : row.message).join('\n') || '（没有日志行）'}
+        </pre>
+      </Card>
+
+      {/* 原生日志动作（清单里登记的 logs.*）：保留为"用内核自己的入口看"的兜底 */}
+      {actions.length > 0 && (
+        <Card>
+          <CardHeader title="内核自己的日志入口" icon={<TerminalSquare size={13} />} dense
+            subtitle="清单里登记的 logs.* 动作（走原项目入口 / 终端），与上面的读法不冲突" />
+          <div className="space-y-1.5 p-3">
+            {actions.map((a) => (
+              <div key={a.id} className="flex items-center justify-between rounded-lg border border-line px-3 py-2">
+                <div className="min-w-0">
+                  <div className="truncate text-[12.5px] font-medium">{a.title}</div>
+                  <div className="truncate text-[10.5px] text-faint">{a.description || a.id}</div>
+                </div>
+                <button className="btn-outline btn-sm" onClick={() => onRun(a)} disabled={readonly}>
+                  <ScrollText size={12} /> 查看
+                </button>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <Modal open={!!clearing} onClose={() => setClearing(null)}
+        title={<span className="inline-flex items-center gap-1.5 text-danger">
+          <AlertTriangle size={14} /> 清空日志（危险操作）</span>}
+        footer={<>
+          <button className="btn-outline btn-sm" onClick={() => setClearing(null)}>取消</button>
+          <button className="btn-outline btn-sm" disabled={busy || !clearing}
+            onClick={() => void doClear(true)}>先预览</button>
+          <button className="btn-primary btn-sm" disabled={busy || !confirmOk}
+            onClick={() => void doClear(false)}>
+            {busy ? <Spinner /> : null} 确认清空
+          </button>
+        </>}>
+        {clearing && (
+          <div className="space-y-3 text-[11.5px] leading-relaxed">
+            <KV k="来源" v={clearing.label} mono />
+            <KV k="类型" v={clearing.kind === 'journal' ? 'journald（系统日志）' : '文件日志'} />
+            <KV k="当前大小" v={clearing.size != null ? fmtBytes(clearing.size) : '—'} />
+            <div className="rounded-lg border border-danger/30 bg-danger-soft/40 p-2.5 tone-danger">
+              <div className="font-medium">会丢失历史排障信息</div>
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                {clearing.kind === 'journal' ? (
+                  <>
+                    <li>journald 不能"只清某个单元"：这里只做视图级清空（记 cleared_at，之后只显示新的行）</li>
+                    <li>磁盘上的旧日志仍在；要回收空间请配 SystemMaxUse 或手动全局 vacuum</li>
+                  </>
+                ) : (
+                  <>
+                    <li>文件会被清空（PCC 会先在同目录备份成 <span className="mono">*.pcc-bak-时间戳</span>）</li>
+                    <li>内核进程会继续往这个文件追加新日志</li>
+                  </>
+                )}
+                <li>这个动作要 admin 权限，且会写审计日志</li>
+              </ul>
             </div>
-            <button className="btn-outline btn-sm" onClick={() => onRun(a)} disabled={readonly}>
-              <ScrollText size={12} /> 查看
+            <Field label="输入确认" hint={`输入来源 id（${clearing.id}）或 CLEAR 才能提交`}>
+              <input className="input" value={confirmText}
+                onChange={(e) => setConfirmText(e.target.value)} placeholder="CLEAR" />
+            </Field>
+            <button className="btn-outline btn-sm" onClick={download}>
+              <Download size={13} /> 先下载再清空
             </button>
           </div>
-        )) : (
-          <EmptyState compact icon={<ScrollText size={18} />} title="没有登记日志动作"
-            hint={readonly ? '只读内核请通过 SSH 查看日志' : '请使用「原生菜单 / 终端」查看'} />
         )}
-      </div>
-    </Card>
+      </Modal>
+    </div>
   )
 }
+
 
 /* ------------------------------------------------------------------ 原生功能 */
 /** 把 manifest 里登记的全部原项目动作列出来（按 group 分组 + 搜索）。
