@@ -452,6 +452,25 @@ class PtyManager:
                     "reason": "already_closed"}
         return self._shutdown(entry, reason="eof")
 
+    def close_all_for(self, actor: str, reason: str = "session revoked") -> list[str]:
+        """撤销某个用户的**全部**终端会话，返回被关闭的 session id。
+
+        为什么需要它：终端进程不依赖浏览器会话存活。登出 / 撤销全部会话 /
+        改密之后，如果终端还活着，那个 root 权限的 PTY 就一直挂在内存里（最长
+        PTY_MAX 8 小时），谁能拿到 ticket 谁就还能接管。安全审计把「登出 =
+        真的退出」作为硬要求，所以这三条路径都必须顺手杀掉自己的终端。
+        """
+        with self._lock:
+            sids = [sid for sid, e in self._sessions.items() if e.get("actor") == actor]
+        closed: list[str] = []
+        for sid in sids:
+            try:
+                self._shutdown(self.get(sid), reason=reason)
+                closed.append(sid)
+            except Exception:  # noqa: BLE001 - 单个会话收尾失败不能阻断其它
+                continue
+        return closed
+
     def _shutdown(self, entry: dict, reason: str) -> dict:
         sid = entry["id"]
         with self._lock:

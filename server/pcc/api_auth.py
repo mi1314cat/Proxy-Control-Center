@@ -4,7 +4,7 @@ from __future__ import annotations
 from . import role, util, version
 from .config import CONFIG
 from .context import Ctx
-from .util import ApiError, bad_request, unauthorized
+from .util import ApiError, bad_request, unauthorized  # noqa: F401 - ApiError 由调用方/测试经本模块引用
 from .web import Request, Response, json_response
 
 
@@ -37,29 +37,32 @@ def register(router, ctx: Ctx) -> None:
 
     @router.get("/api/bootstrap", auth="public")
     def bootstrap(req: Request):
+        """登录页在**未登录**状态下调用的引导信息。
+
+        只返回「要不要建管理员」与版本/挂载前缀：这些是登录页真实需要的。
+        角色、能力清单、项目/内核清单、manifest 错误一律不在这里暴露 ——
+        那等于给未认证扫描器一份「这台机器跑什么内核、是服务端还是客户端」的
+        指纹清单（安全审计：匿名可达 + 信息泄露）。登录后由 /api/me 返回。
+        """
         info = version.build_info()
         return {
             "needs_setup": ctx.auth.user_count() == 0,
             "version": info["version"],
             "codename": info["codename"],
             "server_time": util.now(),
-            "manifest_errors": ctx.reg.errors,
-            "projects": [p.id for p in ctx.reg.projects()],
-            "role": CONFIG.role,
-            "capabilities": role.capabilities(),
             "base_path": _mount_of(req),
         }
 
     @router.post("/api/setup", auth="public")
     def setup(req: Request):
-        if ctx.auth.user_count() > 0:
-            raise ApiError(403, "already_setup", "administrator already exists")
         body = req.json()
         username = (body.get("username") or "").strip()
         password = body.get("password") or ""
         if not username or not password:
             raise bad_request("username and password are required")
-        uid = ctx.auth.create_user(username, password, role="admin")
+        # create_first_admin 在写事务里重新判定「是否已有用户」：
+        # 并发 setup 只能有一个成功（旧实现是 count→insert 两步，可被并发绕过）。
+        uid = ctx.auth.create_first_admin(username, password, role="admin")
         ctx.db.audit(f"user:{username}", "auth.setup", ip=req.client_ip)
         sess = ctx.auth.login(username, password, req.client_ip, req.header("user-agent"))
         return _session_payload(ctx, req, sess, uid, username, "admin")
@@ -67,19 +70,42 @@ def register(router, ctx: Ctx) -> None:
     @router.post("/api/auth/login", auth="public")
     def login(req: Request):
         body = req.json()
+        if not isinstance(body, dict):
+            raise bad_request("body must be a JSON object")
         username = (body.get("username") or "").strip()
         password = body.get("password") or ""
         if not username or not password:
             raise bad_request("username and password are required")
+        # 按来源 IP 的失败限速在 AuthManager.login 内部（DB 版 login_failures）：
+        # 锁定期内**不**再进入 scrypt（限速同时限 CPU），锁定事件写一条审计。
         sess = ctx.auth.login(username, password, req.client_ip, req.header("user-agent"))
         row = ctx.db.q1(
             "SELECT id, role, must_change_password FROM users WHERE username=?", (username,))
         return _session_payload(ctx, req, sess, row["id"], username, row["role"],
                                 bool(row["must_change_password"]))
 
+    def _kill_terminals(user: dict, why: str) -> list[str]:
+        """登出/撤销会话时连带关掉该用户的终端会话（失败不影响登出本身）。"""
+        try:
+            closed = ctx.pty.close_all_for(user["username"], reason=why) if ctx.pty else []
+        except Exception:  # noqa: BLE001
+            closed = []
+        if closed:
+            try:
+                ctx.db.audit(f"user:{user['username']}", "pty.revoked",
+                             ip="", result="ok",
+                             detail={"sessions": closed, "why": why})
+            except Exception:  # noqa: BLE001
+                pass
+        return closed
+
     @router.post("/api/auth/logout", auth="user")
     def logout(req: Request):
+        # 顺序：先拿到 user，再吊销会话，最后杀终端 —— 终端不依赖 Cookie 存活，
+        # 只清 Cookie 不杀进程等于「登出了但 root 终端还在跑」（安全审计发现）。
+        user = req.ctx["user"]
         ctx.auth.logout(req)
+        _kill_terminals(user, "logout")
         resp = json_response({"ok": True})
         resp.headers.append(("Set-Cookie", _clear_cookie(_mount_of(req))))
         return resp
@@ -120,6 +146,7 @@ def register(router, ctx: Ctx) -> None:
             raise bad_request("the new password must differ from the current one")
         was_initial = bool(req.ctx.get("must_change_password"))
         ctx.auth.set_password(user["id"], new)
+        _kill_terminals(user, "password changed")
         ctx.db.audit(f"user:{user['username']}", "auth.password_change", ip=req.client_ip,
                      detail={"initial_password_replaced": was_initial})
         # set_password 已删除全部会话（含当前这条），因此要求客户端重新登录
@@ -132,6 +159,7 @@ def register(router, ctx: Ctx) -> None:
     def kick_all(req: Request):
         user = req.ctx["user"]
         n = ctx.auth.kick_all(user["id"])
+        _kill_terminals(user, "kick-all")
         ctx.db.audit(f"user:{user['username']}", "auth.kick_all", ip=req.client_ip,
                      detail={"sessions": n})
         resp = json_response({"ok": True, "revoked": n})

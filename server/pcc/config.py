@@ -83,8 +83,11 @@ class Config:
     session_idle_ttl: int = env_int("PCC_SESSION_IDLE_TTL", 2 * 3600)
     login_max_failures: int = env_int("PCC_LOGIN_MAX_FAILURES", 8)
     login_lockout_secs: int = env_int("PCC_LOGIN_LOCKOUT", 900)
-    # 按来源 IP 的登录限速（与按用户的上限并行；阈值更高，避免 NAT 误伤）
-    login_ip_max_failures: int = env_int("PCC_LOGIN_IP_MAX_FAILURES", 10)
+    # 按来源 IP 的登录限速（与按用户的上限并行）。
+    # 阈值必须 **低于** login_max_failures（默认 6 < 8）：撞库者先把自己这个 IP
+    # 锁住，永远走不到触发「按用户锁定」那一步 —— 否则对着 admin 连错 8 次就能
+    # 把真管理员锁在门外 15 分钟（安全审计实测：9 次失败后正确密码也返回 429）。
+    login_ip_max_failures: int = env_int("PCC_LOGIN_IP_MAX_FAILURES", 6)
     login_ip_lockout_secs: int = env_int("PCC_LOGIN_IP_LOCKOUT", 900)
     login_ip_window_secs: int = env_int("PCC_LOGIN_IP_WINDOW", 900)
     cookie_secure: bool = env_bool("PCC_COOKIE_SECURE", False)

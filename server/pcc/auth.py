@@ -53,6 +53,33 @@ class AuthManager:
         })
         return int(self.db.scalar("SELECT id FROM users WHERE username=?", (username,), 0))
 
+    def create_first_admin(self, username: str, password: str,
+                           role: str = "admin", must_change: bool = False) -> int:
+        """原子地创建「第一个管理员」，只在用户表为空时成功。
+
+        为什么不能用 create_user：`POST /api/setup` 是**公开**端点，旧实现是
+        「先 count、再 insert」两步。并发（或同一秒内的两个请求）里两个请求都能
+        看到 user_count()==0，于是各自插入一个管理员 —— 首次部署窗口内谁先抢到
+        谁就拿到一个永久的 admin 账号（安全审计实测：4 个并发 setup 全部 200）。
+        这里用 `BEGIN IMMEDIATE` 把「检查是否已有用户 + 插入」放进同一个写事务，
+        SQLite 的写锁让并发请求串行化，后者必然看到已存在而 403。
+        """
+        ok, why = security.password_strength_ok(password)
+        if not ok:
+            raise util.bad_request(why)
+        if not util.is_safe_name(username):
+            raise util.bad_request("invalid username")
+        with self.db.tx():
+            if self.user_count() > 0:
+                raise util.ApiError(403, "already_setup",
+                                    "administrator already exists")
+            self.db.insert("users", {
+                "username": username, "password": security.hash_password(password),
+                "role": role, "created_at": util.now(), "disabled": 0,
+                "must_change_password": 1 if must_change else 0,
+            })
+        return int(self.db.scalar("SELECT id FROM users WHERE username=?", (username,), 0))
+
     def set_password(self, user_id: int, password: str,
                      *, clear_must_change: bool = True) -> None:
         ok, why = security.password_strength_ok(password)
