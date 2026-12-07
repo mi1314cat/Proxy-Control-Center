@@ -435,3 +435,5 @@
 | `cc-services.txt` | CC 三内核客户端在跑 |
 
 > 说明：RN 上一次 `strace -c` 统计（465 次 execve）的临时输出文件已删除，未在生产留下任何文件。
+
+> 外部参考研究（KPanel / kejilion.sh 的值得学与不该照搬、含与 §5 的去重表）：见 [`docs/REFERENCE-KPANEL.md`](REFERENCE-KPANEL.md)。
