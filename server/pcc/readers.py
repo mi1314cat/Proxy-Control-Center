@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 
 
@@ -83,7 +84,7 @@ def run(argv: list[str], timeout: int = 6) -> tuple[int, str]:
 def systemd_state(unit: str) -> str:
     if not unit:
         return ""
-    code, out = run(["systemctl", "is-active", unit], timeout=4)
+    code, out = run([_systemctl_cmd(), "is-active", unit], timeout=4)
     text = (out or "").strip()
     state = text.splitlines()[0].strip() if text else ""
     if "not been booted with systemd" in text or "Failed to connect to bus" in text:
@@ -104,7 +105,7 @@ def systemd_exists(unit: str) -> bool:
               f"/usr/lib/systemd/system/{unit}"):
         if os.path.exists(p):
             return True
-    code, _ = run(["systemctl", "cat", unit], timeout=4)
+    code, _ = run([_systemctl_cmd(), "cat", unit], timeout=4)
     return code == 0
 
 
@@ -1097,3 +1098,661 @@ def scan_certs() -> list[dict]:
             best[dom] = c
     out = sorted(best.values(), key=lambda x: x["domain"])
     return out[:200]
+
+
+# =========================================================================== 监听端口
+# 用户问题（原话）："SB 和 M 做得不错，我能看见局域网设备连接的端口，但 HY2 和 X 看不见；
+# X 我到它的专有面板上可以看见。你是通过读它的客户端配置文件获取端口吗？"
+#
+# 诚实回答：**以前是**。`lan.py` 只看配置文件，从不看真实监听，所以
+#   * 配置里没有 inbound（或配置路径解析错到空目录）→ 页面就是空的，哪怕进程正在监听；
+#   * 配置写 0.0.0.0 但进程其实只听回环 → 页面显示"已开放"。
+# 这节的 `listeners()` 提供**真实监听**（ss），由 lan.entry() 作为第一优先级使用，
+# 配置文件降级成兜底说明。仍然全程只读：只跑 `ss -lntp` 与读 /proc/<pid>/。
+#
+# 匹配"这个监听属于哪个内核"必须可判定，否则会把系统里其它 xray 实例算进来：
+#   1) 进程 cgroup 里出现该内核的单元名（最准：`/system.slice/xray-client.service`）
+#   2) 进程 exe/cmdline 落在该内核的安装目录下（/opt/sb-client、/root/catmi/*-client…）
+#   3) 进程名匹配 且 该内核的单元确实存在（没有单元就绝不算，测试与容器里都稳定）
+# 三条都不中 → 不认领。宁可显示"配置兜底"，也不张冠李戴。
+
+#: 进程名别名（ss 的 comm 会截断到 15 字符，所以用 startswith）
+KERNEL_PROC_ALIASES = {
+    "mihomo": ("mihomo",),
+    "sing-box": ("sing-box", "singbox"),
+    "xray": ("xray", "xrayls"),
+    "hysteria2": ("hysteria",),
+}
+
+#: 实机安装落点（读进程 exe 用；顺序即优先级）
+INSTALL_HINTS = {
+    "mihomo": ("/root/catmi/mihomo-client", "/root/catmi/mihomo", "/opt/mihomo"),
+    "sing-box": ("/opt/sb-client", "/root/catmi/sing-box", "/etc/sing-box"),
+    "xray": ("/opt/xray-browser-dialer", "/root/catmi/xray", "/opt/xray"),
+    "hysteria2": ("/root/catmi/hy2_client", "/usr/local/bin"),
+}
+
+_SS_CACHE: dict = {"at": 0.0, "rows": []}
+_SS_TTL = 5.0
+
+
+def _split_endpoint(value: str) -> tuple[str, int]:
+    """``192.0.2.178:10809`` / ``*:7890`` / ``[::]:443`` / ``127.0.0.53%lo:53``。"""
+    text = (value or "").strip()
+    if text.startswith("["):
+        host, _, port = text.rpartition("]:")
+        host = host.lstrip("[")
+    else:
+        host, _, port = text.rpartition(":")
+    host = host.split("%", 1)[0].strip()          # 去掉 %lo 之类的作用域后缀
+    try:
+        return host, int(port)
+    except ValueError:
+        return host, 0
+
+
+#: 一行可能挂多个进程（nginx worker）：第一个是 users:((，后续是 ,(
+_SS_PROC_RE = re.compile(r'(?:users:\(\(|,\()"([^"]+)",pid=(\d+)')
+
+
+def parse_ss(text: str) -> list[dict]:
+    """解析 ``ss -lntp`` 输出为监听行（纯函数，测试直接喂文本）。
+
+    返回 ``[{host, port, process, pid, wildcard, local}]``；一行可能挂多个进程
+    （nginx worker），每个进程单独展开，因为"哪个进程在听"才是归属证据。
+    """
+    out: list[dict] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("State") or line.startswith("Netid"):
+            continue
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        if not cols[0].upper().startswith(("LISTEN", "UNCONN")):
+            continue
+        local = cols[3]
+        host, port = _split_endpoint(local)
+        if not port:
+            continue
+        wildcard = host in ("*", "0.0.0.0", "::", "")
+        procs = _SS_PROC_RE.findall(line)
+        if not procs:
+            out.append({"host": host, "port": port, "process": "", "pid": 0,
+                        "wildcard": wildcard, "local": local})
+            continue
+        for name, pid in procs:
+            out.append({"host": host, "port": port, "process": name,
+                        "pid": int(pid), "wildcard": wildcard, "local": local})
+    return out
+
+
+def proc_info(pid: int) -> dict:
+    """只读拿进程身份：exe 软链、cmdline、cgroup（用来判定归属哪个单元）。"""
+    if not pid:
+        return {"exe": "", "cmdline": "", "cgroup": ""}
+    exe = cmdline = cgroup = ""
+    try:
+        exe = os.path.realpath(f"/proc/{int(pid)}/exe")
+    except OSError:
+        exe = ""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+            cmdline = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        cmdline = ""
+    try:
+        with open(f"/proc/{int(pid)}/cgroup", "r", encoding="utf-8", errors="replace") as fh:
+            cgroup = fh.read().strip()
+    except OSError:
+        cgroup = ""
+    return {"exe": exe, "cmdline": cmdline, "cgroup": cgroup}
+
+
+def listeners(force: bool = False) -> list[dict]:
+    """真实 TCP 监听（``ss -lntp``）。``PCC_SS_CMD`` 可覆盖命令，``none`` 表示禁用。"""
+    cmd = os.environ.get("PCC_SS_CMD")
+    if cmd is None:
+        cmd = "ss"
+    cmd = cmd.strip()
+    if not cmd or cmd.lower() in ("none", "off", "0"):
+        return []
+    now = time.monotonic()
+    if not force and _SS_CACHE["rows"] and now - _SS_CACHE["at"] < _SS_TTL:
+        return list(_SS_CACHE["rows"])
+    argv = cmd.split() if " " in cmd else [cmd]
+    code, out = run(argv + ["-lntp"], timeout=5)
+    if code != 0 and not out:
+        rows: list[dict] = []
+    else:
+        rows = parse_ss(out)
+    for row in rows:
+        if row["pid"]:
+            row.update({k: v for k, v in proc_info(row["pid"]).items()
+                        if k not in row or not row.get(k)})
+    _SS_CACHE["at"] = now
+    _SS_CACHE["rows"] = rows
+    return list(rows)
+
+
+def _matches_install_hint(exe: str, hints: list[str]) -> str:
+    """进程 exe 是否落在该内核的安装目录下。
+
+    只看 exe，**不看 cmdline**：实测 CC 上 `python3 …/xbd-share.py`（cmdline 里带着
+    /opt/xray-browser-dialer）会被误判成 xray 的代理入口 —— 那是配置分发面板的
+    HTTP 端口，不是代理。
+    """
+    for hint in hints:
+        base = (hint or "").rstrip("/")
+        if not base:
+            continue
+        if exe == base or exe.startswith(base + "/"):
+            return base
+    return ""
+
+
+def _cgroup_has_unit(cgroup: str, unit: str) -> bool:
+    """cgroup 路径里是否**恰好**是某个单元。
+
+    必须精确比对：`sb-client.service` 是 `sb-client-sub.service` 的前缀，
+    用 `in` 判定会把 SB 的局域网订阅服务（9293）算成 sing-box 的代理入口。
+    """
+    if not cgroup or not unit:
+        return False
+    parts = re.split(r"[/:]", cgroup.strip())
+    return unit in parts
+
+
+def proc_owner(row: dict, kernel: str, units: list[str] | tuple[str, ...] = (),
+               kernel_dir: str = "", unit_present: bool = False) -> str:
+    """判定一条监听是否属于某个内核，返回归属证据（空串=不认领）。
+
+    返回形如 ``cgroup:xray-client.service`` / ``path:/opt/sb-client`` / ``name:xray``。
+    """
+    cgroup = row.get("cgroup") or ""
+    for unit in units or ():
+        if _cgroup_has_unit(cgroup, unit):
+            return f"cgroup:{unit}"
+    hints = [kernel_dir] if kernel_dir else []
+    hints += list(INSTALL_HINTS.get(kernel, ()))
+    hit = _matches_install_hint(row.get("exe") or "", hints)
+    if hit:
+        return f"path:{hit}"
+    name = (row.get("process") or "").lower()
+    aliases = KERNEL_PROC_ALIASES.get(kernel, (kernel,))
+    if unit_present and name and any(name.startswith(a) for a in aliases):
+        return f"name:{name}"
+    return ""
+
+
+def listeners_for_kernel(kernel: str, units: list[str] | tuple[str, ...] = (),
+                         kernel_dir: str = "", unit_present: bool = False) -> list[dict]:
+    """该内核**真实在听**的 TCP 端点（只认有归属证据的）。"""
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for row in listeners():
+        owner = proc_owner(row, kernel, units, kernel_dir, unit_present)
+        if not owner:
+            continue
+        key = (row["host"], row["port"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({**row, "owner": owner})
+    out.sort(key=lambda r: (r["port"], r["host"]))
+    return out
+
+
+# =========================================================================== journald
+#: 四个内核可能出现的单元（服务端 + 客户端 + 实例模板）。按内核 id（manifests 同名字段）。
+KERNEL_UNITS = {
+    "mihomo": ("mihomo-client.service", "mihomo.service", "mihomo-server.service",
+               "mihomo-server@.service"),
+    "sing-box": ("sb-client.service", "sing-box.service", "sing-box@.service"),
+    "xray": ("xray-client.service", "xray.service", "xrayls.service", "xray@.service"),
+    "hysteria2": ("hysteria-client.service", "hysteria-server.service",
+                  "hysteria-server@.service"),
+}
+KERNEL_LABEL = {"mihomo": "Mihomo", "sing-box": "Sing-box", "xray": "Xray",
+                "hysteria2": "Hysteria2"}
+
+#: journalctl 读取上限（防止一次把 1.3G 拉进内存）
+JOURNAL_MAX_LINES = 5000
+#: 文件日志单次读取上限
+TAIL_MAX_BYTES = 512 * 1024
+
+
+def unit_dir() -> str:
+    return (os.environ.get("PCC_UNIT_DIR") or "").strip() or "/etc/systemd/system"
+
+
+def unit_search_dirs() -> list[str]:
+    dirs = [unit_dir()]
+    for extra in ("/lib/systemd/system", "/usr/lib/systemd/system"):
+        if extra not in dirs:
+            dirs.append(extra)
+    return dirs
+
+
+def unit_path(unit: str) -> str:
+    """单元文件路径（找不到返回空串）。只查文件，不碰 systemctl。"""
+    for d in unit_search_dirs():
+        p = os.path.join(d, unit)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def unit_state(unit: str) -> str:
+    return systemd_state(unit)
+
+
+def list_units() -> list[str]:
+    """``systemctl list-units --all`` 的单元名（含 ``hysteria-server@xxx`` 这种实例）。"""
+    code, out = run([_systemctl_cmd(), "list-units", "--all", "--no-legend", "--plain",
+                     "--no-pager"], timeout=8)
+    if code != 0 and not out:
+        return []
+    names = []
+    for line in out.splitlines():
+        cols = line.split()
+        if cols and cols[0].endswith(".service"):
+            names.append(cols[0])
+    return names
+
+
+def _unit_append_paths(path: str) -> list[dict]:
+    """从单元文件里读 ``StandardOutput=append:<file>`` / ``StandardError=append:<file>``。"""
+    text = _read(path)
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip() not in ("StandardOutput", "StandardError"):
+            continue
+        value = value.strip()
+        if value.startswith("append:"):
+            target = value[len("append:"):].strip()
+            if target:
+                out.append({"stream": key.strip(), "path": target})
+    return out
+
+
+def parse_journal_disk_usage(text: str) -> int:
+    """``journalctl --disk-usage`` 的 "1.3G" → 字节（解析不出来返回 0）。"""
+    m = re.search(r"([\d.]+)\s*([KMGTP]?)i?B?\b", text or "", re.IGNORECASE)
+    if not m:
+        return 0
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return 0
+    unit = (m.group(2) or "").upper()
+    factor = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3,
+              "T": 1024 ** 4, "P": 1024 ** 5}[unit or ""]
+    return int(value * factor)
+
+
+def journal_disk_usage() -> dict:
+    """journald 总占用 + 是否配了上限（RN 实测 1.3G 且 journald.conf 没写 SystemMaxUse）。"""
+    code, out = run([_journalctl_cmd(), "--disk-usage"], timeout=6)
+    conf = _journald_conf()
+    return {
+        "ok": code == 0 and bool(out),
+        "bytes": parse_journal_disk_usage(out),
+        "text": (out or "").strip(),
+        "system_max_use": conf.get("SystemMaxUse", ""),
+        "storage": conf.get("Storage", ""),
+        "bounded": bool(conf.get("SystemMaxUse") or conf.get("SystemMaxFileSize")),
+        "config_files": conf.get("__files", []),
+    }
+
+
+def _journald_conf() -> dict:
+    """读 journald.conf + drop-in（只读；drop-in 覆盖主文件）。"""
+    files = [p for p in (os.environ.get("PCC_JOURNALD_CONF") or "",
+                         "/etc/systemd/journald.conf") if p and os.path.isfile(p)]
+    conf_dir = os.environ.get("PCC_JOURNALD_CONF_DIR") or "/etc/systemd/journald.conf.d"
+    try:
+        if os.path.isdir(conf_dir):
+            files += [os.path.join(conf_dir, f) for f in sorted(os.listdir(conf_dir))
+                      if f.endswith(".conf")]
+    except OSError:
+        pass
+    out: dict = {}
+    used = []
+    for path in files:
+        used.append(path)
+        for line in _read(path).splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            out[k.strip()] = v.strip()
+    out["__files"] = used
+    return out
+
+
+def parse_journal(text: str) -> list[dict]:
+    """``-o short-iso`` 行 → ``{ts, host, ident, pid, message}``（纯函数）。
+
+    行形如::
+
+        2026-12-03T02:47:46-08:00 server-a xrayls[1733904]: [Warning] ...
+        2026-12-06T18:44:35-08:00 server-a systemd[1]: ...  （没有 ident[pid] 的也认）
+    """
+    out = []
+    head = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2}T[\d:.+-]+)\s+(?P<host>\S+)\s+"
+                      r"(?P<ident>[^\s:\[]+)(?:\[(?P<pid>\d+)\])?:\s?(?P<msg>.*)$")
+    for raw in (text or "").splitlines():
+        line = raw.rstrip()
+        if not line or line.startswith("-- "):          # "-- No entries --" / "-- Reboot --"
+            continue
+        m = head.match(line)
+        if m:
+            out.append({"ts": m.group("ts"), "host": m.group("host"),
+                        "ident": m.group("ident"), "pid": int(m.group("pid") or 0),
+                        "message": m.group("msg")})
+        else:
+            out.append({"ts": "", "host": "", "ident": "", "pid": 0, "message": line})
+    return out
+
+
+def _journalctl_cmd() -> str:
+    """journalctl 可执行文件。``PCC_JOURNALCTL`` 可覆盖（测试用假 journalctl）。"""
+    return (os.environ.get("PCC_JOURNALCTL") or "").strip() or "journalctl"
+
+
+def _systemctl_cmd() -> str:
+    """systemctl 可执行文件。``PCC_SYSTEMCTL`` 可覆盖（测试用假 systemctl）。"""
+    return (os.environ.get("PCC_SYSTEMCTL") or "").strip() or "systemctl"
+
+
+def journal_lines(unit: str, lines: int = 200, since_ts: float | None = None,
+                  timeout: int = 10) -> dict:
+    """只读读某单元的最近 N 行（``journalctl -u``）。**绝不做 --rotate/--vacuum**。"""
+    unit = (unit or "").strip()
+    if not unit:
+        return {"ok": False, "unit": unit, "lines": [], "raw": [],
+                "command": "", "error": "no unit"}
+    try:
+        n = max(1, min(int(lines), JOURNAL_MAX_LINES))
+    except (TypeError, ValueError):
+        n = 200
+    argv = [_journalctl_cmd(), "-u", unit, "--no-pager", "-n", str(n), "-o", "short-iso"]
+    if since_ts:
+        argv += ["--since", f"@{int(since_ts)}"]
+    code, out = run(argv, timeout=timeout)
+    rows = parse_journal(out)
+    err = ""
+    if code != 0:
+        err = (out or f"journalctl exit {code}").strip().splitlines()[-1:] or [""]
+        err = err[0] if isinstance(err, list) else str(err)
+    return {"ok": code == 0, "unit": unit, "lines": rows, "raw": out.splitlines(),
+            "command": " ".join(argv), "error": err}
+
+
+def tail_file(path: str, lines: int = 200, max_bytes: int = TAIL_MAX_BYTES,
+              timeout: int = 5) -> dict:
+    """只读读文件尾部 N 行（大文件只读最后 max_bytes）。"""
+    p = (path or "").strip()
+    base = {"path": p, "lines": [], "size": None, "mtime": None, "truncated": False,
+            "ok": False, "error": ""}
+    if not p:
+        base["error"] = "no path"
+        return base
+    try:
+        st = os.stat(p)
+    except OSError as e:
+        base["error"] = f"{type(e).__name__}: {e}"
+        return base
+    base.update({"size": int(st.st_size), "mtime": float(st.st_mtime)})
+    try:
+        with open(p, "rb") as fh:
+            if st.st_size > max_bytes:
+                fh.seek(st.st_size - max_bytes)
+                base["truncated"] = True
+            data = fh.read()
+    except OSError as e:
+        base["error"] = f"{type(e).__name__}: {e}"
+        return base
+    text = data.decode("utf-8", "replace")
+    rows = text.splitlines()
+    if base["truncated"] and rows:
+        rows = rows[1:]                     # 第一条可能是被切断的半行
+    try:
+        n = max(1, min(int(lines), JOURNAL_MAX_LINES))
+    except (TypeError, ValueError):
+        n = 200
+    base["lines"] = rows[-n:]
+    base["ok"] = True
+    return base
+
+
+# --------------------------------------------------------------------------- 配置里的日志落点
+def _json_log_paths(files: list[str], field: str = "log") -> list[dict]:
+    out = []
+    for path in files:
+        try:
+            doc = json.loads(_read(path) or "{}")
+        except ValueError:
+            continue
+        block = doc.get(field)
+        if not isinstance(block, dict):
+            continue
+        for key in ("access", "error", "output"):
+            val = block.get(key)
+            if isinstance(val, str) and val.strip():
+                out.append({"path": val.strip(), "source": f"{os.path.basename(path)}:log.{key}"})
+    return out
+
+
+def _xray_config_files() -> list[str]:
+    files: list[str] = []
+    for d in ("/usr/local/etc/xray", "/root/catmi/xray/conf",
+              "/opt/xray-browser-dialer/runtime", "/opt/xray-browser-dialer/generated"):
+        if os.path.isdir(d):
+            files += [os.path.join(d, f) for f in sorted(os.listdir(d))
+                      if f.endswith(".json")]
+    return files
+
+
+def _singbox_config_files() -> list[str]:
+    files: list[str] = []
+    for d in ("/opt/sb-client/conf", "/root/catmi/sing-box/config",
+              "/root/catmi/sing-box/conf", "/etc/sing-box"):
+        if os.path.isdir(d):
+            files += [os.path.join(d, f) for f in sorted(os.listdir(d))
+                      if f.endswith(".json")]
+    return files
+
+
+def _hysteria_config_files() -> list[str]:
+    files: list[str] = []
+    for d in ("/etc/hysteria", "/root/catmi/hy2_client", "/root/catmi/hy2"):
+        if os.path.isdir(d):
+            files += [os.path.join(d, f) for f in sorted(os.listdir(d))
+                      if f.endswith((".yaml", ".yml"))]
+    return files
+
+
+def _yaml_log_output(path: str) -> str:
+    """hysteria2 的 ``log:\\n  output: /path``（不引第三方 yaml 库）。"""
+    m = re.search(r"^log\s*:\s*\n((?:[ \t]+.*\n?)*)", _read(path), re.MULTILINE)
+    if not m:
+        return ""
+    m2 = re.search(r"^[ \t]+output\s*:\s*[\"']?([^\s\"'#]+)",
+                   m.group(1), re.MULTILINE)
+    return m2.group(1) if m2 else ""
+
+
+def config_log_paths(kernel: str) -> list[dict]:
+    """内核配置里自己写的日志文件（不是 systemd 的 append:）。"""
+    if kernel == "xray":
+        return _json_log_paths(_xray_config_files())
+    if kernel == "sing-box":
+        return _json_log_paths(_singbox_config_files())
+    if kernel == "hysteria2":
+        out = []
+        for path in _hysteria_config_files():
+            target = _yaml_log_output(path)
+            if target:
+                out.append({"path": target,
+                            "source": f"{os.path.basename(path)}:log.output"})
+        return out
+    return []          # mihomo 没有"日志文件"配置项（日志走 stdout/stderr）
+
+
+def logrotate_covers(path: str) -> dict:
+    """这个文件有没有被 logrotate 管（没管=只涨不缩，必须给建议）。"""
+    target = os.path.abspath(path or "")
+    dirs = [os.environ.get("PCC_LOGROTATE_DIR") or "/etc/logrotate.d"]
+    found = []
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d)) if os.path.isdir(d) else []
+        except OSError:
+            names = []
+        for name in names:
+            p = os.path.join(d, name)
+            text = _read(p)
+            if not text:
+                continue
+            if target and (target in text or os.path.dirname(target) in text):
+                found.append(p)
+    return {"configured": bool(found), "files": found,
+            "suggested": bool(target) and not found}
+
+
+def kernel_log_sources(kernel: str) -> list[dict]:
+    """该内核**在本机**的日志来源清单（journald / 自己的文件 / 单元 append）。
+
+    每个来源都带：来源类型、单元或路径、大小、最后写入、是否有轮转、能不能清。
+    """
+    kernel = (kernel or "").strip().lower()
+    units = list(KERNEL_UNITS.get(kernel, ()))
+    try:
+        live = list_units()
+    except Exception:                       # noqa: BLE001
+        live = []
+    for name in live:
+        stem = name.split("@", 1)[0]
+        for cand in KERNEL_UNITS.get(kernel, ()):
+            if cand.endswith("@.service") and stem == cand.split("@", 1)[0]:
+                if name not in units:
+                    units.append(name)
+    out: list[dict] = []
+    seen_units: set[str] = set()
+    for unit in units:
+        tmpl = unit.endswith("@.service")
+        path = unit_path(unit)
+        if tmpl:
+            instances = [u for u in units if u.startswith(unit.split("@", 1)[0] + "@")
+                         and not u.endswith("@.service")]
+            if not instances:
+                continue
+            for inst in instances:
+                out.extend(_sources_for_unit(inst, unit_path(inst) or path))
+            continue
+        if not path:
+            continue
+        if unit in seen_units:
+            continue
+        seen_units.add(unit)
+        out.extend(_sources_for_unit(unit, path))
+
+    # 配置里自己写的日志文件（可能和 append: 指向同一个文件，按路径去重）
+    have_paths = {s.get("path") for s in out if s.get("path")}
+    for item in config_log_paths(kernel):
+        p = item["path"]
+        if p in have_paths:
+            continue
+        have_paths.add(p)
+        out.append(_file_source(p, source=item["source"], unit=""))
+
+    # 去重（同路径可能被多个单元 append）
+    dedup: dict[str, dict] = {}
+    for s in out:
+        key = s["id"]
+        if key in dedup:
+            extra = s.get("unit") or ""
+            if extra and extra not in dedup[key].get("units", []):
+                dedup[key].setdefault("units", []).append(extra)
+            continue
+        dedup[key] = s
+    return list(dedup.values())
+
+
+def _sources_for_unit(unit: str, path: str) -> list[dict]:
+    out: list[dict] = []
+    appends = _unit_append_paths(path) if path else []
+    for item in appends:
+        out.append(_file_source(item["path"], source=os.path.basename(path),
+                                unit=unit, stream=item["stream"]))
+    if not appends:
+        state = ""
+        try:
+            state = systemd_state(unit)
+        except Exception:                   # noqa: BLE001
+            state = ""
+        out.append({
+            "id": f"journal:{unit}", "kind": "journal", "unit": unit, "path": "",
+            "label": f"journalctl -u {unit}", "size": None, "mtime": None,
+            "exists": True, "status": state,
+            "rotation": {"configured": True, "files": [],
+                         "note": "journald 自己管理（受 SystemMaxUse 约束）"},
+            "clear": "view-marker",
+            "note": "",
+        })
+    return out
+
+
+def _file_source(path: str, *, source: str = "", unit: str = "",
+                 stream: str = "") -> dict:
+    try:
+        st = os.stat(path)
+        size, mtime, exists = int(st.st_size), float(st.st_mtime), True
+    except OSError:
+        size, mtime, exists = None, None, False
+    rot = logrotate_covers(path)
+    return {
+        "id": f"file:{path}", "kind": "file", "unit": unit, "path": path,
+        "label": path, "size": size, "mtime": mtime, "exists": exists,
+        "status": "", "stream": stream, "source": source,
+        "rotation": rot,
+        "clear": "truncate",
+        "note": ("文件日志没有轮转：只涨不缩，建议加 logrotate 或改成 journal"
+                 if exists and rot["suggested"] else ""),
+    }
+
+
+def kernel_log_inventory() -> dict:
+    """四内核 × 来源/大小/轮转/能否清空 的一次性盘点（页面顶部那张表）。"""
+    kernels = {}
+    for kernel in KERNEL_UNITS:
+        try:
+            sources = kernel_log_sources(kernel)
+        except Exception as e:              # noqa: BLE001
+            sources = []
+            note = f"{type(e).__name__}: {e}"
+        else:
+            note = ""
+        kernels[kernel] = {
+            "kernel": kernel,
+            "label": KERNEL_LABEL.get(kernel, kernel),
+            "sources": sources,
+            "installed": bool(sources),
+            "bytes": sum(int(s.get("size") or 0) for s in sources),
+            "note": note,
+        }
+    return {
+        "kernels": kernels,
+        "journal": journal_disk_usage(),
+        "capabilities": {
+            "ss": bool(shutil.which((os.environ.get("PCC_SS_CMD") or "ss").split()[0])),
+            "journalctl": bool(shutil.which("journalctl")),
+            "systemctl": bool(shutil.which("systemctl")),
+        },
+    }

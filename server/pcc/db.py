@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -178,6 +178,39 @@ CREATE TABLE IF NOT EXISTS audit (
   detail    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts DESC);
+
+-- ===== 操作日志（v5）=====================================================
+-- 用户原话："我点了什么、它报了什么……有时候我跟你讲不明白，你可以通过这个
+-- 日志知道我做了什么。"所以这张表是**给人看的事实记录**，不是 metrics：
+--   * 谁 / 什么时间 / 哪个内核 / 什么动作 / 参数摘要（脱敏）/ 结果 / 错误原文前 N 行 / 耗时
+--   * 独立于 tasks/audit：那两张表没有"哪个内核 + 耗时 + 错误原文"这些字段，
+--     而且 audit 是安全追溯账本，保留策略只清 oplog，绝不动 audit。
+-- ref 是幂等键（task:<id>:create / task:<id>:finish / audit:<id>），
+-- 采集器可以反复扫 tasks/audit 而不会重复写行。
+CREATE TABLE IF NOT EXISTS oplog (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts          REAL NOT NULL,
+  kind        TEXT NOT NULL DEFAULT 'task',   -- task | audit
+  ref         TEXT NOT NULL,
+  task_id     TEXT,
+  actor       TEXT,
+  host_id     TEXT,
+  project_id  TEXT,                            -- 内核（内核 id 与 manifest 一致）
+  role        TEXT,
+  action      TEXT,
+  phase       TEXT,                            -- start | finish
+  params      TEXT,                            -- 脱敏后的参数摘要（JSON 文本）
+  result      TEXT,                            -- ok | failed | cancelled | timeout | rollback | running
+  error_head  TEXT,                            -- 错误原文前 N 行（已脱敏、已截断）
+  duration_ms INTEGER,
+  ip          TEXT,
+  detail      TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_oplog_ref ON oplog(ref);
+CREATE INDEX IF NOT EXISTS idx_oplog_ts ON oplog(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_oplog_proj ON oplog(project_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_oplog_result ON oplog(result, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_oplog_actor ON oplog(actor);
 
 CREATE TABLE IF NOT EXISTS metrics (
   id       INTEGER PRIMARY KEY AUTOINCREMENT,

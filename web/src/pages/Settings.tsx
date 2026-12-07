@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { AlertTriangle, CheckCircle2, Info, Link2, Server, Terminal, UserRound } from 'lucide-react'
 import { api, fmtBytes } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, KV, PageHeader, ProjectMark, SectionTitle, Spinner, useToast } from '../components/ui'
+import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, KV, PageHeader, ProjectMark, SectionTitle, Spinner, Toggle, useToast } from '../components/ui'
 import { AppearanceCard } from '../components/AppearanceCard'
 
 interface SystemInfo {
@@ -44,6 +44,10 @@ export default function Settings() {
       {/* ------------------------------------------------ 外观与品牌（Task 1） */}
       <SectionTitle>外观与品牌</SectionTitle>
       <AppearanceCard />
+
+      {/* ------------------------------------------------ 日志保留（Task A） */}
+      <SectionTitle>日志</SectionTitle>
+      <LogRetentionCard />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
@@ -293,4 +297,192 @@ function ProfileCard() {
       </div>
     </Card>
   )
+}
+
+/* ------------------------------------------------------------------ 日志保留（Task A）
+ * 用户原话："日志在面板上最好有个控制，以防存储爆满，比如 7 天一循环，我可以设置。"
+ *
+ * 这里只做三件事，其余交给后端（server/pcc/oplog.py）：
+ *   1. 显示真实占用（行数 / 错误行 / 估算字节 / 数据库文件大小），不编数字；
+ *   2. 让管理员设保留天数、最大行数、错误日志单独保留更久、自动清理开关；
+ *   3. "预览清理"先看会删多少，"立即清理"才真删（即使关了自动清理也能手动清）。
+ *
+ * 普通用户只读（后端 PUT 有 admin 门控，前端禁用控件只是体验）。
+ */
+interface OplogSettings {
+  retention_days: number
+  max_rows: number
+  error_retention_days: number
+  auto_prune: boolean
+  retention_choices: number[]
+  error_retention_choices: number[]
+  last_prune_at: number | null
+  last_prune: { ts: number; by_age: number; by_error_age: number; by_cap: number
+    remaining: number } | null
+}
+interface OplogStats {
+  rows: number; errors: number; bytes: number; avg_row_bytes: number
+  db_size: number; max_rows: number; estimate_at_cap: number | null
+  oldest: number | null; newest: number | null; note: string
+  per_kernel: { kernel: string; count: number }[]
+}
+interface PruneResult {
+  dry_run: boolean; by_age: number; by_error_age: number; by_cap: number
+  freed_bytes_est: number; remaining: number
+}
+
+const DAY_LABEL: Record<number, string> = { 0: '永久保留' }
+
+function LogRetentionCard() {
+  const { me } = useStore()
+  const { push } = useToast()
+  const isAdmin = me?.user.role === 'admin'
+  const [cfg, setCfg] = useState<OplogSettings | null>(null)
+  const [stats, setStats] = useState<OplogStats | null>(null)
+  const [days, setDays] = useState(7)
+  const [errorDays, setErrorDays] = useState(30)
+  const [maxRows, setMaxRows] = useState(50000)
+  const [autoPrune, setAutoPrune] = useState(true)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [preview, setPreview] = useState<PruneResult | null>(null)
+
+  const load = async () => {
+    try {
+      const r = await api.get<{ settings: OplogSettings; stats: OplogStats }>('/api/oplog/settings')
+      setCfg(r.settings); setStats(r.stats)
+      setDays(r.settings.retention_days)
+      setErrorDays(r.settings.error_retention_days)
+      setMaxRows(r.settings.max_rows)
+      setAutoPrune(r.settings.auto_prune)
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    }
+  }
+  useEffect(() => { void load() }, [])
+
+  const save = async () => {
+    setBusy('save')
+    try {
+      const r = await api.put<{ ok: boolean; notes?: string[]; stats: OplogStats }>(
+        '/api/oplog/settings',
+        { retention_days: days, error_retention_days: errorDays,
+          max_rows: maxRows, auto_prune: autoPrune })
+      setStats(r.stats)
+      push('ok', (r.notes && r.notes[0]) || '保留策略已保存')
+      await load()
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
+  const runPrune = async (dryRun: boolean) => {
+    setBusy(dryRun ? 'preview' : 'prune')
+    try {
+      const r = await api.post<PruneResult>('/api/oplog/prune', { dry_run: dryRun })
+      setPreview(r)
+      if (dryRun) {
+        push('ok', `预览：到期限 ${r.by_age + r.by_error_age} 条、超行数 ${r.by_cap} 条会被清掉`)
+      } else {
+        push('ok', `已清理，剩余 ${r.remaining} 条`)
+        await load()
+      }
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
+  const choices = cfg?.retention_choices ?? [1, 3, 7, 14, 30, 0]
+  const errChoices = cfg?.error_retention_choices ?? [3, 7, 14, 30, 90, 0]
+  return (
+    <Card>
+      <CardHeader title="日志保留" icon={<Info size={13} />}
+        subtitle={isAdmin ? '操作日志的保留天数、最大行数与自动清理' : '仅管理员可修改'} />
+      <div className="grid gap-4 p-4 lg:grid-cols-2">
+        <div className="space-y-3">
+          <Field label="保留天数"
+            hint="到期限自动清理（写入时顺带清理 + 后台线程兜底）。0 = 永久保留">
+            <select className="input" value={days} disabled={!isAdmin}
+              onChange={(e) => setDays(Number(e.target.value))}>
+              {choices.map((d) => (
+                <option key={d} value={d}>
+                  {d === 0 ? '永久保留' : `${d} 天`}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="错误日志单独保留更久"
+            hint="失败/超时/回滚的行更值钱：可以比普通日志留得久，但不能更短">
+            <select className="input" value={errorDays} disabled={!isAdmin}
+              onChange={(e) => setErrorDays(Number(e.target.value))}>
+              {errChoices.map((d) => (
+                <option key={d} value={d}>
+                  {DAY_LABEL[d] ?? `${d} 天`}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="最大行数" hint="超过就删最旧的（0 = 不限）。5 万行大约几十 MB">
+            <input className="input" type="number" min={0} step={1000} value={maxRows}
+              disabled={!isAdmin}
+              onChange={(e) => setMaxRows(Number(e.target.value))} />
+          </Field>
+          <div className="flex items-center gap-2">
+            <Toggle checked={autoPrune} onChange={setAutoPrune}
+              label="自动清理" />
+            <span className="text-[11.5px]">自动清理（关掉后只有"立即清理"会删）</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button className="btn-primary btn-sm" disabled={!isAdmin || busy === 'save'}
+              onClick={() => void save()}>
+              {busy === 'save' ? <Spinner /> : null} 保存
+            </button>
+            <button className="btn-outline btn-sm" disabled={busy === 'preview'}
+              onClick={() => void runPrune(true)}>
+              {busy === 'preview' ? <Spinner /> : null} 预览清理
+            </button>
+            <button className="btn-danger-ghost btn-sm" disabled={!isAdmin || busy === 'prune'}
+              onClick={() => void runPrune(false)}>
+              {busy === 'prune' ? <Spinner /> : null} 立即清理
+            </button>
+          </div>
+          {preview && (
+            <div className="rounded-lg border border-line p-2.5 text-[10.5px] leading-relaxed text-muted">
+              最近一次{preview.dry_run ? '预览' : '清理'}：到期限 {preview.by_age} 条、
+              错误行到期 {preview.by_error_age} 条、超行数 {preview.by_cap} 条，
+              预计释放 {fmtBytes(preview.freed_bytes_est)}，剩余 {preview.remaining} 条。
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-0.5">
+          <KV k="日志行数" v={String(stats?.rows ?? 0)} />
+          <KV k="其中错误/回滚" v={String(stats?.errors ?? 0)} />
+          <KV k="估算占用" v={stats ? fmtBytes(stats.bytes) : '—'} />
+          <KV k="数据库文件" v={stats ? fmtBytes(stats.db_size) : '—'} />
+          <KV k="平均每行" v={stats ? fmtBytes(stats.avg_row_bytes) : '—'} />
+          <KV k="上限估算" v={stats?.estimate_at_cap != null
+            ? fmtBytes(stats.estimate_at_cap) : '不限'} />
+          <KV k="最早一条" v={stats?.oldest ? fmtDate(stats.oldest) : '—'} />
+          <KV k="上次自动清理" v={cfg?.last_prune_at ? fmtDate(cfg.last_prune_at) : '还没跑过'} />
+          <div className="pt-2 text-[10.5px] leading-relaxed text-muted">
+            {stats?.note || ''}
+          </div>
+          {stats && stats.per_kernel.length > 0 && (
+            <div className="pt-2">
+              <div className="label">按内核分布</div>
+              <div className="mt-1 flex flex-wrap gap-1.5">
+                {stats.per_kernel.map((k) => (
+                  <Badge key={k.kernel} tone="neutral">{k.kernel}: {k.count}</Badge>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function fmtDate(ts: number): string {
+  return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
 }

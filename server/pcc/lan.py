@@ -33,7 +33,7 @@ import re
 import shutil
 import socket
 
-from . import egress, kernelcli
+from . import egress, kernelcli, readers
 
 KERNELS = ("mihomo", "sing-box", "xray", "hysteria2")
 LABEL = {"mihomo": "Mihomo", "sing-box": "Sing-box", "xray": "Xray",
@@ -333,6 +333,218 @@ _COLLECT = {
 }
 
 
+# --------------------------------------------------------------------------- 真实监听
+# 用户问题（原话）："SB 和 M 做得不错，我能看见局域网设备连接的端口，但 HY2 和 X
+# 看不见；X 我到它的专有面板上可以看见。**你是通过读它的客户端配置文件获取端口吗？**"
+#
+# 诚实回答：以前是 —— 而且因此错了两次（CC 实测证据见 docs/15-operation-log-...md）：
+#   * xray：`xrayls.service`（catmi 的包装单元，此时并没在跑）的 `-confdir` 把配置
+#     路径解析到 /root/catmi/xray/conf —— 那是个**空目录**，于是"没有找到 xray 配置"，
+#     可真实的 `xray-client` 正监听 192.0.2.178:1080/10809。配置兜底害的。
+#   * HY2：/root/catmi/hy2_client 不存在（客户端根本没装），但机器上有 hysteria
+#     二进制 → 老逻辑判成"已安装"，页面既没端口也没说"没装"。
+#
+# 现在的优先级（三条，从上往下）：
+#   1. **真实监听**（`ss -lntp`，归属于该内核的进程）—— 真相
+#   2. 配置文件（`_COLLECT`）—— 兜底，并明确标注"配置里有、但当前没在听"
+#   3. 都没有 → 如实显示"未安装" + 安装入口（只给入口，不执行安装）
+#
+# 归属判定在 `readers.proc_owner()`：cgroup 单元 > exe/cmdline 安装路径 > 进程名+单元存在。
+# 没有 systemd 单元时**不认领**任何监听 —— 宁可说"按配置显示"，也不把别人的
+# xray 实例算到这个内核头上。
+
+#: 配置里出现这些类型时，对应端口是控制口/API/DNS，**不是**给局域网设备的代理入口
+NON_PROXY_TYPES = ("dokodemo-door", "metrics", "direct", "dns", "clash", "api",
+                   "tun", "redirect")
+
+
+def _port_of(value) -> int:
+    """``"0.0.0.0:19090"`` / ``":9090"`` → 端口整数（解析不出返回 0）。"""
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    _, _, tail = text.rpartition(":")
+    try:
+        return int(tail)
+    except ValueError:
+        return 0
+
+
+def _non_proxy_ports(kernel: str, d: str) -> set[int]:
+    """配置声明的非代理端口（mihomo external-controller / xray api / sing-box dns…）。
+
+    ss 会把这些也列成 LISTEN，如果不排除就会把控制口当成"局域网代理入口"给用户填。
+    """
+    ports: set[int] = set()
+    files = _conf_files(kernel, d) if d else []
+    if kernel in ("sing-box", "xray") and files:
+        for path in files:
+            try:
+                doc = json.loads(egress.read_text(path) or "{}")
+            except ValueError:
+                continue
+            for ib in doc.get("inbounds") or []:
+                typ = str(ib.get("type") or ib.get("protocol") or "").lower()
+                if typ in NON_PROXY_TYPES:
+                    port = ib.get("listen_port") or ib.get("port")
+                    if isinstance(port, int):
+                        ports.add(port)
+            if kernel == "sing-box":
+                # CC 实测：clash_api.external_controller = 0.0.0.0:19090，
+                # 它不是代理入站（是 Web 控制口），不能当"局域网代理入口"给用户填。
+                for block in (doc.get("experimental") or {}, doc):
+                    api = (block or {}).get("clash_api") or {}
+                    port = _port_of(api.get("external_controller"))
+                    if port:
+                        ports.add(port)
+                    v2 = (block or {}).get("v2ray_api") or {}
+                    port = _port_of(v2.get("listen"))
+                    if port:
+                        ports.add(port)
+    elif kernel == "mihomo" and files:
+        text = egress.read_text(files[0])
+        # external-controller / external-ui：形如 `0.0.0.0:9090` 或 `:9090`
+        for key in ("external-controller", "external-ui"):
+            for m in re.finditer(
+                    rf"^{key}\s*:\s*[\"']?(?:[^\s\"':]*):(\d+)", text, re.MULTILINE):
+                ports.add(int(m.group(1)))
+        # dns 段的 listen（CC 实测 mihomo-client 会额外监听 *:1053，那是 DNS 不是代理）
+        dns = re.search(r"^dns\s*:\s*\n((?:[ \t]+.*\n?)*)", text, re.MULTILINE)
+        if dns:
+            for m in re.finditer(r"listen\s*:\s*[\"']?[^\s\"':]*:(\d+)", dns.group(1)):
+                ports.add(int(m.group(1)))
+    return ports
+
+
+def _inbound_from_listener(row: dict, scheme: str, *, config_source: str = "",
+                           primary_unit: str = "") -> dict:
+    host = "0.0.0.0" if row.get("wildcard") else (row.get("host") or "0.0.0.0")
+    ib = _inbound(scheme, host, int(row["port"]),
+                  f"ss:{row.get('process') or '?'}[{row.get('pid') or '?'}]",
+                  note="这是**实测**监听（ss），不是配置推断")
+    ib.update({"live": True, "port_source": "live", "pid": row.get("pid") or 0,
+               "process": row.get("process") or "", "owner": row.get("owner") or ""})
+    if config_source:
+        ib["config_source"] = config_source
+    owner = row.get("owner") or ""
+    if owner.startswith("cgroup:") and primary_unit:
+        unit_name = owner.split(":", 1)[1]
+        if unit_name != primary_unit:
+            ib["note"] += f"；来自另一个单元 {unit_name}（当前主单元 {primary_unit}）"
+    return ib
+
+
+def _live_inbounds(kernel: str, unit: dict, d: str,
+                   config_inbounds: list[dict]) -> tuple[list[dict], dict]:
+    """该内核**真实在听**的入口 + 一次侦测的元信息（给页面解释"数据从哪来"）。"""
+    info = {
+        "checked": False, "available": False, "why": "", "ports": [],
+        "source": "config",
+    }
+    if not unit.get("present"):
+        info["why"] = ("没有找到该内核的 systemd 单元，无法确认哪个进程属于它，"
+                       "所以这里按配置文件显示")
+        return [], info
+    try:
+        rows = readers.listeners_for_kernel(
+            kernel, UNITS.get(kernel, ()), d, unit_present=True)
+    except Exception as e:                  # noqa: BLE001
+        info["why"] = f"读取真实监听失败（{type(e).__name__}），按配置显示"
+        return [], info
+    info["checked"] = True
+    info["available"] = True
+    if not rows:
+        info["why"] = "进程当前没有监听任何 TCP 端口（或没有权限看进程归属）"
+        return [], info
+    # 主单元优先：本机常有"同一个内核的另一个实例"（CC 上就有 /tmp 里的 mihomo 实验实例、
+    # 手工起的 xray）。页面要显示的是**PCC 在管的那个单元**的入口，否则全是噪音。
+    primary = unit.get("unit") or ""
+    if primary:
+        in_primary = [r for r in rows if r.get("owner") == f"cgroup:{primary}"]
+        if in_primary:
+            ignored = [f"{r['host']}:{r['port']}({r.get('owner') or '?'})"
+                       for r in rows if r not in in_primary]
+            rows = in_primary
+            if ignored:
+                info["ignored"] = ignored
+                info["why"] = (f"已只显示主单元 {primary} 的监听；"
+                               f"另有 {len(ignored)} 个其它单元/手工进程在听："
+                               + "、".join(ignored[:4])
+                               + ("…" if len(ignored) > 4 else ""))
+    scheme_of_port = {ib["bind_port"]: ib["scheme"] for ib in config_inbounds}
+    source_of_port = {ib["bind_port"]: ib["source"] for ib in config_inbounds}
+    skip = _non_proxy_ports(kernel, d)
+    out: list[dict] = []
+    for row in rows:
+        port = int(row["port"])
+        if port in skip:
+            continue
+        scheme = scheme_of_port.get(port, "unknown")
+        ib = _inbound_from_listener(row, scheme,
+                                    config_source=source_of_port.get(port, ""),
+                                    primary_unit=unit.get("unit") or "")
+        if scheme == "unknown":
+            ib["note"] += "；配置里没有对应入站（可能不是代理口，请核对）"
+        out.append(ib)
+        info["ports"].append({"host": ib["bind_host"], "port": port,
+                              "scheme": scheme, "pid": ib["pid"],
+                              "process": ib["process"]})
+    info["source"] = "live" if out else "config"
+    return out, info
+
+
+def _merge_inbounds(live: list[dict], config: list[dict], info: dict) -> list[dict]:
+    """实测优先 + 配置兜底：同端口以实测为准，纯配置项标注"没在监听"。"""
+    if not live:
+        out = []
+        for ib in config:
+            item = dict(ib)
+            item.setdefault("live", False)
+            item.setdefault("port_source", "config")
+            out.append(item)
+        return out
+    live_ports = {ib["bind_port"] for ib in live}
+    merged = list(live)
+    for ib in config:
+        if ib["bind_port"] in live_ports:
+            continue
+        item = dict(ib)
+        item["live"] = False
+        item["port_source"] = "config"
+        if info.get("checked"):
+            item["note"] = (item.get("note") or "") + "；配置里有这个入站，但没有实测监听" \
+                if item.get("note") else "配置里有这个入站，但当前进程没有在监听"
+        merged.append(item)
+    return merged
+
+
+def _install_info(kernel: str, *, installed: bool, unit: dict, d: str,
+                  has_config: bool, binary: bool) -> dict:
+    """未安装时的**入口**（只给信息与入口，PCC 不执行安装）。"""
+    entry = f"/cores/{kernel}"
+    if installed:
+        return {"needed": False, "entry": entry, "hint": "", "command": "",
+                "note": ""}
+    if kernel == "hysteria2":
+        hint = ("HY2 客户端**未安装**：没有 /root/catmi/hy2_client 目录、"
+                "也没有 hysteria-client.service 单元")
+        command = "bash /root/catmi/hy2/hy2-panel-b.sh client   # 内核自带面板：装客户端 / 导入节点"
+    elif not unit.get("present"):
+        hint = f"{LABEL.get(kernel, kernel)} 客户端**未安装**：没有找到客户端目录，也没有 systemd 单元"
+        command = f"# 在「{LABEL.get(kernel, kernel)}」工作区按内核自带脚本安装（PCC 只调用内核入口）"
+    else:
+        hint = f"{LABEL.get(kernel, kernel)} 客户端有单元但没有配置文件，无法确认监听"
+        command = ""
+    return {
+        "needed": True,
+        "entry": entry,
+        "hint": hint,
+        "command": command,
+        "note": ("PCC 只提供安装入口和校验，不会替你执行安装命令"
+                 + ("；本机有内核二进制，但客户端未安装 —— 二进制在不算装好" if binary else "")),
+    }
+
+
 # --------------------------------------------------------------------------- 动作
 def _hy2_action(installed: bool, inbounds: list[dict]) -> dict:
     port = next((i["bind_port"] for i in inbounds), HY2_DEFAULT_SOCKS_PORT)
@@ -397,15 +609,25 @@ def _generic_action(kernel: str, inbounds: list[dict]) -> dict:
 
 # --------------------------------------------------------------------------- 汇总
 def entry(kernel: str) -> dict:
-    """单个内核的局域网入口视图（**只读**，不发任何写操作）。"""
+    """单个内核的局域网入口视图（**只读**，不发任何写操作）。
+
+    端口来源优先级：真实监听（ss）> 配置文件兜底 > 未安装（如实说 + 给安装入口）。
+    """
     kernel = kernel.strip().lower()
     d = egress.kernel_dir(kernel)
     unit = _unit_state(kernel)
     binary = _has_binary(kernel)
-    installed = bool(d or unit["present"] or binary)
-    inbounds, notes = (_COLLECT.get(kernel) or (lambda _d: ([], [])))(d) if d else ([], [])
+    config_files = _conf_files(kernel, d) if d else []
+    config_inbounds, notes = (_COLLECT.get(kernel) or (lambda _d: ([], [])))(d) if d else ([], [])
     if not d:
         notes = ["没有找到该内核的客户端目录"] + notes
+
+    live, listener_check = _live_inbounds(kernel, unit, d, config_inbounds)
+    inbounds = _merge_inbounds(live, config_inbounds, listener_check)
+    has_config = bool(config_files)
+    installed = bool(live) or has_config or unit["present"]
+    if not installed:
+        notes = ["未安装：这个内核的客户端在本机找不到目录/单元/监听"] + notes
 
     ips = local_ips()
     lan_urls: list[str] = []
@@ -413,6 +635,8 @@ def entry(kernel: str) -> dict:
     for ib in inbounds:
         schemes = ["http", "socks5"] if ib["scheme"] == "mixed" else [ib["scheme"]]
         for sch in schemes:
+            if sch == "unknown":
+                continue
             loopback_urls.append(f"{sch}://127.0.0.1:{ib['bind_port']}")
             if ib["scope"] in ("wildcard", "lan"):
                 hosts = [ib["bind_host"]] if ib["scope"] == "lan" else ips
@@ -441,16 +665,27 @@ def entry(kernel: str) -> dict:
                       needs_kernel_support=False, supported_by_kernel=True,
                       reason="已经监听局域网地址，不需要再开；如需收口请在网络层限制来源")
 
+    port_source = "live" if live else ("config" if config_inbounds else "none")
+    if port_source == "config" and listener_check.get("why"):
+        notes = notes + [listener_check["why"]]
+
     return {
         "kernel": kernel,
         "label": LABEL.get(kernel, kernel),
         "installed": installed,
         "installed_evidence": {
             "dir": d, "unit": unit, "binary": binary,
+            "config_files": config_files,
+            "unit_present": bool(unit.get("present")),
+            "live_ports": listener_check.get("ports") or [],
         },
-        "config": (_conf_files(kernel, d) or [""])[0] if d else "",
+        "config": config_files[0] if config_files else "",
         "service": unit,
         "inbounds": inbounds,
+        "port_source": port_source,
+        "listener_check": listener_check,
+        "install": _install_info(kernel, installed=installed, unit=unit, d=d,
+                                 has_config=has_config, binary=binary),
         "lan_open": lan_open,
         "lan_urls": lan_urls,
         "lan_reachable": reachable,

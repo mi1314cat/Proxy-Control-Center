@@ -1,12 +1,12 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import activity, readers, role as role_mod, util
+from . import activity, lan, oplog, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
 from .util import ApiError, bad_request, conflict, forbidden, not_found
-from .web import Request
+from .web import Request, Response
 
 
 def _share_health_safe(ctx: Ctx) -> dict:
@@ -390,6 +390,195 @@ def register(router, ctx: Ctx) -> None:
                 "tasks": int(ctx.db.scalar("SELECT COUNT(*) FROM tasks", (), 0) or 0),
             },
         }
+
+    # ================================================================== 操作日志
+    # 用户原话："在我们 PCC 面板做一个操作日志：我点了什么、它报了什么……
+    # 你可以通过这个日志知道我做了什么。日志在面板上最好有个控制，以防存储爆满，
+    # 比如 7 天一循环，我可以设置。"
+    #
+    # 读接口在返回前做一次**增量采集**（tasks/audit → oplog），所以"刚点完的动作"
+    # 立刻能查到；采集时顺带按保留策略清理（有节流，不会每次请求都扫全表）。
+    _RANGES = {"1h": 3600, "6h": 6 * 3600, "24h": 86400,
+               "7d": 7 * 86400, "30d": 30 * 86400}
+
+    def _since_from(req: Request):
+        rng = (req.q("range") or "").strip().lower()
+        if rng in _RANGES:
+            return util.now() - _RANGES[rng]
+        raw = req.q("since")
+        if raw:
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                raise bad_request("since 必须是 unix 时间戳（秒）")
+        return None
+
+    def _oplog_filters(req: Request) -> dict:
+        return {
+            "kernel": (req.q("kernel") or "").strip(),
+            "action": (req.q("action") or "").strip(),
+            "result": (req.q("result") or "").strip(),
+            "actor": (req.q("actor") or "").strip(),
+            "q": (req.q("q") or "").strip(),
+            "since": _since_from(req),
+            "until": None,
+        }
+
+    @router.get("/api/oplog")
+    def oplog_list(req: Request):
+        """操作日志查询：内核/动作/结果/时间筛选 + 用户名搜索 + 分页。"""
+        oplog.start_worker(ctx.db)          # 懒启动后台清理线程（幂等）
+        sync = oplog.sync_and_prune(ctx.db)
+        payload = oplog.query(ctx.db, limit=req.q_int("limit", 100),
+                              offset=req.q_int("offset", 0),
+                              **_oplog_filters(req))
+        payload["synced"] = sync
+        payload["role"] = role_mod.current()
+        return payload
+
+    @router.get("/api/oplog/export")
+    def oplog_export(req: Request):
+        """导出近 N 条（CSV / JSON）。内容与页面同源，已脱敏。"""
+        fmt = (req.q("format") or "csv").strip().lower()
+        limit = req.q_int("limit", 2000)
+        oplog.sync(ctx.db)
+        bundle = oplog.export_text(ctx.db, fmt, limit=limit, **_oplog_filters(req))
+        ctx.db.audit(req.ctx["user"]["username"], "oplog.export",
+                     target=fmt, ip=req.client_ip,
+                     detail={"format": fmt, "count": bundle.get("count"),
+                             "limit": limit})
+        return Response(
+            status=200, body=bundle["text"], content_type=bundle["content_type"],
+            headers=[
+                ("Content-Disposition", f'attachment; filename="{bundle["filename"]}"'),
+                ("Cache-Control", "no-store"),
+            ])
+
+    @router.get("/api/oplog/stats")
+    def oplog_stats(req: Request):
+        """当前占用 / 估算（设置页显示"占了多少、上限多少、还能装多少"）。"""
+        return oplog.stats(ctx.db)
+
+    @router.get("/api/oplog/settings")
+    def oplog_get_settings(req: Request):
+        return {"settings": oplog.settings(ctx.db), "stats": oplog.stats(ctx.db),
+                "labels": {"retention": {0: "永久"}, "results": oplog.RESULT_LABEL}}
+
+    @router.put("/api/oplog/settings")
+    def oplog_put_settings(req: Request):
+        """保留策略：保留天数 / 最大行数 / 错误日志单独保留更久（仅管理员）。"""
+        ctx.auth.require_admin(req)
+        ctx.auth.check_csrf(req)
+        body = req.json()
+        saved = oplog.save_settings(ctx.db, body or {})
+        ctx.db.audit(req.ctx["user"]["username"], "oplog.settings.update",
+                     ip=req.client_ip, detail=saved.get("saved"))
+        return {"ok": True, **saved, "stats": oplog.stats(ctx.db)}
+
+    @router.post("/api/oplog/prune")
+    def oplog_prune(req: Request):
+        """手动清理（先 dry_run 预览再真清；仅管理员）。"""
+        ctx.auth.require_admin(req)
+        ctx.auth.check_csrf(req)
+        body = req.json() or {}
+        dry = bool(body.get("dry_run", True))
+        result = oplog.prune(ctx.db, dry_run=dry, force=True)
+        if not dry:
+            ctx.db.audit(req.ctx["user"]["username"], "oplog.prune",
+                         ip=req.client_ip,
+                         detail={k: result.get(k) for k in
+                                 ("by_age", "by_error_age", "by_cap", "remaining")})
+        result["stats"] = oplog.stats(ctx.db)
+        return result
+
+    # ================================================================== 内核日志
+    # 用户问题："我这几个内核它们都有日志吗？就是连接的日志。我们对这个日志有操作，
+    # 比如清空等等。" → 先只读盘点（来源/大小/轮转/能否清空），再给读/下载/清空。
+    # 清空是**危险动作**：admin 门控 + 后端强制二次确认 + 审计，一条都不能省。
+    @router.get("/api/kernels/logs")
+    def kernellogs_inventory(req: Request):
+        """四内核 × 日志来源 / 大小 / 轮转 / 能否清空（只读盘点）。"""
+        payload = oplog.kernel_log_view(ctx.db)
+        payload["role"] = role_mod.current()
+        payload["vacuum"] = oplog.vacuum_preview()
+        return payload
+
+    # 注意：/vacuum-preview 必须注册在 /{kernel} 之前，否则会被当成内核名匹配掉。
+    @router.get("/api/kernels/logs/vacuum-preview")
+    def kernellogs_vacuum_preview(req: Request):
+        """journald 全局 vacuum 的只读预览（命令 + 影响面）。PCC 不执行。"""
+        return oplog.vacuum_preview()
+
+    @router.get("/api/kernels/logs/{kernel}")
+    def kernellogs_tail(req: Request, kernel: str):
+        """读某内核某来源的最近 N 行（默认 200，上限 2000）。"""
+        return oplog.kernel_log_tail(ctx.db, kernel,
+                                     source_id=(req.q("source") or "").strip(),
+                                     lines=req.q_int("lines", 200))
+
+    @router.get("/api/kernels/logs/{kernel}/download")
+    def kernellogs_download(req: Request, kernel: str):
+        """下载日志文本（单次上限 1 MiB，超了明确标注截断）。"""
+        bundle = oplog.kernel_log_download(
+            ctx.db, kernel, source_id=(req.q("source") or "").strip(),
+            lines=req.q_int("lines", 2000))
+        ctx.db.audit(req.ctx["user"]["username"], "kernellog.download",
+                     target=f"{kernel}:{(bundle.get('source') or {}).get('id', '')}",
+                     ip=req.client_ip,
+                     detail={"bytes": bundle.get("bytes"),
+                             "truncated": bundle.get("truncated")})
+        return Response(
+            status=200, body=bundle["text"], content_type=bundle["content_type"],
+            headers=[
+                ("Content-Disposition", f'attachment; filename="{bundle["filename"]}"'),
+                ("Cache-Control", "no-store"),
+            ])
+
+    @router.post("/api/kernels/logs/{kernel}/clear")
+    def kernellogs_clear(req: Request, kernel: str):
+        """清空某内核的一条日志来源（危险；admin + 二次确认 + 审计）。
+
+        文件日志：先备份再 truncate，只影响这个文件。
+        journal 日志：**物理清空做不到**（journald 不能按单元 vacuum），
+        只做视图级清空（记 cleared_at），响应里如实说明并给正确做法。
+        """
+        ctx.auth.require_admin(req)
+        ctx.auth.check_csrf(req)
+        body = req.json() or {}
+        result = oplog.clear_log_source(
+            ctx.db, kernel,
+            source_id=(body.get("source") or "").strip(),
+            actor=req.ctx["user"]["username"],
+            confirm=str(body.get("confirm") or ""),
+            dry_run=bool(body.get("dry_run", False)),
+            backup=bool(body.get("backup", True)),
+            ip=req.client_ip,
+        )
+        return result
+
+    # ================================================================== 局域网入口
+    @router.get("/api/kernels/lan")
+    def kernels_lan(req: Request):
+        """四内核的局域网接入入口（只读）。
+
+        客户端页面用；服务端角色也能读（同一份代码，展示本机内核监听），
+        但 `applicable=false` 说明这不是服务端该关心的东西。
+        端口来源优先级：真实监听（ss）> 配置文件兜底 > 未安装。
+        """
+        view = lan.view()
+        view["role"] = role_mod.current()
+        view["applicable"] = role_mod.is_client()
+        if not role_mod.is_client():
+            # 服务端角色上这些端口是**对外协议服务口**（RN 实测 mihomo/xray 监听
+            # 0.0.0.0:260xx/298xx…），把它们当成"给局域网设备填的代理地址"会误导人。
+            # 如实说"这一屏不适用"，而不是列一堆莫名其妙的端口。
+            view["entries"] = []
+            view["note"] = (
+                "局域网入口是**客户端**的事：它是给局域网里的手机/电视填的 socks/http 地址。"
+                "服务端角色只负责对外协议端口，这里不显示（显示出来会被误当成代理地址）。")
+        else:
+            view["note"] = "端口优先来自真实监听（ss -lntp），配置文件只作兜底"
+        return view
 
 
 # --------------------------------------------------------------------------- helpers
