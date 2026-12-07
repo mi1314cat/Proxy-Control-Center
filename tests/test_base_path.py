@@ -60,6 +60,20 @@ DEMO_MANIFEST = {
 }
 
 
+#: 进入本模块前 sys.modules 里的 main / pcc.* 快照。
+#: 全量 discover 时**其它测试模块在 import 阶段就已经拿到了这些模块对象**，
+#: 我们在 setUpClass 里删掉重导入后如果不还原，那些模块手里的旧对象与新对象
+#: 会指向两份不同的 CONFIG（数据目录不同）—— 后面的测试就会莫名其妙地读写
+#: 到别人的临时库（实测：kernel_upgrade / egress_system / manifests 等模块
+#: 会因此失败）。所以 teardown 必须把快照原样放回去。
+_SAVED_MODULES: dict[str, object] = {}
+
+
+def _pcc_module_names():
+    return [m for m in list(sys.modules)
+            if m in ("main", "pcc") or m.startswith("pcc.")]
+
+
 def _reset_modules() -> None:
     """清掉 main / pcc.* 的模块缓存，让下一次 import 重新读环境变量。
 
@@ -68,9 +82,22 @@ def _reset_modules() -> None:
     于是 ``from pcc import role`` 拿到的是上一个测试留下的角色（PCC_ROLE=''）。
     这个坑很隐蔽：单独跑本文件是绿的，全量 discover 才炸。
     """
-    for mod in [m for m in list(sys.modules)
-                if m in ("main", "pcc") or m.startswith("pcc.")]:
+    for mod in _pcc_module_names():
         del sys.modules[mod]
+
+
+def _snapshot_modules() -> None:
+    _SAVED_MODULES.clear()
+    for name in _pcc_module_names():
+        _SAVED_MODULES[name] = sys.modules[name]
+
+
+def _restore_modules() -> None:
+    """把快照放回 sys.modules（先删掉本模块新建的同名模块）。"""
+    for name in _pcc_module_names():
+        del sys.modules[name]
+    sys.modules.update(_SAVED_MODULES)
+    _SAVED_MODULES.clear()
 
 
 class _MiniWSClient:
@@ -132,6 +159,7 @@ class MountedServerTests(unittest.TestCase):
                           PCC_TRUST_PROXY_HEADER="1",
                           PCC_LOGIN_IP_MAX_FAILURES="3",
                           PCC_LOGIN_IP_LOCKOUT="120")
+        _snapshot_modules()
         _reset_modules()
         import main as M  # noqa: E402
         cls.M = M
@@ -422,7 +450,7 @@ def tearDownModule():
             os.environ.pop(k, None)
         else:
             os.environ[k] = backup[k]
-    _reset_modules()
+    _restore_modules()
 
 
 class XFPPrefixTests(unittest.TestCase):
