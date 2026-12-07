@@ -30,7 +30,7 @@
 | `xray` | xray-core | `4603391` | 2026-12-05 | 21948 | `9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c` |
 | `mihomo` | mihomo-core | `12f8bfd` | 2026-12-05 | 42599 | `59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d` |
 | `sing-box` | sing-box-core | `3310cb6` | 2026-12-05 | 27364 | `3511260bb2c1b4adf29a55672a34bf22490c96f3e64eb7154ceaf2cda6b7e5c0` |
-| `hysteria2` | hysteria2-core | `4a5af8e` | 2026-12-07 | 331988 | `c6ab083360c54ded5d57939c50993676b7a62aa6dcd96a0a2b3d310c72db1e99` |
+| `hysteria2` | hysteria2-core | `8038e9e` | 2026-12-07 | 414350 | `de2a53f7950b8d3fed3db695365bb5e6f5a6764b8365a4fa36b8f3d60c6e0a02` |
 
 机器可读版本见 `sources.json`（`proxyctl kctl status` 读它显示"发布版 revision"）。
 复制时四个内核仓库工作树都是干净的（`git status --porcelain` 为空），
