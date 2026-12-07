@@ -180,5 +180,62 @@ class TestInstallShSyntax(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+WEB = os.path.join(ROOT, "web")
+WEB_SRC = os.path.join(WEB, "src")
+WEB_DIST = os.path.join(WEB, "dist")
+
+
+class TestWebUiHasNoTestMachineNames(unittest.TestCase):
+    """Web 界面上也不能出现测试机名（与 install.sh / proxyctl 同一条产品约束）。
+
+    `TestNoTestMachineNames` 只守了 install.sh / proxyctl / README；Web 界面是
+    用户真正盯着看的那一层，同样不许把内部机器写进去。
+
+    两个方向：
+
+    1. **构建产物**（`web/dist`）：不许有 `RN` / `CC` 整词。dist 是浏览器实际加载的
+       东西，而 esbuild 会把 `//`、`/* */`、`{/* */}` 全删掉 —— 所以在 dist 里命中就
+       说明它写在**用户能看见的文案**里（注释里的缩写留在源码里不受这条约束）。
+    2. **源码里的示例值**：`RN-HK` / `RN 主力` 这类直接渲染进 input placeholder 的
+       字符串必须是通用占位（`server-a` / `主用线路`）。
+    """
+
+    def _dist_files(self) -> list[str]:
+        if not os.path.isdir(WEB_DIST):
+            self.skipTest("web/dist 不存在（未构建过），跳过产物文案检查")
+        found = []
+        for dirpath, _dirs, files in os.walk(WEB_DIST):
+            for name in files:
+                if name.endswith((".js", ".html")):
+                    found.append(os.path.join(dirpath, name))
+        if not found:
+            self.skipTest("web/dist 里没有 .js/.html 产物")
+        return sorted(found)
+
+    def test_dist_bundles_have_no_rn_cc_tokens(self):
+        offenders = []
+        for path in self._dist_files():
+            text = _read(path)
+            for token in ("RN", "CC"):
+                for m in re.finditer(rf"\b{token}\b", text):
+                    lo, hi = max(0, m.start() - 30), min(len(text), m.end() + 30)
+                    offenders.append(
+                        f"{os.path.relpath(path, ROOT)}: …{text[lo:hi]}…")
+        self.assertEqual(offenders, [], "Web 界面文案里仍有测试机名：\n" + "\n".join(offenders))
+
+    def test_source_examples_use_generic_placeholders(self):
+        # 拆开拼，避免测试文件自己把旧示例值留在仓库里
+        old_examples = ("RN" + "-HK", "RN" + " 主力")
+        for rel in ("ClientSubPanel.tsx", "Subscription.tsx"):
+            path = os.path.join(WEB_SRC, "pages", rel)
+            text = _read(path)
+            for phrase in old_examples:
+                self.assertNotIn(phrase, text, f"{rel} 里仍用内部机器名当示例值")
+        self.assertIn('placeholder="server-a"',
+                      _read(os.path.join(WEB_SRC, "pages", "ClientSubPanel.tsx")))
+        self.assertIn('placeholder="主用线路"',
+                      _read(os.path.join(WEB_SRC, "pages", "Subscription.tsx")))
+
+
 if __name__ == "__main__":
     unittest.main()

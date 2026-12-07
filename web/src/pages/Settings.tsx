@@ -76,7 +76,7 @@ export default function Settings() {
 
       <Card>
         <CardHeader title="安装与部署" icon={<Terminal size={13} />}
-          subtitle="统一安装脚本：服务端 Web（RN）/ 客户端 Web（CC）" />
+          subtitle="统一安装脚本：服务端 Web（Server）/ 客户端 Web（Client）" />
         <div className="space-y-3 p-4">
           <div className="code-block rounded-lg p-3">
             <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-code-ok">
@@ -88,13 +88,13 @@ export default function Settings() {
             <div className="rounded-lg border border-line p-3">
               <div className="text-[12px] font-medium">Server · 服务端 Web</div>
               <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                只装在服务端机（RN）。管理四个服务端内核、一键部署与四合一订阅。
+                只装在服务端机上。管理四个服务端内核、一键部署与四合一订阅。
               </div>
             </div>
             <div className="rounded-lg border border-line p-3">
               <div className="text-[12px] font-medium">Client · 客户端 Web</div>
               <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                只装在客户端机（CC）。管理四个原生客户端、订阅同步与本机出口。
+                只装在客户端机上。管理四个原生客户端、订阅同步与本机出口。
               </div>
             </div>
           </div>

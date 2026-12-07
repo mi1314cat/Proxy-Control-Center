@@ -104,7 +104,7 @@ export function planRelayScenario(input: RelayScenarioInput): RelayScenarioPlan 
   const localPort = suggestLocalPort(port)
   if (port && !localPort) warnings.push('这个端口没法给出建议的本地端口，请手工填一个 10000 以上的')
   if (port && port < 1024) {
-    warnings.push(`目标端口 ${port} 是低位端口：本地建议用 ${localPort}（CC 上低位端口通常要 root）`)
+    warnings.push(`目标端口 ${port} 是低位端口：本地建议用 ${localPort}（客户端上低位端口通常要 root）`)
   }
 
   const authNote = input.auth === 'none'

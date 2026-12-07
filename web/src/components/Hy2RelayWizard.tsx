@@ -806,7 +806,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
             <Field label="或直接粘贴一个节点链接 / URI"
               hint="hysteria2://… 或 socks5://… 自动解析出 host:port 填进 ②；链接里的 auth / SNI / obfs 用不到">
               <input className="input h-8 w-full font-mono text-[11.5px]" value={uriText}
-                placeholder="hysteria2://auth@1.2.3.4:59860/?sni=example.com　或　socks5://u:p@10.0.0.6:1080"
+                placeholder="hysteria2://auth@1.2.3.4:8443/?sni=example.com　或　socks5://u:p@10.0.0.6:1080"
                 onChange={(e) => onUriPaste(e.target.value)} />
             </Field>
             {uriErr && (
@@ -1037,7 +1037,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
           </summary>
           <div className="mt-1 space-y-1 text-[11px] leading-relaxed text-muted">
             <div>
-              <b className="text-ink">第一套：隧道认证</b> = CC 连 RN 时那个 HY2 节点自己的
+              <b className="text-ink">第一套：隧道认证</b> = 客户端连服务端时那个 HY2 节点自己的
               auth / obfs / ECH —— 就是<b>第 1 步</b>配的那一份，客户端只填这一次。
             </div>
             <div>
@@ -1321,7 +1321,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
                 <Lightbulb size={12} className="text-accent" />
                 <span className="text-[11.5px] font-semibold">用我的场景生成配置</span>
                 <span className="text-[10.5px] text-faint">
-                  回答 3 个问题，直接得到「CC 上该填的本地端口 + 远端地址」
+                  回答 3 个问题，直接得到「客户端上该填的本地端口 + 远端地址」
                 </span>
                 <button className="btn-ghost btn-sm ml-auto" onClick={() => setScOpen((v) => !v)}>
                   {scOpen ? '收起' : '展开'}
@@ -1342,8 +1342,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
                     {scReach !== 'server-local' && (
                       <Field label={scReach === 'server-lan' ? '目标的（内网）地址' : '目标的公网地址'}
                         hint={scReach === 'server-lan'
-                          ? '必须是**服务端**能直连的内网 IP（不是 CC 的内网）'
-                          : '必须是**服务端**能解析/连到的公网地址（不是 CC 的地址）'}>
+                          ? '必须是**服务端**能直连的内网 IP（不是客户端的内网）'
+                          : '必须是**服务端**能解析/连到的公网地址（不是客户端的地址）'}>
                         <input className="input h-8 w-full font-mono text-[11.5px]" value={scHost}
                           placeholder={scReach === 'server-lan' ? '10.0.0.6' : 'node2.example.com'}
                           onChange={(e) => setScHost(e.target.value)} />

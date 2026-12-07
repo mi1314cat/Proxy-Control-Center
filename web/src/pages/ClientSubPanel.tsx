@@ -312,9 +312,9 @@ export default function ClientSubPanel() {
               <input className="input" value={url} onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://…/sub/…" />
             </Field>
-            <Field label="来源标签" hint="用于界面上区分服务器，例如 RN-HK">
+            <Field label="来源标签" hint="用于界面上区分服务器，例如 server-a">
               <input className="input" value={label} onChange={(e) => setLabel(e.target.value)}
-                placeholder="RN-HK" />
+                placeholder="server-a" />
             </Field>
             <Field label="节点名前缀" hint="同名节点会加上这个前缀，避免两台服务器撞名">
               <input className="input" value={prefix} onChange={(e) => setPrefix(e.target.value)}

@@ -279,9 +279,9 @@ function CreateModal({ open, onClose, channels, onCreated }: {
         </button>
       </>}>
       <div className="space-y-3">
-        <Field label="标签" hint="用于区分用途，例如「RN 主力」">
+        <Field label="标签" hint="用于区分用途，例如「主用线路」">
           <input className="input" value={label} onChange={(e) => setLabel(e.target.value)}
-            placeholder="RN 主力" />
+            placeholder="主用线路" />
         </Field>
         <Field label="通道">
           <div className="grid grid-cols-2 gap-1.5">

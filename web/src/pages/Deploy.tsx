@@ -170,7 +170,7 @@ export default function Deploy() {
       <Card>
         <CardHeader title="一键全协议部署" subtitle="仅服务端角色可用" />
         <div className="p-4 text-[12.5px] text-muted">
-          当前是客户端实例。一键部署只在 Server（RN）上执行。
+          当前是客户端实例。一键部署只在 Server（服务端角色）上执行。
         </div>
       </Card>
     )

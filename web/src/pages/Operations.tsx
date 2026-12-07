@@ -787,10 +787,10 @@ function LanPanel() {
           <CardHeader title="这一屏对服务端角色不适用" icon={<AlertTriangle size={13} />}
             subtitle={view.note} />
           <div className="p-4 text-[11.5px] leading-relaxed text-muted">
-            服务端（RN）的内核监听的是<span className="mono">对外协议端口</span>
+            服务端角色的内核监听的是<span className="mono">对外协议端口</span>
             （xray/mihomo/sing-box 的 0.0.0.0:26xxx/29xxx 之类），不是给局域网里的
             手机/电视填的代理地址。把它们列成「局域网入口」只会误导人，所以这里不显示。
-            客户端机（CC）上这一页会列出 SOCKS/HTTP 端口，并标出端口是
+            客户端角色上这一页会列出 SOCKS/HTTP 端口，并标出端口是
             <span className="mono"> 真实监听（ss） </span>还是
             <span className="mono"> 配置文件兜底 </span>。
           </div>
