@@ -365,6 +365,57 @@ def register(router, ctx: Ctx) -> None:
         return {"kernels": kernelcli.status_all(refresh=refresh),
                 "schema_supported": kernelcli.SCHEMA_SUPPORTED}
 
+    # ================================================================== 简单操作（直连）
+    @router.post("/api/kernels/{project_id}/service", auth="admin")
+    def kernel_service(req: Request, project_id: str):
+        """启动 / 停止 / 重启一个内核的服务单元——**直连执行，不开网页终端**。
+
+        用户原话："我点击启动，感觉它直接调用了终端，这种简单操作就尽量给个提示就好，
+        不要去终端。可以有个启动动画，但去终端是多此一举。"
+
+        路由判定唯一入口在 `serviceops.decide_route()`：
+          HY2 服务端 → `kctl server node start|stop|restart --name N`
+          xray/mihomo/sing-box → `kctl service start|stop|restart`
+          kctl 缺失/旧版 → PCC 执行器直调 `systemctl`（只启停单元，不改配置）
+
+        返回三态：
+          * 200 + `ok:true`            成功（带 unit / state / enabled / route / 耗时）
+          * 500 `code=service_failed`  失败（detail 里带 `journal_tail` 原文，前端 toast
+            的「查看日志」用它跳工作区日志 Tab）
+          * 400 / 403                  参数不合法 / 非管理员（`auth="admin"` 框架把关）
+
+        无论成败都写一条审计，并把 cores 快照刷成本次动作后的真实状态。
+        """
+        from . import serviceops
+        from .util import bad_request
+
+        ctx.project_or_404(project_id)
+        body = req.json({}) or {}
+        if not isinstance(body, dict):
+            raise bad_request("body must be a JSON object")
+        op = str(body.get("op") or "").strip()
+        if op not in serviceops.OPS:
+            raise bad_request(f"op 必须是 {'|'.join(serviceops.OPS)}")
+        role = str(body.get("role") or "").strip() or "server"
+        if role not in ("server", "client"):
+            raise bad_request("role 必须是 server|client")
+        node = str(body.get("node") or "").strip()
+
+        row = ctx.db.q1(
+            "SELECT * FROM cores WHERE project_id=? AND role=? ORDER BY last_check DESC LIMIT 1",
+            (project_id, role))
+        unit = (to_dict(row).get("service_name") or "") if row is not None else ""
+        if not node and "@" in unit:
+            node = unit.split("@", 1)[1].rsplit(".", 1)[0]
+
+        res = serviceops.run(project_id, role, op, node=node, unit=unit)
+        serviceops.record(ctx, req, project_id, role, res)
+        if not res["ok"]:
+            raise ApiError(500, "service_failed",
+                           res.get("message") or f"{project_id} {op} 失败",
+                           res)
+        return res
+
     @router.get("/api/system")
     def system(req: Request):
         import os

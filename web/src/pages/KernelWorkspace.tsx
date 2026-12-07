@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   Activity, AlertTriangle, ArrowUpCircle, Boxes, ChevronLeft, ChevronRight, Download, FileCode2,
@@ -18,6 +18,10 @@ import {
   actionTarget, consoleUrl, HY2_NODE_FORM_TAB, isNodeCreateAction, menuTarget,
   nodeCreateGoesToForm,
 } from '../lib/consoleNav'
+import {
+  isServiceOp, SERVICE_OP_BUSY, serviceOpOf, serviceToast,
+  type ServiceOp, type ServiceOpResult,
+} from '../lib/serviceOps'
 import {
   Badge, Card, CardHeader, EmptyState, Field, KV, PageHeader, ProjectMark,
   RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal, Progress,
@@ -359,9 +363,11 @@ function quickActionsFor(o: {
 /** 顶部**固定**（吸顶）的常用操作条：状态徽标 + 五个日常动词。
  *  「简单操作放上面」的落点：任何 Tab 下它都在，不必回概览找按钮。 */
 function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
-                          onRun, onAskDanger }:
+                          busy, onRun, onAskDanger }:
   { role: 'server' | 'client'; installed: boolean; status: string
     actions: ActionDef[]; readonly: boolean; menuHref: string
+    /** 正在直连执行的动词（null = 空闲）：按钮内联转圈，**不开终端** */
+    busy: ServiceOp | null
     onRun: (a: ActionDef) => void
     onAskDanger: (kind: DangerKind, a: ActionDef) => void }) {
   const items = quickActionsFor({ role, installed, readonly, actions, hasMenu: !!menuHref })
@@ -375,7 +381,12 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
         <span className="text-[11px] text-muted">{installed ? (running ? '运行中' : '已停止') : '未安装'}</span>
         <span className="mx-1 h-4 w-px bg-line" />
         {items.map((it) => {
-          const disabled = !!it.reason
+          // 简单操作（启动/停止/重启）走直连：按钮内联转圈 + toast，
+          // 不再跳 `/console`（用户原话：这种操作"去终端是多此一举"）。
+          const op = serviceOpOf(it.action?.id ?? null)
+          const busyHere = !!op && busy === op
+          const otherBusy = !!op && busy !== null && !busyHere
+          const disabled = !!it.reason || otherBusy
           const onClick = () => {
             if (it.id === 'menu') return
             if (!it.action) return
@@ -394,7 +405,9 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
               : it.id === 'update'
                 ? '调用内核自己的更新入口；当前版本 → 最新版本由内核脚本决定（PCC 不指定版本号）'
                 : it.danger ? `执行前会先展示影响预览并二次确认` : it.action?.title || '')
-          const label = <span><it.icon size={13} className="inline" /> {it.label}</span>
+          const label = busyHere
+            ? <span><Spinner className="mr-1 inline h-3 w-3 align-[-2px]" />{SERVICE_OP_BUSY[op as ServiceOp]}</span>
+            : <span><it.icon size={13} className="inline" /> {it.label}</span>
           return it.id === 'menu' && !disabled ? (
             <Link key={it.id} to={menuHref} className={cls} title={title}>{label}</Link>
           ) : (
@@ -547,6 +560,10 @@ export default function KernelWorkspace() {
   const { push } = useToast()
 
   const [tab, setTab] = useState<TabId>('overview')
+  /** 失败 toast 的「查看日志」落在 `/cores/<id>?tab=logs`：深链直接切到日志 Tab。 */
+  const [searchParams] = useSearchParams()
+  /** 正在直连执行的启停动词（null = 空闲）。**不走任务抽屉、不开终端**。 */
+  const [svcBusy, setSvcBusy] = useState<ServiceOp | null>(null)
   const [project, setProject] = useState<ProjectDef | null>(null)
   const [core, setCore] = useState<CoreState | null>(null)
   const [nodes, setNodes] = useState<NodeRow[]>([])
@@ -629,6 +646,15 @@ export default function KernelWorkspace() {
   }, [projectId, hostId, currentRole])
 
   useEffect(() => { void load() }, [load])
+
+  /** 深链 `?tab=logs`（失败 toast / 外部链接）——只认真的存在的 Tab，不认就留在概览。 */
+  useEffect(() => {
+    const wanted = (searchParams.get('tab') || '').trim()
+    if (!wanted || wanted === 'overview') return
+    if (tabs.some((t) => t.id === wanted) || wanted === ADVANCED_TAB.id) {
+      setTab(wanted as TabId)
+    }
+  }, [searchParams, tabs])
 
   /** ② kctl 的只读状态。`refresh=true` 走 `GET /api/kernels/cli?refresh=1`
    *  （后端清能力缓存重探 —— 就是"检查"按钮，不新增任何写接口）。 */
@@ -715,11 +741,53 @@ export default function KernelWorkspace() {
    *      入口处判断，是为了让**任何**渲染 pty 动作的地方（协议 Tab / 原生功能 Tab /
    *      概览 Tab）都自动受这条规则约束，不必逐个改。
    */
+  /** 简单操作（启动 / 停止 / 重启）的**唯一**执行入口：直连 + 内联 spinner + toast。
+   *
+   *  用户原话："我点击启动，感觉它直接调用了终端，这种简单操作就尽量给个提示就好，
+   *  不要去终端。可以有个启动动画，但去终端是多此一举。"
+   *
+   *  所以这里**不**派发任务（任务抽屉就是用户眼里的终端）、**不**跳 `/console`：
+   *    * 点下去按钮自己转圈（`svcBusy`），全部服务动词在此期间置灰防连点；
+   *    * 成功 → toast 说清单元与真实状态（`unit active`）；
+   *    * 失败 → toast 带内核/systemd 原文首行 + 「查看日志」→ 工作区日志 Tab；
+   *    * 无论成败都 `load()` 重读一次 cores（后端也已把快照刷成动作后的真状态）。
+   *  路由判定在后端 `serviceops.decide_route()`（HY2 走 `kctl server node`，其余走
+   *  `kctl service`，kctl 不可用时由 PCC 执行器直调 systemctl）。
+   */
+  const runService = useCallback(async (action: ActionDef) => {
+    const op = serviceOpOf(action.id)
+    if (!op) return
+    const kernelLabel = project?.name ?? KERNEL_LABEL[projectId] ?? projectId
+    setSvcBusy(op)
+    try {
+      const res = await api.post<ServiceOpResult>(
+        `/api/kernels/${encodeURIComponent(projectId)}/service`, { op, role: currentRole })
+      const t = serviceToast(op, kernelLabel, res, undefined, projectId)
+      push(t.kind, t.msg)
+    } catch (e) {
+      const detail = (e as { detail?: unknown }).detail
+      const res = (detail && typeof detail === 'object' ? detail : null) as ServiceOpResult | null
+      const t = serviceToast(op, kernelLabel, res, e, projectId)
+      // 失败**不**把用户丢进终端：给一句原文 + 一个「查看日志」的落点
+      // （`?tab=logs` 深链 → 工作区日志 Tab，见上面的 searchParams effect）
+      push(t.kind, t.msg, t.logLabel ? { label: t.logLabel, to: t.logUrl } : undefined)
+    } finally {
+      setSvcBusy(null)
+      void load()
+    }
+  }, [project, projectId, currentRole, push, load])
+
+  /** 所有动作的**分派点**：服务动词直连，交互式动作进网页终端，其余进任务抽屉。
+   *
+   *  服务动词放在 pty 判定**之前**（顺序很重要）：即使某天清单把
+   *  `service.start` 标成 pty，也不会因此把"启动一下"退回终端。
+   */
   const runAction = (a: ActionDef) => {
     if (readonly) { push('err', '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'); return }
     // HY2 更新内核：从「原生功能」Tab 的动作列表直接点也是同一件事（同 askDanger 的分流）
     if (projectId === 'hysteria2' && a.id === 'core.update_kernel') { setUpgradeOpen(true); return }
     if (nodeCreateGoesToForm(projectId, a.id)) { setTab(HY2_NODE_FORM_TAB as TabId); return }
+    if (isServiceOp(a.id)) { void runService(a); return }
     if (ptyIds.has(`${projectId}/${a.id}`)) {
       navigate(consoleUrl(actionTarget(hostId, projectId, currentRole, a.id)))
       return
@@ -845,6 +913,7 @@ export default function KernelWorkspace() {
         actions={actions}
         readonly={readonly}
         menuHref={readonly ? '' : consoleUrl(menuTarget(hostId, projectId, currentRole))}
+        busy={svcBusy}
         onRun={runAction}
         onAskDanger={askDanger}
       />
@@ -1848,6 +1917,7 @@ function ServerShareManage({ kernel, actions, onRun }:
   }, [kernel])
   useEffect(() => { void load() }, [load])
 
+
   const act = async (row: any, op: string) => {
     if (['revoke', 'delete', 'regenerate'].includes(op)) {
       const label = op === 'delete' ? '删除' : op === 'revoke' ? '撤销' : '重新生成'
@@ -2001,6 +2071,7 @@ function ClientLanShare({ kernel, hostId }: { kernel: string; hostId: string }) 
     } finally { setLoading(false) }
   }, [hostId, push])
   useEffect(() => { void load() }, [load])
+
 
   const refresh = async () => {
     setBusy(true)
@@ -2584,6 +2655,7 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
 
   useEffect(() => { void load() }, [load])
 
+
   /** HY2 的证书 / ECH / 跳跃摘要与分流原文（只读。其它内核算这一类没有这个接口）。 */
   useEffect(() => {
     if (projectId !== 'hysteria2') { setHy2(null); return }
@@ -2869,6 +2941,7 @@ function MihomoStructureTab() {
     } finally { setLoading(false) }
   }, [])
   useEffect(() => { void load() }, [load])
+
 
   if (loading && !view) {
     return <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">

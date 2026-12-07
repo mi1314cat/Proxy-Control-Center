@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Info } from 'lucide-react'
 import { timeAgo } from '../lib/api'
 import { copyHint, copyText } from '../lib/clipboard'
@@ -264,15 +265,24 @@ export function Help({ name, what, when, risk, source }:
 }
 
 /* ------------------------------------------------------------------ 提示 */
-type Toast = { id: number; kind: 'ok' | 'err' | 'info'; msg: string }
-const ToastCtx = createContext<{ push: (k: Toast['kind'], m: string) => void }>({ push: () => {} })
+/** 一条 toast 里可选的**动作**：一句文字 + 一个落点。
+ *
+ *  为什么需要它：用户说"简单操作失败时别把我丢进终端，给个提示就行"——
+ *  于是失败 toast 必须自带「查看日志」（跳到工作区日志 Tab），而不是让用户
+ *  自己回忆去哪个页面看 journalctl。`to` 是路由地址（React Router `Link` 语义），
+ *  `onClick` 用于"就地切 Tab"这种不必改路由的场景；两者都给时以 `to` 为准。
+ */
+export interface ToastAction { label: string; to?: string; onClick?: () => void }
+type Toast = { id: number; kind: 'ok' | 'err' | 'info'; msg: string; action?: ToastAction }
+const ToastCtx = createContext<{ push: (k: Toast['kind'], m: string, a?: ToastAction) => void }>(
+  { push: () => {} })
 export const useToast = () => useContext(ToastCtx)
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<Toast[]>([])
-  const push = useCallback((kind: Toast['kind'], msg: string) => {
+  const push = useCallback((kind: Toast['kind'], msg: string, action?: ToastAction) => {
     const id = Date.now() + Math.random()
-    setItems((v) => [...v, { id, kind, msg }])
+    setItems((v) => [...v, { id, kind, msg, action }])
     setTimeout(() => setItems((v) => v.filter((t) => t.id !== id)), kind === 'err' ? 7000 : 3800)
   }, [])
   const value = useMemo(() => ({ push }), [push])
@@ -287,7 +297,19 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               : t.kind === 'err' ? 'border-danger/30 bg-danger-soft text-danger'
                 : 'border-line bg-surface text-ink')}>
             <span className="mt-px text-[11px]">{t.kind === 'ok' ? '✓' : t.kind === 'err' ? '✕' : 'ℹ'}</span>
-            <span className="min-w-0 break-words leading-relaxed">{t.msg}</span>
+            <span className="min-w-0 break-words leading-relaxed">
+              {t.msg}
+              {t.action?.label && (t.action.to ? (
+                <Link to={t.action.to} className="ml-1.5 whitespace-nowrap font-medium underline">
+                  {t.action.label}
+                </Link>
+              ) : (
+                <button type="button" className="ml-1.5 whitespace-nowrap font-medium underline"
+                  onClick={t.action.onClick}>
+                  {t.action.label}
+                </button>
+              ))}
+            </span>
           </div>
         ))}
       </div>

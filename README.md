@@ -109,7 +109,7 @@ bash install.sh --mode uninstall-server --purge   # 连数据库一起删
 | Xray 校验 | `<root>/xrayls run -test -confdir <root>/conf` |
 | Xray 全协议 | `X_BATCH=1 bash conf/batch.sh --auto` |
 | 分享操作 | 现有 Share-Service 的 `/api/v1/shares`（provider 命名空间） |
-| 服务启停 | `systemctl …` 原项目自己的单元 |
+| 服务启停 | `kctl service start\|stop\|restart`（HY2 是 `kctl server node …`）；kctl 缺失/旧版时由 PCC 执行器直调 `systemctl …` 原项目自己的单元。**按钮内联执行 + spinner + toast，不开终端**（见 [docs/17-service-ops-direct.md](docs/17-service-ops-direct.md)） |
 
 ### 2. Manifest 驱动的有限命令面
 

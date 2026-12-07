@@ -213,9 +213,15 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                 </div>
                 <div>
                   <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[3]]}</div>
+                  {/* 状态读数的口径说明在**页面级**只写一次（见上面那句），
+                      卡片里只把这个读数放到 hover 上，不逐卡重复同一段话。 */}
                   <div className={clsx(c.installed
                     ? (c.running ? 'text-ok' : 'text-warn')
-                    : 'text-faint')}>
+                    : 'text-faint')}
+                    title={c.installed
+                      ? (c.running ? '本机 systemd 读数：运行中（正常）'
+                        : '本机 systemd 读数：未运行；需要的话进工作区点「启动」')
+                      : '这个内核没装在本机，没有服务状态'}>
                     {c.installed
                       ? (c.running ? '运行中（正常）' : (c.serviceStatus || '未运行'))
                       : '—'}

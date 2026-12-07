@@ -141,12 +141,16 @@ def available(project: str) -> bool:
 
 
 def call(project: str, *args: str, timeout: float = 120.0,
-         env_extra: dict | None = None) -> dict:
+         env_extra: dict | None = None, kctl_path: str | None = None) -> dict:
     """执行 `kctl.sh <args> --json`，返回解析后的完整文档（含 ok/code/data/meta）。
 
     失败抛 CliError；返回值一定是 dict 且 meta.schema 已被校验。
+
+    `kctl_path` 允许调用方**显式指定** kctl.sh 的落点（默认 None = 按安装布局/
+    环境变量现找）。给「简单操作」用：它在选路时已经拿到那条路径，不该再找一遍
+    （否则测试要改宿主环境、生产上也可能两边找的不是同一个文件）。
     """
-    kctl = find_kctl(project)
+    kctl = find_kctl(project) if kctl_path is None else (kctl_path or "")
     if not kctl:
         raise CliError(project, "DEPENDENCY_MISSING",
                        f"未找到 {project} 的 kctl.sh（可用 {_env_key(project,'KCTL')} 指定）")
