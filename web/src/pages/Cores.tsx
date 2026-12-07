@@ -1,19 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
-import { Boxes, ChevronRight, RefreshCw, TerminalSquare, Lock } from 'lucide-react'
-import { api, fmtTime, KERNEL_LABEL, STATE_LABEL, type CoreState, type Host, type ProjectDef } from '../lib/api'
+import {
+  Boxes, ChevronRight, Download, RefreshCw, TerminalSquare, Lock,
+} from 'lucide-react'
+import { api, fmtTime, KERNEL_LABEL, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, EmptyState, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
+  buildCoreCards, installSummary, missingCores, needsScan, parseHy2ClientListen,
+} from '../lib/coreCards'
+import {
+  Badge, Card, CardHeader, EmptyState, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
 } from '../components/ui'
 
-/** 四个内核都开完整工作区（2026-12-05 解除 Hysteria2 只读，见 D-006 修订）。
- *  HY2 仍然单独一张卡：不是因为它只读，而是因为它**单协议 + 没有客户端订阅**，
- *  卡片上必须把这一点说出来，不能让它看起来跟另外三家一模一样。 */
-const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
-const SINGLE_PROTOCOL = 'hysteria2'
-
+/** 「内核管理」页。
+ *
+ *  ⚠️ 这一页的硬规则（用户报告过"内核管理那边压根看不见内核"）：**四个内核永远列出**。
+ *  以前两处"看不见"的原因都在渲染层：
+ *    1. 三个内核的卡虽然 map 了三个 id，但 `installed` 为假时状态显示成 n/a，
+ *       用户看不出"是没装还是坏了"；
+ *    2. HY2 那张卡是 `installed ? 渲染 : null` —— 未安装时**整张卡消失**，
+ *       于是"四个内核"实际只剩三个，客户端角色下 HY2 客户端检测失败时更是直接少一个。
+ *  现在四张卡由 `buildCoreCards()` 统一产出（纯函数，见 lib/coreCards.ts），
+ *  页面只负责画：名称 / 角色 / 版本 / 安装状态 / 服务状态 / 入口。 */
 export default function Cores() {
   const { role, projects } = useStore()
   const { push } = useToast()
@@ -44,40 +53,59 @@ export default function Cores() {
 
   useEffect(() => { void load() }, [load])
 
-  const byKernel = useMemo(() => {
-    const m = new Map<string, CoreState>()
-    for (const c of cores) if (c.role === currentRole) m.set(c.project_id, c)
-    return m
-  }, [cores, currentRole])
+  /** **四个内核，永远四个**——`buildCoreCards` 不看"装没装"，只看常量顺序。 */
+  const cards = useMemo(() => buildCoreCards(cores, currentRole), [cores, currentRole])
+  const missing = useMemo(() => missingCores(cards), [cards])
+  const summary = useMemo(() => installSummary(cards), [cards])
 
-  const scan = async () => {
+  /** 清点本机 = `POST /api/hosts/{id}/scan`（唯一会刷新 DB 快照的入口）。
+   *
+   *  ⚠️ 用户"看不见内核"的**真正机制**在这里：`GET /api/cores` 读的是数据库快照，
+   *  不是实时探测。旧页面进来自动调用的是 `load()`（只读快照），从不触发清点，
+   *  于是探测逻辑修好了、页面也还是旧状态 —— 除非用户自己发现右上角那个按钮。
+   *  所以客户端角色**进页面就自动清点一次**（`needsScan()` 控制频率，见 lib/coreCards）。 */
+  const scan = React.useCallback(async (opts: { auto?: boolean } = {}) => {
+    const id = localHost?.id ?? 'local'
     setScanning(true)
     try {
-      const id = localHost?.id ?? 'local'
-      const r = await api.post<{ cores?: number; nodes?: number }>(`/api/hosts/${id}/scan`)
-      push('ok', `扫描完成：内核 ${r.cores ?? 0}，节点 ${r.nodes ?? 0}`)
+      const r = await api.post<{ ok?: boolean; cores?: number; nodes?: number }>(
+        `/api/hosts/${id}/scan`)
+      if (!opts.auto) push('ok', `扫描完成：内核 ${r.cores ?? 0}，节点 ${r.nodes ?? 0}`)
       await load()
+      return r
     } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
+      // 自动清点失败不弹错误（页面仍显示快照 + 上次清点时间），但手动点必须报
+      if (!opts.auto) push('err', e instanceof Error ? e.message : String(e))
+      return null
     } finally {
       setScanning(false)
     }
-  }
+  }, [localHost, load, push])
+
+  /** 首次进入（或快照过旧）**自动清点一次**：否则页面只会复述旧快照。 */
+  const autoScanRef = React.useRef(false)
+  useEffect(() => {
+    if (autoScanRef.current || !localHost) return
+    autoScanRef.current = true
+    if (needsScan(localHost.last_scan_at)) void scan({ auto: true })
+  }, [localHost, scan])
 
   if (loading) {
     return <div className="flex h-56 items-center justify-center gap-2.5 text-[13px] text-muted"><Spinner /> 读取内核状态…</div>
   }
 
   const kernelInfo = (id: string) => (projects as ProjectDef[]).find((p) => p.id === id)
+  const roleLabel = currentRole === 'server' ? '服务端' : '客户端'
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="内核管理"
-        subtitle={`${localHost?.name || '本机'} · ${currentRole === 'server' ? '服务端' : '客户端'} · 最后扫描 ${
-          localHost?.last_scan_at ? fmtTime(localHost.last_scan_at) : '从未'}`}
+        subtitle={`${localHost?.name || '本机'} · ${roleLabel} · 上次清点 ${
+          localHost?.last_scan_at ? fmtTime(localHost.last_scan_at) : '从未（进入本页会自动清点一次）'}${
+          scanning ? ' · 正在清点…' : ''}`}
         badge={<Badge tone={currentRole === 'server' ? 'accent' : 'info'}>{currentRole === 'server' ? 'Server' : 'Client'}</Badge>}
-        actions={<button className="btn-primary btn-sm" onClick={() => void scan()} disabled={scanning}>
+        actions={<button className="btn-primary btn-sm" onClick={() => void scan({})} disabled={scanning}>
           {scanning ? <Spinner /> : <RefreshCw size={13} />} 扫描本机
         </button>}
       />
@@ -90,134 +118,158 @@ export default function Cores() {
           这一页与这里的卡片**只**是内核。PCC 自己的版本/更新是另一件事，不在这页。 */}
       <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
         <Boxes size={12} className="mr-1 inline" />
-        这里列的是<b className="text-ink">内核</b>（xray / mihomo / sing-box / hysteria2）：
-        版本、节点数、配置校验。安装 / 更新 / 卸载内核请进工作区 —— 顶部有常用操作条，
-        概览里有「① 这个内核」区块。<b className="text-ink">PCC 自身的版本与更新不在这页</b>，
-        它在「设置 → 系统」里（更新 PCC 不影响内核）。
+        这里固定列出<b className="text-ink">四个内核</b>（Xray / Mihomo / Sing-box / Hysteria2）：
+        版本、节点数、配置校验。<b className="text-ink">已装的进工作区，没装的那张卡直接给「安装」入口</b>。
+        <b className="text-ink">PCC 自身的版本与更新不在这页</b>，它在「设置 → 系统」里（更新 PCC 不影响内核）。
       </div>
 
-      <div className="grid gap-3 lg:grid-cols-3">
-        {MANAGED.map((k) => {
-          const core = byKernel.get(k)
-          const info = kernelInfo(k)
-          const installed = Boolean(core?.installed)
-          const status = (core?.service_status ?? '').toLowerCase()
-          const running = ['active', 'running', 'enabled'].includes(status)
+      {/* 状态条：四核全景一句话（全部已安装时明确说"全部已安装"，不留白） */}
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px]">
+        <span className="text-muted">本机内核</span>
+        <Badge tone={missing.length ? 'warn' : 'ok'} dot>{summary}</Badge>
+        {missing.length > 0 && (
+          <Link to="/setup" className="ml-auto flex items-center gap-1 font-medium text-accent-ink">
+            <Download size={12} /> 去部署缺失的 {missing.length} 个内核
+          </Link>
+        )}
+      </div>
+
+      {/* 四个内核：**不按 installed 过滤**，一张都不能少 */}
+      <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-4">
+        {cards.map((c) => {
+          const info = kernelInfo(c.id)
+          const listenRows = c.id === 'hysteria2' && currentRole === 'client'
+            ? parseHy2ClientListen(c.listen)
+            : []
           return (
-            <Link key={k} to={`/cores/${k}`}
-              className="card card-hover group flex flex-col p-4">
+            <div key={c.id} className={clsx(
+              'card card-hover group flex flex-col p-4',
+              c.installed ? '' : 'border-dashed')}>
               <div className="flex items-start gap-3">
-                <ProjectMark projectId={k} name={KERNEL_LABEL[k]} size="lg" />
+                <ProjectMark projectId={c.id} name={KERNEL_LABEL[c.id] ?? c.name} size="lg" />
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[14px] font-semibold">{KERNEL_LABEL[k] ?? k}</span>
-                    <StatusPill state={installed ? status : 'n/a'} />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-[14px] font-semibold">{c.name}</span>
+                    <StatusPill state={c.installed ? c.serviceStatus : 'n/a'} />
+                    {c.singleProtocol && (
+                      <Badge tone="accent" title="Hysteria2 只有一种协议，也没有客户端订阅/导入">
+                        <Lock size={10} /> 单协议
+                      </Badge>
+                    )}
                   </div>
                   <div className="mt-0.5 truncate font-mono text-[10px] text-faint">
-                    {info?.repository ?? k}
+                    {info?.repository ?? c.id}
                   </div>
                 </div>
               </div>
 
-              <div className="mt-3 grid grid-cols-3 gap-2 text-[11px]">
+              {/* 名称 / 角色 / 版本 / 安装状态 / 服务状态 / 入口 —— 六项一个不少 */}
+              <div className="mt-3 grid grid-cols-2 gap-x-2 gap-y-1.5 text-[11px]">
+                <div>
+                  <div className="text-faint">角色</div>
+                  <div>{roleLabel}</div>
+                </div>
                 <div>
                   <div className="text-faint">内核版本</div>
-                  <div className="truncate tabular-nums" title={core?.project_version ?? ''}>
-                    {core?.project_version || '—'}
+                  <div className="truncate tabular-nums" title={c.engineVersion || c.version}>
+                    {c.version || '—'}
+                  </div>
+                  {/* 项目版本与内核版本**分开显示**：mihomo 的项目版本是提交哈希
+                      （52f8a1b…）、xray 的 dialer 是 2.8.17，混在一起会被当成内核版本。 */}
+                  {c.projectVersion && c.projectVersion !== c.version && (
+                    <div className="truncate text-[10px] text-faint" title={`项目版本 ${c.projectVersion}`}>
+                      项目 {c.projectVersion}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <div className="text-faint">安装状态</div>
+                  <div>{c.installed ? <Badge tone="ok">已安装</Badge> : <Badge tone="warn">未安装</Badge>}</div>
+                </div>
+                <div>
+                  <div className="text-faint">服务状态</div>
+                  <div className={clsx(c.installed
+                    ? (c.running ? 'text-ok' : 'text-warn')
+                    : 'text-faint')}>
+                    {c.installed ? (c.running ? '运行中' : (c.serviceStatus || '未运行')) : '—'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-faint">节点</div>
-                  <div className="tabular-nums">{core?.node_count ?? 0}</div>
+                  <div className="text-faint">开机自启</div>
+                  <div className={clsx(c.enabled == null ? 'text-faint' : c.enabled ? 'text-ok' : 'text-warn')}>
+                    {c.enabled == null ? (c.installed ? '未知' : '—') : c.enabled ? '已启用' : '未启用'}
+                  </div>
                 </div>
                 <div>
-                  <div className="text-faint">配置</div>
-                  <div className={clsx(core?.config_valid == null ? 'text-faint'
-                    : core.config_valid ? 'text-ok' : 'text-danger')}>
-                    {core?.config_valid == null ? '—' : core.config_valid ? '通过' : '失败'}
-                  </div>
+                  <div className="text-faint">{c.singleProtocol ? '协议' : '节点'}</div>
+                  <div className="tabular-nums">{c.singleProtocol ? '1 种' : c.nodeCount}</div>
                 </div>
               </div>
 
+              {/* HY2：服务状态读数（**中性说明**，不是告警）。
+                  用户反馈这一段曾被读成"提示/故障"，所以写成「服务状态：…（不需要处理）」。 */}
+              {c.id === 'hysteria2' && (
+                <div className="mt-2 text-[10.5px] leading-relaxed text-muted"
+                  title="这一行只是本机服务状态的读数，不需要处理">
+                  服务状态：{c.installed
+                    ? (c.running ? '运行中（正常）' : '未运行')
+                    : '无（这个内核没装）'}（不需要处理）
+                </div>
+              )}
+
+              {/* HY2 客户端：局域网接入（socks5/http 端口）——从配置里真读出来的 */}
+              {listenRows.length > 0 && (
+                <div className="mt-2 rounded-md border border-line bg-elevated px-2 py-1.5 text-[10.5px] leading-relaxed">
+                  <div className="text-faint">局域网接入</div>
+                  {listenRows.map((r) => (
+                    <div key={r.kind} className="font-mono">
+                      {(r.kind || '').toUpperCase()} {r.address}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="mt-3 flex items-center justify-between border-t border-line pt-2.5 text-[11px]">
-                <span className="text-faint">
-                  {(info?.roles?.[currentRole]?.protocols ?? []).length} 种协议
+                <span className="flex items-center gap-1 text-faint">
+                  <TerminalSquare size={11} />
+                  {c.unit || (c.installed ? '—' : '未登记服务单元')}
                 </span>
-                <span className="flex items-center gap-1 font-medium text-accent-ink">
-                  进入工作区 <ChevronRight size={12} className="transition-transform group-hover:translate-x-0.5" />
-                </span>
+                {c.installed ? (
+                  <Link to={`/cores/${c.id}`}
+                    className="flex items-center gap-1 font-medium text-accent-ink">
+                    进入工作区 <ChevronRight size={12} className="transition-transform group-hover:translate-x-0.5" />
+                  </Link>
+                ) : (
+                  <Link to="/setup" className="flex items-center gap-1 font-medium text-accent-ink"
+                    title="本机没有装这个内核：去「一键安装」里装（装的是内核自己的脚本）">
+                    <Download size={12} /> 安装
+                  </Link>
+                )}
               </div>
-            </Link>
+            </div>
           )
         })}
       </div>
 
-      {/* HY2：单协议，但同样是完整工作区（未安装则不显示） */}
-      {byKernel.get(SINGLE_PROTOCOL)?.installed ? (() => {
-        const k = SINGLE_PROTOCOL
-        const core = byKernel.get(k)
-        const info = kernelInfo(k)
-        const status = (core?.service_status ?? '').toLowerCase()
-        const running = ['active', 'running', 'enabled'].includes(status)
-        return (
-          <Link to={`/cores/${k}`} className="card card-hover group flex flex-col p-4">
-            <div className="flex items-start gap-3">
-              <ProjectMark projectId={k} name="Hysteria2" size="lg" />
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="truncate text-[14px] font-semibold">Hysteria2</span>
-                  <StatusPill state={core?.installed ? status : 'n/a'} />
-                  <Badge tone="accent" title="Hysteria2 只有一种协议，也没有客户端订阅/导入">
-                    <Lock size={10} /> 单协议 · 无客户端订阅
-                  </Badge>
-                </div>
-                <div className="mt-0.5 truncate font-mono text-[10px] text-faint">
-                  {info?.repository ?? k}
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-3 grid grid-cols-3 gap-2 text-[11px]">
-              <div>
-                <div className="text-faint">内核版本</div>
-                <div className="truncate tabular-nums" title={core?.project_version ?? ''}>
-                  {core?.project_version || '—'}
-                </div>
-              </div>
-              <div>
-                <div className="text-faint">节点</div>
-                <div className="tabular-nums">{core?.node_count ?? 0}</div>
-              </div>
-              <div>
-                <div className="text-faint">协议</div>
-                <div className="tabular-nums">1 种</div>
-              </div>
-            </div>
-
-            <div className="mt-2 text-[11px] leading-relaxed text-muted">
-              只有一个协议，节点只能一条条导入；
-              {/* 中性状态读数（不是告警）：写成「服务状态：运行中」，别像一条提示/错误 */}
-              <span title="这一行只是本机服务状态的读数，不需要处理">
-                服务状态：{running ? '运行中（正常）' : '未运行'}
-              </span>。
-            </div>
-            <div className="mt-2 flex items-center justify-between border-t border-line pt-2.5 text-[11px]">
-              <span className="flex items-center gap-1.5 text-faint">
-                <TerminalSquare size={11} />{core?.service_name || 'hysteria-server.service'}
-              </span>
-              <span className="flex items-center gap-1 font-medium text-accent-ink">
-                进入工作区 <ChevronRight size={12} className="transition-transform group-hover:translate-x-0.5" />
-              </span>
-            </div>
-          </Link>
-        )
-      })() : null}
-
-      {MANAGED.every((k) => !byKernel.get(k)?.installed) && (
+      {/* 四个都没装时仍然有内容：说清楚下一步去哪、为什么可能看着"空" */}
+      {missing.length === cards.length && (
         <Card>
-          <EmptyState icon={<Boxes size={18} />} title="还没有扫描到已安装的内核"
-            hint="确认本机已安装原项目后，点右上角「扫描本机」。扫描只读取状态，不修改任何配置。" />
+          <CardHeader title="四个内核都没在本机检测到" icon={<Boxes size={13} />} dense
+            subtitle="这通常意味着还没装，也可能是没扫描过；两种情况的下一步都在下面" />
+          <div className="space-y-1.5 px-4 py-3 text-[11.5px] leading-relaxed text-muted">
+            <div>① 先点右上角<b className="text-ink">「扫描本机」</b>重新探测一次（只读，不改任何配置）。</div>
+            <div>② 还是空的话，去<b className="text-ink">「一键安装」</b>装内核本体——装的是各项目自己的安装脚本。</div>
+            <Link to="/setup" className="btn-primary btn-sm mt-1 inline-flex">
+              <Download size={12} /> 去部署内核
+            </Link>
+          </div>
         </Card>
+      )}
+
+      {/* 只装了一部分：把"缺哪几个"点名，省得用户去猜 */}
+      {missing.length > 0 && missing.length < cards.length && (
+        <EmptyState icon={<Boxes size={18} />} title={`还缺 ${missing.length} 个内核`}
+          hint={`${missing.map((c) => c.name).join('、')} 没在本机检测到；点卡片上的「安装」或去「一键安装」一次装齐。`} />
       )}
     </div>
   )

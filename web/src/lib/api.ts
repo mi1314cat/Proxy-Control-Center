@@ -77,6 +77,13 @@ export interface CoreState {
   /** 中性说明（不是错误）：例如 HY2 多节点下"默认单元没跑、实例单元在跑"。
    *  与 last_error 分开渲染：这条按「说明」显示，不按告警显示。 */
   status_note?: string | null
+  /** systemd 单元名（与 service_name 同源；HY2 客户端是 hysteria-client.service） */
+  unit?: string | null
+  /** 开机自启：true / false / null(=这台机器判不了，别猜) */
+  enabled?: boolean | null
+  /** 「局域网接入」监听：`socks5=127.0.0.1:26542;http=127.0.0.1:26543`（HY2 客户端） */
+  listen?: string | null
+  listen_ports?: Record<string, string> | null
 }
 export interface Host {
   id: string; name: string; kind: 'local' | 'remote'; enabled: boolean

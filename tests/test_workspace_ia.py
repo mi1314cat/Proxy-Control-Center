@@ -259,8 +259,11 @@ class DedupeTest(unittest.TestCase):
         panel = _read(WEB, "components", "KernelInstall.tsx")
         self.assertIn("更新内核", panel)
         self.assertIn("core.update_kernel", panel)
-        # 语义条：这张卡只动内核，不动 PCC
-        self.assertIn("这张卡只会动这三个内核", panel)
+        # 语义条：这张卡只动内核，不动 PCC。
+        # 措辞 2026-12-07 由"三个内核"改成"四个内核"：HY2 客户端进了安装面板
+        # （用户报告"「安装缺失」那边也没有缺失选项"），语义条的数目必须跟着真值走。
+        self.assertIn("这张卡只会动这四个内核", panel)
+        self.assertIn("Hysteria2", panel)
         self.assertIn("不会更新 PCC 自己", panel)
         # 更新按钮的入口必须与工作区同一个动作，不是自造
         self.assertIn("runUpdate", panel)

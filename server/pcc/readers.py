@@ -109,6 +109,29 @@ def systemd_exists(unit: str) -> bool:
     return code == 0
 
 
+def systemd_enabled(unit: str) -> bool | None:
+    """开机自启状态（`systemctl is-enabled`）。
+
+    `None` = 这台机器判不了（没有 systemd / 单元不存在）——**不猜 True/False**，
+    前端把 None 渲染成"未知"，而不是伪造一个"已启用"。
+    """
+    if not unit:
+        return None
+    code, out = run([_systemctl_cmd(), "is-enabled", unit], timeout=4)
+    text = (out or "").strip().lower()
+    first = text.splitlines()[0].strip() if text else ""
+    if "not been booted with systemd" in text or "failed to connect to bus" in text:
+        return None
+    if first.startswith("enabled"):
+        return True
+    if first in ("disabled", "masked", "masked-runtime", "not-found", "linked",
+                 "linked-runtime", "alias", "indirect", "bad"):
+        return False
+    if code == 127:
+        return None
+    return None
+
+
 def _first_line(text: str) -> str:
     for line in (text or "").splitlines():
         line = line.strip()
@@ -120,6 +143,26 @@ def _first_line(text: str) -> str:
 def _version_regex(text: str, pattern: str) -> str:
     m = re.search(pattern, text or "", re.IGNORECASE)
     return m.group(1) if m else ""
+
+
+#: 版本号本体（`v2.12.3` / `1.19.34` / `26.3.27`）。和前端 `coreCards.shortVersion()`
+#: 同一口径：卡片上的「内核版本」只显示这一段，长的原始输出留在 `engine_version`。
+_VERSION_TOKEN = re.compile(r"v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.\-]+)?")
+
+
+def short_version(raw: str) -> str:
+    """从内核版本输出里取出版本号本体；取不到就原样返回（**不编造**）。
+
+    真实样本（CC 上取的）：
+      * ``v2.12.3``                                               → ``v2.12.3``
+      * ``1.19.34``                                               → ``1.19.34``
+      * ``Xray 26.3.27 (Xray, Penetrates Everything.) d2758a0 …`` → ``26.3.27``
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = _VERSION_TOKEN.search(text)
+    return m.group(0) if m else text
 
 
 # --------------------------------------------------------------------------- model
@@ -142,6 +185,15 @@ class CoreReport:
     #: 甩一句英文。前端把这条渲染成「说明」块，`last_error` 才渲染成告警块。
     note: str = ""
     nodes: list = field(default_factory=list)
+    #: systemd 单元名（与 `service_name` 同源；单独给一个键，读代码的人不用猜）。
+    unit: str = ""
+    #: 开机自启：True / False / None(=这台机器判不了，比如没有 systemd)
+    enabled: bool | None = None
+    #: 「局域网接入」的监听：紧凑串 `socks5=127.0.0.1:26542;http=127.0.0.1:26543`
+    #: （只有 HY2 客户端角色有；其它内核 / 服务端角色留空）
+    listen: str = ""
+    #: `listen` 的结构化形式 `{协议: host:port}`（落库只存紧凑串，这里给调用方用）
+    listen_ports: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -152,6 +204,10 @@ class CoreReport:
             "engine_version": self.engine_version or None,
             "service_name": self.service_name or None,
             "service_status": self.service_status or None,
+            "unit": self.unit or self.service_name or None,
+            "enabled": self.enabled,
+            "listen": self.listen or None,
+            "listen_ports": dict(self.listen_ports or {}),
             "protocols": self.protocols,
             "config_valid": self.config_valid,
             "last_error": self.last_error or None,
@@ -610,11 +666,16 @@ def probe_singbox(role: str) -> CoreReport:
 # =========================================================================== HYSTERIA2
 HY2_DIRS = ["/root/catmi/hy2", "/etc/hysteria", "/opt/hysteria"]
 HY2_CLIENT_DIRS = ["/root/catmi/hy2_client", "/root/hy2", "/etc/hysteria-client"]
+#: 客户端角色的 systemd 单元（与内核 kctl.sh 部署出来的名字一致）
+HY2_CLIENT_UNIT = "hysteria-client.service"
+#: 客户端判定的最小事实数：目录 / 单元 / 配置 三条里满足两条即算装了
+HY2_CLIENT_MIN_FACTS = 2
 
 
-def _hy2_binary() -> str:
-    for cand in ("/usr/local/bin/hysteria", "/usr/bin/hysteria"):
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+def _hy2_binary(extra_dir: str = "") -> str:
+    for cand in ((os.path.join(extra_dir, "hysteria") if extra_dir else ""),
+                 "/usr/local/bin/hysteria", "/usr/bin/hysteria"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return shutil.which("hysteria") or ""
 
@@ -735,36 +796,94 @@ def probe_hysteria2(role: str) -> CoreReport:
         return rep
 
     # ---- client
+    # 判定口径：**以机器上的事实为准**（三选二）。
+    #
+    # 旧实现是 `installed = bool(current.yaml)`（只看一个配置文件），后果就是用户
+    # 报告的那个 bug：客户端明明装着（目录在、`hysteria-client.service` active、
+    # socks5/http 端口在听），`GET /api/cores` 却报 `installed=false`，
+    # 于是「安装缺失」把它当缺的、工作区入口也不给。
+    #
+    # 三条事实各自独立成立：
+    #   dir    → 客户端安装目录（`/root/catmi/hy2_client` 等）
+    #   unit   → `hysteria-client.service` 单元存在
+    #   config → 目录里的 `current.yaml` / `config.yaml`
+    # 满足其中任意两条即视为已安装。只有服务端目录（`/root/catmi/hy2`）时三条全不成立，
+    # 仍然显示未安装 —— **不因为看到服务端就误判成装了客户端**。
     d = _isdir(*HY2_CLIENT_DIRS)
-    if not d:
-        return rep
+    unit = HY2_CLIENT_UNIT
+    current = _exists(os.path.join(d, "current.yaml"), os.path.join(d, "config.yaml")) if d else ""
+    unit_present = systemd_exists(unit)
+    facts = {"dir": bool(d), "unit": unit_present, "config": bool(current)}
     rep.install_dir = d
-    current = _exists(os.path.join(d, "current.yaml"), os.path.join(d, "config.yaml"))
     rep.config_path = current or d
-    rep.installed = bool(current)
+    rep.installed = sum(1 for ok in facts.values() if ok) >= HY2_CLIENT_MIN_FACTS
     if not rep.installed:
         return rep
-    binary = _hy2_binary()
+    rep.unit = unit if unit_present else ""
+    # `enabled`：是否开机自启（systemd 不可用时为 None，前端按"未知"渲染，不猜）
+    rep.enabled = systemd_enabled(unit) if unit_present else None
+    if not current:
+        # 三选二里"没有配置文件"的那条路：如实说明为什么读不到端口
+        rep.note = ("检测到客户端目录与 systemd 单元，但没有找到 current.yaml / config.yaml，"
+                    "所以读不到 socks5/http 监听端口。")
+    # 版本：先看客户端目录自带的二进制，再退回系统 PATH
+    binary = _hy2_binary(d)
     if binary:
         _, out = run([binary, "version"], timeout=8)
-        rep.engine_version = _version_regex(out, r"(v[0-9]+\.[0-9]+\.[0-9]+)")
-    unit = "hysteria-client.service"
-    if systemd_exists(unit):
+        rep.engine_version = (
+            _version_regex(out, r"(?:Version|version)\s*:?\s*(v?[0-9][0-9A-Za-z.\-]*)")
+            or _version_regex(out, r"(v[0-9]+\.[0-9]+\.[0-9]+)"))
+    else:
+        rep.last_error = "hysteria binary not found"
+    if unit_present:
         rep.service_name = unit
         rep.service_status = systemd_state(unit)
-    nodes_dir = _isdir(os.path.join(d, "nodes"))
+    # 局域网接入：客户端在本机开 socks5 / http 端口给本机软件用（服务端角色没有这一段）
+    rep.listen, rep.listen_ports = _hy2_client_listen(current)
+    nodes_dir = _isdir(os.path.join(d, "nodes")) if d else ""
     for path in sorted(glob.glob(os.path.join(nodes_dir or "", "*.yaml"))):
         base = os.path.splitext(os.path.basename(path))[0]
         rep.nodes.append(_node("hysteria2", "client", base, name=base,
                                protocol="hysteria2", transport="quic", security="tls",
                                source=path))
     if current:
+        socks_host, _, socks_port = (rep.listen_ports.get("socks5") or "").rpartition(":")
         rep.nodes.append(_node("hysteria2", "client", "current", name="current",
                                protocol="hysteria2", transport="quic", security="tls",
                                source=current,
-                               status=rep.service_status))
+                               status=rep.service_status,
+                               address=socks_host, port=_int_or_none(socks_port),
+                               extra={"listen": rep.listen,
+                                      "socks5": rep.listen_ports.get("socks5", ""),
+                                      "http": rep.listen_ports.get("http", "")}))
     rep.protocols = ["hysteria2"]
     return rep
+
+
+def _hy2_client_listen(path: str) -> tuple[str, dict]:
+    """客户端配置里的 `socks5:` / `http:` 监听（= 「局域网接入」那两个端口）。
+
+    返回 `(紧凑串, {协议: host:port})`。紧凑串形如
+    `socks5=127.0.0.1:26542;http=127.0.0.1:26543`：一行能进 SQLite 的 TEXT 列、
+    也是日志里人能读的形状；前端 `parseHy2ClientListen()` 按同一口径解析。
+    """
+    text = _read(path)
+    ports: dict[str, str] = {}
+    block = ""
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        # 顶层块开关：`socks5:` / `http:` —— 两者都是"本机代理端口"
+        if not line[:1].isspace() and ":" in line:
+            head = line.split(":", 1)[0].strip()
+            block = head if head in ("socks5", "http") else ""
+            continue
+        if block and line.strip().startswith("listen:"):
+            addr = _yaml_scalar(line.strip().split(":", 1)[1])
+            if addr and block not in ports:
+                ports[block] = addr
+    return ";".join(f"{k}={v}" for k, v in ports.items()), ports
 
 
 def _hy2_listen(path: str) -> tuple[str, int | None]:
@@ -982,6 +1101,10 @@ def detect_all(only_role: str | None = None) -> dict:
             rep = fn()
         except Exception as e:  # noqa: BLE001
             rep = CoreReport(pid, role, last_error=f"probe crashed: {type(e).__name__}: {e}")
+        # 「开机自启」统一在这里补一次：各 probe 只负责登记 unit 名，不必各写一份
+        # `systemctl is-enabled`（一处实现，四个内核口径一致；读不到就保持 None）。
+        if rep.enabled is None and rep.service_name:
+            rep.enabled = systemd_enabled(rep.service_name)
         cores.append(rep.to_dict())
         enumerated.append({"project_id": pid, "role": role})
         nodes.extend(rep.nodes)

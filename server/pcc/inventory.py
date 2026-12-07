@@ -116,6 +116,12 @@ def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
             "last_error": (c.get("last_error") or "")[:2000] or None,
             # 中性说明（不是错误）：与 last_error 分开落库，前端按「说明」渲染
             "status_note": (c.get("status_note") or "")[:600] or None,
+            # 「局域网接入」端口：只有 HY2 客户端角色会填（`socks5=…;http=…`）。
+            # 存在这里而不是让前端现查，是因为它来自探测时的真实配置快照。
+            "listen": (c.get("listen") or "")[:300] or None,
+            # 开机自启：1/0；None = 这台机器判不了（没有 systemd），不伪造
+            "enabled": (None if c.get("enabled") is None
+                        else (1 if c.get("enabled") else 0)),
         }
         existing = ctx.db.q1(
             "SELECT id FROM cores WHERE host_id=? AND project_id=? AND role=?",

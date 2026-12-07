@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import clsx from 'clsx'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   AlertTriangle, ArrowUpCircle, CheckCircle2, CircleSlash, Download, RefreshCw,
@@ -6,18 +7,32 @@ import {
 } from 'lucide-react'
 import { api, fmtTime, KERNEL_LABEL, type ActionDef, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
+import {
+  KERNEL_NAMES, KERNEL_ORDER, buildCoreCards, installSummary, needsScan,
+} from '../lib/coreCards'
 import { actionTarget, consoleUrl } from '../lib/consoleNav'
 import { Badge, Card, CardHeader, ProjectMark, Spinner, StatusPill, useToast } from '../components/ui'
 import { ActionRunner, TaskDrawer } from './ActionRunner'
 
-/** 三个完整管理内核；HY2 不在安装面板内（用户自行 SSH 管理，未安装则不显示） */
-const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
+/** 面板里**必须列出全部四个内核**（含 Hysteria2）。
+ *
+ *  用户报告："「安装缺失」那边也没有缺失选项。不知道是已经装了所以没有缺失、
+ *  只是没显示，还是什么。"
+ *  根因就是这里以前只写死了三个内核，HY2 从来不在列表里；三个都装好时列表为空、
+ *  只留一句"没有缺失的内核"，用户没法判断是"都装好了"还是"这里不显示"。
+ *  现在四个都在（顺序与「内核管理」页同一个常量），并且**全部已安装时有明确文案**
+ *  （见 `installSummary()` → "全部已安装（…）"）。 */
+const MANAGED = KERNEL_ORDER
 
 interface Row {
   kernel: string
   installed: boolean
   version: string
   status: string
+  /** systemd 单元名（HY2 客户端是 hysteria-client.service） */
+  unit: string
+  /** 开机自启：true / false / null(=这台机器判不了) */
+  enabled: boolean | null
   nodeCount: number
   lastCheck: number | null
   action: ActionDef | null
@@ -53,6 +68,8 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   const localHost = useMemo(() => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
 
   const [rows, setRows] = useState<Row[]>([])
+  /** 四核卡模型（与「内核管理」页同源）：用来算「全部已安装 / 缺少 N 个」 */
+  const [cards, setCards] = useState(() => buildCoreCards([], currentRole))
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
@@ -95,8 +112,11 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
         return {
           kernel: k,
           installed: Boolean(core?.installed),
-          version: core?.project_version || '',
+          // 版本：项目版本优先，其次内核二进制版本（HY2 客户端只报得出后者）
+          version: core?.project_version || core?.engine_version || '',
           status: core?.service_status || '',
+          unit: core?.unit || core?.service_name || '',
+          enabled: core?.enabled ?? null,
           nodeCount: core?.node_count ?? 0,
           lastCheck: core?.last_check ?? null,
           action: want,
@@ -106,12 +126,29 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
         }
       })
       setRows(list)
+      // 四核卡模型与「内核管理」页共用一份实现（纯函数，测试可直接断言）
+      setCards(buildCoreCards(cs.cores ?? [], currentRole))
     } finally {
       setLoading(false)
     }
   }, [currentRole, localHost, projects])
 
   useEffect(() => { void load() }, [load])
+
+  /** 首次进入自动清点一次：`/api/hosts/{id}/cores` 读的是 DB 快照。
+   *
+   *  不这么做的话，「安装缺失」永远复述上一次清点的结果 —— 用户看到"没有缺失项"
+   *  其实可能是"快照太旧"（HY2 客户端明明装着却显示未安装就是这么来的）。
+   *  `needsScan()` 2 分钟内不重复清点，避免反复挂载时打爆探测。 */
+  const autoScanRef = React.useRef(false)
+  useEffect(() => {
+    if (autoScanRef.current || !localHost || localHost.kind !== 'local') return
+    autoScanRef.current = true
+    if (!needsScan(localHost.last_scan_at)) return
+    api.post<{ cores?: number }>(`/api/hosts/${localHost.id}/scan`)
+      .then(() => load())
+      .catch(() => { /* 清点失败就用现有快照，页面照常显示 + 可手动刷新 */ })
+  }, [localHost, load])
 
   const missing = rows.filter((r) => !r.installed && r.action)
 
@@ -179,7 +216,12 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   }, [isPty, navigate, localHost, currentRole])
 
   const installAll = async () => {
-    if (!missing.length) { push('info', '没有缺失的内核'); return }
+    if (!missing.length) {
+      push('info', allInstalled
+        ? `${installSummary(cards)}——没有缺失项`
+        : '没有缺失的内核（未安装的那几个没有登记安装动作，请看行内的「无入口」）')
+      return
+    }
     const interactive = missing.filter((r) => isPty(r.kernel, r.action))
     const scripted = missing.filter((r) => !isPty(r.kernel, r.action))
 
@@ -205,7 +247,10 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
     return <div className="flex h-24 items-center justify-center gap-2 text-[12.5px] text-muted"><Spinner /> 读取安装状态…</div>
   }
 
-  const allInstalled = rows.every((r) => r.installed)
+  const allInstalled = rows.length > 0 && rows.every((r) => r.installed)
+  /** 「全部已安装（四个名字）」/「缺少 N 个：…」——**必须始终有一句话**，不留白 */
+  const summary = installSummary(cards.length ? cards : buildCoreCards([], currentRole))
+  const uninstalled = rows.filter((r) => !r.installed)
 
   return (
     <>
@@ -215,15 +260,18 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           icon={<ServerCog size={13} />}
           dense={compact}
           subtitle={allInstalled
-            ? '三个内核都已安装；重装 / 更新 / 卸载用每一行的按钮 —— 都只影响这一个内核'
-            : `缺少 ${rows.filter((r) => !r.installed).length} 个内核；安装调用的是各项目自己的安装脚本`}
+            ? `${summary}；重装 / 更新 / 卸载用每一行的按钮 —— 都只影响这一个内核`
+            : `${summary}；安装调用的是各项目自己的安装脚本`}
           right={
             <div className="flex items-center gap-1.5">
               <button className="btn-ghost btn-sm" onClick={() => void load()}>
                 <RefreshCw size={12} /> 刷新
               </button>
               <button className="btn-primary btn-sm" onClick={() => void installAll()}
-                disabled={!!busy || missing.length === 0}>
+                disabled={!!busy || missing.length === 0}
+                title={missing.length === 0
+                  ? (allInstalled ? `${summary}——没有缺失项` : '未安装的内核没有登记安装动作')
+                  : `依次安装：${missing.map((r) => KERNEL_NAMES[r.kernel] ?? r.kernel).join('、')}`}>
                 {busy ? <Spinner /> : <Download size={13} />} 一键安装缺失（{missing.length}）
               </button>
             </div>
@@ -234,8 +282,8 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
         <div className="grid gap-2 border-b border-line px-4 py-2.5 sm:grid-cols-2">
           <div className="flex items-start gap-1.5 text-[11px] leading-relaxed text-muted">
             <ShieldCheck size={12} className="mt-0.5 shrink-0 text-ok" />
-            <span><b className="text-ink">这张卡只会动这三个内核</b>（xray / mihomo / sing-box）：
-              调它们各自的安装脚本装二进制与服务单元。节点、证书、端口配置不在这一层。</span>
+            <span><b className="text-ink">这张卡只会动这四个内核</b>（Xray / Mihomo / Sing-box / Hysteria2，
+              含 HY2 客户端）：调它们各自的安装脚本装二进制与服务单元。节点、证书、端口配置不在这一层。</span>
           </div>
           <div className="flex items-start gap-1.5 text-[11px] leading-relaxed text-faint">
             <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
@@ -244,22 +292,46 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
               更新要在这台机器上跑 <span className="font-mono">install.sh --mode update</span> —— 那条命令不影响内核。</span>
           </div>
         </div>
+        {/* 状态条：**这一行是「安装缺失」不再留白的关键**。
+            以前四个内核的三个装好、HY2 根本不在列表里时，面板上什么都没有，
+            用户无法判断"是都装好了还是这里不显示"。现在无论哪种状态都有一句话。 */}
+        <div className={clsx('flex flex-wrap items-center gap-2 border-b border-line px-4 py-2 text-[11.5px]',
+          allInstalled ? 'bg-ok-soft/40' : 'bg-warn-soft/30')}>
+          {allInstalled
+            ? <CheckCircle2 size={13} className="shrink-0 text-ok" />
+            : <AlertTriangle size={13} className="shrink-0 text-warn" />}
+          <span className="font-medium text-ink">{summary}</span>
+          <span className="text-faint">·</span>
+          <span className="text-muted">
+            {allInstalled
+              ? '四个内核都在本机；下面每一行仍然可以单独重装 / 更新 / 卸载'
+              : `未安装：${uninstalled.map((r) => KERNEL_NAMES[r.kernel] ?? r.kernel).join('、')}`}
+          </span>
+        </div>
         <div className="divide-y divide-line">
           {rows.map((r) => (
             <div key={r.kernel} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
               <ProjectMark projectId={r.kernel} name={KERNEL_LABEL[r.kernel]} size="sm" />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[12.5px] font-medium">{KERNEL_LABEL[r.kernel]}</span>
                   {r.installed
                     ? <StatusPill state={r.status} />
                     : <Badge tone="warn">未安装</Badge>}
+                  {r.installed && r.enabled != null && (
+                    <span className={clsx('text-[10.5px]', r.enabled ? 'text-ok' : 'text-warn')}>
+                      开机自启：{r.enabled ? '已启用' : '未启用'}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-0.5 truncate text-[10.5px] text-faint">
                   {r.installed
                     ? `${r.version || '版本未知'} · ${r.nodeCount} 节点${r.lastCheck ? ' · ' + fmtTime(r.lastCheck) : ''}`
-                    : (r.action ? `安装入口：${r.action.title}` : '该项目未登记安装动作')}
+                    : (r.action ? `安装入口：${r.action.title}` : '该项目未登记安装动作（没有网页安装入口）')}
                 </div>
+                {r.installed && r.unit && (
+                  <div className="truncate font-mono text-[10px] text-faint">{r.unit}</div>
+                )}
               </div>
               {r.installed ? (
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -295,8 +367,9 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                   {isPty(r.kernel, r.action) ? ' 安装（终端）' : ' 安装'}
                 </button>
               ) : (
-                <span className="flex items-center gap-1 text-[11px] text-faint">
-                  <CircleSlash size={12} /> 无入口
+                <span className="flex items-center gap-1 text-[11px] text-faint"
+                  title="这个内核未安装，而清单里没有登记该角色的安装动作；只能用内核自己的脚本/菜单装">
+                  <CircleSlash size={12} /> 未安装 · 无网页安装入口
                 </span>
               )}
             </div>

@@ -23,7 +23,8 @@ import {
 } from '../components/ui'
 import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
 import {
-  Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2NodesTab, Hy2ShuntTab,
+  Hy2ClientAccessCard, Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2NodesTab,
+  Hy2ShuntTab,
 } from '../components/Hy2Workspace'
 import { Hy2Doctor } from '../components/Hy2Doctor'
 
@@ -898,6 +899,16 @@ export default function KernelWorkspace() {
               onUpdatePcc={() => setCmdSpec(pccUpdateSpec({
                 version: pcc?.version ?? '', role: currentRole }))}
             />
+            {/* 客户端角色的 HY2：先把**局域网接入**（socks5/http 端口）+ 服务状态摆出来。
+                放在概览最上面，是因为用户点进工作区想干的第一件事就是"我的代理端口是多少、
+                服务在不在跑"。启停仍归顶部常用操作条（唯一实现），这里只指路。 */}
+            {isHy2 && currentRole === 'client' && (
+              <Hy2ClientAccessCard
+                core={core}
+                onGotoLogs={() => setTab('logs')}
+                onGotoSetup={() => navigate('/setup')}
+              />
+            )}
             <OverviewTab project={project} core={core} nodes={nodes} readonly={readonly}
               onRun={runAction} currentRole={currentRole}
               panel={panel} />

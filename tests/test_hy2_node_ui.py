@@ -47,8 +47,12 @@ class NodesTabMergeTest(unittest.TestCase):
         self.hy2 = _read(WEB, "components", "Hy2Workspace.tsx")
 
     def test_nodes_tab_renders_the_kctl_node_panel_for_hysteria2(self):
-        self.assertIn("import {\n  Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2NodesTab, Hy2ShuntTab,\n} from '../components/Hy2Workspace'",
-                      self.workspace)
+        # 导入表随「局域网接入」卡长大（2026-12-07：客户端角色要有 socks5/http 端口卡），
+        # 断言"这几个组件都来自同一个模块"，不再钉死一行的换行位置。
+        self.assertIn("from '../components/Hy2Workspace'", self.workspace)
+        for comp in ('Hy2FeaturesCard', 'Hy2IntroBar', 'Hy2NodesRelayTab',
+                     'Hy2NodesTab', 'Hy2ShuntTab', 'Hy2ClientAccessCard'):
+            self.assertIn(comp, self.workspace, f"工作区必须导入 {comp}")
         body = self.workspace[self.workspace.index("const activeTab: TabId ="):]
         self.assertIn("{activeTab === 'nodes' && (", body)
         self.assertIn("isHy2 ? <Hy2NodesTab /> : (", body)

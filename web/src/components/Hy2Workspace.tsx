@@ -1,10 +1,12 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import clsx from 'clsx'
 import {
-  AlertTriangle, ArrowRightLeft, CheckCircle2, Copy, Info, ListTree, Lock, Play, Plus,
-  RefreshCw, RotateCw, Route, Share2, ShieldQuestion, Sparkles, Square, Trash2, XCircle,
+  AlertTriangle, ArrowRightLeft, CheckCircle2, Copy, Download, Info, ListTree, Lock, Play, Plus,
+  Power, RefreshCw, RotateCw, Route, ScrollText, Share2, ShieldQuestion, Sparkles, Square,
+  Trash2, Wifi, XCircle,
 } from 'lucide-react'
-import { api, ApiError, type Role } from '../lib/api'
+import { api, ApiError, type CoreState, type Role } from '../lib/api'
+import { lanShareHint, listenRowLabel, parseHy2ClientListen } from '../lib/coreCards'
 import {
   Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, RiskBadge, Spinner,
 } from './ui'
@@ -297,6 +299,83 @@ function CreateHelp({ field }: { field: keyof typeof CREATE_HELP }) {
   if (!h) return null
   return <Help name={h.name} what={h.what} when={h.when} risk={h.risk}
     source={`FEATURES.zh.md ${h.section}`} />
+}
+
+/* ------------------------------------------------------------------ 客户端：局域网接入 */
+/** 「局域网接入」= 客户端角色**唯一**真正对外提供的东西：socks5 / http 两个端口。
+ *
+ *  用户反馈（客户端角色）："内核管理那边压根看不见内核"。修好检测之后还差一步：
+ *  进了 HY2 客户端工作区，必须能一眼看到「这台机器给本机软件开了哪个端口」，
+ *  否则工作区等于只有一堆按钮。所以这张卡固定显示四件事：
+ *    ① 服务状态（单元 + 运行中/未运行 + 开机自启）
+ *    ② 局域网接入端口（从 current.yaml 的 socks5/listen、http/listen 真读出来的）
+ *    ③ 启停在哪（顶部常用操作条，唯一实现，不在这里重复一份按钮）
+ *    ④ 日志在哪（「日志」Tab）
+ *
+ *  端口来自 `GET /api/cores` 的 `listen` 列（后端 `readers.probe_hysteria2('client')`
+ *  读配置时落库），与本卡解析口径同源：`lib/coreCards.parseHy2ClientListen()`。 */
+export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
+  { core: CoreState | null
+    onGotoLogs?: () => void
+    onGotoSetup?: () => void }) {
+  const rows = parseHy2ClientListen(core?.listen)
+  const installed = Boolean(core?.installed)
+  const status = (core?.service_status ?? '').toLowerCase()
+  const running = ['active', 'running', 'enabled'].includes(status)
+  const enabled = core?.enabled
+  return (
+    <Card>
+      <CardHeader title="局域网接入（socks5 / http）" icon={<Wifi size={13} />} dense
+        subtitle="客户端在本机开代理端口给本机软件用；节点是「连别人」的那一步" />
+      <div className="grid gap-3 p-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <KV k="服务状态" v={<span className="flex items-center justify-end gap-1.5">
+            {installed
+              ? <Badge tone={running ? 'ok' : 'warn'} dot>{running ? '运行中' : (core?.service_status || '未运行')}</Badge>
+              : <Badge tone="warn">未安装</Badge>}
+          </span>} />
+          <KV k="服务单元" v={core?.unit || core?.service_name || 'hysteria-client.service'} mono />
+          <KV k="开机自启" v={enabled == null
+            ? (installed ? <span className="text-faint">未知（本机读不到 systemd）</span> : <span className="text-faint">—</span>)
+            : <Badge tone={enabled ? 'ok' : 'warn'}>{enabled ? '已启用' : '未启用'}</Badge>} />
+          <KV k="客户端目录" v={core?.install_dir || '—'} mono />
+        </div>
+        <div className="space-y-1.5">
+          <div className="text-[11.5px] font-medium text-ink">
+            本机代理端口{rows.length ? `（${rows.length} 个）` : ''}
+          </div>
+          {rows.length === 0 ? (
+            <div className="rounded-md border border-line bg-elevated px-2 py-1.5 text-[11px] leading-relaxed text-muted">
+              {installed
+                ? '配置里没有读到 socks5 / http 监听（current.yaml 里没有这两段，或还没导入节点）。'
+                : '这个内核没在本机检测到，所以没有端口可读。'}
+            </div>
+          ) : rows.map((r) => (
+            <div key={r.kind} className="flex items-center justify-between rounded-md border border-line bg-elevated px-2 py-1.5">
+              <Badge tone="accent">{(r.kind || '').toUpperCase()}</Badge>
+              <span className="font-mono text-[11px]">{listenRowLabel(r).replace(/^[A-Z0-9]+ /, '')}</span>
+            </div>
+          ))}
+          <div className="text-[10.5px] leading-relaxed text-faint">{lanShareHint(rows)}</div>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-2 text-[11px] text-muted">
+        <Power size={12} className="text-accent" />
+        <span>启停：用上方<b className="text-ink">「常用操作」</b>条的 启动 / 停止 / 重启（只重启
+          <span className="font-mono"> hysteria-client.service</span>，不影响其它服务）。</span>
+        {onGotoLogs && (
+          <button className="btn-ghost btn-sm ml-auto" onClick={onGotoLogs}>
+            <ScrollText size={12} /> 看日志
+          </button>
+        )}
+        {!installed && onGotoSetup && (
+          <button className="btn-outline btn-sm" onClick={onGotoSetup}>
+            <Download size={12} /> 去安装
+          </button>
+        )}
+      </div>
+    </Card>
+  )
 }
 
 /* ------------------------------------------------------------------ 顶部说明条 */

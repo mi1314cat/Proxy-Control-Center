@@ -595,6 +595,15 @@ def _core_public(row) -> dict:
     d["installed"] = bool(d.get("installed"))
     d["config_valid"] = (None if d.get("config_valid") is None
                          else bool(d.get("config_valid")))
+    # 开机自启：三态（已启用 / 未启用 / 本机判不了），不要压成 bool 丢信息
+    d["enabled"] = None if d.get("enabled") is None else bool(d.get("enabled"))
+    # 「内核版本」的**显示口径**收在这里，别让每个前端各自拼：
+    #   engine_version（内核二进制，如 `v2.12.3`）优先；没有才退回 project_version。
+    # 两个原始字段都保留（原样），这样"项目版本 vs 内核版本"要分辨时还有据可查；
+    # `version` 只取版本号本体（xray 的 `Xray 26.3.27 (…) d2758a0 …` → `26.3.27`），
+    # 四个内核的口径因此一致。
+    raw_version = d.get("engine_version") or d.get("project_version") or ""
+    d["version"] = readers.short_version(raw_version) or None
     return d
 
 

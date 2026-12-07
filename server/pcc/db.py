@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS cores (
   last_check       REAL,
   last_error       TEXT,
   status_note      TEXT,                   -- 中性说明（不是错误）：如 HY2 多节点状态解释
+  listen           TEXT,                   -- 局域网接入端口（HY2 客户端）：socks5=…;http=…
+  enabled          INTEGER,                -- 开机自启：1/0；NULL = 本机判不了
   UNIQUE(host_id, project_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_cores_host ON cores(host_id);
@@ -373,6 +375,15 @@ class Database:
             # 塞进 last_error 会被前端当告警、被日志当故障统计。
             self._add_column(c, "cores", "status_note",
                              "ALTER TABLE cores ADD COLUMN status_note TEXT")
+
+            # --- v6: 客户端「局域网接入」与开机自启 --------------------------------
+            # HY2 客户端角色（以及将来的其它客户端内核）需要在「内核管理 → 工作区」
+            # 显示 socks5/http 端口。端口来自探测时的真实配置，所以落到 cores 一行里；
+            # `enabled` 单独一列而不是塞进 status_note，是因为它是布尔读数、要能筛查。
+            self._add_column(c, "cores", "listen",
+                             "ALTER TABLE cores ADD COLUMN listen TEXT")
+            self._add_column(c, "cores", "enabled",
+                             "ALTER TABLE cores ADD COLUMN enabled INTEGER")
 
             # 版本号必须随迁移一起推进；只增不减，且写入真实值。
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
