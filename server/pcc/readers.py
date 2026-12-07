@@ -132,6 +132,59 @@ def systemd_enabled(unit: str) -> bool | None:
     return None
 
 
+#: 内核健康度的四个取值（与前端 `CoreCard.stateHealth` 同源）。
+#:   ok             四件套齐全（单元文件 / ExecStart 指向的二进制 / 安装目录 / 配置），
+#:                  单元 active 或"装好但停着"都算 —— 停着不是病（HY2 建节点故意不启动）。
+#:   failed         单元文件在、systemd 判定 failed（启动失败）。
+#:   half_installed 零件不齐：有单元没二进制、有目录没单元、有二进制没目录…… 典型来源
+#:                  就是"卸载/安装删到一半终端断开"。
+#:   unknown        判不了：没有 systemd、探测失败、或本机根本没有安装痕迹。
+HEALTH_OK = "ok"
+HEALTH_FAILED = "failed"
+HEALTH_HALF = "half_installed"
+HEALTH_UNKNOWN = "unknown"
+HEALTH_VALUES = (HEALTH_OK, HEALTH_FAILED, HEALTH_HALF, HEALTH_UNKNOWN)
+
+
+def health_state(*, unit: str = "", unit_exists: bool = False,
+                 unit_state: str = "", binary: str = "", install_dir: str = "",
+                 probe_ok: bool = True) -> tuple[str, str]:
+    """内核健康度判定（**纯函数**，四内核共用；测试直接断言四种结果）。
+
+    为什么单独抽出来：RN 上 2026-12-07 那次"卸载删到一半终端断开"，PCC 一直显示
+    "运行中 / 已安装 · 未运行"，用户完全看不出**内核二进制已经被删、单元还挂在
+    failed**。判定依据只有一条：**这套安装的零件是否齐全**，缺一件就不是 ok。
+
+    注意 `active` **不**进判定：服务停着（inactive）是正常形态（HY2 建完节点故意
+    不启动、用户手动停服都算），把它判成 half_installed 会让四张卡天天飘红。
+    active/failed 由 systemd 状态列单独表达。
+    """
+    if not probe_ok:
+        return HEALTH_UNKNOWN, "探测失败，这台机器的内核状态判不了"
+    has_unit = bool(unit_exists)
+    has_bin = bool(binary)
+    has_dir = bool(install_dir)
+    if not (has_unit or has_bin or has_dir):
+        return HEALTH_UNKNOWN, ""
+    # 「只剩数据」：--keep-data 卸载后的正常形态（conf/out 留着、内核与单元都没了）。
+    # 这不是半安装，不能飘红，否则"按内核语义保留数据"反而会被当成故障。
+    if not has_unit and not has_bin:
+        return HEALTH_UNKNOWN, "已卸载，仅保留数据（conf/out）；没有单元也没有内核二进制"
+    missing = []
+    if not has_dir:
+        missing.append("安装目录")
+    if not has_bin:
+        missing.append("ExecStart 指向的内核二进制")
+    if not has_unit:
+        missing.append("systemd 单元文件")
+    if missing:
+        return HEALTH_HALF, ("缺 " + "、".join(missing) +
+                             "（安装不完整，或卸载/安装只做了一半）")
+    if (unit_state or "").strip().lower() == "failed":
+        return HEALTH_FAILED, f"单元 {unit or '—'} 处于 failed（systemd 判定启动失败）"
+    return HEALTH_OK, ""
+
+
 def _first_line(text: str) -> str:
     for line in (text or "").splitlines():
         line = line.strip()
@@ -194,6 +247,12 @@ class CoreReport:
     listen: str = ""
     #: `listen` 的结构化形式 `{协议: host:port}`（落库只存紧凑串，这里给调用方用）
     listen_ports: dict = field(default_factory=dict)
+    #: 健康度：ok / failed / half_installed / unknown（见 `health_state()`）。
+    #: 与 `installed` **分开**：卸载到一半时 installed 可能仍是 False，但 health 必须是
+    #: half_installed —— 否则前端只能显示"未安装"，用户看不出还有残留要清。
+    state_health: str = HEALTH_UNKNOWN
+    #: 一句话说明 health 为什么是这个值（空的 = 正常，无需解释）。
+    health_reason: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -212,6 +271,8 @@ class CoreReport:
             "config_valid": self.config_valid,
             "last_error": self.last_error or None,
             "status_note": self.note or None,
+            "state_health": self.state_health,
+            "health_reason": self.health_reason or None,
             "node_count": len(self.nodes),
         }
 
@@ -249,6 +310,25 @@ def _xray_protocols_from(name: str, stream: dict, protocol: str) -> tuple[str, s
     return protocol or "", network, security
 
 
+def _xray_server_binary(install_dir: str) -> str:
+    """服务端角色的内核二进制：优先安装目录里的 `xrayls`。
+
+    为什么不再对 `/root/catmi/xray` 回退到 `/usr/local/bin/xray`：那是**另一套**
+    （官方 xray-core）二进制，混在一起会让"catmi 这套卸干净了没有"失去判据 ——
+    RN 上 xrayls 被删后，旧逻辑靠 /usr/local/bin/xray 仍然报"已安装"。
+    非 catmi 布局（/opt/xray、/usr/local/etc/xray）才允许回退到系统路径。
+    """
+    for cand in (os.path.join(install_dir, "xrayls") if install_dir else "",
+                 os.path.join(install_dir, "xray") if install_dir else ""):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    if install_dir and not install_dir.startswith("/root/catmi/"):
+        for cand in ("/usr/local/bin/xray", "/usr/bin/xray"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return ""
+
+
 def probe_xray_server() -> CoreReport:
     rep = CoreReport("xray", "server")
     d = _isdir(*XRAY_SERVER_DIRS)
@@ -263,12 +343,25 @@ def probe_xray_server() -> CoreReport:
         rep.config_path = conf_dir
     elif conf_file:
         rep.config_path = conf_file
-    rep.installed = bool(conf_dir or conf_file)
+    binary = _xray_server_binary(d)
+    # 「装了」= 配置在 **且** 内核二进制在。旧口径只看 conf 目录，于是 RN 上
+    # 2026-12-07 卸载把 xrayls 二进制删掉后，PCC 仍显示「已安装」—— 半成品被
+    # 当成正常安装，这正是用户报告"看不出删到一半"的根因之一。
+    rep.installed = bool((conf_dir or conf_file) and binary)
     if not rep.installed:
+        # 装没装判失败时**仍要**把单元与健康度算出来：half_installed 必须可见。
+        for unit in ("xrayls.service", "xray.service"):
+            if systemd_exists(unit):
+                rep.service_name = unit
+                rep.service_status = systemd_state(unit)
+                rep.unit = unit
+                break
+        rep.state_health, rep.health_reason = health_state(
+            unit=rep.service_name, unit_exists=bool(rep.service_name),
+            unit_state=rep.service_status, binary=binary, install_dir=d)
         return rep
 
     rep.project_version = _first_line(_read(os.path.join(d, ".panel", "VERSION")))
-    binary = _xray_binary(d)
     if binary:
         _, out = run([binary, "version"], timeout=8)
         rep.engine_version = (_version_regex(out, r"Xray\s+([0-9][0-9A-Za-z.\-]+)")
@@ -278,12 +371,18 @@ def probe_xray_server() -> CoreReport:
     else:
         rep.last_error = "xray binary not found in install dir or PATH"
 
+    unit_exists = False
     for unit in ("xrayls.service", "xray.service"):
         if systemd_exists(unit):
+            unit_exists = True
             rep.service_name = unit
             rep.service_status = systemd_state(unit)
             if rep.service_status in ("active", "failed"):
                 break
+    rep.unit = rep.service_name
+    rep.state_health, rep.health_reason = health_state(
+        unit=rep.service_name, unit_exists=unit_exists,
+        unit_state=rep.service_status, binary=binary, install_dir=d)
 
     protos: set[str] = set()
     files = sorted(glob.glob(os.path.join(conf_dir, "*.json"))) if conf_dir else [conf_file]
@@ -338,6 +437,13 @@ def probe_xray_client() -> CoreReport:
             rep.install_dir = d
             rep.installed = True
             rep.config_path = "/usr/local/etc/xray/config.json"
+            rep.state_health, rep.health_reason = health_state(
+                unit="xray-client.service", unit_exists=True,
+                unit_state=systemd_state("xray-client.service"),
+                binary=_xray_binary(d),
+                install_dir=os.path.dirname("/usr/local/etc/xray/config.json"))
+            rep.service_name = "xray-client.service"
+            rep.service_status = systemd_state("xray-client.service")
         return rep
     rep.install_dir = d
     rep.project_version = _first_line(_read(os.path.join(d, "VERSION")))
@@ -346,11 +452,13 @@ def probe_xray_client() -> CoreReport:
     rep.config_path = nodes_dir or conf_dir
     rep.installed = bool(nodes_dir or conf_dir or os.path.isdir(os.path.join(d, "bin")))
     binary = _xray_binary(d) or _exists(os.path.join(d, "bin", "xray"))
+    unit_exists = False
     if binary:
         _, out = run([binary, "version"], timeout=8)
         rep.engine_version = _first_line(out)
     for unit in ("xray-client.service", "browser-dialer-panel.service"):
         if systemd_exists(unit):
+            unit_exists = True
             if unit == "xray-client.service" or not rep.service_name:
                 rep.service_name = unit if unit == "xray-client.service" else rep.service_name
             if not rep.service_name:
@@ -360,6 +468,10 @@ def probe_xray_client() -> CoreReport:
                 break
     if rep.service_name and not rep.service_status:
         rep.service_status = systemd_state(rep.service_name)
+    rep.unit = rep.service_name
+    rep.state_health, rep.health_reason = health_state(
+        unit=rep.service_name, unit_exists=unit_exists,
+        unit_state=rep.service_status, binary=binary, install_dir=d)
 
     protos = set()
     for path in sorted(glob.glob(os.path.join(nodes_dir or "", "*.json")))[:500]:
@@ -490,6 +602,16 @@ def probe_mihomo(role: str) -> CoreReport:
     rep.config_path = os.path.join(conf, "config.yaml")
     rep.installed = os.path.isfile(rep.config_path)
     if not rep.installed:
+        # 目录在、配置不在：可能只装了一半（安装中断），也可能卸载后剩的壳。
+        _bin0 = _mihomo_binary(d)
+        _u0 = ("mihomo.service" if role == "server" else "mihomo-client.service")
+        _ue0 = systemd_exists(_u0)
+        rep.service_name = _u0 if _ue0 else ""
+        rep.service_status = systemd_state(_u0) if _ue0 else ""
+        rep.unit = rep.service_name
+        rep.state_health, rep.health_reason = health_state(
+            unit=_u0, unit_exists=_ue0, unit_state=rep.service_status,
+            binary=_bin0, install_dir=d)
         return rep
 
     # project version: the repo keeps src/VERSION; deployed copies may not
@@ -518,9 +640,14 @@ def probe_mihomo(role: str) -> CoreReport:
         rep.last_error = "mihomo binary not found"
 
     unit = "mihomo.service" if role == "server" else "mihomo-client.service"
-    if systemd_exists(unit):
+    unit_exists = systemd_exists(unit)
+    if unit_exists:
         rep.service_name = unit
         rep.service_status = systemd_state(unit)
+    rep.unit = rep.service_name
+    rep.state_health, rep.health_reason = health_state(
+        unit=unit, unit_exists=unit_exists, unit_state=rep.service_status,
+        binary=binary, install_dir=d)
 
     # listeners live in config.yaml; per-node fragments live in conf/config.d/
     listeners = _yaml_listeners(_read(rep.config_path))
@@ -602,6 +729,15 @@ def probe_singbox(role: str) -> CoreReport:
     rep.config_path = conf_dirs[0] if conf_dirs else single
     rep.installed = bool(conf_dirs or single)
     if not rep.installed:
+        _bin0 = _sb_binary(d)
+        _u0 = "sing-box.service" if role == "server" else "sb-client.service"
+        _ue0 = systemd_exists(_u0)
+        rep.service_name = _u0 if _ue0 else ""
+        rep.service_status = systemd_state(_u0) if _ue0 else ""
+        rep.unit = rep.service_name
+        rep.state_health, rep.health_reason = health_state(
+            unit=_u0, unit_exists=_ue0, unit_state=rep.service_status,
+            binary=_bin0, install_dir=d)
         return rep
 
     rep.project_version = _first_line(_read(os.path.join(d, "VERSION")))
@@ -615,9 +751,14 @@ def probe_singbox(role: str) -> CoreReport:
         rep.last_error = "sing-box binary not found"
 
     unit = "sing-box.service" if role == "server" else "sb-client.service"
-    if systemd_exists(unit):
+    unit_exists = systemd_exists(unit)
+    if unit_exists:
         rep.service_name = unit
         rep.service_status = systemd_state(unit)
+    rep.unit = rep.service_name
+    rep.state_health, rep.health_reason = health_state(
+        unit=unit, unit_exists=unit_exists, unit_state=rep.service_status,
+        binary=binary, install_dir=d)
 
     protos: set[str] = set()
     seen_keys: set[str] = set()
@@ -751,7 +892,9 @@ def probe_hysteria2(role: str) -> CoreReport:
         # per-node units hysteria-server@<name>.service; config.yaml = default node
         default_present = bool(cfg)
         unit = "hysteria-server.service"
+        any_unit = False
         if default_present and systemd_exists(unit):
+            any_unit = True
             rep.service_name = unit
             rep.service_status = systemd_state(unit)
         protos = {"hysteria2"}
@@ -766,6 +909,8 @@ def probe_hysteria2(role: str) -> CoreReport:
             listen, port = _hy2_listen(path)
             nunit = f"hysteria-server@{base}.service"
             st = systemd_state(nunit) if systemd_exists(nunit) else ""
+            if st:
+                any_unit = True
             rep.nodes.append(_node("hysteria2", role, base, name=base,
                                    protocol="hysteria2", transport="quic",
                                    security="tls", address=listen, port=port,
@@ -789,6 +934,11 @@ def probe_hysteria2(role: str) -> CoreReport:
             rep.note = hy2_fleet_note(systemd_state(unit), len(active_nodes),
                                       str(active_nodes[0].get("name") or ""))
         rep.protocols = sorted(protos)
+        rep.unit = rep.service_name
+        rep.state_health, rep.health_reason = health_state(
+            unit=rep.service_name, unit_exists=any_unit,
+            unit_state=rep.service_status, binary=binary,
+            install_dir=rep.install_dir)
         m = re.search(r"Version:\s*([0-9][0-9A-Za-z.\-]+)", _read(_exists(
             "/root/catmi/hy2/hy2-panel-b.sh") or ""))
         if m:
@@ -818,6 +968,13 @@ def probe_hysteria2(role: str) -> CoreReport:
     rep.config_path = current or d
     rep.installed = sum(1 for ok in facts.values() if ok) >= HY2_CLIENT_MIN_FACTS
     if not rep.installed:
+        # 三条事实不齐：可能只装了一半（例如单元删了、目录还在），health 必须照报。
+        rep.service_name = unit if unit_present else ""
+        rep.service_status = systemd_state(unit) if unit_present else ""
+        rep.unit = rep.service_name
+        rep.state_health, rep.health_reason = health_state(
+            unit=unit, unit_exists=unit_present, unit_state=rep.service_status,
+            binary=_hy2_binary(d), install_dir=d)
         return rep
     rep.unit = unit if unit_present else ""
     # `enabled`：是否开机自启（systemd 不可用时为 None，前端按"未知"渲染，不猜）
@@ -857,6 +1014,10 @@ def probe_hysteria2(role: str) -> CoreReport:
                                       "socks5": rep.listen_ports.get("socks5", ""),
                                       "http": rep.listen_ports.get("http", "")}))
     rep.protocols = ["hysteria2"]
+    rep.unit = rep.service_name or (unit if unit_present else "")
+    rep.state_health, rep.health_reason = health_state(
+        unit=unit, unit_exists=unit_present, unit_state=rep.service_status,
+        binary=binary, install_dir=d)
     return rep
 
 

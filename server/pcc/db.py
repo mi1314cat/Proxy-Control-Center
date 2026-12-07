@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -88,9 +88,31 @@ CREATE TABLE IF NOT EXISTS cores (
   status_note      TEXT,                   -- 中性说明（不是错误）：如 HY2 多节点状态解释
   listen           TEXT,                   -- 局域网接入端口（HY2 客户端）：socks5=…;http=…
   enabled          INTEGER,                -- 开机自启：1/0；NULL = 本机判不了
+  state_health     TEXT,                   -- ok | failed | half_installed | unknown
+  health_reason    TEXT,                   -- 为什么是这个健康度（空的 = 正常）
   UNIQUE(host_id, project_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_cores_host ON cores(host_id);
+
+-- 动作（尤其网页终端里的卸载/安装）进行中的**持久**登记。
+-- 会话本身在内存里，刷新页面就没了；这张表让"上次操作没做完、终端断了"能跨刷新显示。
+CREATE TABLE IF NOT EXISTS action_runs (
+  id           TEXT PRIMARY KEY,
+  host_id      TEXT,
+  project_id   TEXT,
+  role         TEXT,
+  action_id    TEXT NOT NULL,
+  title        TEXT,
+  session_id   TEXT,
+  actor        TEXT,
+  state        TEXT NOT NULL DEFAULT 'in_progress',  -- in_progress|done|failed|interrupted
+  reason       TEXT,
+  exit_code    INTEGER,
+  started_at   REAL NOT NULL,
+  ended_at     REAL
+);
+CREATE INDEX IF NOT EXISTS idx_action_runs_state ON action_runs(state);
+CREATE INDEX IF NOT EXISTS idx_action_runs_host ON action_runs(host_id);
 
 CREATE TABLE IF NOT EXISTS nodes (
   id                    TEXT PRIMARY KEY,
@@ -385,6 +407,15 @@ class Database:
             self._add_column(c, "cores", "enabled",
                              "ALTER TABLE cores ADD COLUMN enabled INTEGER")
 
+            # --- v7: 内核健康度（半安装/失败必须可见）+ 动作进行中登记 ------------
+            # `state_health` 是用户明确要的四个取值（ok/failed/half_installed/unknown）：
+            # RN 上 2026-12-07 "卸载删到一半终端断开"后，卡片仍显示"已安装/运行中"，
+            # 用户根本看不出内核二进制已经被删、单元还挂着 failed。
+            self._add_column(c, "cores", "state_health",
+                             "ALTER TABLE cores ADD COLUMN state_health TEXT")
+            self._add_column(c, "cores", "health_reason",
+                             "ALTER TABLE cores ADD COLUMN health_reason TEXT")
+
             # 版本号必须随迁移一起推进；只增不减，且写入真实值。
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             if row is None:
@@ -405,6 +436,12 @@ class Database:
             c.execute(
                 "UPDATE tasks SET state='failed', error=COALESCE(error,'server restarted while task was in flight'),"
                 " ended_at=? WHERE state IN ('dispatched','running')", (time.time(),))
+            # 进程被杀/重启时仍在 in_progress 的 PTY 动作一律改判 interrupted：
+            # 会话在内存里已经没了，继续显示"进行中"就是骗人。
+            c.execute(
+                "UPDATE action_runs SET state='interrupted', "
+                "reason=COALESCE(reason,'PCC 重启时会话已丢失'), ended_at=? "
+                "WHERE state='in_progress'", (time.time(),))
 
     @staticmethod
     def _add_column(c: sqlite3.Connection, table: str, column: str, ddl: str) -> None:

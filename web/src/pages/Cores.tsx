@@ -2,14 +2,19 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Boxes, ChevronRight, Download, RefreshCw, TerminalSquare,
+  AlertTriangle, Boxes, ChevronRight, Download, RefreshCw, RotateCcw, TerminalSquare,
+  Trash2,
 } from 'lucide-react'
-import { api, fmtTime, KERNEL_LABEL, type CoreState, type Host, type ProjectDef } from '../lib/api'
+import {
+  api, fmtTime, KERNEL_LABEL, type CoreState, type Host, type ProjectDef,
+  type UnfinishedAction,
+} from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  CORE_CARD_FIELDS, CORE_CARD_LABELS, buildCoreCards, installSummary, listenRowLabel,
-  missingCores, shouldAutoScan,
+  CORE_CARD_FIELDS, CORE_CARD_LABELS, buildCoreCards, healthLabel, healthTone,
+  installSummary, listenRowLabel, missingCores, shouldAutoScan, unfinishedBanner,
 } from '../lib/coreCards'
+import { consoleUrl } from '../lib/consoleNav'
 import {
   Badge, Card, CardHeader, EmptyState, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
 } from '../components/ui'
@@ -38,6 +43,9 @@ export default function Cores() {
   const [loading, setLoading] = useState(true)
   const [scanning, setScanning] = useState(false)
   const [err, setErr] = useState('')
+  /** 「上次操作（卸载 x）未完成，终端已断开」——来自后端持久登记，
+   *  刷新页面后仍然存在；不再是"内存里那个会话还在不在"的猜测。 */
+  const [unfinished, setUnfinished] = useState<UnfinishedAction[]>([])
 
   /** 本会话上次自动清点的时间戳（毫秒）。放在 sessionStorage 而不是内存：
  *  刷新页面后仍然记得"刚扫过"，不至于每刷新一次就打一轮探测。 */
@@ -48,12 +56,15 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
 
   const load = useCallback(async () => {
     try {
-      const [c, h] = await Promise.all([
+      const [c, h, u] = await Promise.all([
         api.get<{ cores: CoreState[] }>('/api/cores'),
         api.get<{ hosts: Host[] }>('/api/hosts'),
+        api.get<{ runs: UnfinishedAction[] }>('/api/actions/unfinished')
+          .catch(() => ({ runs: [] as UnfinishedAction[] })),
       ])
       setCores(c.cores ?? [])
       setHosts(h.hosts ?? [])
+      setUnfinished((u.runs ?? []).filter((r) => r.state !== 'done'))
       setErr('')
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -134,6 +145,75 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
         <div className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[12px] text-danger">{err}</div>
       )}
 
+      {/* 「上次操作没做完」：红色横幅，刷新后仍然在（数据来自 action_runs 持久登记）。
+          卸载/安装走网页终端时，浏览器一断，内存里的会话就没了；以前这一页只会
+          复述旧快照，用户不知道上次那个卸载停在半路。 */}
+      {unfinished.length > 0 && (
+        <div className="space-y-2">
+          {unfinished.slice(0, 3).map((run) => {
+            const info = unfinishedBanner({
+              title: run.title ?? run.action_id,
+              actionId: run.action_id,
+              state: run.state,
+              running: run.running,
+              startedAt: run.started_at,
+            })
+            const pid = run.project_id
+            const runRole = (run.role === 'client' ? 'client' : 'server') as 'server' | 'client'
+            return (
+              <div key={run.id} className={clsx(
+                'rounded-lg border px-3 py-2.5',
+                info.tone === 'bad'
+                  ? 'border-danger/40 bg-danger-soft'
+                  : 'border-warn/40 bg-warn-soft')}>
+                <div className="flex items-start gap-2">
+                  <AlertTriangle size={14} className={clsx('mt-0.5 shrink-0',
+                    info.tone === 'bad' ? 'text-danger' : 'text-warn')} />
+                  <div className="min-w-0 flex-1">
+                    <div className={clsx('text-[12.5px] font-semibold',
+                      info.tone === 'bad' ? 'text-danger' : 'text-warn')}>
+                      {info.title}
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-muted">
+                      {info.detail}
+                      {run.reason ? ` · ${run.reason}` : ''}
+                      {run.core?.state_health
+                        ? ` · 当前内核状态：${run.core.state_health}` : ''}
+                      {run.core?.health_reason ? `（${run.core.health_reason}）` : ''}
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <button className="btn-outline btn-sm" onClick={() => { void scan({}) }}>
+                        <RefreshCw size={12} /> 查看当前状态
+                      </button>
+                      <Link className="btn-outline btn-sm"
+                        to={consoleUrl({ hostId: localHost?.id ?? 'local', projectId: pid,
+                          role: runRole, actionId: run.action_id })}
+                        title="重新打开同一个动作的网页终端">
+                        <RotateCcw size={12} /> 重新执行
+                      </Link>
+                      <Link className="btn-outline btn-sm"
+                        to={consoleUrl({ hostId: localHost?.id ?? 'local', projectId: pid,
+                          role: runRole,
+                          actionId: `core.uninstall.${runRole}` })}
+                        title="跑内核自己的卸载器，把残留清掉">
+                        <Trash2 size={12} /> 清理残留
+                      </Link>
+                      <button className="btn-ghost btn-sm ml-auto" title="只隐藏这条提示，不执行任何操作"
+                        onClick={async () => {
+                          try {
+                            await api.del(`/api/actions/unfinished/${run.id}`)
+                            setUnfinished((v) => v.filter((x) => x.id !== run.id))
+                          } catch { /* 已处理过 */ }
+                        }}>我知道了</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
       {/* 语义澄清（用户反馈："我无法分别是安装的是我的那个项目的东西，还是安装这个内核"）：
           这一页与这里的卡片**只**是内核。PCC 自己的版本/更新是另一件事，不在这页。 */}
       <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
@@ -168,14 +248,23 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
           return (
             <div key={c.id} className={clsx(
               'card card-hover group flex flex-col p-4',
-              c.installed ? '' : 'border-dashed')}>
+              c.needsAttention
+                ? 'border-danger/50 bg-danger-soft/40'
+                : (c.installed ? '' : 'border-dashed'))}>
               {/* 标题行：名称 + 状态 + 语义徽标（徽标由数据算，不按内核名特判） */}
               <div className="flex items-start gap-3">
                 <ProjectMark projectId={c.id} name={c.name} size="lg" />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-[14px] font-semibold">{c.name}</span>
-                    <StatusPill state={c.installed ? c.serviceStatus : 'n/a'} />
+                    {/* 半安装/失败**必须**红色直说，不再借 StatusPill 显示"运行中/已停止" */}
+                    {c.needsAttention ? (
+                      <Badge tone={healthTone(c.stateHealth)} dot>
+                        {healthLabel(c.stateHealth, c.running)}
+                      </Badge>
+                    ) : (
+                      <StatusPill state={c.installed ? c.serviceStatus : 'n/a'} />
+                    )}
                     {c.badges.map((b) => (
                       <Badge key={b.id} tone={b.tone} title={b.title}>{b.label}</Badge>
                     ))}
@@ -185,6 +274,16 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   </div>
                 </div>
               </div>
+
+              {c.needsAttention && (
+                <div className="mt-2 rounded-md border border-danger/30 bg-danger-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-danger"
+                  title={c.healthReason || '安装不完整：缺单元/二进制/安装目录中的至少一件'}>
+                  <AlertTriangle size={11} className="mr-1 inline" />
+                  {c.healthReason || (c.stateHealth === 'failed'
+                    ? '服务单元处于 failed：启动失败'
+                    : '这套安装不完整（单元/内核/目录缺一件），需要清理残留或重新安装')}
+                </div>
+              )}
 
               {/* 固定字段组：顺序 = CORE_CARD_FIELDS，四核一个字段都不差
                   （角色 / 内核版本 / 安装状态 / 服务状态 / 开机自启 / 节点） */}
@@ -215,16 +314,20 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[3]]}</div>
                   {/* 状态读数的口径说明在**页面级**只写一次（见上面那句），
                       卡片里只把这个读数放到 hover 上，不逐卡重复同一段话。 */}
-                  <div className={clsx(c.installed
-                    ? (c.running ? 'text-ok' : 'text-warn')
-                    : 'text-faint')}
-                    title={c.installed
-                      ? (c.running ? '本机 systemd 读数：运行中（正常）'
-                        : '本机 systemd 读数：未运行；需要的话进工作区点「启动」')
-                      : '这个内核没装在本机，没有服务状态'}>
-                    {c.installed
-                      ? (c.running ? '运行中（正常）' : (c.serviceStatus || '未运行'))
-                      : '—'}
+                  <div className={clsx(c.needsAttention
+                    ? 'text-danger'
+                    : (c.installed ? (c.running ? 'text-ok' : 'text-warn') : 'text-faint'))}
+                    title={c.needsAttention
+                      ? (c.healthReason || '这套安装不完整/失败：需要清理残留或重新安装')
+                      : (c.installed
+                        ? (c.running ? '本机 systemd 读数：运行中（正常）'
+                          : '本机 systemd 读数：未运行；需要的话进工作区点「启动」')
+                        : '这个内核没装在本机，没有服务状态')}>
+                    {c.needsAttention
+                      ? healthLabel(c.stateHealth, false)
+                      : (c.installed
+                        ? (c.running ? '运行中（正常）' : (c.serviceStatus || '未运行'))
+                        : '—')}
                   </div>
                 </div>
                 <div>
@@ -259,7 +362,24 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   <TerminalSquare size={11} />
                   {c.unit || (c.installed ? '—' : '未登记服务单元')}
                 </span>
-                {c.installed ? (
+                {c.needsAttention ? (
+                  /* 半安装/失败：**两个入口**（用户明确要求）——清理残留 / 重新安装，
+                     不再只给一个"进入工作区"让用户去猜。 */
+                  <span className="flex items-center gap-2">
+                    <Link to={consoleUrl({
+                      hostId: localHost?.id ?? 'local', projectId: c.id,
+                      role: currentRole, actionId: `core.uninstall.${currentRole}`,
+                    })}
+                      className="flex items-center gap-1 font-medium text-danger"
+                      title="跑内核自己的卸载器（保留数据），把单元/二进制/目录的残留收干净">
+                      <Trash2 size={12} /> 清理残留
+                    </Link>
+                    <Link to="/setup" className="flex items-center gap-1 font-medium text-accent-ink"
+                      title="去「一键安装」按内核自己的脚本重装">
+                      <RotateCcw size={12} /> 重新安装
+                    </Link>
+                  </span>
+                ) : c.installed ? (
                   <Link to={`/cores/${c.id}`}
                     className="flex items-center gap-1 font-medium text-accent-ink">
                     进入工作区 <ChevronRight size={12} className="transition-transform group-hover:translate-x-0.5" />

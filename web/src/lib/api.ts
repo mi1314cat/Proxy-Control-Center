@@ -84,6 +84,36 @@ export interface CoreState {
   /** 「局域网接入」监听：`socks5=127.0.0.1:26542;http=127.0.0.1:26543`（HY2 客户端） */
   listen?: string | null
   listen_ports?: Record<string, string> | null
+  /** 健康度四态（后端 readers.health_state）：ok / failed / half_installed / unknown。
+   *  `installed` 只说明"进不进工作区"，说不清"这套安装是不是完整"——半安装/失败靠它。 */
+  state_health?: 'ok' | 'failed' | 'half_installed' | 'unknown' | string | null
+  /** health 为什么是这个值（后端原话；空的 = 正常） */
+  health_reason?: string | null
+}
+
+/** 「上次操作没做完」：PTY 动作的持久登记（`GET /api/actions/unfinished`）。
+ *
+ *  会话是内存对象，刷新就没了；一行登记让页面在刷新后仍能说清"上次卸载没做完"。
+ */
+export interface UnfinishedAction {
+  id: string
+  host_id: string
+  project_id: string
+  role: string | null
+  action_id: string
+  title: string | null
+  session_id: string | null
+  state: 'in_progress' | 'done' | 'failed' | 'interrupted' | string
+  reason: string | null
+  exit_code: number | null
+  /** 开始时间（秒） */
+  started_at: number
+  ended_at: number | null
+  /** 服务端终端是否还在跑（true = 只是刷新了页面，不是真断线） */
+  running: boolean
+  /** 该项目当前的内核健康度（后端已 join cores，可能为 null） */
+  core?: { installed: number | boolean; service_status: string | null
+    state_health: string | null; health_reason: string | null; unit: string | null } | null
 }
 export interface Host {
   id: string; name: string; kind: 'local' | 'remote'; enabled: boolean

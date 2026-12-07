@@ -21,7 +21,8 @@ def register(router, ctx: Ctx) -> None:
         # online 现在表示「执行器可达」，不再依赖 Agent 心跳
         online, online_why = util.host_reachable(h)
         cores = ctx.db.q("SELECT project_id, role, installed, service_status, engine_version, "
-                         "project_version, node_count FROM cores WHERE host_id=?", (hid,))
+                         "project_version, node_count, state_health, health_reason "
+                         "FROM cores WHERE host_id=?", (hid,))
         m = ctx.db.q1("SELECT * FROM metrics WHERE host_id=? ORDER BY ts DESC LIMIT 1", (hid,))
         from . import transport as _tr
         h.update({

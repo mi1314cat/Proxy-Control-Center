@@ -74,6 +74,75 @@ export interface CoreCard {
   clientSubscription: boolean
   /** 语义徽标（**数据驱动**：谁能显示就显示，不按 kernel 名字特判样式） */
   badges: CoreBadge[]
+  /** 后端 `readers.health_state()` 的四态：ok / failed / half_installed / unknown。
+   *
+   *  为什么卡片需要它：`installed` 只回答"进不进工作区"，回答不了"这套安装是不是
+   *  完整"。RN 2026-12-07 的事故就是卸载把内核二进制删了、单元还挂着 failed，
+   *  `installed` 仍为真，卡片继续显示"已安装 · 未运行"——用户看不出要清理残留。 */
+  stateHealth: HealthState
+  /** health 为什么是这个值（后端原样；空的 = 正常，无需解释） */
+  healthReason: string
+  /** 需要用户处理（failed / half_installed）→ 卡片飘红并给「清理残留 / 重新安装」 */
+  needsAttention: boolean
+}
+
+export type HealthState = 'ok' | 'failed' | 'half_installed' | 'unknown'
+
+/** 后端给的任何脏值都归到 unknown（**不猜**）。 */
+export function parseHealth(raw: string | null | undefined): HealthState {
+  const v = String(raw ?? '').trim().toLowerCase()
+  return v === 'ok' || v === 'failed' || v === 'half_installed' ? v : 'unknown'
+}
+
+/** 卡片上的「状态」徽标文案：failed / half_installed 必须直说，不能写"运行中"。 */
+export function healthLabel(h: HealthState, running: boolean): string {
+  if (h === 'failed') return '启动失败'
+  if (h === 'half_installed') return '半安装（需清理）'
+  return running ? '运行中' : '已停止'
+}
+
+/** 徽标色调：ok→ok / failed→bad / half_installed→bad / unknown→muted。 */
+export function healthTone(h: HealthState): 'ok' | 'bad' | 'neutral' {
+  if (h === 'failed' || h === 'half_installed') return 'bad'
+  if (h === 'ok') return 'ok'
+  return 'neutral'
+}
+
+/** 「上次操作没做完」横幅的文案（纯函数，测试直接断言）。
+ *
+ *  用户要求原话：「页面显示"上次操作（卸载 xray）未完成，终端已断开"」。
+ *  会话还在跑（用户只是刷新了页面）时说"终端已断开"是不准确的，所以分两句；
+ *  但**都不再说"运行中"**——refresh 之后只认 DB 里的 in_progress/结局。 */
+export function unfinishedBanner(run: {
+  title?: string | null; actionId?: string | null; state: string
+  running?: boolean; startedAt?: number | null
+}): { title: string; detail: string; tone: 'bad' | 'warn' } {
+  const name = String(run.title || run.actionId || '操作').trim() || '操作'
+  const when = run.startedAt
+    ? new Date(Number(run.startedAt) * 1000).toLocaleString()
+    : ''
+  if (run.state === 'interrupted') {
+    return {
+      tone: 'bad',
+      title: `上次操作（${name}）未完成，终端已断开`,
+      detail: when ? `开始于 ${when}。终端会话已经结束，但这套内核的状态需要你确认`
+        : '终端会话已经结束，但这套内核的状态需要你确认',
+    }
+  }
+  if (run.state === 'failed') {
+    return {
+      tone: 'warn',
+      title: `上次操作（${name}）执行失败`,
+      detail: when ? `开始于 ${when}。可以重新执行，或先清理残留` : '可以重新执行，或先清理残留',
+    }
+  }
+  return {
+    tone: 'warn',
+    title: `操作（${name}）仍在进行中`,
+    detail: run.running
+      ? '服务端终端还在跑；刷新页面后它不会自动结束，可以回终端继续看'
+      : '会话状态未知，建议「查看当前状态」后再决定',
+  }
 }
 
 /** 卡片上的**语义徽标**：不是样式分支，是「这个内核是什么」的事实。
@@ -243,6 +312,9 @@ export function buildCoreCards(
       ? projectVersion
       : (shortVersion(engineVersion) || projectVersion)
     const enabled = core?.enabled === undefined ? null : core.enabled
+    const stateHealth = parseHealth((core as { state_health?: string | null } | undefined)?.state_health)
+    const healthReason = String((core as { health_reason?: string | null } | undefined)?.health_reason ?? '')
+    const needsAttention = stateHealth === 'failed' || stateHealth === 'half_installed'
     return {
       id,
       name: KERNEL_NAMES[id] ?? id,
@@ -256,9 +328,12 @@ export function buildCoreCards(
       running: installed && runningOf(serviceStatus),
       nodeCount: core?.node_count ?? 0,
       entry: installed ? 'workspace' : 'install',
-      stateLabel: installed
-        ? (runningOf(serviceStatus) ? '已安装 · 运行中' : '已安装 · 未运行')
-        : '未安装',
+      // 半安装/失败时**不许**再写"已安装 · 运行中"：这正是用户看不出"删到一半"的根因。
+      stateLabel: needsAttention
+        ? (stateHealth === 'failed' ? '异常（服务启动失败）' : '半安装（需要清理残留）')
+        : (installed
+          ? (runningOf(serviceStatus) ? '已安装 · 运行中' : '已安装 · 未运行')
+          : '未安装'),
       listen,
       // 局域网接入的解析对**四个内核**都用同一份实现（HY2 是目前唯一上报的内核）
       listenRows: parseListen(listen),
@@ -266,6 +341,9 @@ export function buildCoreCards(
       singleProtocol: traits.singleProtocol,
       clientSubscription: traits.clientSubscription,
       badges: coreBadges(traits),
+      stateHealth,
+      healthReason,
+      needsAttention,
     }
   }) as CoreCard[]
 }

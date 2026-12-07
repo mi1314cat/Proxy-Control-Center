@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import secrets
 import threading
+import time
 
 from . import backup, scripts, transport, util
 from .context import Ctx
@@ -28,6 +29,8 @@ from .web import Request
 
 def register(router, ctx: Ctx) -> None:
     mgr = ctx.pty
+
+    from . import actionruns as runs_mod
 
     @router.get("/api/pty/actions")
     def pty_actions(req: Request):
@@ -181,6 +184,17 @@ def register(router, ctx: Ctx) -> None:
                      detail={"session": sid, "argv": argv, "where": who[1],
                              "script": resolved_note or "as-declared",
                              "pre_dispatch_backup": (backup_info or {}).get("path", "")})
+        # 持久登记「进行中」：刷新页面后仍能说清"上次动作开始于何时、会话是哪个"，
+        # 浏览器断开时也能在 /api/actions/unfinished 里给出未完成提示。
+        run_id = ""
+        try:
+            role = act.role if act.role in ("server", "client") else ""
+            run_id = runs_mod.start(
+                ctx, host_id=host_id, project_id=project_id,
+                action_id=action_id, role=role, title=act.title,
+                session_id=sid, actor=req.ctx["user"]["username"])
+        except Exception:  # noqa: BLE001 —— 登记失败不能阻断已经起来的终端
+            run_id = ""
         return {"session_id": sid, "ticket": ticket,
                 "ws": f"/api/pty/sessions/{sid}/ws?ticket={ticket}",
                 "cols": cols, "rows": rows,
@@ -189,7 +203,33 @@ def register(router, ctx: Ctx) -> None:
                 "host": {"id": host_id, "name": host["name"]},
                 "backup": ({"path": backup_info.get("path"),
                             "size": backup_info.get("size")} if backup_info else None),
+                "run_id": run_id or None,
                 "where": {"supported": who[0], "detail": who[1]}}
+
+    @router.get("/api/actions/unfinished")
+    def unfinished_actions(req: Request):
+        """「上次操作没做完」清单：页面刷新后据此显示红色横幅（不再假装进行中）。
+
+        返回的每一行都带 `state`（in_progress / failed / interrupted）、开始时间、
+        会话 id、以及该项目当前的内核 `state_health` —— 前端只负责画，不猜。
+        """
+        runs = runs_mod.open_runs(
+            ctx, host_id=(req.q("host_id") or ""),
+            actor=req.ctx["user"]["username"])
+        return {"runs": runs, "count": len(runs)}
+
+    @router.delete("/api/actions/unfinished/{run_id}")
+    def dismiss_unfinished(req: Request, run_id: str):
+        """把一条未完成提示标记为已处理（用户点了「查看当前状态」或清理完）。"""
+        n = ctx.db.execute(
+            "UPDATE action_runs SET state='done', reason=?, ended_at=? "
+            "WHERE id=? AND state IN ('interrupted','failed','in_progress')",
+            ("用户已确认处理", time.time(), run_id))
+        if not n:
+            raise ApiError(404, "not_found", f"unknown unfinished action {run_id}")
+        ctx.db.audit(req.ctx["user"]["username"], "action.unfinished.dismiss",
+                     target=run_id, ip=req.client_ip, detail={"rows": n})
+        return {"ok": True, "run_id": run_id}
 
     @router.get("/api/pty/sessions")
     def list_sessions(req: Request):
@@ -211,6 +251,14 @@ def register(router, ctx: Ctx) -> None:
             raise ApiError(404, "not_found", str(e))
         ctx.db.audit(req.ctx["user"]["username"], "pty.close", target=sid,
                      ip=req.client_ip, detail=out)
+        # 收尾登记：主动关闭如果发生在动作跑完之前，就是"中断"而不是"完成"。
+        try:
+            runs_mod.record_exit(
+                ctx, sid, running=bool(out.get("running")),
+                exit_code=out.get("exit_code"), signal=out.get("signal"),
+                reason=str(out.get("reason") or "closed"))
+        except Exception:  # noqa: BLE001
+            pass
         return {"ok": True, **out}
 
     # ------------------------------------------------------------------ WS
@@ -412,4 +460,17 @@ def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:
         try:
             mgr.reap(sid)
         except Exception:
+            pass
+        # 浏览器断开/PTY 退出都在这里收口：把结局写回 action_runs。
+        # 正常退出→done；非 0 退出→failed；还在跑（浏览器走了）→interrupted。
+        try:
+            hint = mgr.reconnect_hint(sid, None)
+        except Exception:
+            hint = {}
+        try:
+            runs_mod.record_exit(
+                ctx, sid, running=bool(hint.get("running")),
+                exit_code=hint.get("exit_code"), signal=hint.get("signal"),
+                reason=str(hint.get("reason") or "eof"))
+        except Exception:  # noqa: BLE001
             pass

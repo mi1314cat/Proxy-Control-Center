@@ -122,6 +122,10 @@ def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
             # 开机自启：1/0；None = 这台机器判不了（没有 systemd），不伪造
             "enabled": (None if c.get("enabled") is None
                         else (1 if c.get("enabled") else 0)),
+            # 健康度四态：ok / failed / half_installed / unknown（判定见 readers.health_state）。
+            # 落库而不是只让前端现算：扫描是唯一知道"单元/二进制/目录"三件套的地方。
+            "state_health": (c.get("state_health") or "unknown")[:24],
+            "health_reason": (c.get("health_reason") or "")[:600] or None,
         }
         existing = ctx.db.q1(
             "SELECT id FROM cores WHERE host_id=? AND project_id=? AND role=?",
