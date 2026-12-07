@@ -33,6 +33,30 @@ class BackupFailed(RuntimeError):
         super().__init__(message)
 
 
+def _is_pcc_uninstall(action) -> bool:
+    """PCC 编排的卸载动作（builtin core.uninstall）才允许"无内容可备份"。"""
+    ex = getattr(action, "exec", None) or {}
+    return (str(getattr(action, "id", "") or "").startswith("core.uninstall.")
+            and str(ex.get("kind") or "") == "builtin"
+            and str(ex.get("name") or "") == "core.uninstall")
+
+
+def _empty_for_uninstall(action, err: "BackupFailed") -> dict | None:
+    """半删状态下没有配置可备份：返回一条"空快照"而不是拒绝卸载。"""
+    if not _is_pcc_uninstall(action):
+        return None
+    if (err.detail or {}).get("code") != "nothing_to_backup":
+        return None
+    return {"path": "", "size": 0, "paths": [], "empty": True,
+            "project_id": (err.detail or {}).get("project_id", ""),
+            "role": (err.detail or {}).get("role", "server"),
+            "note": "没有可备份的配置/证书（安装已半删），继续执行卸载"}
+
+
+def _reraise(err: "BackupFailed"):
+    raise err
+
+
 def effective_role(role: str | None) -> str:
     """`role="any"` 的动作按 server 归档（与 runner 的 `_role` 兜底一致）。"""
     r = (role or "").strip().lower()
@@ -68,9 +92,12 @@ def snapshot(project_id: str, role: str, *, timeout: int = 300,
     try:
         res = fn({"project_id": pid, "role": side}, _log, lambda *a, **k: None) or {}
     except Exception as e:                          # noqa: BLE001 - 统一成结构化失败
-        raise BackupFailed(
-            f"{pid}/{side} 配置快照失败：{e}",
-            {"project_id": pid, "role": side, "output": lines[-20:]})
+        detail = {"project_id": pid, "role": side, "output": lines[-20:]}
+        # "没东西可备份" ≠ "备份失败"：半删状态下安装目录可能已经没了，
+        # 这时挡住卸载只会让残留单元永远清不掉。guard() 只对卸载动作放行。
+        if "nothing to back up" in str(e):
+            detail["code"] = "nothing_to_backup"
+        raise BackupFailed(f"{pid}/{side} 配置快照失败：{e}", detail)
     path = str(res.get("path") or "")
     if not path:
         raise BackupFailed(
@@ -105,7 +132,10 @@ def guard(*, action, project_id: str, role: str | None, host: dict | None,
     transport = str(transport).strip().lower() or "local"
 
     if transport in ("local", "host", ""):
-        info = snapshot(pid, side, timeout=limit, log=log)
+        try:
+            info = snapshot(pid, side, timeout=limit, log=log)
+        except BackupFailed as e:
+            return _empty_for_uninstall(action, e) or _reraise(e)
         info["host"] = (host or {}).get("name") or "local"
         info["transport"] = "local"
         return info
@@ -133,9 +163,12 @@ def guard(*, action, project_id: str, role: str | None, host: dict | None,
             timeout=limit, log_cb=_remote_log,
             progress_cb=lambda *a, **k: None) or {}
     except Exception as e:                          # noqa: BLE001
-        raise BackupFailed(f"{pid}/{side} 远端配置快照失败：{e}",
-                           {"project_id": pid, "role": side, "transport": transport,
-                            "output": lines[-20:]})
+        detail = {"project_id": pid, "role": side, "transport": transport,
+                  "output": lines[-20:]}
+        if "nothing to back up" in str(e):
+            detail["code"] = "nothing_to_backup"
+        err = BackupFailed(f"{pid}/{side} 远端配置快照失败：{e}", detail)
+        return _empty_for_uninstall(action, err) or _reraise(err)
     path = str(res.get("path") or "")
     if not path:
         raise BackupFailed(f"{pid}/{side} 远端配置快照没有产出归档文件",

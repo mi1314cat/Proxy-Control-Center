@@ -302,6 +302,14 @@ def _config_backup(params, log_cb, progress_cb):
             keep.append(t)
     if not keep:
         raise RuntimeError(f"nothing to back up for {pid} {role} (not installed?)")
+    # 路径登记了但一个都不存在（典型：卸载到一半）时不能产出一个"空归档"
+    # 假装备份成功 —— 那会让 requires_backup 的闸门形同虚设。
+    existing = [t for t in keep if os.path.exists(t)]
+    if not existing:
+        raise RuntimeError(
+            f"nothing to back up for {pid} {role} "
+            f"(registered paths missing: {', '.join(keep)})")
+    keep = existing
     os.makedirs(_backup_dir(), exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out = os.path.join(_backup_dir(), f"{pid}-{role}-{stamp}.tar.gz")
@@ -1105,3 +1113,14 @@ def _xray_preset_batch(params, log_cb, progress_cb):
     progress_cb(100, "done")
     return {"ok": res["exit_code"] == 0, "tier": tier, "specs": specs,
             "generator_exit": res["exit_code"]}
+
+
+@builtin("core.uninstall")
+def _core_uninstall(params, log_cb, progress_cb):
+    """内核卸载编排（备份 → 内核自己的卸载入口 → 显式残留清理 → 验证）。
+
+    实现放在 `pcc/uninstall.py`：这里只做惰性导入，避免 builtins 与 uninstall
+    在模块加载期互相 import（远端 payload 会把两个文件一起送过去）。
+    """
+    from .uninstall import run as _run_uninstall
+    return _run_uninstall(params, log_cb, progress_cb)

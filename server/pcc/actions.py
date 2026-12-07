@@ -63,6 +63,9 @@ class Action:
             "deletes": [str(x) for x in (imp.get("deletes") or [])],
             "keeps": [str(x) for x in (imp.get("keeps") or [])],
         } if isinstance(imp, dict) and imp else {}
+        if self.impact and str(imp.get("note") or "").strip():
+            # 统一说明（四个内核同一句话）：UI 在影响预览顶部原样展示。
+            self.impact["note"] = str(imp["note"]).strip()
 
     def to_public(self) -> dict:
         """What the web UI is allowed to see (exec details stripped)."""
@@ -76,7 +79,11 @@ class Action:
             "supports_progress": self.supports_progress,
             "confidence": self.confidence,
             "timeout": self.timeout,
-            "impact": {k: list(v) for k, v in self.impact.items()} if self.impact else {},
+            # exec 细节不下发，只给"是不是交互式"这一位：卸载按钮的文案要据此
+            # 决定是"去原生终端"还是"确认卸载"（builtin 已经是 PCC 编排）。
+            "exec_kind": str((self.exec or {}).get("kind") or ""),
+            "impact": {k: (list(v) if isinstance(v, list) else v)
+                       for k, v in self.impact.items()} if self.impact else {},
             "supported": True,
         }
 

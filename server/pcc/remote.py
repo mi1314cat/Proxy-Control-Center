@@ -23,7 +23,8 @@ import os
 import tarfile
 
 # 需要送到远端的模块（全部只依赖标准库）
-_MODULES = ("builtins.py", "proc.py", "readers.py", "spec.py", "exec/base.py")
+_MODULES = ("builtins.py", "uninstall.py", "proc.py", "readers.py", "spec.py",
+            "exec/base.py")
 _cache: dict[str, str] = {}
 
 

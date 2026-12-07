@@ -387,21 +387,42 @@ class SingleKernelLifecycleTests(unittest.TestCase):
                 self.assertTrue(act.requires_confirm, f"{pid}/{act.id} 必须二次确认")
                 self.assertTrue(act.requires_backup, f"{pid}/{act.id} 必须先备份")
 
-    def test_uninstall_only_calls_the_kernel_own_entry(self):
-        """硬约束：PCC 自己不实现删除。卸载动作只能是内核自己的脚本/菜单。"""
+    def test_uninstall_is_pcc_orchestrated_but_still_calls_the_kernel_entry(self):
+        """2026-12-07 起：卸载从"pty 里人肉点菜单"改成 PCC 编排的 builtin。
+
+        旧约定是"卸载必须走 PTY、PCC 不实现删除"；新决策要求
+        **统一彻底删除 + 自动备份到 /root/pcc-uninstall-backup-<ts>/ +
+        追加清理内核脚本留下的残留**，PTY 里没法可靠地做这些（用户取消也
+        无法与"脚本失败"区分）。所以契约收紧为：
+          * 动作必须是 builtin `core.uninstall`（不是任意命令、不拼 shell）；
+          * 编排层仍必须调用内核自己的卸载入口（`pcc.uninstall.KERNELS`）；
+          * 不许出现 --keep-data / --keep-nodes 这类"保留"开关。
+        """
+        import sys
+        sys.path.insert(0, os.path.join(ROOT, "server"))
+        from pcc import uninstall
         for pid in self.KERNELS:
             for act in self.reg.project(pid).actions():
                 if not act.id.startswith("core.uninstall."):
                     continue
                 ex = act.exec or {}
-                self.assertEqual(ex.get("kind"), "pty",
-                                 f"{pid}/{act.id}: 卸载必须走原项目菜单（PTY），"
-                                 f"不能是 PCC 自己的 builtin/script")
-                self.assertFalse(ex.get("name"),
-                                 f"{pid}/{act.id}: 不许落到 PCC 的 builtin")
-                self.assertTrue(
-                    str(ex.get("path") or "").endswith((".sh", ".bash")),
-                    f"{pid}/{act.id}: 必须指向内核自己的脚本 {ex.get('path')}")
+                self.assertEqual(ex.get("kind"), "builtin",
+                                 f"{pid}/{act.id}: 卸载必须由 core.uninstall 编排")
+                self.assertEqual(ex.get("name"), "core.uninstall",
+                                 f"{pid}/{act.id}: 只能是 core.uninstall")
+                # 编排配方必须存在，且入口是内核自己的脚本（不是 PCC 编的 rm 命令）
+                role = act.role
+                spec = uninstall.KERNELS.get((pid, role))
+                self.assertIsNotNone(spec, f"{pid}/{role}: 缺少卸载配方")
+                self.assertTrue(spec.get("scripts"), f"{pid}/{role}: 没登记内核入口")
+                args = [str(a) for a in (spec.get("args") or [])]
+                for flag in ("--keep-data", "--keep-nodes", "--keep", "--wipe"):
+                    self.assertNotIn(flag, args,
+                                     f"{pid}/{role}: 卸载不许带保留开关 {flag}")
+                self.assertIsNone(act.params.get("keep_data"),
+                                  f"{pid}/{act.id}: 不许再暴露 keep_data 选项")
+                self.assertIsNone(act.params.get("keep_nodes"),
+                                  f"{pid}/{act.id}: 不许再暴露 keep_nodes 选项")
 
     def test_uninstall_actions_carry_an_impact_preview(self):
         """确认弹窗要能显示"会删什么 / 保留什么"，数据必须在清单里。"""

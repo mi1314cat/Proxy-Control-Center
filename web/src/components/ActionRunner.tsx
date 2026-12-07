@@ -291,15 +291,20 @@ export function ActionRunner({
 }
 
 /* ------------------------------------------------------------------ 影响预览 */
-/** 确认弹窗里的"会删什么 / 保留什么"。
+/** 确认弹窗里的"会删什么 / 不会动什么"。
  *
  *  数据来自 manifest 的 action.impact（逐条摘自上内核自己的卸载脚本的清单），
- *  这里只负责显示 —— 不在前端推断任何删除范围，也不允许"全部删掉"这种吓人
- *  的默认。没有 impact 的动作（普通动作）什么都不渲染。 */
+ *  这里只负责显示 —— 不在前端推断任何删除范围。
+ *
+ *  2026-12-07 用户决策：卸载不再提供"保留客户端文件 / 保留节点文件"选项。
+ *  顶部的 note 是四个内核统一的一句话口径；下面的"不会动"只列**别人的/共用的**
+ *  东西（外部证书、公共分享服务、其它内核），不再是"给你留了客户端文件"。 */
 export function ImpactPreview({ action }: { action: ActionDef }) {
   const deletes = action.impact?.deletes ?? []
   const keeps = action.impact?.keeps ?? []
-  if (!deletes.length && !keeps.length) return null
+  // api.ts 由并发改动维护：这里只读一个可选扩展字段，不用改公共类型。
+  const note = (action.impact as { note?: string } | undefined)?.note ?? ''
+  if (!deletes.length && !keeps.length && !note) return null
   return (
     <div className="tone-danger tone-panel rounded-lg border">
       <div className="tone-danger flex items-center gap-1.5 border-b px-3 py-2 text-[12px] font-medium">
@@ -308,6 +313,11 @@ export function ImpactPreview({ action }: { action: ActionDef }) {
           （逐条来自内核自己的卸载入口）
         </span>
       </div>
+      {note && (
+        <div className="border-b border-current/20 px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+          {note}
+        </div>
+      )}
       <div className="grid gap-3 p-3 sm:grid-cols-2">
         <div>
           <div className="tone-danger mb-1 flex items-center gap-1 text-[11px] font-medium">
@@ -328,7 +338,7 @@ export function ImpactPreview({ action }: { action: ActionDef }) {
         </div>
         <div>
           <div className="tone-ok mb-1 flex items-center gap-1 text-[11px] font-medium">
-            <CheckCircle2 size={11} /> 会保留
+            <CheckCircle2 size={11} /> 不会动（不属于它 / 共用）
           </div>
           {keeps.length ? (
             <ul className="space-y-1">

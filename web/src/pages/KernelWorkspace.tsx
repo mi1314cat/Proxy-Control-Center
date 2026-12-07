@@ -238,18 +238,24 @@ function buildDanger(kind: DangerKind, action: ActionDef, c: DangerCtx): DangerS
       how: '会打开网页终端执行内核自己的更新菜单（PCC 不代跑、不预填答案）',
     }
   }
+  const builtin = (action as ActionDef & { exec_kind?: string }).exec_kind === 'builtin'
   return {
     title: `卸载 ${c.name}（${c.roleLabel}）`,
     danger: true,
     action,
     what: [
-      '由内核自己的卸载脚本删除这个内核（下一步在网页终端里还会再确认一次）',
+      builtin
+        ? 'PCC 先自动打包备份，再调用内核自己的卸载入口，最后逐条清掉内核脚本留下的残留'
+        : '由内核自己的卸载脚本删除这个内核（下一步在网页终端里还会再确认一次）',
       ...(action.impact?.deletes ?? []),
     ],
     keep: action.impact?.keeps?.length
       ? action.impact.keeps
       : ['PCC 自身与其它内核', '本机的 kctl.sh（② 内核工具）'],
-    how: '会打开网页终端，脚本会再列一遍清单并要求输入确认字样；PCC 不做任何删除',
+    how: builtin
+      ? '确认后立即创建任务：备份 → 内核自己的卸载入口 → 追加清理 → 验证单元与 failed 列表；'
+        + '全程写进任务日志，不需要网页终端'
+      : '会打开网页终端，脚本会再列一遍清单并要求输入确认字样；PCC 不做任何删除',
   }
 }
 
@@ -441,7 +447,10 @@ function DangerModal({ spec, onClose, onConfirm }:
         <button className="btn-outline" onClick={onClose}>取消</button>
         <button className={spec.danger ? 'btn-danger' : 'btn-primary'}
           onClick={() => { onConfirm(spec.action); onClose() }}>
-          {spec.danger ? '去原生终端卸载' : '确认执行'}
+          {spec.danger
+            ? ((spec.action as ActionDef & { exec_kind?: string }).exec_kind === 'builtin'
+                ? '确认卸载（先自动备份）' : '去原生终端卸载')
+            : '确认执行'}
         </button>
       </>}>
       <div className="space-y-3">

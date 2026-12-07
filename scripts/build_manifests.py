@@ -29,6 +29,12 @@ CONF_UNVERIFIED = "unverified"
 SCRIPT_ROOTS = ["{_install_dir}", "{_scripts}", "{_scripts_base}"]
 
 
+#: 四个内核卸载的统一文案（与 server/pcc/uninstall.py 的 UNINSTALL_NOTE 同一句）。
+#: 用户 2026-12-07 的明确要求：卸载不提供"保留客户端文件/保留节点文件"选项。
+UNINSTALL_NOTE = ("卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；"
+                  "会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。")
+
+
 # --------------------------------------------------------------------------- actions
 def act(aid, title, *, role="any", group="general", risk="low", params=None,
         exec_=None, description="", confirm=None, backup=False, confidence=CONF_SUPPORTED,
@@ -51,6 +57,8 @@ def act(aid, title, *, role="any", group="general", risk="low", params=None,
         # 数据全部来自原项目脚本自己打印的清单，PCC 不解释、不推断。
         out["impact"] = {"deletes": list(impact.get("deletes") or []),
                          "keeps": list(impact.get("keeps") or [])}
+        if str(impact.get("note") or "").strip():
+            out["impact"]["note"] = str(impact["note"]).strip()
     return out
 
 
@@ -233,64 +241,57 @@ def xray():
             description="打开原项目面板；脚本自己提示「7) 安装 / 更新内核 → 1) 安装 / 更新」"
                         "（install.sh:469-473）。XRAY_NO_UPDATE=1 跳过进面板前的联网检查。"
                         "无交互更新用 core.update_kernel.batch。"),
-        act("core.uninstall.server", "卸载 Xray 服务端（原生卸载器，保留配置）", role="server",
+        act("core.uninstall.server", "卸载 Xray 服务端（彻底删除）", role="server",
             group="lifecycle", risk="critical", confirm=True, backup=True,
-            params={"keep_data": {"kind": "bool", "default": True}},
-            exec_=pty("{_scripts}/uninstall_xray.sh", args=["--keep-data"], steps=[],
-                      candidates=["uninstall_xray.sh"], globs=["uninstall*.sh"]),
+            exec_=builtin("core.uninstall"),
             confidence=CONF_EXPERIMENTAL,
-            description="原项目自己的卸载器（uninstall_xray.sh，脚本头 5-9 行文档化 "
-                        "--dry-run / --yes / --keep-data / --purge-backups），本动作固定传 "
-                        "--keep-data：只卸内核与面板，conf/（节点片段）和 out/（客户端产物）"
-                        "留着。脚本仍会先列清单并要求输入 yes（不带 --yes 就不跳过确认，"
-                        "uninstall_xray.sh:132-139），终端里按提示输入即可。"
-                        "要连数据一起删，请在终端里改用不带 --keep-data 的形式（会先自动打包备份）。",
+            description=UNINSTALL_NOTE + " 内核入口 uninstall_xray.sh --yes：**不再传 "
+                        "--keep-data**，conf/（节点片段）与 out/（客户端产物）随安装目录"
+                        "一起删；脚本自己仍会先打一份配置备份。安装已半删（脚本不在）时，"
+                        "PCC 按下面的显式清单收干净。",
             impact={
+                "note": UNINSTALL_NOTE,
                 "deletes": [
-                    "/root/catmi/xray 整个安装目录 —— 但 --keep-data 只删内核与面板，"
-                    "保留 conf/（节点片段）与 out/（客户端产物）",
-                    "/etc/systemd/system/xrayls.service（systemd 单元文件，另留一份 .uninstall-bak）",
-                    "nginx 里由本项目插入并带标记的 location 片段（段外一个字符都不动）",
+                    "/root/catmi/xray 整个安装目录：内核 / 面板 / conf 节点片段 / "
+                    "out 客户端产物 / 分享记录 / 安装信息",
+                    "/etc/systemd/system/xrayls.service 及其 .uninstall-bak 副本",
+                    "nginx 里带 xray-core 标记的 location 片段（段外一个字符都不动）",
                     "旧版遗留路径 /etc/xrayls、/usr/local/bin/xrayls（存在才删）",
                 ],
                 "keeps": [
-                    "证书目录（通常在 $(dirname $SRV_ROOT)/certs）",
+                    "只被引用、不属于本内核的证书（/root/catmi/certs、/etc/letsencrypt、"
+                    "Cloudflare Origin CA）—— 已打包进备份，原文件不动",
                     "nginx 站点文件本身（只摘我们标记的那几段）",
                     "$SRV_ROOT 同目录下的其它东西（别的内核 / 备份 / 你自己的文件）",
                     "公共分享服务 proxy-share-service 及其记录（独立服务，不在这里卸）",
+                    "本次自动备份 /root/pcc-uninstall-backup-<ts>/",
                 ],
             }),
-        act("core.uninstall.client", "卸载 Xray 客户端（原生卸载器，保留节点）", role="client",
+        act("core.uninstall.client", "卸载 Xray 客户端（彻底删除）", role="client",
             group="lifecycle", risk="critical", confirm=True, backup=True,
-            exec_=pty("{_install_dir}/uninstall-xray-client.sh", args=["--keep-nodes"],
-                      steps=[],
-                      candidates=["uninstall-xray-client.sh",
-                                  "Client/uninstall-xray-client.sh"],
-                      globs=["uninstall-xray-client.sh", "uninstall*.sh"]),
+            exec_=builtin("core.uninstall"),
             confidence=CONF_SUPPORTED,
-            description="原项目自己的客户端卸载器（Client/uninstall-xray-client.sh，脚本头 "
-                        "5-10 行文档化 --dry-run / --yes / --keep-nodes / --prefix；"
-                        "未知参数直接 die）。本动作固定传 --keep-nodes：节点先打包到 "
-                        "/root/xbd-nodes-backup-<时间戳>.tar.gz 再删目录。"
-                        "脚本仍会先逐项列出要删的东西并要求输入 yes（不传 --yes 就不跳过，"
-                        "uninstall-xray-client.sh:224-232），终端里按提示输入即可。"
-                        "每一项都做归属校验：别人的 Xray / mihomo / 配置一律不动。",
+            description=UNINSTALL_NOTE + " 内核入口 uninstall-xray-client.sh --yes："
+                        "**不再传 --keep-nodes**，节点配置随 /opt/xray-browser-dialer "
+                        "一起删（不再另存 /root/xbd-nodes-backup-*）。每一项都做归属校验："
+                        "别人的 Xray / mihomo / 配置一律不动。",
             impact={
+                "note": UNINSTALL_NOTE,
                 "deletes": [
-                    "/opt/xray-browser-dialer（xbd、lib/、内核、日志、配置目录；"
-                    "节点目录会先备份到 /root/xbd-nodes-backup-*.tar.gz）",
+                    "/opt/xray-browser-dialer（xbd、lib/、内核、日志、nodes 节点配置、"
+                    "生成的客户端文件）",
                     "本项目单元：xray-client / xbd-share / chromium-browser-dialer / "
                     "browser-dialer-panel / browser-dialer-health(.timer)（存在才删）",
                     "/usr/local/bin/xbd（内容指向本安装目录才删）",
                     "/etc/profile.d/proxy.sh 与 docker 代理配置（内容指向本项目端口才删）",
-                    "旧版遗留的 nftables table ip xbd_takeover（存在才删）",
+                    "/var/lib/xbd-proxy 与旧版 nftables table ip xbd_takeover（存在才删）",
                 ],
                 "keeps": [
                     "/etc/xray、/usr/local/etc/xray、/usr/local/share/xray",
                     "/usr/local/bin/xray（系统 Xray 二进制）",
                     "xray.service、xrayls.service（系统自带 / 服务端那套）",
                     "mihomo 及其配置、其它用户服务",
-                    "防火墙默认策略与路由表",
+                    "防火墙默认策略、路由表与本次自动备份目录",
                 ],
             }),
         act("node.create", "创建 Xray 服务端节点（交互菜单）", role="server",
@@ -440,10 +441,12 @@ def xray():
                 "install_client": {"status": CONF_EXPERIMENTAL,
                                    "invoke": "bash Client/RUN.sh --yes"},
                 "uninstall_server": {"status": CONF_EXPERIMENTAL,
-                                     "invoke": "bash uninstall_xray.sh --keep-data（需输入 yes）"},
+                                     "invoke": "PCC 编排 core.uninstall（内核入口 "
+                                               "bash uninstall_xray.sh --yes；不传 --keep-data）"},
                 "uninstall_client": {"status": "supported",
-                                     "invoke": "bash uninstall-xray-client.sh --keep-nodes"
-                                               "（交互，需输入 yes；非交互用 --yes）"},
+                                     "invoke": "PCC 编排 core.uninstall（内核入口 "
+                                               "bash uninstall-xray-client.sh --yes；"
+                                               "不传 --keep-nodes）"},
                 "update_project_scripts": {"status": "supported",
                                            "invoke": "git fetch in source cache"},
                 "update_kernel": {"status": CONF_EXPERIMENTAL,
@@ -527,52 +530,49 @@ def mihomo():
                          globs=["core_install*.sh"]),
             description="src/core_install.sh 事务化安装内核；env MIHOMO_SKIP_IF_PRESENT=0 "
                         "强制覆盖已有内核（install.sh 内部也是无参数调用它）。"),
-        act("core.uninstall.server", "卸载 Mihomo 服务端（原生卸载菜单）", role="server",
+        act("core.uninstall.server", "卸载 Mihomo 服务端（彻底删除）", role="server",
             group="lifecycle", risk="critical", confirm=True, backup=True,
-            exec_=pty("{_scripts}/src/server.sh", args=["uninstall"], steps=[],
-                      candidates=["src/server.sh", "server.sh"], globs=["server*.sh"]),
+            exec_=builtin("core.uninstall"),
             confidence=CONF_EXPERIMENTAL,
-            description="server.sh 文档化子命令 `uninstall`（src/server.sh:1686 → "
-                        "uninstall_service）。原生菜单三档，必须自己选：1) 仅卸载服务"
-                        "（删单元，保留配置/证书/out/分享记录）· 2) 卸载服务+节点"
-                        "（再删 config.d/*.yaml 与客户端产物）· 3) 彻底删除（下面这份清单）。"
-                        "删单元前会校验 unit 文件里的 ExecStart 指向本安装目录，指向别处就不碰。",
+            description=UNINSTALL_NOTE + " 内核入口 src/server.sh uninstall → 3) 彻底删除"
+                        "（脚本要求的 DELETE 确认由 PCC 代填）；不再停在 1/2 档的"
+                        "“保留配置/节点/证书”。删单元前仍校验 unit 的 ExecStart 指向"
+                        "本安装目录，指向别处就不碰。",
             impact={
+                "note": UNINSTALL_NOTE,
                 "deletes": [
-                    "选 1/2/3 都会：停止并删除 mihomo.service 与 mihomo-share 单元"
-                    "（仅当 unit 归属本安装目录）",
-                    "选 2 再加：config.d/*.yaml 节点配置、out/*_client-*.yaml 客户端产物",
-                    "选 3 再加：$SRV_ROOT 整目录（内核 / src 面板脚本 / conf / share / "
-                    "settings.env / .secret）",
-                    "选 3 还会回收 .fw-ports 里登记过的防火墙端口（不动其它规则）",
-                    "选 3 需输入字面量 DELETE 才执行",
+                    "mihomo.service 与 mihomo-share 单元（停止 + 删 unit，仅当归属本安装目录）",
+                    "$SRV_ROOT 整目录：内核 / src 面板 / conf 节点与证书 / out 客户端产物 / "
+                    "share 分享记录 / settings.env / .secret",
+                    ".fw-ports 里登记过的防火墙端口（只回收本程序登记的，不动其它规则）",
                 ],
                 "keeps": [
-                    "证书 / out / 分享记录（1、2 档保留；3 档才删目录）",
                     "公共基础服务 proxy-share-service（被 M/SB/X 共用，卸载任何一个都不带走）",
                     "本机其它 mihomo 实例（unit 归属校验不通过就不碰）",
-                    "防火墙默认策略、路由表、ssh/系统端口（fw_close_port 三道闸门）",
+                    "只被引用、不属于本内核的证书 —— 已打包进备份，原文件不动",
+                    "防火墙默认策略、路由表、ssh/系统端口",
+                    "本次自动备份 /root/pcc-uninstall-backup-<ts>/",
                 ],
             }),
-        act("core.uninstall.client", "卸载 Mihomo 客户端（原生卸载菜单）", role="client",
+        act("core.uninstall.client", "卸载 Mihomo 客户端（彻底删除）", role="client",
             group="lifecycle", risk="critical", confirm=True, backup=True,
-            exec_=pty("{_scripts}/src/client.sh", args=["uninstall"], steps=[],
-                      candidates=["src/client.sh", "client.sh"], globs=["client*.sh"]),
+            exec_=builtin("core.uninstall"),
             confidence=CONF_EXPERIMENTAL,
-            description="client.sh 文档化子命令 `uninstall`（src/client.sh:2172-2173 → "
-                        "cli_uninstall:1681）。原生菜单两档，必须自己选：1) 仅卸载服务"
-                        "（停服务+删单元，保留配置/节点）· 2) 彻底删除（需输入字面量 DELETE）。",
+            description=UNINSTALL_NOTE + " 内核入口 src/client.sh uninstall → 2) 彻底删除"
+                        "（脚本要求的 DELETE 确认由 PCC 代填）；不再停在 1 档保留"
+                        "配置与节点。",
             impact={
+                "note": UNINSTALL_NOTE,
                 "deletes": [
-                    "选 1/2 都会：mihomo-client 与 mihomo-client-share 单元"
-                    "（停止 + 删 unit，仅当归属本安装目录）",
-                    "选 2 再加：$CLI_ROOT 整目录（内核 / src / conf / share / settings.env / "
-                    ".secret）",
-                    "选 2 还会回收 .fw-ports 登记过的防火墙端口",
+                    "mihomo-client 与 mihomo-client-share 单元（停止 + 删 unit，仅当归属"
+                    "本安装目录）",
+                    "$CLI_ROOT 整目录：内核 / src / conf 节点 / share / settings.env / .secret",
+                    ".fw-ports 登记过的防火墙端口（只回收本程序登记的）",
                 ],
                 "keeps": [
-                    "选 1 保留配置与节点（$CLI_ROOT 原样留着）",
-                    "本机其它 mihomo 实例、公共分享服务、防火墙默认策略与路由表",
+                    "本机其它 mihomo 实例、公共分享服务 proxy-share-service",
+                    "只被引用、不属于本内核的证书 —— 已打包进备份，原文件不动",
+                    "防火墙默认策略与路由表、本次自动备份目录",
                 ],
             }),
         act("node.create", "创建 Mihomo 节点（交互向导）", role="server",
@@ -681,9 +681,11 @@ def mihomo():
                 "install_client": {"status": CONF_EXPERIMENTAL,
                                    "invoke": "bash install.sh client（装完进面板）"},
                 "uninstall_server": {"status": CONF_EXPERIMENTAL,
-                                     "invoke": "bash src/server.sh uninstall"},
+                                     "invoke": "PCC 编排 core.uninstall（内核入口 "
+                                               "bash src/server.sh uninstall → 3 彻底删除）"},
                 "uninstall_client": {"status": CONF_EXPERIMENTAL,
-                                     "invoke": "bash src/client.sh uninstall"},
+                                     "invoke": "PCC 编排 core.uninstall（内核入口 "
+                                               "bash src/client.sh uninstall → 2 彻底删除）"},
                 "update_project_scripts": {"status": "supported",
                                            "invoke": "git fetch in source cache"},
                 "update_kernel": {"status": "supported",
@@ -770,50 +772,50 @@ def singbox():
                          globs=["core.sh"]),
             description="conf/core.sh install（conf/core.sh 末尾 CLI 分派）；该脚本唯一的 "
                         "read 在卸载流程（conf/core.sh:207），安装/更新是非交互的。"),
-        act("core.uninstall.server", "卸载 Sing-box 服务端（原生卸载器）", role="server",
+        act("core.uninstall.server", "卸载 Sing-box 服务端（彻底删除）", role="server",
             group="lifecycle", risk="critical", confirm=True, backup=True,
-            exec_=pty("{_scripts}/src/conf/uninstall.sh", steps=[],
-                      candidates=["src/conf/uninstall.sh", "conf/uninstall.sh"],
-                      globs=["uninstall.sh"]),
+            exec_=builtin("core.uninstall"),
             confidence=CONF_EXPERIMENTAL,
-            description="src/conf/uninstall.sh 先列「将被影响」清单、再列「绝不触碰」清单，"
-                        "要人输入 yes 才动（脚本头 4 行文档化 --force / --wipe；"
-                        "这两个旗标会跳过原生确认，所以这里**不传**，让确认留在终端里）。"
-                        "它会停单元、删 /etc/systemd/system/sing-box.service 与 "
-                        "sing-box-share.service、删 $SB_ROOT，公共基础服务 "
-                        "proxy-share-service 不会被带走。",
+            description=UNINSTALL_NOTE + " 内核入口 conf/uninstall.sh --force：不加 "
+                        "--force 脚本只会停在菜单；加了也**不会**跳过确认（上游 --force "
+                        "只赋值不读、--wipe 根本没实现），所以四问仍由 PCC 代填"
+                        "（yes → y 清防火墙 → y 清 CDN → y 删目录）。",
             impact={
+                "note": UNINSTALL_NOTE,
                 "deletes": [
                     "sing-box.service、sing-box-share.service（停止并删除单元文件）",
-                    "$SB_ROOT 整目录：面板脚本 / config（全部节点配置）/ out（分享链接）/ 备份",
-                    "分享链接会一起失效（要另行在面板里吊销）",
+                    "$SB_ROOT 整目录：面板脚本 / config（全部节点配置）/ conf / "
+                    "out（客户端产物与分享链接）/ 备份",
+                    "nginx 里带 SB-Panel CDN 标记的片段（段外一个字符都不动）",
+                    "$SB_ROOT/.fw-ports 登记过的防火墙端口（配置能证明归属才删）",
                 ],
                 "keeps": [
                     "公共基础服务 proxy-share-service 及其数据（M/SB/X 共用）",
-                    "证书文件（/etc/letsencrypt、/root/catmi/cloudflare/cert 等）",
+                    "只被引用、不属于本内核的外部证书（/etc/letsencrypt、"
+                    "Cloudflare Origin CA）—— 已打包进备份，原文件不动",
                     "systemd 上的其它服务（xray / caddy / nginx / docker 等）",
                     "/usr/local/bin/sb-client 若与本机无关则不动",
+                    "本次自动备份 /root/pcc-uninstall-backup-<ts>/",
                 ],
             }),
-        act("core.uninstall.client", "卸载 Sing-box 客户端（原生卸载器）", role="client",
+        act("core.uninstall.client", "卸载 Sing-box 客户端（彻底删除）", role="client",
             group="lifecycle", risk="critical", confirm=True, backup=True,
-            exec_=pty("{_install_dir}/client.sh", args=["uninstall"], steps=[],
-                      candidates=["client.sh", "src/client/client.sh", "src/client.sh"],
-                      globs=["client*.sh"]),
+            exec_=builtin("core.uninstall"),
             confidence=CONF_EXPERIMENTAL,
-            description="client.sh 的 uninstall 子命令（src/client/client.sh:544 do_uninstall，"
-                        "菜单 18 与 CLI 分派都指向它）：它是原项目自己的卸载入口。"
-                        "两级原生确认——先输入 yes 停服务删单元，再问一次 [y/N] 是否删"
-                        "$CLIENT_ROOT；全部交互都留在终端里，PCC 不代替你回答。",
+            description=UNINSTALL_NOTE + " 内核入口 client.sh uninstall：PCC 代填 yes"
+                        "（停服务删单元）与 y（删除 $CLIENT_ROOT）；不再有“第二问答 n "
+                        "保留目录”这种半卸状态。",
             impact={
+                "note": UNINSTALL_NOTE,
                 "deletes": [
                     "sb-client.service / sb-client-adhoc（停止、禁用、删单元文件）",
-                    "第二问答 y 时：/opt/sb-client 整目录（内核 / 节点 / 配置 / Web UI）",
-                    "第二问答 y 时：/usr/local/bin/sb-client 与 /etc/sb-client.env",
+                    "$CLIENT_ROOT 整目录（内核 / 节点 / 配置 / Web UI）",
+                    "/usr/local/bin/sb-client 与 /etc/sb-client.env",
                 ],
                 "keeps": [
                     "本机其它服务（xray / mihomo / docker 等）与其它代理目录",
-                    "第二问答 n 时保留 /opt/sb-client（可手动恢复）",
+                    "只被引用、不属于本内核的证书 —— 已打包进备份，原文件不动",
+                    "本次自动备份 /root/pcc-uninstall-backup-<ts>/",
                 ],
             }),
         act("node.create", "创建 Sing-box 节点（交互菜单）", role="server",
@@ -922,9 +924,10 @@ def singbox():
                 "install_client": {"status": "supported",
                                    "invoke": "bash install.sh client"},
                 "uninstall_server": {"status": CONF_EXPERIMENTAL,
-                                     "note": "src/conf/uninstall.sh menu"},
+                                     "note": "src/conf/uninstall.sh；PCC 代填 yes/y/y/y 四问"},
                 "uninstall_client": {"status": CONF_EXPERIMENTAL,
-                                     "invoke": "bash client.sh uninstall（两级原生确认）"},
+                                     "invoke": "PCC 编排 core.uninstall（内核入口 "
+                                               "bash client.sh uninstall，代填 yes/y）"},
                 "update_project_scripts": {"status": "supported",
                                            "invoke": "git fetch in source cache"},
                 "update_kernel": {"status": "supported",
@@ -1022,54 +1025,31 @@ def hysteria2():
             exec_=pty(hy2_panel, steps=[], **hy2),
             confidence=CONF_EXPERIMENTAL,
             description="主菜单 4) 系统与内核 → 1) 内核安装 / 升级（sys_kernel_menu 的 1 → update_hysteria，会重启全部节点）。客户端内核在 2) 客户端 → 7) 内核管理。"),
-        act("core.uninstall.server", "卸载 Hysteria2 服务端（原生卸载，含整机）", role="server",
+        act("core.uninstall.server", "卸载 Hysteria2 服务端（彻底删除）", role="server",
             group="lifecycle", risk="critical", confirm=True, backup=True,
-            # 不传 server：卸载只在主菜单 4) 系统与内核 → 4)，server_menu 里没有，
-            # 而且 server_menu 的 0) 返回是退出面板（不回主菜单）。
-            exec_=pty(hy2_panel, steps=[], **hy2),
+            exec_=builtin("core.uninstall"),
             confidence=CONF_EXPERIMENTAL,
-            description="面板 4) 系统与内核 → 4) 卸载全部（hy2-panel-b.sh:3243 sys_kernel_menu "
-                        "的 4 号）→ uninstall_hysteria：上游唯一的卸载入口，按 y/yes 确认。"
-                        "先列影响预览再动手；想保留节点配置请先自行导出。",
+            description=UNINSTALL_NOTE + " 内核入口：主菜单 4) 系统与内核 → 4) 卸载全部"
+                        "（y 确认）。上游只停不删 hysteria-server / hysteria-client "
+                        "单元、不删内核二进制、面板与 /root/catmi/hy2_client，这些由 "
+                        "PCC 逐条追加清理（结果里会写明“内核留了什么、PCC 又清了什么”）。",
             impact={
+                "note": UNINSTALL_NOTE,
                 "deletes": [
                     "/etc/hysteria（所有节点 yaml 与已复制的真实证书）",
-                    "/root/catmi/hy2/nodes 与 /root/catmi/hy2/out（导出的客户端产物）",
+                    "/root/catmi/hy2（面板脚本 / nodes / out / certmeta）与 "
+                    "/root/catmi/hy2_client（客户端 current.yaml 与节点）",
                     "hysteria-server@* / hysteria-server / hysteria-client / relay 单元"
-                    "（停止并禁用，relay 单元文件删除）",
-                    "Hysteria2 内核二进制本身（面板不会删，卸载流程也不删它）",
+                    "（停止、禁用并删除单元文件）",
+                    "Hysteria2 内核二进制 /usr/local/bin/hysteria",
                 ],
                 "keeps": [
-                    "面板脚本自身（hy2-panel*.sh 留在原处，避免卸载时把 SSH 会话带断）",
-                    "/tmp/hysteria-uninstall-bak/hysteria-<时间戳>.tar.gz（卸载前自动打包）",
-                    "/root/catmi/hy2_client（客户端当前配置与节点，本流程不碰）",
-                    "外部 nginx / Cloudflare Origin CA 证书（只被引用过路径）",
-                ],
-            }),
-        act("core.uninstall.client", "卸载 Hysteria2 客户端（原生面板，无专属入口）",
-            role="client", group="lifecycle", risk="critical", confirm=True, backup=True,
-            # 不传 argv：上游没有"只卸客户端"的入口，唯一能删的是主菜单 4→4 整机卸载。
-            # 传 client 会落到客户端面板（那里没有卸载项），所以这里刻意留空。
-            exec_=pty(hy2_panel, steps=[], **hy2),
-            confidence=CONF_UNVERIFIED,
-            description="⚠ 上游（hysteria2-core@485977b，hy2-panel-b.sh）没有客户端专属的"
-                        "卸载/删除入口：client_dashboard 的 4) 客户端服务 只有启动/停止/重启/状态，"
-                        "机器入口也只提供 __node_create / __node_delete / __config_validate。"
-                        "本动作刻意不传 client（客户端面板里没有卸载项），打开主菜单后能用的是 "
-                        "4) 系统与内核 → 4) 卸载全部 —— 它会**连服务端一起**清掉。"
-                        "只想停用客户端请改用 service.stop.client；整机卸载不会删 "
-                        "/root/catmi/hy2_client（客户端配置会保留，但内核二进制会没）。",
-            impact={
-                "deletes": [
-                    "hysteria-client.service（停止并禁用）—— 这是本角色会被影响的单元",
-                    "⚠ 若在面板里选 4→4 卸载全部：/etc/hysteria 与所有 hysteria-server@* 单元"
-                    "会一起消失（服务端也一起没）",
-                    "Hysteria2 内核二进制（/usr/local/bin/hysteria）",
-                ],
-                "keeps": [
-                    "/root/catmi/hy2_client（客户端 current.yaml 与节点目录）",
-                    "/tmp/hysteria-uninstall-bak/hysteria-<时间戳>.tar.gz（自动备份）",
-                    "面板脚本自身、外部证书、nginx 站点",
+                    "外部 nginx / Cloudflare Origin CA 证书（本内核只引用过路径）",
+                    "公共分享服务 proxy-share-service（M/SB/X 共用）",
+                    "其它内核与 systemd 服务",
+                    "上游打到 /tmp/hysteria-uninstall-bak/ 的备份（原样保留，"
+                    "PCC 会再收进 /root 备份包）",
+                    "本次自动备份 /root/pcc-uninstall-backup-<ts>/",
                 ],
             }),
         act("node.create", "创建 Hysteria2 节点（交互菜单）", role="server",
@@ -1147,11 +1127,23 @@ def hysteria2():
                                    "note": "kernel install + URI import（面板 2 客户端 → "
                                            "7 内核管理 → 1 安装/更新内核，再 1 节点管理 导入）"},
                 "uninstall_server": {"status": CONF_EXPERIMENTAL,
-                                     "note": "rm -rf /etc/hysteria including copied certs"},
-                "uninstall_client": {"status": "partial",
-                                     "note": "上游没有只卸客户端的入口；能删的只有主菜单 "
-                                             "4→4 卸载全部（会连服务端一起清掉），"
-                                             "/root/catmi/hy2_client 会保留"},
+                                     "note": "PCC 编排 core.uninstall；上游 4→4 只删 "
+                                             "/etc/hysteria+nodes/out，内核/单元/面板/"
+                                             "hy2_client 由 PCC 逐条追加清理"},
+                "uninstall_client": {
+                    "status": "absent",
+                    "reason": "HY2 无客户端专属卸载；停用请用 service.stop.client，"
+                              "整机卸载请用服务端入口",
+                    "note": "HY2 无客户端专属卸载；停用请用 service.stop.client，"
+                            "整机卸载请用服务端入口（上游只有「4) 系统与内核 → "
+                            "4) 卸载全部」这一条路，会连服务端一起清掉，所以不再登记"
+                            "那条入口）",
+                    "invoke": "service.stop.client（停用）/ core.uninstall.server"
+                              "（整机卸载，含服务端）",
+                    "defect": "上游 hy2-panel-b.sh 只提供「4) 系统与内核 → 4) 卸载全部」"
+                              "这一条卸载路径，它会连 /etc/hysteria 与服务端单元一起清掉；"
+                              "原先登记的 core.uninstall.client 正是这条会连带删服务端的"
+                              "入口，已按 2026-12-05 的决定删除（见 decisions D-006 修订）。"},
                 "update_project_scripts": {"status": "supported",
                                            "invoke": "git fetch in source cache"},
                 "update_kernel": {"status": CONF_EXPERIMENTAL,

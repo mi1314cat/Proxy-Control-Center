@@ -123,10 +123,17 @@ class RouteClassificationTests(unittest.TestCase):
         ids = {(a.project_id, a.id) for a in pty}
         for pair in (("xray", "node.delete"), ("xray", "core.install.server"),
                      ("xray", "node.create"),
-                     ("mihomo", "node.delete"), ("mihomo", "core.uninstall.client"),
+                     ("mihomo", "node.delete"),
                      ("sing-box", "node.create"), ("sing-box", "core.install.server"),
                      ("hysteria2", "node.create"), ("hysteria2", "core.install.server")):
             self.assertIn(pair, ids, f"{pair} 必须是交互式菜单动作")
+        # 2026-12-07：卸载已从 PTY 菜单改成 PCC 编排的 builtin（统一彻底删除 +
+        # 自动备份 + 追加清理），所以 core.uninstall.* 必须**不在** pty 名单里。
+        pty_ids = {(a.project_id, a.id) for a in pty}
+        for pid in ("xray", "mihomo", "sing-box", "hysteria2"):
+            for role in ("server", "client"):
+                self.assertNotIn((pid, f"core.uninstall.{role}"), pty_ids,
+                                 f"{pid}/core.uninstall.{role} 不该再走 PTY")
 
     def test_batch_variants_are_the_noninteractive_split(self):
         """菜单族同时提供 .batch 变体：它们必须走非交互执行器（无 TTY）。"""

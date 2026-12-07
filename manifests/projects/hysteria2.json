@@ -53,7 +53,7 @@
       },
       "uninstall_server": {
         "status": "experimental",
-        "note": "rm -rf /etc/hysteria including copied certs"
+        "note": "PCC 编排 core.uninstall；上游 4→4 只删 /etc/hysteria+nodes/out，内核/单元/面板/hy2_client 由 PCC 逐条追加清理"
       },
       "uninstall_client": {
         "status": "absent",
@@ -692,26 +692,15 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Hysteria2 服务端（原生卸载，含整机）",
+      "title": "卸载 Hysteria2 服务端（彻底删除）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "面板 4) 系统与内核 → 4) 卸载全部（hy2-panel-b.sh:3243 sys_kernel_menu 的 4 号）→ uninstall_hysteria：上游唯一的卸载入口，按 y/yes 确认。先列影响预览再动手；想保留节点配置请先自行导出。",
+      "description": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。 内核入口：主菜单 4) 系统与内核 → 4) 卸载全部（y 确认）。上游只停不删 hysteria-server / hysteria-client 单元、不删内核二进制、面板与 /root/catmi/hy2_client，这些由 PCC 逐条追加清理（结果里会写明“内核留了什么、PCC 又清了什么”）。",
       "params": {},
       "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/hy2-panel-b.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "hy2-panel-b.sh",
-          "hy2-panel.sh"
-        ],
-        "search_globs": [
-          "hy2-panel*.sh"
-        ]
+        "kind": "builtin",
+        "name": "core.uninstall"
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -722,16 +711,18 @@
       "impact": {
         "deletes": [
           "/etc/hysteria（所有节点 yaml 与已复制的真实证书）",
-          "/root/catmi/hy2/nodes 与 /root/catmi/hy2/out（导出的客户端产物）",
-          "hysteria-server@* / hysteria-server / hysteria-client / relay 单元（停止并禁用，relay 单元文件删除）",
-          "Hysteria2 内核二进制本身（面板不会删，卸载流程也不删它）"
+          "/root/catmi/hy2（面板脚本 / nodes / out / certmeta）与 /root/catmi/hy2_client（客户端 current.yaml 与节点）",
+          "hysteria-server@* / hysteria-server / hysteria-client / relay 单元（停止、禁用并删除单元文件）",
+          "Hysteria2 内核二进制 /usr/local/bin/hysteria"
         ],
         "keeps": [
-          "面板脚本自身（hy2-panel*.sh 留在原处，避免卸载时把 SSH 会话带断）",
-          "/tmp/hysteria-uninstall-bak/hysteria-<时间戳>.tar.gz（卸载前自动打包）",
-          "/root/catmi/hy2_client（客户端当前配置与节点，本流程不碰）",
-          "外部 nginx / Cloudflare Origin CA 证书（只被引用过路径）"
-        ]
+          "外部 nginx / Cloudflare Origin CA 证书（本内核只引用过路径）",
+          "公共分享服务 proxy-share-service（M/SB/X 共用）",
+          "其它内核与 systemd 服务",
+          "上游打到 /tmp/hysteria-uninstall-bak/ 的备份（原样保留，PCC 会再收进 /root 备份包）",
+          "本次自动备份 /root/pcc-uninstall-backup-<ts>/"
+        ],
+        "note": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。"
       }
     },
     {

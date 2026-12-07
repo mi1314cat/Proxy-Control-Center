@@ -95,11 +95,11 @@
       },
       "uninstall_server": {
         "status": "experimental",
-        "note": "src/conf/uninstall.sh menu"
+        "note": "src/conf/uninstall.sh；PCC 代填 yes/y/y/y 四问"
       },
       "uninstall_client": {
         "status": "experimental",
-        "invoke": "bash client.sh uninstall（两级原生确认）"
+        "invoke": "PCC 编排 core.uninstall（内核入口 bash client.sh uninstall，代填 yes/y）"
       },
       "update_project_scripts": {
         "status": "supported",
@@ -773,26 +773,15 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Sing-box 服务端（原生卸载器）",
+      "title": "卸载 Sing-box 服务端（彻底删除）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "src/conf/uninstall.sh 先列「将被影响」清单、再列「绝不触碰」清单，要人输入 yes 才动（脚本头 4 行文档化 --force / --wipe；这两个旗标会跳过原生确认，所以这里**不传**，让确认留在终端里）。它会停单元、删 /etc/systemd/system/sing-box.service 与 sing-box-share.service、删 $SB_ROOT，公共基础服务 proxy-share-service 不会被带走。",
+      "description": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。 内核入口 conf/uninstall.sh --force：不加 --force 脚本只会停在菜单；加了也**不会**跳过确认（上游 --force 只赋值不读、--wipe 根本没实现），所以四问仍由 PCC 代填（yes → y 清防火墙 → y 清 CDN → y 删目录）。",
       "params": {},
       "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/src/conf/uninstall.sh",
-        "steps": [],
-        "args": [],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "src/conf/uninstall.sh",
-          "conf/uninstall.sh"
-        ],
-        "search_globs": [
-          "uninstall.sh"
-        ]
+        "kind": "builtin",
+        "name": "core.uninstall"
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -803,42 +792,31 @@
       "impact": {
         "deletes": [
           "sing-box.service、sing-box-share.service（停止并删除单元文件）",
-          "$SB_ROOT 整目录：面板脚本 / config（全部节点配置）/ out（分享链接）/ 备份",
-          "分享链接会一起失效（要另行在面板里吊销）"
+          "$SB_ROOT 整目录：面板脚本 / config（全部节点配置）/ conf / out（客户端产物与分享链接）/ 备份",
+          "nginx 里带 SB-Panel CDN 标记的片段（段外一个字符都不动）",
+          "$SB_ROOT/.fw-ports 登记过的防火墙端口（配置能证明归属才删）"
         ],
         "keeps": [
           "公共基础服务 proxy-share-service 及其数据（M/SB/X 共用）",
-          "证书文件（/etc/letsencrypt、/root/catmi/cloudflare/cert 等）",
+          "只被引用、不属于本内核的外部证书（/etc/letsencrypt、Cloudflare Origin CA）—— 已打包进备份，原文件不动",
           "systemd 上的其它服务（xray / caddy / nginx / docker 等）",
-          "/usr/local/bin/sb-client 若与本机无关则不动"
-        ]
+          "/usr/local/bin/sb-client 若与本机无关则不动",
+          "本次自动备份 /root/pcc-uninstall-backup-<ts>/"
+        ],
+        "note": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。"
       }
     },
     {
       "id": "core.uninstall.client",
-      "title": "卸载 Sing-box 客户端（原生卸载器）",
+      "title": "卸载 Sing-box 客户端（彻底删除）",
       "role": "client",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "client.sh 的 uninstall 子命令（src/client/client.sh:544 do_uninstall，菜单 18 与 CLI 分派都指向它）：它是原项目自己的卸载入口。两级原生确认——先输入 yes 停服务删单元，再问一次 [y/N] 是否删$CLIENT_ROOT；全部交互都留在终端里，PCC 不代替你回答。",
+      "description": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。 内核入口 client.sh uninstall：PCC 代填 yes（停服务删单元）与 y（删除 $CLIENT_ROOT）；不再有“第二问答 n 保留目录”这种半卸状态。",
       "params": {},
       "exec": {
-        "kind": "pty",
-        "path": "{_install_dir}/client.sh",
-        "steps": [],
-        "args": [
-          "uninstall"
-        ],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "client.sh",
-          "src/client/client.sh",
-          "src/client.sh"
-        ],
-        "search_globs": [
-          "client*.sh"
-        ]
+        "kind": "builtin",
+        "name": "core.uninstall"
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -849,13 +827,15 @@
       "impact": {
         "deletes": [
           "sb-client.service / sb-client-adhoc（停止、禁用、删单元文件）",
-          "第二问答 y 时：/opt/sb-client 整目录（内核 / 节点 / 配置 / Web UI）",
-          "第二问答 y 时：/usr/local/bin/sb-client 与 /etc/sb-client.env"
+          "$CLIENT_ROOT 整目录（内核 / 节点 / 配置 / Web UI）",
+          "/usr/local/bin/sb-client 与 /etc/sb-client.env"
         ],
         "keeps": [
           "本机其它服务（xray / mihomo / docker 等）与其它代理目录",
-          "第二问答 n 时保留 /opt/sb-client（可手动恢复）"
-        ]
+          "只被引用、不属于本内核的证书 —— 已打包进备份，原文件不动",
+          "本次自动备份 /root/pcc-uninstall-backup-<ts>/"
+        ],
+        "note": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。"
       }
     },
     {

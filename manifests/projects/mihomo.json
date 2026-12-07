@@ -93,11 +93,11 @@
       },
       "uninstall_server": {
         "status": "experimental",
-        "invoke": "bash src/server.sh uninstall"
+        "invoke": "PCC 编排 core.uninstall（内核入口 bash src/server.sh uninstall → 3 彻底删除）"
       },
       "uninstall_client": {
         "status": "experimental",
-        "invoke": "bash src/client.sh uninstall"
+        "invoke": "PCC 编排 core.uninstall（内核入口 bash src/client.sh uninstall → 2 彻底删除）"
       },
       "update_project_scripts": {
         "status": "supported",
@@ -749,28 +749,15 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Mihomo 服务端（原生卸载菜单）",
+      "title": "卸载 Mihomo 服务端（彻底删除）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "server.sh 文档化子命令 `uninstall`（src/server.sh:1686 → uninstall_service）。原生菜单三档，必须自己选：1) 仅卸载服务（删单元，保留配置/证书/out/分享记录）· 2) 卸载服务+节点（再删 config.d/*.yaml 与客户端产物）· 3) 彻底删除（下面这份清单）。删单元前会校验 unit 文件里的 ExecStart 指向本安装目录，指向别处就不碰。",
+      "description": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。 内核入口 src/server.sh uninstall → 3) 彻底删除（脚本要求的 DELETE 确认由 PCC 代填）；不再停在 1/2 档的“保留配置/节点/证书”。删单元前仍校验 unit 的 ExecStart 指向本安装目录，指向别处就不碰。",
       "params": {},
       "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/src/server.sh",
-        "steps": [],
-        "args": [
-          "uninstall"
-        ],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "src/server.sh",
-          "server.sh"
-        ],
-        "search_globs": [
-          "server*.sh"
-        ]
+        "kind": "builtin",
+        "name": "core.uninstall"
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -780,44 +767,31 @@
       "supports_progress": true,
       "impact": {
         "deletes": [
-          "选 1/2/3 都会：停止并删除 mihomo.service 与 mihomo-share 单元（仅当 unit 归属本安装目录）",
-          "选 2 再加：config.d/*.yaml 节点配置、out/*_client-*.yaml 客户端产物",
-          "选 3 再加：$SRV_ROOT 整目录（内核 / src 面板脚本 / conf / share / settings.env / .secret）",
-          "选 3 还会回收 .fw-ports 里登记过的防火墙端口（不动其它规则）",
-          "选 3 需输入字面量 DELETE 才执行"
+          "mihomo.service 与 mihomo-share 单元（停止 + 删 unit，仅当归属本安装目录）",
+          "$SRV_ROOT 整目录：内核 / src 面板 / conf 节点与证书 / out 客户端产物 / share 分享记录 / settings.env / .secret",
+          ".fw-ports 里登记过的防火墙端口（只回收本程序登记的，不动其它规则）"
         ],
         "keeps": [
-          "证书 / out / 分享记录（1、2 档保留；3 档才删目录）",
           "公共基础服务 proxy-share-service（被 M/SB/X 共用，卸载任何一个都不带走）",
           "本机其它 mihomo 实例（unit 归属校验不通过就不碰）",
-          "防火墙默认策略、路由表、ssh/系统端口（fw_close_port 三道闸门）"
-        ]
+          "只被引用、不属于本内核的证书 —— 已打包进备份，原文件不动",
+          "防火墙默认策略、路由表、ssh/系统端口",
+          "本次自动备份 /root/pcc-uninstall-backup-<ts>/"
+        ],
+        "note": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。"
       }
     },
     {
       "id": "core.uninstall.client",
-      "title": "卸载 Mihomo 客户端（原生卸载菜单）",
+      "title": "卸载 Mihomo 客户端（彻底删除）",
       "role": "client",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "client.sh 文档化子命令 `uninstall`（src/client.sh:2172-2173 → cli_uninstall:1681）。原生菜单两档，必须自己选：1) 仅卸载服务（停服务+删单元，保留配置/节点）· 2) 彻底删除（需输入字面量 DELETE）。",
+      "description": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。 内核入口 src/client.sh uninstall → 2) 彻底删除（脚本要求的 DELETE 确认由 PCC 代填）；不再停在 1 档保留配置与节点。",
       "params": {},
       "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/src/client.sh",
-        "steps": [],
-        "args": [
-          "uninstall"
-        ],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "src/client.sh",
-          "client.sh"
-        ],
-        "search_globs": [
-          "client*.sh"
-        ]
+        "kind": "builtin",
+        "name": "core.uninstall"
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -827,14 +801,16 @@
       "supports_progress": true,
       "impact": {
         "deletes": [
-          "选 1/2 都会：mihomo-client 与 mihomo-client-share 单元（停止 + 删 unit，仅当归属本安装目录）",
-          "选 2 再加：$CLI_ROOT 整目录（内核 / src / conf / share / settings.env / .secret）",
-          "选 2 还会回收 .fw-ports 登记过的防火墙端口"
+          "mihomo-client 与 mihomo-client-share 单元（停止 + 删 unit，仅当归属本安装目录）",
+          "$CLI_ROOT 整目录：内核 / src / conf 节点 / share / settings.env / .secret",
+          ".fw-ports 登记过的防火墙端口（只回收本程序登记的）"
         ],
         "keeps": [
-          "选 1 保留配置与节点（$CLI_ROOT 原样留着）",
-          "本机其它 mihomo 实例、公共分享服务、防火墙默认策略与路由表"
-        ]
+          "本机其它 mihomo 实例、公共分享服务 proxy-share-service",
+          "只被引用、不属于本内核的证书 —— 已打包进备份，原文件不动",
+          "防火墙默认策略与路由表、本次自动备份目录"
+        ],
+        "note": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。"
       }
     },
     {

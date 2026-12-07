@@ -79,11 +79,11 @@
       },
       "uninstall_server": {
         "status": "experimental",
-        "invoke": "bash uninstall_xray.sh --keep-data（需输入 yes）"
+        "invoke": "PCC 编排 core.uninstall（内核入口 bash uninstall_xray.sh --yes；不传 --keep-data）"
       },
       "uninstall_client": {
         "status": "supported",
-        "invoke": "bash uninstall-xray-client.sh --keep-nodes（交互，需输入 yes；非交互用 --yes）"
+        "invoke": "PCC 编排 core.uninstall（内核入口 bash uninstall-xray-client.sh --yes；不传 --keep-nodes）"
       },
       "update_project_scripts": {
         "status": "supported",
@@ -717,32 +717,15 @@
     },
     {
       "id": "core.uninstall.server",
-      "title": "卸载 Xray 服务端（原生卸载器，保留配置）",
+      "title": "卸载 Xray 服务端（彻底删除）",
       "role": "server",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "原项目自己的卸载器（uninstall_xray.sh，脚本头 5-9 行文档化 --dry-run / --yes / --keep-data / --purge-backups），本动作固定传 --keep-data：只卸内核与面板，conf/（节点片段）和 out/（客户端产物）留着。脚本仍会先列清单并要求输入 yes（不带 --yes 就不跳过确认，uninstall_xray.sh:132-139），终端里按提示输入即可。要连数据一起删，请在终端里改用不带 --keep-data 的形式（会先自动打包备份）。",
-      "params": {
-        "keep_data": {
-          "kind": "bool",
-          "default": true
-        }
-      },
+      "description": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。 内核入口 uninstall_xray.sh --yes：**不再传 --keep-data**，conf/（节点片段）与 out/（客户端产物）随安装目录一起删；脚本自己仍会先打一份配置备份。安装已半删（脚本不在）时，PCC 按下面的显式清单收干净。",
+      "params": {},
       "exec": {
-        "kind": "pty",
-        "path": "{_scripts}/uninstall_xray.sh",
-        "steps": [],
-        "args": [
-          "--keep-data"
-        ],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "uninstall_xray.sh"
-        ],
-        "search_globs": [
-          "uninstall*.sh"
-        ]
+        "kind": "builtin",
+        "name": "core.uninstall"
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -752,44 +735,32 @@
       "supports_progress": true,
       "impact": {
         "deletes": [
-          "/root/catmi/xray 整个安装目录 —— 但 --keep-data 只删内核与面板，保留 conf/（节点片段）与 out/（客户端产物）",
-          "/etc/systemd/system/xrayls.service（systemd 单元文件，另留一份 .uninstall-bak）",
-          "nginx 里由本项目插入并带标记的 location 片段（段外一个字符都不动）",
+          "/root/catmi/xray 整个安装目录：内核 / 面板 / conf 节点片段 / out 客户端产物 / 分享记录 / 安装信息",
+          "/etc/systemd/system/xrayls.service 及其 .uninstall-bak 副本",
+          "nginx 里带 xray-core 标记的 location 片段（段外一个字符都不动）",
           "旧版遗留路径 /etc/xrayls、/usr/local/bin/xrayls（存在才删）"
         ],
         "keeps": [
-          "证书目录（通常在 $(dirname $SRV_ROOT)/certs）",
+          "只被引用、不属于本内核的证书（/root/catmi/certs、/etc/letsencrypt、Cloudflare Origin CA）—— 已打包进备份，原文件不动",
           "nginx 站点文件本身（只摘我们标记的那几段）",
           "$SRV_ROOT 同目录下的其它东西（别的内核 / 备份 / 你自己的文件）",
-          "公共分享服务 proxy-share-service 及其记录（独立服务，不在这里卸）"
-        ]
+          "公共分享服务 proxy-share-service 及其记录（独立服务，不在这里卸）",
+          "本次自动备份 /root/pcc-uninstall-backup-<ts>/"
+        ],
+        "note": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。"
       }
     },
     {
       "id": "core.uninstall.client",
-      "title": "卸载 Xray 客户端（原生卸载器，保留节点）",
+      "title": "卸载 Xray 客户端（彻底删除）",
       "role": "client",
       "group": "lifecycle",
       "risk": "critical",
-      "description": "原项目自己的客户端卸载器（Client/uninstall-xray-client.sh，脚本头 5-10 行文档化 --dry-run / --yes / --keep-nodes / --prefix；未知参数直接 die）。本动作固定传 --keep-nodes：节点先打包到 /root/xbd-nodes-backup-<时间戳>.tar.gz 再删目录。脚本仍会先逐项列出要删的东西并要求输入 yes（不传 --yes 就不跳过，uninstall-xray-client.sh:224-232），终端里按提示输入即可。每一项都做归属校验：别人的 Xray / mihomo / 配置一律不动。",
+      "description": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。 内核入口 uninstall-xray-client.sh --yes：**不再传 --keep-nodes**，节点配置随 /opt/xray-browser-dialer 一起删（不再另存 /root/xbd-nodes-backup-*）。每一项都做归属校验：别人的 Xray / mihomo / 配置一律不动。",
       "params": {},
       "exec": {
-        "kind": "pty",
-        "path": "{_install_dir}/uninstall-xray-client.sh",
-        "steps": [],
-        "args": [
-          "--keep-nodes"
-        ],
-        "env": {},
-        "initial_wait": 2.0,
-        "path_candidates": [
-          "uninstall-xray-client.sh",
-          "Client/uninstall-xray-client.sh"
-        ],
-        "search_globs": [
-          "uninstall-xray-client.sh",
-          "uninstall*.sh"
-        ]
+        "kind": "builtin",
+        "name": "core.uninstall"
       },
       "requires_confirm": true,
       "requires_backup": true,
@@ -799,19 +770,20 @@
       "supports_progress": true,
       "impact": {
         "deletes": [
-          "/opt/xray-browser-dialer（xbd、lib/、内核、日志、配置目录；节点目录会先备份到 /root/xbd-nodes-backup-*.tar.gz）",
+          "/opt/xray-browser-dialer（xbd、lib/、内核、日志、nodes 节点配置、生成的客户端文件）",
           "本项目单元：xray-client / xbd-share / chromium-browser-dialer / browser-dialer-panel / browser-dialer-health(.timer)（存在才删）",
           "/usr/local/bin/xbd（内容指向本安装目录才删）",
           "/etc/profile.d/proxy.sh 与 docker 代理配置（内容指向本项目端口才删）",
-          "旧版遗留的 nftables table ip xbd_takeover（存在才删）"
+          "/var/lib/xbd-proxy 与旧版 nftables table ip xbd_takeover（存在才删）"
         ],
         "keeps": [
           "/etc/xray、/usr/local/etc/xray、/usr/local/share/xray",
           "/usr/local/bin/xray（系统 Xray 二进制）",
           "xray.service、xrayls.service（系统自带 / 服务端那套）",
           "mihomo 及其配置、其它用户服务",
-          "防火墙默认策略与路由表"
-        ]
+          "防火墙默认策略、路由表与本次自动备份目录"
+        ],
+        "note": "卸载会删除内核程序、服务单元、配置、证书和生成的客户端配置；会先自动打包备份到 /root/pcc-uninstall-backup-<ts>/。"
       }
     },
     {
