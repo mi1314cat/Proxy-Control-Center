@@ -15,6 +15,13 @@ The parts that matter for a terminal and that are easy to get wrong:
     may be empty or >= 2 bytes (1 byte is a protocol error);
   * the handshake response must contain exactly the 101 status plus
     Upgrade/Connection/Sec-WebSocket-Accept (and the negotiated subprotocol).
+
+Cross-site WebSocket hijacking is checked **here**, not per route:
+``check_origin()`` is invoked by the HTTP framework before any ws route runs
+(so a hostile Origin never burns a one-shot PTY ticket) and once more inside
+``handshake()``. ``Origin: null`` is always refused; same-origin is decided by
+comparing the Origin host against Host/X-Forwarded-Host/X-Real-Host,
+``PCC_PUBLIC_BASE_URL`` and any extra ``PCC_ALLOWED_ORIGINS`` entries.
 """
 from __future__ import annotations
 
@@ -34,6 +41,10 @@ MAX_CONTROL = 125            # RFC 6455 §5.5
 
 class WSError(Exception):
     """握手/协议错误（调用方应当用 1002 关闭连接）。"""
+
+
+class OriginDenied(WSError):
+    """Origin 不在同源白名单里（CSWSH）。调用方应当回 403 而不是 400。"""
 
 
 class WSProtocolError(WSError):
@@ -148,8 +159,13 @@ def _check_utf8(payload: bytes) -> None:
 
 # --------------------------------------------------------------------------- handshake
 def _header(handler, name: str) -> str:
-    """Read a header from an HTTPMessage or a plain dict (case-insensitive)."""
-    headers = getattr(handler, "headers", None) or {}
+    """Read a header from an HTTPMessage, a plain dict, or a handler with ``.headers``.
+
+    ``check_origin()`` 接收的是「headers 对象」本身（dict / HTTPMessage），
+    而 ``handshake()`` 接收的是 handler；两种形态都要认。
+    """
+    headers = handler if hasattr(handler, "get") else (
+        getattr(handler, "headers", None) or {})
     try:
         val = headers.get(name)
     except Exception:  # noqa: BLE001
@@ -166,11 +182,116 @@ def _tokens(value: str) -> list[str]:
     return [p.strip().lower() for p in value.split(",") if p.strip()]
 
 
+# --------------------------------------------------------------------------- origin
+#: ``Origin: null`` 是"沙箱 iframe / file:// / 一部分非浏览器客户端"的取值。
+#: 它不代表同源，也不带任何可比对的主机名 —— 一律拒绝（CSWSH 的典型入口就是它）。
+NULL_ORIGIN = "null"
+
+#: 反代常见的"原始 Host"头。反代把 Host 改写成上游地址时，真正的对外域名在
+#: 这些头里；只比 Host 会把合法的同源升级判成跨站（表现为终端打不开）。
+HOST_HEADERS = ("host", "x-forwarded-host", "x-real-host")
+
+
+def _host_key(value: str) -> str:
+    """把 ``host[:port]`` / ``https://host[:port]`` 归一成 ``host``（小写、去端口）。"""
+    v = (value or "").strip().lower()
+    if not v:
+        return ""
+    if "//" in v:
+        try:
+            from urllib.parse import urlsplit
+            v = (urlsplit(v).hostname or "").lower()
+        except ValueError:
+            return ""
+    else:
+        host, sep, port = v.rpartition(":")
+        if sep and port.isdigit():
+            v = host
+    return v.strip("[]").rstrip(".")
+
+
+def allowed_origins() -> set[str]:
+    """``PCC_ALLOWED_ORIGINS`` 里追加的额外来源（逗号分隔，主机或完整 origin）。
+
+    用途：面板/反代部署在**另一个域名**上（例如前端走 CDN、后端直连 IP），
+    或者在自动化测试里显式放行。默认空集合 —— 默认只认同源。
+    """
+    try:
+        from .config import CONFIG
+        raw = (getattr(CONFIG, "allowed_origins", "") or "")
+    except Exception:  # noqa: BLE001 —— 配置不可读时退回"只认同源"
+        return set()
+    out = set()
+    for part in raw.replace(";", ",").split(","):
+        key = _host_key(part)
+        if key:
+            out.add(key)
+    return out
+
+
+def check_origin(headers) -> tuple[bool, str]:
+    """WebSocket 升级的 Origin 校验（CSWSH 防护，**框架层统一执行**）。
+
+    ``headers`` 可以是 ``BaseHTTPRequestHandler.headers``（HTTPMessage）或普通
+    dict；``_header()`` 两种都认。
+
+    规则：
+      1. 没有 ``Origin`` → 放行（非浏览器客户端；有意的可用性取舍，见
+         ``docs/05-known-issues.md``）。浏览器发 WS 一定带 Origin。
+      2. ``Origin: null`` / 非法 URL / 没有主机名 → 拒绝。
+      3. 回环地址（``127.0.0.1``/``localhost``/``::1``）→ 放行：本机直连、
+         本机测试、``ssh -L`` 转发都走这条路。
+      4. 否则 ``Origin`` 的主机必须命中「同源候选集合」之一：
+         Host / X-Forwarded-Host / X-Real-Host、``PCC_PUBLIC_BASE_URL`` 的主机、
+         ``PCC_ALLOWED_ORIGINS`` 追加项。
+    返回 ``(是否放行, 原因)``；原因只用于日志/错误信息，不含凭据。
+    """
+    origin = _header(headers, "Origin")
+    if not origin:
+        return True, "no origin header"
+    if origin.strip().lower() == NULL_ORIGIN:
+        return False, "origin is 'null'"
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(origin)
+    except ValueError:
+        return False, "origin is not a valid URL"
+    hostname = (u.hostname or "").lower()
+    if not hostname:
+        return False, "origin has no host"
+    if hostname in ("127.0.0.1", "localhost", "::1"):
+        return True, "loopback"
+    cands: set[str] = set()
+    for name in HOST_HEADERS:
+        raw = (_header(headers, name) or "").strip()
+        if raw:
+            cands.add(_host_key(raw.split(",")[0]))
+    try:
+        from .config import CONFIG
+        public = (getattr(CONFIG, "public_base_url", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        public = ""
+    if public:
+        cands.add(_host_key(public))
+    cands |= allowed_origins()
+    cands.discard("")
+    if hostname.rstrip(".") in cands:
+        return True, "same origin"
+    return False, f"origin {hostname!r} is not in {sorted(cands)}"
+
+
 def handshake(handler, subprotocol: str | None = None) -> str | None:
     """Validate the upgrade request and send the 101 response (caller checks auth).
 
     Returns the selected subprotocol (None when the client did not offer it).
+
+    Origin 校验在这里**再查一次**（第一道在 ``web.App`` 分发前的框架层，
+    见 ``web._Handler._try_ws``）：手里有 ``handler`` 的调用方即使绕过框架
+    直接握手，也不会漏掉 CSWSH 这道闸。
     """
+    ok, why = check_origin(getattr(handler, "headers", None))
+    if not ok:
+        raise OriginDenied(f"bad origin: {why}")
     if _header(handler, "Upgrade").lower() != "websocket":
         raise WSProtocolError("missing Upgrade: websocket")
     if "upgrade" not in _tokens(_header(handler, "Connection")):

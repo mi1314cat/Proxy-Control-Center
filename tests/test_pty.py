@@ -17,6 +17,18 @@ from pcc import actions  # noqa: E402
 from pcc.pty.manager import PtyDenied, PtyManager  # noqa: E402
 from pcc.pty.session import PtySession  # noqa: E402
 
+
+def _pty(argv, **kwargs):
+    """测试专用：显式关闭 PTY 程序白名单（``program_allow=False``）。
+
+    这些用例验证的是**终端语义**（winsize / Ctrl-C / 退出码 / EIO / 信号处置），
+    需要跑任意 shell 片段；生产路径永远不传 ``program_allow=False``。
+    白名单本身的规则由 ``tests/test_pty_whitelist.py`` 单独钉住。
+    """
+    kwargs.setdefault("program_allow", False)
+    return PtySession(argv, **kwargs)
+
+
 MANIFEST_DIR = os.path.join(ROOT, "manifests")
 
 
@@ -43,7 +55,7 @@ def _read_until(sess, needle: bytes, timeout=5.0):
 
 class PtySessionTests(unittest.TestCase):
     def test_prompt_and_input(self):
-        sess = PtySession(["/bin/bash", "-c",
+        sess = _pty(["/bin/bash", "-c",
                            'printf "menu> "; read x; printf "GOT:[%s]\\n" "$x"'])
         try:
             buf, done, _ = _read_until(sess, b"menu>")
@@ -56,7 +68,7 @@ class PtySessionTests(unittest.TestCase):
             sess.close()
 
     def test_exit_code_propagates(self):
-        sess = PtySession(["/bin/bash", "-c", "echo bye; exit 7"])
+        sess = _pty(["/bin/bash", "-c", "echo bye; exit 7"])
         try:
             buf, done, _ = _read_until(sess, b"bye")
             done.wait(5)
@@ -66,7 +78,7 @@ class PtySessionTests(unittest.TestCase):
 
     def test_ctrl_c_sends_sigint(self):
         """^C 必须真的变成 SIGINT（真终端语义，不是管道）。"""
-        sess = PtySession(["/bin/bash", "-c",
+        sess = _pty(["/bin/bash", "-c",
                            'trap \'echo GOT_SIGINT; exit 130\' INT; '
                            'echo ready; while :; do sleep 0.2; done'])
         try:
@@ -81,7 +93,7 @@ class PtySessionTests(unittest.TestCase):
             sess.close()
 
     def test_resize_sets_winsize(self):
-        sess = PtySession(["/bin/bash", "-c",
+        sess = _pty(["/bin/bash", "-c",
                            'printf "size:%s\\n" "$(stty size 2>/dev/null)"; sleep 0.3'],
                           cols=100, rows=30)
         try:
@@ -93,7 +105,7 @@ class PtySessionTests(unittest.TestCase):
             sess.close()
 
     def test_output_keeps_ansi(self):
-        sess = PtySession(["/bin/bash", "-c", r'printf "\033[32mGREEN\033[0m\n"'])
+        sess = _pty(["/bin/bash", "-c", r'printf "\033[32mGREEN\033[0m\n"'])
         try:
             buf, done, _ = _read_until(sess, b"GREEN")
             done.wait(5)
@@ -103,7 +115,7 @@ class PtySessionTests(unittest.TestCase):
 
     def test_empty_argv_rejected(self):
         with self.assertRaises(Exception):
-            PtySession([])
+            _pty([])
 
 
 class SshPtyLaunchTests(unittest.TestCase):
@@ -172,7 +184,8 @@ class PtyManagerTests(unittest.TestCase):
         sid = self.mgr.create(actor="admin", host="local", project_id="hysteria2",
                               action_id="node.create",
                               argv=["/bin/bash", "-c",
-                                    'printf "q> "; read a; echo "A:$a"'], env={})
+                                    'printf "q> "; read a; echo "A:$a"'], env={},
+                              program_allow=False)
         sess = self.mgr.get(sid, "admin")["session"]
         buf, done, _ = _read_until(sess, b"q>")
         sess.write(b"1\n")
@@ -184,7 +197,7 @@ class PtyManagerTests(unittest.TestCase):
     def test_session_is_owner_bound(self):
         sid = self.mgr.create(actor="admin", host="local", project_id="hysteria2",
                               action_id="node.create",
-                              argv=["/bin/bash", "-c", "sleep 0.5"], env={})
+                              argv=["/bin/bash", "-c", "sleep 0.5"], env={}, program_allow=False)
         try:
             with self.assertRaises(PtyDenied):
                 self.mgr.get(sid, "other-user")
@@ -199,11 +212,11 @@ class PtyManagerTests(unittest.TestCase):
                 ids.append(self.mgr.create(
                     actor="admin", host="local", project_id="hysteria2",
                     action_id="node.create",
-                    argv=["/bin/bash", "-c", "sleep 5"], env={}))
+                    argv=["/bin/bash", "-c", "sleep 5"], env={}, program_allow=False))
             with self.assertRaises(PtyDenied):
                 self.mgr.create(actor="admin", host="local", project_id="hysteria2",
                                 action_id="node.create",
-                                argv=["/bin/bash", "-c", "sleep 5"], env={})
+                                argv=["/bin/bash", "-c", "sleep 5"], env={}, program_allow=False)
         finally:
             for s in ids:
                 self.mgr.close(s, "admin")

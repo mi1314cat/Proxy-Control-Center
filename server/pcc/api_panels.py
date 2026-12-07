@@ -4,6 +4,16 @@
 PCC 不接管它们，只负责**发现地址并给出直达入口**，避免用户再去翻配置文件。
 
 探测顺序：配置文件 → systemd 单元环境 → 监听端口。探测不到就如实返回 supported=False。
+
+安全（F1 / 情报报告 D7、同类 CVE-2025-56499）：
+  * 本模块读到的是**内核的凭据**（mihomo/sing-box 的 ``secret``、xray 面板的
+    ``PANEL_TOKEN``/``PANEL_PASSWORD``）。凭据回显必须比"已登录"更严：
+    路由是 ``auth="admin"``。
+  * 默认**不返回真值**：``secret``/``token``/``password`` 一律置空，只给
+    ``has_secret`` / ``has_token`` / ``has_password`` 三个布尔位；只有显式
+    ``?reveal=1`` 才回真值，且每次 reveal 都写一条审计（``panels.reveal``）。
+  * 这样即使将来引入只读用户、"截图发群里"、前端把响应打进日志，也不会
+    把内核的 external-controller secret 一起带出去。
 """
 from __future__ import annotations
 
@@ -254,11 +264,34 @@ def detect() -> dict:
     return {"lan_ip": ip, "role": role.current(), "panels": out}
 
 
+#: 面板响应里属于「拿出去就能登进去」的字段。默认脱敏，``?reveal=1`` 才回真值。
+SENSITIVE_FIELDS = ("secret", "token", "password")
+
+
+def redact_panel(panel: dict) -> dict:
+    """凭据字段置空 + 补 ``has_*`` 布尔位（前端据此显示"已配置/未配置"）。"""
+    out = dict(panel)
+    for field in SENSITIVE_FIELDS:
+        value = out.get(field)
+        out[f"has_{field}"] = bool(str(value or "").strip())
+        out[field] = ""
+    return out
+
+
+def _has_credential(panel: dict) -> bool:
+    return any(str(panel.get(f) or "").strip() for f in SENSITIVE_FIELDS)
+
+
 def register(router, ctx: Ctx) -> None:
 
-    @router.get("/api/panels")
+    @router.get("/api/panels", auth="admin")
     def panels(req: Request):
-        """本机各内核原生 Web 面板的地址（仅本机，不发外部请求）。"""
+        """本机各内核原生 Web 面板的地址（仅本机，不发外部请求）。
+
+        默认**脱敏**：``secret``/``token``/``password`` 只回 ``has_*=True``。
+        需要真值（例如前端要把 secret 填进 dashboard）必须显式 ``?reveal=1``，
+        并且每次 reveal 都会落一条审计 —— 凭据回显属于"可追责"的操作。
+        """
         host_id = (req.q("host_id") or "local").strip()
         host = ctx.host_or_404(host_id)
         if (host["transport"] or "local") != "local":
@@ -266,4 +299,13 @@ def register(router, ctx: Ctx) -> None:
                            "原生面板地址只对 PCC 所在主机探测（远程主机不支持）")
         data = detect()
         data["host_id"] = host_id
+        reveal = req.q_bool("reveal")
+        data["reveal"] = bool(reveal)
+        if not reveal:
+            data["panels"] = [redact_panel(p) for p in data["panels"]]
+            return data
+        ctx.db.audit(req.ctx["user"]["username"], "panels.reveal", target=host_id,
+                     ip=req.client_ip,
+                     detail={"kernels": [p.get("kernel") for p in data["panels"]
+                                         if _has_credential(p)]})
         return data

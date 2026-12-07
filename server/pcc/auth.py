@@ -15,11 +15,22 @@ if TYPE_CHECKING:
     from .web import Request
 
 STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
+#: 未知用户名时用来"陪着算一次"的假口令。假哈希在 AuthManager 构造时算**一次**，
+#: 之后每次未知用户登录都复用它：老实现每次现场 ``hash_password()``，等于
+#: 任何未认证请求都能让服务端白算一次 scrypt（CPU 放大器）。
+DUMMY_PASSWORD = "dummy-pass-1"
+
+
 class AuthManager:
     def __init__(self, db: Database):
         self.db = db
         self.master = security.load_or_create_master_key(CONFIG.secret_path)
         self._fail_lock = threading.Lock()
+        # 未知用户名的"陪跑哈希"：只算这一次（构造期），之后复用。
+        # 老实现每次未知用户登录都现场 ``hash_password()`` —— 任何未认证请求
+        # 都能让服务端白算一次 scrypt（CPU 放大器）。复用后仍有等时性，但没有
+        # "每次请求一次哈希" 的成本。
+        self._dummy_hash = security.hash_password(DUMMY_PASSWORD)
 
     # ------------------------------------------------------------------ users
     def user_count(self) -> int:
@@ -170,8 +181,8 @@ class AuthManager:
                            f"too many failed attempts from this address, retry in {remain}s")
         row = self.db.q1("SELECT * FROM users WHERE username=?", (username,))
         if row is None:
-            # constant-ish time to avoid user enumeration through timing
-            security.verify_password(password or "x", security.hash_password("dummy-pass-1"))
+            # 固定假哈希：抗用户枚举的时间侧信道，但**不再每次现算 scrypt**
+            security.verify_password(password or "x", self._dummy_hash)
             self._ip_failure(ip, username)
             self.db.audit(f"user:{username}", "auth.login", ip=ip, result="failed",
                           detail={"reason": "unknown user"})

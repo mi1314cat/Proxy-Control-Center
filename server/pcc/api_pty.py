@@ -8,13 +8,18 @@
 安全：
   * 创建时校验 manifest 的 pty 动作 + 参数 schema（不通过就 403）
   * 一次性 ticket 绑定会话，**用完即作废**，避免 WS URL 被复用
-  * Origin 校验：浏览器必须同源；非浏览器客户端（curl/测试）无 Origin 放行
+  * Origin 校验：浏览器必须同源；非浏览器客户端（curl/测试）无 Origin 放行。
+    校验实现统一在 ``pcc.ws.check_origin()``，由 ``web.App`` 在分发 ws 路由前
+    执行一次（覆盖所有 WS 路由），PTY 路由在消费 ticket 前再执行一次。
   * 会话与用户绑定，别人拿不到也用不了
+  * 终端子进程**以 root 运行**（内核操作需要），见
+    ``docs/26-security-hardening.md`` §PTY 以 root 运行
 """
 from __future__ import annotations
 
 import json
 import secrets
+import sys
 import threading
 import time
 
@@ -271,7 +276,9 @@ def register(router, ctx: Ctx) -> None:
         from . import ws as wsmod
         from .pty.session import PtyError, PtySession
 
-        # Origin 必须在消费 ticket 之前校验，否则跨域请求能白白烧掉合法 ticket
+        # Origin 必须在消费 ticket 之前校验，否则跨域请求能白白烧掉合法 ticket。
+        # 框架层（web.App）已经查过一次；这里查第二次是防御纵深，不是重复劳动：
+        # 直接调用 ws_dispatch 的代码路径不该失去这道闸。
         origin = req.header("origin")
         if origin and not _origin_allowed(origin, req):
             _reject(handler, 403, "bad origin")
@@ -291,6 +298,9 @@ def register(router, ctx: Ctx) -> None:
 
         try:
             wsmod.handshake(handler, "pcc.pty.v1")
+        except wsmod.OriginDenied as e:
+            _reject(handler, 403, str(e))
+            return True
         except wsmod.WSError as e:
             _reject(handler, 400, str(e))
             return True
@@ -378,52 +388,34 @@ def _reject(handler, status: int, message: str) -> None:
 
 
 def _origin_allowed(origin: str, req: Request) -> bool:
-    """WebSocket 升级的 Origin 白名单（跨站 WebSocket 劫持防护）。
+    """WebSocket 升级的 Origin 白名单（CSWSH 防护）。
 
-    反代后面浏览器发的是宿主域名（``https://cc.example.com``），而 Host 头有
-    三种可能：反代透传原值、改写成上游地址、或只在 ``X-Forwarded-Host`` 里。
-    只比 ``Origin.netloc == Host`` 会把合法同源请求判成跨站（表现为终端
-    "bad origin" 打不开）。这里按「同源候选集合」比较：
+    实现**只有一份**，在 ``pcc.ws.check_origin()``（F2：Origin 校验上移到 WS
+    框架层）。这里保留调用点是有意的：
 
-      1. Host / X-Forwarded-Host / X-Real-Host（反代常见写法）
-      2. ``PCC_PUBLIC_BASE_URL`` 的主机（对外的规范地址）
-      3. 回环地址（本机直连、curl/测试）
-
-    仍然拒绝真正的外站 Origin；没有 Origin 的请求（非浏览器）由上层放行。
+      * ``web.App`` 在分发 ws 路由前已经统一校验（新 WS 路由默认受保护）；
+      * PTY 路由自己**再校验一次**，位置仍然在"消费一次性 ticket 之前"，
+        这样即使将来有人绕过框架直接调 ``ws_dispatch``，也不会先烧掉票据。
     """
-    from urllib.parse import urlsplit
-    try:
-        u = urlsplit(origin)
-    except ValueError:
-        return False
-    if not u.hostname:
-        return False
-    if u.hostname in ("127.0.0.1", "localhost", "::1"):
-        return True
-    cands: set[str] = set()
-    for name in ("host", "x-forwarded-host", "x-real-host"):
-        raw = (req.header(name) or "").strip()
-        if raw:
-            cands.add(raw.split(",")[0].strip().lower())
-    public = (CONFIG.public_base_url or "").strip()
-    if public:
-        try:
-            ph = urlsplit(public).hostname
-        except ValueError:
-            ph = None
-        if ph:
-            cands.add(ph.lower())
-    hostname = u.hostname.lower()
-    for cand in cands:
-        if not cand:
-            continue
-        bare = cand
-        host_part, _, port_part = cand.rpartition(":")
-        if host_part and port_part.isdigit():
-            bare = host_part
-        if bare == hostname or cand == hostname:
-            return True
-    return False
+    from . import ws as wsmod
+    raw = getattr(req, "headers", None)
+    if isinstance(raw, dict):
+        headers = {k.lower(): v for k, v in raw.items()}
+    else:
+        # 兼容只提供 req.header(name) 的最小 Request 实现（测试/旧调用方）
+        headers = {}
+        for name in wsmod.HOST_HEADERS:
+            try:
+                value = req.header(name)
+            except Exception:  # noqa: BLE001
+                value = ""
+            if value:
+                headers[name] = value
+    headers.setdefault("origin", origin)
+    ok, why = wsmod.check_origin(headers)
+    if not ok:
+        sys.stderr.write(f"[pcc] pty ws origin rejected: {why}\n")
+    return ok
 
 
 def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:
