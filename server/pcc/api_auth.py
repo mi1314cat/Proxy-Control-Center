@@ -8,9 +8,23 @@ from .util import ApiError, bad_request, unauthorized
 from .web import Request, Response, json_response
 
 
-def _cookie_path() -> str:
-    """Cookie 作用路径必须跟着挂载子路径走，否则 /pcc/ 下浏览器不回传 Cookie。"""
-    return (CONFIG.mount_path or "/") + "/" if CONFIG.mount_path else "/"
+def _mount_of(req: Request | None = None) -> str:
+    """本请求的对外前缀（显式 PCC_BASE_PATH 或反代传来的 X-Forwarded-Prefix）。"""
+    try:
+        from .web import request_mount
+        return request_mount(req)
+    except Exception:  # noqa: BLE001
+        return CONFIG.mount_path
+
+
+def _cookie_path(mount: str = "") -> str:
+    """Cookie 作用路径必须跟着挂载子路径走，否则 /pcc/ 下浏览器不回传 Cookie。
+
+    反代剥前缀（方式 B）时浏览器看到的仍是 https://host/secret-xyz/，所以
+    Path 取"对外前缀"而不是"上游路径"；设 `/` 会把会话串到同一宿主的其它站点。
+    """
+    mount = mount or CONFIG.mount_path
+    return mount + "/" if mount else "/"
 
 
 def register(router, ctx: Ctx) -> None:
@@ -19,7 +33,7 @@ def register(router, ctx: Ctx) -> None:
     def health(req: Request):
         return {"ok": True, "version": version.VERSION, "server_time": util.now(),
                 "protocol_version": version.PROTOCOL_VERSION,
-                "role": CONFIG.role, "base_path": CONFIG.mount_path}
+                "role": CONFIG.role, "base_path": _mount_of(req)}
 
     @router.get("/api/bootstrap", auth="public")
     def bootstrap(req: Request):
@@ -33,7 +47,7 @@ def register(router, ctx: Ctx) -> None:
             "projects": [p.id for p in ctx.reg.projects()],
             "role": CONFIG.role,
             "capabilities": role.capabilities(),
-            "base_path": CONFIG.mount_path,
+            "base_path": _mount_of(req),
         }
 
     @router.post("/api/setup", auth="public")
@@ -67,7 +81,7 @@ def register(router, ctx: Ctx) -> None:
     def logout(req: Request):
         ctx.auth.logout(req)
         resp = json_response({"ok": True})
-        resp.headers.append(("Set-Cookie", _clear_cookie()))
+        resp.headers.append(("Set-Cookie", _clear_cookie(_mount_of(req))))
         return resp
 
     @router.get("/api/me")
@@ -88,7 +102,7 @@ def register(router, ctx: Ctx) -> None:
             "demo_mode": CONFIG.demo_mode,
             "role": CONFIG.role,
             "capabilities": role.capabilities(),
-            "base_path": CONFIG.mount_path,
+            "base_path": _mount_of(req),
             "must_change_password": bool(req.ctx.get("must_change_password")),
             "session_count": ctx.auth.session_count(user["id"]),
         }
@@ -111,7 +125,7 @@ def register(router, ctx: Ctx) -> None:
         # set_password 已删除全部会话（含当前这条），因此要求客户端重新登录
         resp = json_response({"ok": True, "relogin_required": True,
                               "initial_credential_destroyed": was_initial})
-        resp.headers.append(("Set-Cookie", _clear_cookie()))
+        resp.headers.append(("Set-Cookie", _clear_cookie(_mount_of(req))))
         return resp
 
     @router.post("/api/me/kick-all")
@@ -121,12 +135,13 @@ def register(router, ctx: Ctx) -> None:
         ctx.db.audit(f"user:{user['username']}", "auth.kick_all", ip=req.client_ip,
                      detail={"sessions": n})
         resp = json_response({"ok": True, "revoked": n})
-        resp.headers.append(("Set-Cookie", _clear_cookie()))
+        resp.headers.append(("Set-Cookie", _clear_cookie(_mount_of(req))))
         return resp
 
 
 def _session_payload(ctx: Ctx, req: Request, sess: dict, uid: int, username: str,
                      role_: str, must_change: bool = False) -> Response:
+    mount = _mount_of(req)
     resp = json_response({
         "ok": True,
         "user": {"id": uid, "username": username, "role": role_},
@@ -134,10 +149,10 @@ def _session_payload(ctx: Ctx, req: Request, sess: dict, uid: int, username: str
         "expires_at": sess["expires_at"],
         "role": CONFIG.role,
         "capabilities": role.capabilities(),
-        "base_path": CONFIG.mount_path,
+        "base_path": mount,
         "must_change_password": bool(must_change),
     })
-    cookie = (f"{CONFIG.cookie_name}={sess['session']}; Path={_cookie_path()}; HttpOnly; "
+    cookie = (f"{CONFIG.cookie_name}={sess['session']}; Path={_cookie_path(mount)}; HttpOnly; "
               f"SameSite=Lax; Max-Age={int(CONFIG.session_ttl)}")
     if CONFIG.cookie_secure:
         cookie += "; Secure"
@@ -145,6 +160,6 @@ def _session_payload(ctx: Ctx, req: Request, sess: dict, uid: int, username: str
     return resp
 
 
-def _clear_cookie() -> str:
-    return (f"{CONFIG.cookie_name}=; Path={_cookie_path()}; HttpOnly; SameSite=Lax; "
+def _clear_cookie(mount: str = "") -> str:
+    return (f"{CONFIG.cookie_name}=; Path={_cookie_path(mount)}; HttpOnly; SameSite=Lax; "
             f"Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT")

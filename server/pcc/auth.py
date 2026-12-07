@@ -15,8 +15,6 @@ if TYPE_CHECKING:
     from .web import Request
 
 STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
-
-
 class AuthManager:
     def __init__(self, db: Database):
         self.db = db
@@ -97,12 +95,84 @@ class AuthManager:
     def _rate_key(self, username: str, ip: str) -> str:
         return f"{username.lower()}|{ip}"
 
+    # ---- 按来源 IP 的失败计数（与按用户的 fail_count/locked_until 并行）------
+    def ip_lock_remaining(self, ip: str) -> int:
+        """该 IP 还要等多少秒才能再试（0 = 没锁）。
+
+        为什么不只锁用户：撞库脚本换个用户名就能继续试（未知用户那条路径
+        根本没有用户行可锁）。为什么 IP 阈值更高：一个出口 IP 后面可能是
+        整间办公室，锁太紧会把无关的人一起关在门外。
+        """
+        if not ip:
+            return 0
+        row = self.db.q1("SELECT locked_until FROM login_failures WHERE ip=?", (ip,))
+        if row is None or not row["locked_until"]:
+            return 0
+        remain = int(float(row["locked_until"]) - util.now())
+        return remain if remain > 0 else 0
+
+    def _ip_failure(self, ip: str, username: str) -> int:
+        """记一次来自该 IP 的失败；触发阈值时落锁并写审计。返回锁定剩余秒数。"""
+        if not ip:
+            return 0
+        now = util.now()
+        row = self.db.q1("SELECT * FROM login_failures WHERE ip=?", (ip,))
+        window = max(60, int(CONFIG.login_ip_window_secs))
+        fails = 1
+        first_ts = now
+        lock_count = 0
+        if row is not None:
+            lock_count = int(row["lock_count"] or 0)
+            first_ts = float(row["first_ts"] or now)
+            last_ts = float(row["last_ts"] or 0)
+            # 窗口外重新计数：否则一周前失败过几次的用户永远离阈值差一点
+            if last_ts and now - last_ts > window:
+                fails = 1
+                first_ts = now
+            else:
+                fails = int(row["fails"] or 0) + 1
+        locked_until = None
+        if fails >= max(1, int(CONFIG.login_ip_max_failures)):
+            locked_until = now + max(60, int(CONFIG.login_ip_lockout_secs))
+            lock_count += 1
+        if row is None:
+            self.db.insert("login_failures", {
+                "ip": ip, "fails": fails, "last_user": username,
+                "first_ts": first_ts, "last_ts": now,
+                "locked_until": locked_until, "lock_count": lock_count,
+            })
+        else:
+            self.db.execute(
+                "UPDATE login_failures SET fails=?, last_user=?, first_ts=?, last_ts=?, "
+                "locked_until=?, lock_count=? WHERE ip=?",
+                (fails, username, first_ts, now, locked_until, lock_count, ip))
+        if locked_until:
+            self.db.audit("system", "auth.login.ip_locked", target=ip, ip=ip,
+                          result="failed",
+                          detail={"fails": fails, "user": username,
+                                  "lock_seconds": int(CONFIG.login_ip_lockout_secs),
+                                  "locks_total": lock_count})
+            return int(locked_until - now)
+        return 0
+
+    def _ip_success(self, ip: str) -> None:
+        if not ip:
+            return
+        self.db.execute("DELETE FROM login_failures WHERE ip=?", (ip,))
+
     def login(self, username: str, password: str, ip: str, ua: str) -> dict:
         now = util.now()
+        remain = self.ip_lock_remaining(ip)
+        if remain:
+            self.db.audit(f"user:{username}", "auth.login", ip=ip, result="failed",
+                          detail={"reason": "ip locked", "retry_in": remain})
+            raise ApiError(429, "ip_locked",
+                           f"too many failed attempts from this address, retry in {remain}s")
         row = self.db.q1("SELECT * FROM users WHERE username=?", (username,))
         if row is None:
             # constant-ish time to avoid user enumeration through timing
             security.verify_password(password or "x", security.hash_password("dummy-pass-1"))
+            self._ip_failure(ip, username)
             self.db.audit(f"user:{username}", "auth.login", ip=ip, result="failed",
                           detail={"reason": "unknown user"})
             raise util.unauthorized("invalid credentials")
@@ -116,11 +186,14 @@ class AuthManager:
             locked = now + CONFIG.login_lockout_secs if fails >= CONFIG.login_max_failures else None
             self.db.execute("UPDATE users SET fail_count=?, locked_until=? WHERE id=?",
                             (fails, locked, row["id"]))
+            ip_locked = self._ip_failure(ip, username)
             self.db.audit(f"user:{username}", "auth.login", ip=ip, result="failed",
-                          detail={"fails": fails})
+                          detail={"fails": fails, "ip_locked": bool(ip_locked)})
             raise util.unauthorized("invalid credentials")
         self.db.execute("UPDATE users SET fail_count=0, locked_until=NULL, last_login=? WHERE id=?",
                         (now, row["id"]))
+        # 登录成功 = 这个 IP 的凭据是好的，清空它的失败计数（避免正常用户被历史失败连累）
+        self._ip_success(ip)
         return self._create_session(int(row["id"]), ip, ua)
 
     def _create_session(self, user_id: int, ip: str, ua: str) -> dict:

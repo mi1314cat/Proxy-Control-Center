@@ -27,7 +27,7 @@ def _require_server() -> None:
         raise ApiError(403, "role_mismatch", ROLE_HINT)
 
 
-def resolve_public_base(ctx: Ctx) -> str:
+def resolve_public_base(ctx: Ctx, mount: str | None = None) -> str:
     """订阅主链接的对外基础地址。
 
     优先级：站点设置 → server.env → 自动探测。
@@ -38,6 +38,9 @@ def resolve_public_base(ctx: Ctx) -> str:
 
     from .config import CONFIG
     from . import prefs as _prefs
+
+    # 本请求的对外前缀：显式 PCC_BASE_PATH 或反代传来的 X-Forwarded-Prefix
+    effective = CONFIG.mount_path if mount is None else (mount or CONFIG.mount_path)
 
     def _usable(base: str) -> str:
         base = (base or "").strip().rstrip("/")
@@ -52,11 +55,29 @@ def resolve_public_base(ctx: Ctx) -> str:
             return ""
         return base
 
+    def _with_mount(base: str) -> str:
+        """子路径挂载时把挂载前缀补进对外地址。
+
+        `PCC_BASE_PATH=/pcc` 时订阅真实下发地址是 `https://host/pcc/sub/<token>`；
+        只写 `https://host` 会生成一个 404 链接（对外发出去才发现）。
+        已经带前缀的地址原样返回，不重复拼（双重前缀就是全站 404 的经典坑）。
+        """
+        prefix = effective
+        if not base or not prefix:
+            return base
+        m = _re.match(r"^(https?)://([^/]+)(/.*)?$", base)
+        if not m:
+            return base
+        path = (m.group(3) or "").rstrip("/")
+        if path == prefix or path.endswith(prefix):
+            return base
+        return f"{m.group(1)}://{m.group(2)}{path}{prefix}"
+
     configured = _prefs.get_setting(ctx.db, "site.public_url", "")
     for cand in (configured, CONFIG.public_base_url):
         ok = _usable(cand)
         if ok:
-            return ok
+            return _with_mount(ok)
 
     # 自动探测：公网 IPv4 + 当前端口
     try:
@@ -66,8 +87,8 @@ def resolve_public_base(ctx: Ctx) -> str:
         ip4 = ""
     if ip4:
         scheme = "https" if CONFIG.tls_cert else "http"
-        return f"{scheme}://{ip4}:{CONFIG.port}"
-    return f"{CONFIG.mount_path or ''}"
+        return _with_mount(f"{scheme}://{ip4}:{CONFIG.port}")
+    return f"{effective}"
 
 
 def _manager(ctx: Ctx) -> SubscriptionManager:
@@ -86,8 +107,11 @@ def _kernels(raw) -> list[str]:
     return [k for k in val if k in KERNELS]
 
 
-def _public(row, stats: dict[str, dict] | None = None) -> dict:
+def _public(row, stats: dict[str, dict] | None = None,
+            mount: str | None = None) -> dict:
     stats = stats or {}
+    if mount is None:
+        mount = CONFIG.mount_path
     token_hint = row["token_hint"] or ""
     kernels = _kernels(row["kernels"])
     expires = row["ttl_expires_at"]
@@ -104,7 +128,7 @@ def _public(row, stats: dict[str, dict] | None = None) -> dict:
         "id": row["id"],
         "label": row["label"] or "",
         "token_hint": token_hint,
-        "masked_url": f"{CONFIG.mount_path}/sub/{token_hint}…" if token_hint else "",
+        "masked_url": f"{mount}/sub/{token_hint}…" if token_hint else "",
         "state": state,
         "kernels": kernels,
         "expires_at": expires,
@@ -132,12 +156,14 @@ def register(router, ctx: Ctx) -> None:
                 "last_fetch_at": s["last_fetch_at"],
                 "last_bytes": s["last_bytes"],
             }
-        out = [_public(r, by_sub.get(r["id"], {})) for r in rows]
+        mount = req.ctx.get("mount", CONFIG.mount_path)
+        out = [_public(r, by_sub.get(r["id"], {}), mount) for r in rows]
         # 顺带给出「当前有哪些通道真的有内容」，供创建时提示
         # public_base：当前解析出的对外地址。旧订阅创建时可能用了内网主机名，
         # UI 用它提示用户"链接前缀应为这个"，或新建订阅拿到正确链接。
         return {"subscriptions": out, "channels": sub_content.dump_status(),
-                "public_base": resolve_public_base(ctx)}
+                "public_base": resolve_public_base(
+                    ctx, req.ctx.get("mount", CONFIG.mount_path))}
 
     @router.post("/api/subscriptions")
     def create_sub(req: Request):
@@ -173,8 +199,9 @@ def register(router, ctx: Ctx) -> None:
                                                "ttl_seconds": ttl_seconds,
                                                "max_syncs": max_syncs})
         # 明文 token 只在创建时返回一次
-        base = resolve_public_base(ctx)
-        url = f"{base}/sub/{token}" if base.startswith("http") else f"{CONFIG.mount_path}/sub/{token}"
+        mount = req.ctx.get("mount", CONFIG.mount_path)
+        base = resolve_public_base(ctx, mount)
+        url = f"{base}/sub/{token}" if base.startswith("http") else f"{mount}/sub/{token}"
         return {"ok": True, "id": sub_id, "token": token, "url": url,
                 "subscription": {k: v for k, v in res.items() if k != "token"}}
 
@@ -207,8 +234,10 @@ def register(router, ctx: Ctx) -> None:
                                  ttl_seconds=int(row["ttl_seconds"] or 0) or None,
                                  max_syncs=int(row["max_syncs"] or 0) or None,
                                  created_by="rotate")
-            base = resolve_public_base(ctx)
-            url = f"{base}/sub/{new['token']}" if base.startswith("http") else f"{CONFIG.mount_path}/sub/{new['token']}"
+            mount = req.ctx.get("mount", CONFIG.mount_path)
+            base = resolve_public_base(ctx, mount)
+            url = (f"{base}/sub/{new['token']}" if base.startswith("http")
+                   else f"{mount}/sub/{new['token']}")
             ctx.db.audit(f"user:{req.ctx.get('user', {}).get('username', '?')}",
                          "subscription.rotate", target=sub_id, ip=req.client_ip)
             return {"ok": True, "rotated": True, "id": new.get("id"),

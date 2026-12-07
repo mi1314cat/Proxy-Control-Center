@@ -19,6 +19,7 @@ import threading
 import time
 
 from . import backup, scripts, transport, util
+from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
 from .exec.base import ExecError
@@ -195,8 +196,11 @@ def register(router, ctx: Ctx) -> None:
                 session_id=sid, actor=req.ctx["user"]["username"])
         except Exception:  # noqa: BLE001 —— 登记失败不能阻断已经起来的终端
             run_id = ""
+        # 子路径挂载时 ws 路径必须自带"对外前缀"：浏览器端 new URL(path, location)
+        # 不认 <base href>，只按 origin 解析（历史缺口，见 docs/23-reverse-proxy.md）。
+        mount = req.ctx.get("mount", CONFIG.mount_path)
         return {"session_id": sid, "ticket": ticket,
-                "ws": f"/api/pty/sessions/{sid}/ws?ticket={ticket}",
+                "ws": f"{mount}/api/pty/sessions/{sid}/ws?ticket={ticket}",
                 "cols": cols, "rows": rows,
                 "action": {"project_id": project_id, "action_id": action_id,
                            "title": act.title},
@@ -269,13 +273,9 @@ def register(router, ctx: Ctx) -> None:
 
         # Origin 必须在消费 ticket 之前校验，否则跨域请求能白白烧掉合法 ticket
         origin = req.header("origin")
-        if origin:
-            from urllib.parse import urlsplit
-            u = urlsplit(origin)
-            if u.netloc != (req.header("host") or "") and u.hostname not in (
-                    "127.0.0.1", "localhost", "::1"):
-                _reject(handler, 403, "bad origin")
-                return True
+        if origin and not _origin_allowed(origin, req):
+            _reject(handler, 403, "bad origin")
+            return True
 
         q_ticket = (req.query.get("ticket") or [""])[0]
         actor = req.ctx.get("user", {}).get("username", "")
@@ -375,6 +375,55 @@ def _reject(handler, status: int, message: str) -> None:
         handler.wfile.write(body)
     except Exception:
         pass
+
+
+def _origin_allowed(origin: str, req: Request) -> bool:
+    """WebSocket 升级的 Origin 白名单（跨站 WebSocket 劫持防护）。
+
+    反代后面浏览器发的是宿主域名（``https://cc.example.com``），而 Host 头有
+    三种可能：反代透传原值、改写成上游地址、或只在 ``X-Forwarded-Host`` 里。
+    只比 ``Origin.netloc == Host`` 会把合法同源请求判成跨站（表现为终端
+    "bad origin" 打不开）。这里按「同源候选集合」比较：
+
+      1. Host / X-Forwarded-Host / X-Real-Host（反代常见写法）
+      2. ``PCC_PUBLIC_BASE_URL`` 的主机（对外的规范地址）
+      3. 回环地址（本机直连、curl/测试）
+
+    仍然拒绝真正的外站 Origin；没有 Origin 的请求（非浏览器）由上层放行。
+    """
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(origin)
+    except ValueError:
+        return False
+    if not u.hostname:
+        return False
+    if u.hostname in ("127.0.0.1", "localhost", "::1"):
+        return True
+    cands: set[str] = set()
+    for name in ("host", "x-forwarded-host", "x-real-host"):
+        raw = (req.header(name) or "").strip()
+        if raw:
+            cands.add(raw.split(",")[0].strip().lower())
+    public = (CONFIG.public_base_url or "").strip()
+    if public:
+        try:
+            ph = urlsplit(public).hostname
+        except ValueError:
+            ph = None
+        if ph:
+            cands.add(ph.lower())
+    hostname = u.hostname.lower()
+    for cand in cands:
+        if not cand:
+            continue
+        bare = cand
+        host_part, _, port_part = cand.rpartition(":")
+        if host_part and port_part.isdigit():
+            bare = host_part
+        if bare == hostname or cand == hostname:
+            return True
+    return False
 
 
 def _pump_ws(conn, sess, sid: str, ctx: Ctx, mgr) -> None:

@@ -32,7 +32,7 @@ _PARAM_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 class Request:
     __slots__ = ("method", "path", "raw_path", "query", "headers", "body", "client_ip",
-                 "params", "ctx", "cookies", "handler", "route")
+                 "params", "ctx", "cookies", "handler", "route", "peer")
 
     def __init__(self):
         self.method = "GET"
@@ -42,6 +42,7 @@ class Request:
         self.headers: dict[str, str] = {}
         self.body = b""
         self.client_ip = ""
+        self.peer = ""
         self.params: dict[str, str] = {}
         self.ctx: dict[str, Any] = {}
         self.cookies: dict[str, str] = {}
@@ -226,7 +227,8 @@ _MIME = {
 
 
 def serve_static(root: str, path: str, method: str,
-                 inject: Callable[[str], str] | None = None) -> Response:
+                 inject: Callable[[str], str] | None = None,
+                 mount: str | None = None) -> Response:
     rel = urllib.parse.unquote(path).lstrip("/")
     if not rel:
         rel = "index.html"
@@ -242,14 +244,15 @@ def serve_static(root: str, path: str, method: str,
             idx = os.path.join(root, "index.html")
             if os.path.isfile(idx):
                 return _file_response(idx, "index.html", method, cache=False,
-                                      inject=inject)
+                                      inject=inject, mount=mount)
         raise ApiError(404, "not_found", f"not found: {path}")
     cache = bool(re.search(r"/assets/[^/]+-[A-Za-z0-9_-]{8}\.", rel))
-    return _file_response(full, rel, method, cache=cache, inject=inject)
+    return _file_response(full, rel, method, cache=cache, inject=inject, mount=mount)
 
 
 def _file_response(full: str, rel: str, method: str, cache: bool,
-                   inject: Callable[[str], str] | None = None) -> Response:
+                   inject: Callable[[str], str] | None = None,
+                   mount: str | None = None) -> Response:
     ext = os.path.splitext(full)[1].lower()
     ctype = _MIME.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
     st = os.stat(full)
@@ -259,7 +262,8 @@ def _file_response(full: str, rel: str, method: str, cache: bool,
         # 子路径挂载：把 <base href="/"> 改写成 /pcc/，让相对静态资源与 SPA
         # 深层路由都能正确解析。未挂载时保持原样。
         text = data.decode("utf-8", errors="replace")
-        mount = _mount_path()
+        if mount is None:
+            mount = _mount_path()
         if mount:
             text = text.replace('<base href="/"', f'<base href="{mount}/"')
         # 外观注入（admin 配置的主色/品牌名）：CSP 不允许内联脚本，
@@ -382,6 +386,7 @@ class _Handler(BaseHTTPRequestHandler):
         req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         req.method = self.command.upper()
         req.headers = {k.lower(): v for k, v in self.headers.items()}
+        req.peer = self.client_address[0] if self.client_address else ""
         req.client_ip = self._client_ip()
         req.body = self._read_body()
         cookie_hdr = self.headers.get("cookie") or ""
@@ -426,20 +431,26 @@ class _Handler(BaseHTTPRequestHandler):
     def _try_ws(self, app: "App") -> bool:
         """匹配 ws 路由 → 认证 → 交给 handler 接管 socket。返回是否已接管。"""
         parsed = urllib.parse.urlsplit(self.path)
-        path = urllib.parse.unquote(parsed.path) or "/"
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        req = Request()
+        req.method = "GET"
+        req.raw_path = self.path
+        req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        req.headers = headers
+        req.peer = self.client_address[0] if self.client_address else ""
+        req.client_ip = self._client_ip()
+        req.body = b""
+        # ws 路由同样要剥掉挂载前缀：反代不剥前缀（方式 A）时，升级请求到达
+        # 这里仍是 /pcc/api/pty/sessions/.../ws。
+        mount = request_mount(req)
+        req.ctx["mount"] = mount
+        path = strip_mount(urllib.parse.unquote(parsed.path) or "/", mount)
+        req.path = path
         routes = getattr(app, "ws_routes", None) or []
         for rx, fn in routes:
             m = rx.match(path)
             if not m:
                 continue
-            req = Request()
-            req.method = "GET"
-            req.path = path
-            req.raw_path = self.path
-            req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-            req.headers = {k.lower(): v for k, v in self.headers.items()}
-            req.client_ip = self._client_ip()
-            req.body = b""
             req.params = m.groupdict()
             cookie_hdr = self.headers.get("cookie") or ""
             for part in cookie_hdr.split(";"):
@@ -559,12 +570,79 @@ def _MUST_CHANGE_ALLOWED(path: str) -> bool:
 
 
 def _mount_path() -> str:
-    """子路径挂载前缀（'' 或 '/pcc'）。读取失败时按未挂载处理。"""
+    """配置里的子路径挂载前缀（'' 或 '/pcc'）。读取失败时按未挂载处理。"""
     try:
         from .config import CONFIG
         return CONFIG.mount_path
     except Exception:  # noqa: BLE001
         return ""
+
+
+_XFP_RE = re.compile(r"^/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*$")
+
+
+def normalize_mount(raw: str) -> str:
+    """把用户/反代给的前缀规范化成 '' 或 '/a/b'；不像路径的一律当没配。"""
+    p = (raw or "").strip()
+    if not p or p == "/":
+        return ""
+    if not p.startswith("/"):
+        p = "/" + p
+    p = p.rstrip("/")
+    if ".." in p.split("/") or not _XFP_RE.match(p):
+        return ""
+    return p
+
+
+def request_mount(req: "Request" | None = None) -> str:
+    """**本请求**的对外前缀（浏览器看到的那一段）。
+
+    优先级：
+      1. ``PCC_BASE_PATH``（显式配置，永远最可信）
+      2. ``X-Forwarded-Prefix``（反代剥掉前缀后告诉应用"外面是什么"）
+
+    为什么需要第 2 条：反代剥前缀时，上游看到的路径里已经没有那一段，应用
+    光靠自己永远猜不出浏览器地址栏长什么样 —— 生成的 ``<base href>``、
+    Cookie ``Path``、WebSocket 路径、订阅链接全会指错地方（实测：静态资源
+    与 API 全 404）。这是"剥前缀 + 不设 base path"部署方式的唯一解法。
+    只采信**可信代理**（默认仅回环）传来的头，避免公网客户端伪造前缀。
+    """
+    mount = _mount_path()
+    if mount:
+        return mount
+    if req is None:
+        return ""
+    raw = (req.header("x-forwarded-prefix") or "").strip()
+    if not raw:
+        return ""
+    peer = getattr(req, "peer", "") or ""
+    try:
+        from .config import CONFIG
+        peers = {p.strip() for p in (CONFIG.trusted_proxies or "").split(",") if p.strip()}
+    except Exception:  # noqa: BLE001
+        peers = set()
+    if peer not in peers:
+        return ""
+    return normalize_mount(raw)
+
+
+def strip_mount(path: str, mount: str | None = None) -> str:
+    """把请求路径里的挂载前缀去掉：``/pcc/api/health`` → ``/api/health``。
+
+    HTTP 路由与 WebSocket 升级**必须走同一套**剥前缀逻辑：只给普通路由剥、
+    忘了 ws 路由，就会出现"页面能开、网页终端 404"这种半残状态（历史缺口）。
+    未挂载时原样返回；``/pcc`` 这种无尾斜杠的入口映射到 ``/``。
+    反代已经剥过前缀时这里天然是空操作（路径不以 mount 开头）。
+    """
+    if mount is None:
+        mount = _mount_path()
+    if not mount:
+        return path
+    if path == mount:
+        return "/"
+    if path.startswith(mount + "/"):
+        return path[len(mount):] or "/"
+    return path
 
 
 class App:
@@ -578,21 +656,18 @@ class App:
     def handle(self, req: Request) -> Response:
         method = "GET" if req.method == "HEAD" else req.method
 
-        # 子路径挂载：经 Nginx 反代到 https://host/pcc/ 时，剥掉前缀再匹配路由。
-        # 同时兼容未剥前缀的直连 /api/ 调用。
-        mount = _mount_path()
-        if mount:
-            p = req.path
-            if p == mount:
-                req.path = "/"
-            elif p.startswith(mount + "/"):
-                req.path = p[len(mount):] or "/"
+        # 子路径挂载：经 Nginx 反代到 https://host/pcc/ 时剥掉前缀再匹配路由。
+        # 也兼容未剥前缀的直连 /api/ 调用（strip_mount 对无前缀路径原样返回）。
+        mount = request_mount(req)
+        req.ctx["mount"] = mount
+        req.path = strip_mount(req.path, mount)
 
         route, params = self.router.match(method, req.path)
         if route is None:
             if self.router.static_dir and not req.path.startswith("/api/"):
                 return serve_static(self.router.static_dir, req.path, req.method,
-                                    inject=getattr(self.router, "html_inject", None))
+                                    inject=getattr(self.router, "html_inject", None),
+                                    mount=mount)
             raise ApiError(404, "not_found", f"no route for {req.path}")
         req.params = params or {}
         req.route = route

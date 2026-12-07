@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -347,6 +347,20 @@ CREATE TABLE IF NOT EXISTS subscription_tickets (
   consumed        INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_exp ON subscription_tickets(expires_at);
+
+-- ===== 登录失败限速（v8）================================================
+-- 按 **来源 IP** 计数，与 users.fail_count（按用户）并行：只锁用户的话，
+-- 撞库者换个用户名就能继续试；只锁 IP 的话，NAT 后面的正常用户会被同僚连累，
+-- 所以两者都留、阈值不同（IP 阈值更高）。成功登录会清空该 IP 的计数。
+CREATE TABLE IF NOT EXISTS login_failures (
+  ip           TEXT PRIMARY KEY,
+  fails        INTEGER NOT NULL DEFAULT 0,
+  last_user    TEXT,
+  first_ts     REAL NOT NULL DEFAULT 0,
+  last_ts      REAL NOT NULL DEFAULT 0,
+  locked_until REAL,
+  lock_count   INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -537,6 +551,11 @@ class Database:
         tcut = util.now() - task_days * 86400
         self.execute("DELETE FROM tasks WHERE ended_at IS NOT NULL AND ended_at < ?", (tcut,))
         self.execute("DELETE FROM sessions WHERE expires_at < ?", (util.now(),))
+        # 登录失败计数同样要清理：锁定期已过且一周没有新失败的 IP 行没有价值
+        self.execute(
+            "DELETE FROM login_failures WHERE last_ts < ? AND "
+            "COALESCE(locked_until, 0) < ?",
+            (util.now() - 7 * 86400, util.now()))
 
 
 class _Tx:

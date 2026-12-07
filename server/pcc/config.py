@@ -83,6 +83,10 @@ class Config:
     session_idle_ttl: int = env_int("PCC_SESSION_IDLE_TTL", 2 * 3600)
     login_max_failures: int = env_int("PCC_LOGIN_MAX_FAILURES", 8)
     login_lockout_secs: int = env_int("PCC_LOGIN_LOCKOUT", 900)
+    # 按来源 IP 的登录限速（与按用户的上限并行；阈值更高，避免 NAT 误伤）
+    login_ip_max_failures: int = env_int("PCC_LOGIN_IP_MAX_FAILURES", 10)
+    login_ip_lockout_secs: int = env_int("PCC_LOGIN_IP_LOCKOUT", 900)
+    login_ip_window_secs: int = env_int("PCC_LOGIN_IP_WINDOW", 900)
     cookie_secure: bool = env_bool("PCC_COOKIE_SECURE", False)
     cookie_name: str = env("PCC_COOKIE_NAME", "pcc_session")
     allow_public_api: bool = env_bool("PCC_ALLOW_PUBLIC_API", False)

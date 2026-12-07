@@ -8,6 +8,7 @@ import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { fitTerminal } from '../lib/terminalFit'
+import { withBase } from '../lib/base'
 import { Spinner } from './ui'
 
 /* ------------------------------------------------------------------ types */
@@ -216,7 +217,9 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
       if (disposed) return
       let url: URL
       try {
-        url = new URL(wsUrl, window.location.href)
+        /* 子路径挂载：<base href> 不参与 new URL() 解析，必须显式补前缀。
+           服务端返回的 ws 路径现在已带前缀，withBase 是幂等的（已带就不再拼）。 */
+        url = new URL(withBase(wsUrl), window.location.href)
       } catch {
         setStatus('closed')
         setMessage('终端地址无效')
