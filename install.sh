@@ -265,6 +265,65 @@ write_env() {
   chown root:root "$ENVFILE" 2>/dev/null || true
 }
 
+# ---------------------------------------------------------------- kctl 分发
+# 四内核的 kctl.sh 是 PCC 的 Core CLI 适配层，必须**留在内核安装根**上让
+# kernelcli 按路径找到。但内核自己的安装器不保证下发（hysteria2 完全不下发），
+# 实测 RN 只有 2/4、CC 0/4 —— 界面看着支持，实际全走回退路径。
+#
+# 所以 PCC 自己带一份发布产物（vendor/kctl/，来自内核仓库原样复制，
+# 见 vendor/kctl/README.md 与 sources.json），安装/更新时补到内核安装目录里。
+#
+# 三条硬约束（与内核安装器的 kctl_land 同款）：
+#   1) 路径**全部来自 manifest**（project.roles.<role>.install_dir），不硬编码；
+#   2) 只往**真实存在**的内核安装目录放 —— 不存在就是没装，如实跳过；
+#   3) **失败只 warn**，绝不让 PCC 安装失败；覆盖前留 .bak-<epoch>。
+#
+# 真正的落地逻辑在 server/pcc/kctldist.py（可单测、也可被 proxyctl kctl status 复用）。
+install_vendor() {
+  local d
+  [[ -d "$SRC_DIR/vendor" ]] || return 0
+  for d in vendor; do
+    rm -rf "$ROOT/$d"
+    if ! cp -a "$SRC_DIR/$d" "$ROOT/$d" 2>/dev/null; then
+      warn "复制 $d 失败（kctl 分发与 proxyctl kctl status 会受影响，PCC 本身不受影响）"
+    fi
+  done
+}
+
+kctl_distribute() { # $1=server|client
+  local role="${1:-$ROLE}"
+  local helper="" mdir="" vdir=""
+  local c
+  for c in "$ROOT/server/pcc/kctldist.py" "$SRC_DIR/server/pcc/kctldist.py"; do
+    [[ -f "$c" ]] && { helper="$c"; break; }
+  done
+  if [[ -z "$helper" ]]; then
+    warn "kctl 分发：找不到分发模块 server/pcc/kctldist.py —— 跳过（PCC 不受影响）"
+    return 0
+  fi
+  for c in "$ROOT/vendor/kctl" "$SRC_DIR/vendor/kctl"; do
+    [[ -d "$c" ]] && { vdir="$c"; break; }
+  done
+  if [[ -z "$vdir" ]]; then
+    warn "kctl 分发：发布版目录 vendor/kctl 缺失 —— 跳过（PCC 不受影响）"
+    return 0
+  fi
+  mdir="$ROOT/manifests"
+  [[ -d "$mdir" ]] || mdir="$SRC_DIR/manifests"
+
+  local out rc
+  out="$(python3 "$helper" dist --role "$role" --manifests "$mdir" --vendor "$vdir" 2>&1)"
+  rc=$?
+  # kctldist 的 dist 约定永远 0；这里仍然兜一层，防止解释器/环境问题拽倒安装
+  if [[ $rc -ne 0 ]]; then
+    warn "kctl 分发执行失败（rc=$rc）—— 不影响 PCC 安装："
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    return 0
+  fi
+  printf '%s\n' "$out"
+  return 0
+}
+
 # ---------------------------------------------------------------- install
 install_role() {
   need_root; detect_os
@@ -303,6 +362,7 @@ install_role() {
     warn "未找到已构建前端（web/dist），Web UI 将不可用"
   fi
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  install_vendor
   find "$ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
   local commit=""
@@ -353,6 +413,10 @@ install_role() {
 
   bootstrap_admin
   write_tag "$ROLE"
+
+  # 四内核 kctl.sh 下发（manifest 解析落点；失败只 warn，见 kctl_distribute）
+  step "内核 CLI 适配层（kctl.sh）"
+  kctl_distribute "$ROLE"
 
   cat > "$ETC/install-info" <<EOF
 version=$PCC_VERSION
@@ -497,6 +561,7 @@ update_role() {
   cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || true
   [[ -d "$SRC_DIR/web/dist" ]] && { mkdir -p "$ROOT/web"; cp -a "$SRC_DIR/web/dist" "$ROOT/web/dist"; }
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  install_vendor
   find "$ROOT/server" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
   printf 'version=%s\nrole=%s\nupdated_at=%s\n' "$PCC_VERSION" "$ROLE" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
 
@@ -512,6 +577,10 @@ update_role() {
     die "更新后启动失败。备份在 $bdir"
   fi
   ok "已更新并重启 $UNIT（备份：$bdir）"
+
+  # 四内核 kctl.sh 下发（PCC 服务已在跑，这一步失败也不影响它 —— 只 warn）
+  step "内核 CLI 适配层（kctl.sh）"
+  kctl_distribute "$ROLE"
 }
 
 # ---------------------------------------------------------------- uninstall
@@ -721,6 +790,11 @@ diag_all() {
     say "  env: $ENVFILE"
     sed -E 's/^(PCC_TLS_KEY)=.*/\1=***/' "$ENVFILE" | sed 's/^/    /'
     [[ -f "$ROOT/BUILD_INFO" ]] && sed 's/^/    /' "$ROOT/BUILD_INFO"
+    # 四核 kctl 分发状态（只读）：装完 kctl 想确认到底落没落地，看这一段
+    if [[ -f "$ROOT/server/pcc/kctldist.py" ]]; then
+      python3 "$ROOT/server/pcc/kctldist.py" status \
+        --manifests "$ROOT/manifests" --vendor "$ROOT/vendor/kctl" 2>/dev/null | sed 's/^/    /' || true
+    fi
     ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py diag 2>&1 | sed 's/^/    /' ) || true
   done
 }

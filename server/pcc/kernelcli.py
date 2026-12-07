@@ -41,7 +41,23 @@ _CANDIDATES = {
 
 #: capabilities 缓存：{project: (ts, dict|None)}
 _caps_cache: dict[str, tuple[float, dict | None]] = {}
-_CAPS_TTL = 300.0
+
+#: capabilities 缓存 TTL。
+#:
+#: 从 300s 降到 30s（2026-12-07）：300s 是"内核 CLI 一辈子不变"年代的取值，
+#: 但 kctl.sh 现在由 PCC 的 install.sh 分发（`--mode update` 会把新版本落到
+#: 安装根），**装完 kctl 界面还显示旧能力**就成了最容易被当成 bug 的现象：
+#: 用户在 RN 上跑完 update、Web 上看还是"CLI 不可用"，得等 5 分钟才自愈。
+#: 30s 的代价是每核最多每 30s 跑一次 `kctl capabilities`（实测单次 20–60ms，
+#: 四核合计 <250ms，且只在有请求真正读能力时触发），收益是"装完立刻接近真实"。
+#: 嫌慢还有两个更快的口子：`GET /api/kernels/cli?refresh=1`（强制重探，UI 已有入口）
+#: 与 `kernelcli.invalidate()`（进程内清空，由装/更新动作调用）。
+_CAPS_TTL = 30.0
+
+
+def caps_ttl() -> float:
+    """能力缓存 TTL（秒）。给诊断与单测读，避免它们硬编码 30。"""
+    return _CAPS_TTL
 
 
 class CliError(RuntimeError):
@@ -64,13 +80,26 @@ def _env_key(project: str, suffix: str) -> str:
 
 
 def find_kctl(project: str) -> str:
-    """定位某个内核项目的 kctl.sh，找不到返回空串。"""
+    """定位某个内核项目的 kctl.sh，找不到返回空串。
+
+    查找顺序（前三步都是"显式指定"，最优先）：
+      1. `PCC_KERNEL_<PROJECT>_KCTL` / `..._DIR` 环境变量；
+      2. **manifest 里该内核声明的安装目录**（`project.roles.<role>.install_dir`）——
+         PCC 的 install.sh 就是往这些目录下发的，所以这是"官方落点"，
+         找它才和分发机制同一套事实来源；
+      3. `_CANDIDATES` 历史硬编码兜底（manifest 读不到 / 老机器布局不在 manifest 里时）；
+      4. `~/.pcc/kernels/<project>/kctl.sh`（用户自放的适配层）。
+    """
     for var in (_env_key(project, "KCTL"), _env_key(project, "DIR")):
         v = (os.environ.get(var) or "").strip()
         if not v:
             continue
         p = v if v.endswith("kctl.sh") else os.path.join(v, "kctl.sh")
         if os.path.isfile(p) and os.access(p, os.R_OK):
+            return p
+    for d in _manifest_dirs(project):
+        p = os.path.join(d, "kctl.sh")
+        if os.path.isfile(p):
             return p
     for d in _CANDIDATES.get(project, ()):
         p = os.path.join(d, "kctl.sh")
@@ -81,6 +110,30 @@ def find_kctl(project: str) -> str:
     if os.path.isfile(p):
         return p
     return ""
+
+
+#: manifest 安装目录缓存（进程内只读一次磁盘；manifest 变了要重启/清缓存）
+_manifest_dirs_cache: dict[str, tuple[float, list[str]]] = {}
+_MANIFEST_DIRS_TTL = 60.0
+
+
+def _manifest_dirs(project: str) -> list[str]:
+    """该内核在 manifest 里声明过的全部安装目录（读盘失败返回空 -> 走兜底）。
+
+    这里**不 import kctldist 的顶层状态**，只借它的解析函数；
+    任何异常都吞掉：定位不到 kctl 是"回退路径"，不能让 UI 500。
+    """
+    now = time.time()
+    hit = _manifest_dirs_cache.get(project)
+    if hit and now - hit[0] < _MANIFEST_DIRS_TTL:
+        return hit[1]
+    try:
+        from . import kctldist            # 延迟导入，避免循环依赖
+        dirs = kctldist.dirs_for(project)
+    except Exception:
+        dirs = []
+    _manifest_dirs_cache[project] = (now, dirs)
+    return dirs
 
 
 def available(project: str) -> bool:
@@ -188,6 +241,7 @@ def status_all(*, refresh: bool = False) -> dict:
     """
     from . import client_sub          # 延迟导入，避免循环依赖
     out = {}
+    dist = _dist_states()
     for p in PROJECTS:
         kctl = find_kctl(p)
         caps = capabilities(p, refresh=refresh) if kctl else None
@@ -206,6 +260,9 @@ def status_all(*, refresh: bool = False) -> dict:
         out[p] = {
             "kctl": kctl,
             "available": bool(kctl),
+            # 与发布版（vendor/kctl）对不对得上：missing/stale 是"该有/该更新"的信号，
+            # not-installed 是"这个内核在这台机器上本来就没装"，不该报警。
+            "vendor": dist.get(p) or {},
             "role": (caps or {}).get("role"),
             "client_import": {
                 "supported": bool(imp.get("supported")),
@@ -219,8 +276,45 @@ def status_all(*, refresh: bool = False) -> dict:
     return out
 
 
+def _dist_states() -> dict[str, dict]:
+    """四核 kctl 与 vendor/kctl 发布版的比对（给 UI/诊断用，失败返回空 dict）。
+
+    只读 manifest + 文件 sha256（四核合计 <10ms），所以不缓存：装完 kctl 下一次
+    轮询就是真实状态，不会再出现"改了文件界面还显示旧的"。
+    """
+    try:
+        from . import kctldist
+        doc = kctldist.status()
+    except Exception:
+        return {}
+    out: dict[str, dict] = {}
+    for pid, item in (doc.get("projects") or {}).items():
+        rows = item.get("installs") or []
+        # 选哪一行代表"这个内核在本机的 kctl 状态"：
+        #   1) 有真实 kctl 文件的那一行（uptodate/stale/present）最可信；
+        #   2) 都没有文件，但某个角色的安装目录确实存在 → missing（该装但没装）；
+        #   3) 两个角色的目录都不在 → not-installed。
+        pick = next((r for r in rows if r.get("exists")), None)
+        if pick is None:
+            pick = next((r for r in rows if r.get("state") == "missing"), None)
+        if pick is None:
+            pick = {"state": "not-installed", "path": "", "role": ""}
+        out[pid] = {
+            "distributable": bool(item.get("distributable")),
+            "installed": bool(pick.get("state") in ("uptodate", "stale", "present")),
+            "state": pick.get("state") or "not-installed",
+            "role": pick.get("role") or "",
+            "installed_path": pick.get("path") or "",
+            "vendor_sha256": (item.get("vendor") or {}).get("sha256") or "",
+            "vendor_commit": (item.get("vendor") or {}).get("commit_short") or "",
+        }
+    return out
+
+
 def invalidate(project: str | None = None) -> None:
     if project:
         _caps_cache.pop(project, None)
+        _manifest_dirs_cache.pop(project, None)
     else:
         _caps_cache.clear()
+        _manifest_dirs_cache.clear()

@@ -222,6 +222,55 @@ status_line() {
   fi
 }
 
+# ---------------------------------------------------------------- kctl（四内核 CLI 适配层）
+# 只读：显示四核 kctl.sh 该在哪、在不在、与发布版（vendor/kctl）对不对得上。
+# 真正的"下发"在 install.sh --mode server|client|update 里，这里**不写文件**。
+#
+# 安装根候选：显式 PCC_CTL_ROOT（排查/测试用）→ 当前角色的 ROOT → 两个默认根。
+kctl_roots() {
+  local r=""
+  for r in "${PCC_CTL_ROOT:-}" "${ROOT:-}" /opt/proxy-control-center /opt/proxy-control-center-client; do
+    [[ -n "$r" ]] && printf '%s\n' "$r"
+  done
+}
+
+kctl_first() { # $1=相对路径  -> 第一个存在的绝对路径（空串=都没有）
+  local root
+  while IFS= read -r root; do
+    [[ -n "$root" && -e "$root/$1" ]] && { printf '%s' "$root/$1"; return 0; }
+  done < <(kctl_roots)
+  return 0
+}
+
+kctl_cmd() {
+  local sub="${1:-status}"
+  case "$sub" in
+    status)
+      local r; r="$(detect_role)"
+      [[ -n "$r" ]] && role_paths "$r"
+      local helper vdir mdir
+      helper="$(kctl_first server/pcc/kctldist.py)"
+      [[ -n "$helper" ]] || die "找不到分发模块 kctldist.py（PCC 似乎没装在这台机器上；可用 PCC_CTL_ROOT 指定安装根）"
+      vdir="$(kctl_first vendor/kctl)"
+      mdir="$(kctl_first manifests)"
+      local -a args=(status)
+      local a
+      for a in "$@"; do
+        case "$a" in
+          --json)  args+=(--json) ;;
+          --probe) args+=(--probe) ;;
+          status|"") ;;
+          *) die "未知参数: $a（用法: proxyctl kctl status [--json] [--probe]）" ;;
+        esac
+      done
+      [[ -n "$vdir" ]] && args+=(--vendor "$vdir")
+      [[ -n "$mdir" ]] && args+=(--manifests "$mdir")
+      python3 "$helper" "${args[@]}"
+      ;;
+    *) die "用法: proxyctl kctl status [--json] [--probe]" ;;
+  esac
+}
+
 # ---------------------------------------------------------------- menu
 menu() {
   while true; do
@@ -293,6 +342,8 @@ proxyctl - Proxy Control Center 管理入口
   proxyctl port                     查看端口
   proxyctl port set <PORT>          改端口（bind 验证 + 健康检查 + 失败回滚）
   proxyctl port pick <START>        从 START 起找可用端口
+  proxyctl kctl status              四内核 kctl.sh 的分发状态（只读：该在哪、在不在、
+                                    与发布版 vendor/kctl 对不对得上；--json / --probe）
   proxyctl egress status            查看 PCC 自身出口、整机代理与候选
   proxyctl egress off               一键恢复直连（删系统代理文件 + 撤 systemd 环境；
                                     Web 挂了、文件写坏了都能跑；会顺带测一次直连 github）
@@ -321,6 +372,7 @@ case "$cmd" in
   admin)       admin_cmd "${1:-status}" ;;
   port)        port_cmd "${1:-show}" "${2:-}" ;;
   egress)      current_role >/dev/null; run_py egress "${1:-status}" "${2:-}" "${3:-}" ;;
+  kctl)        kctl_cmd "${@:-status}" ;;
   logs)        show_logs "${1:-150}" ;;
   restart)     restart_svc ;;
   backup)      backup_data ;;

@@ -182,7 +182,8 @@ proxy-control-center/
 ├── web/                    # React + TypeScript + Tailwind 前端
 │   ├── src/                # 源码
 │   └── dist/               # 已构建产物（安装时直接使用，无需 node）
-├── scripts/                # manifest 生成器、端到端测试脚本
+├── scripts/                # manifest 生成器、端到端测试脚本、vendor/kctl 同步
+├── vendor/kctl/            # 四内核 kctl.sh 的**发布产物**（原样复制，安装时下发到内核安装根）
 ├── tests/                  # 单元测试
 └── docs/                   # 审计报告、架构、运维、验收
 ```

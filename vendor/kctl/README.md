@@ -1,0 +1,80 @@
+# vendor/kctl —— 四内核 `kctl.sh` 的发布产物
+
+> **这是发布产物，不是源码。改这里没有意义。**
+> 任何修改都要回内核仓库（`mi1314cat/{xray,mihomo,sing-box,hysteria2}-core`）的
+> 仓库根 `kctl.sh`，然后重新复制到这里并更新 `sources.json` 与本文件的表。
+
+## 1. 为什么要有这个目录
+
+四个内核的 `kctl.sh` 是 **PCC 的 Core CLI 适配层**，它必须**留在安装根**上让别的进程按路径找到
+（`kernelcli.find_kctl()`）。实测的真实状况是：
+
+| 内核 | 内核自己的安装器会不会下发 `kctl.sh` | 结论 |
+|---|---|---|
+| xray | 会（`install.sh` 的 `kctl_land()`，2026-12 补的） | 只在**用该安装器装/更新过**的机器上有 |
+| mihomo | 会（`install.sh` 的 `_fetch_kctl()` / `core_mgmt.sh` 的 `_m_kctl_install_from()`） | 同上 |
+| sing-box | 会（`install.sh` 的 `kctl_sync()`） | 同上 |
+| hysteria2 | **不会**（面板只**读** `$INSTALL_DIR/kctl.sh`，从不放下去） | 只能手工 scp |
+
+所以"界面看起来支持、机器实际在回退路径"的根因不是内核缺文件，而是**分发链断裂**：
+内核仓库里有文件、内核安装器不一定落地、PCC 又只管调用。PCC 自己有一份 `kctl.sh`
+并随 `install.sh --mode server|client|update` 下发，这条链才闭合。
+
+**分发策略**：内核安装器仍然是第一来源（它们带语法检查与原子落地）；PCC 的 vendor 副本是
+**兜底 + 对齐**——机器上没有就用这份补上，机器上有但与发布版 sha256 不同就更新（保留 `.bak`）。
+
+## 2. 四份副本的来历（原样复制，未做任何修改）
+
+| project | 内核仓库 | commit | 日期 | 字节 | sha256 |
+|---|---|---|---|---|---|
+| `xray` | xray-core | `4603391` | 2026-12-05 | 21948 | `9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c` |
+| `mihomo` | mihomo-core | `12f8bfd` | 2026-12-05 | 42599 | `59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d` |
+| `sing-box` | sing-box-core | `3310cb6` | 2026-12-05 | 27364 | `3511260bb2c1b4adf29a55672a34bf22490c96f3e64eb7154ceaf2cda6b7e5c0` |
+| `hysteria2` | hysteria2-core | `4a5af8e` | 2026-12-07 | 331988 | `c6ab083360c54ded5d57939c50993676b7a62aa6dcd96a0a2b3d310c72db1e99` |
+
+机器可读版本见 `sources.json`（`proxyctl kctl status` 读它显示"发布版 revision"）。
+复制时四个内核仓库工作树都是干净的（`git status --porcelain` 为空），
+即这份副本与上表 commit **一一对应**，不是"从脏工作树抓的"。
+
+校验方法：
+
+```bash
+sha256sum vendor/kctl/*/kctl.sh        # 应与上表一致
+```
+
+## 3. 更新流程（内核发新版时）
+
+```bash
+# 1) 内核仓库提交并确认干净
+git -C ../kernel-projects/xray--core status --porcelain     # 必须为空
+
+# 2) 原样复制 + 重新生成清单（脚本只复制与算 sha，不改内容）
+bash scripts/sync_vendor_kctl.sh
+
+# 3) 复核 + 提交
+git status --short vendor/kctl
+```
+
+`scripts/sync_vendor_kctl.sh` 会拒绝在工作树脏的内核仓库上复制（避免把半成品发出去）。
+
+## 4. 运行期落点
+
+`install.sh` 按 **manifest**（`manifests/projects/<id>.json` 的 `roles.<role>.install_dir`）
+解析目标目录，**不硬编码路径**，只往**真实存在且非空**的安装目录里放：
+
+| project | server 落点 | client 落点 |
+|---|---|---|
+| `xray` | `/root/catmi/xray/kctl.sh` | `/opt/xray-browser-dialer/kctl.sh` |
+| `mihomo` | `/root/catmi/mihomo/kctl.sh` | `/root/catmi/mihomo-client/kctl.sh` |
+| `sing-box` | `/root/catmi/sing-box/kctl.sh` | `/opt/sb-client/kctl.sh` |
+| `hysteria2` | `/root/catmi/hy2/kctl.sh` | `/root/catmi/hy2_client/kctl.sh` |
+
+（上表的路径来自 2026-12-07 的 manifest；改 manifest 就跟着变，本表只是让你一眼看懂形状。）
+
+- 目录不存在 = 该内核在这个角色下**没装** → 跳过并如实打印"跳过（未安装）"，不创建目录。
+- 已存在且 sha256 相同 → 不动文件（不刷 mtime），打印"已是最新"。
+- 已存在但不同 → 先 `cp` 成 `kctl.sh.bak-<epoch>` 再原子替换，打印"已更新（旧版备份 …）"。
+- 任何一步失败 → **只 warn，不让 PCC 安装失败**（kctl 是可选通道）。
+- 新文件 `chmod 0755` 并过 `bash -n`；语法不过的副本**拒绝落地**（不覆盖好的旧文件）。
+
+回滚：`cp -a /root/catmi/<x>/kctl.sh.bak-<epoch> /root/catmi/<x>/kctl.sh`。

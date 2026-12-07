@@ -22,7 +22,7 @@
 1. **整体：一套"能干活但没验完"的系统。** 后端 1109 项测试全绿、真机在跑（RN `pcc-server` 18788、CC `pcc-client` 8788 均 active），HY2 的写能力是目前四核里最完整的（RN 上 `kctl` 支持 34 条命令）。
 2. **按内核**：xray 服务端**能用**（`xrayls.service` running，PCC 走 manifest/PTY）；mihomo 服务端**能用**（`mihomo.service` running，同样只到只读+PTY）；sing-box 服务端**半能用**（`sing-box.service` inactive/dead，配置在、服务没跑）；hysteria2 **最深度可用**（3 实例 running，建/启停/删/放行/分流/映射全通）但**版本停在 2.12.3**；CC 客户端**全部降级**（四个内核一个 `kctl` 都没有，全走回退路径）。
 3. **三个最关键的未解决问题**：
-   - **`kctl.sh` 没随安装下发**（RN 2/4，CC 0/4）。PCC 一半的新功能在真机上其实是"回退态"，界面却像"支持"。这是整个项目最大的**真实性缺口**，不是代码问题。
+   - **`kctl.sh` 没随安装下发（已修 · 2026-12-07）**：原来 RN 2/4、CC 0/4，PCC 一半的新功能在真机上其实是"回退态"，界面却像"支持"——整个项目最大的**真实性缺口**。修法：PCC 自带发布产物 `vendor/kctl/`（四核原样复制 + 来源 commit/sha256），`install.sh --mode server|client|update` 按 manifest 解析落点下发（相同不覆盖、旧版留 `.bak`、失败不阻断），入口 `proxyctl kctl status`；RN 实测 **4/4**、CC 补上 3/4（hy2 客户端未装）。详见 `docs/engineering-knowledge/pcc/integration.md` §8。
    - **HY2 写入能力的最新一版还躺在工作树里**：`hysteria2-core` 有 **592 行未提交改动**（`kctl` 的 `server node export --user`、面板新入口），RN 上跑的是修订号 11 的旧版 → **多用户节点导出 `auth:""` 在生产上是真的**。
    - **交付风险**：HY2 的三个新界面（工作区 4,060 行 / 体检 / 分享抽屉 / 中继向导）从来没有被"会看图的人"看过一眼。唯一一轮界面验证是 12-03 的 headless 截图 + DOM 断言，且报告自己写明"没有对 PNG 做肉眼视觉判断"，而那之后 HY2 界面又改了 10 次。
 4. **三个最高价值的下一步**：① 内核提交 + 部署修订号 12（一次部署解锁两条功能）；② 把 `kctl` 纳入四核安装清单，并在 PCC 顶部做"CLI 不可用"状态条（一次性消灭大面积"看着能用其实降级"）；③ 首屏瘦身 + HY2 工作区信息层次重构，然后**真机截图人工点验一轮**。

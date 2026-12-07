@@ -1,0 +1,567 @@
+"""四内核 `kctl.sh` 的分发与状态（PCC 侧，纯标准库）。
+
+背景（2026-12-07 核实的真实状况）
+--------------------------------
+四个内核仓库的根目录都有 `kctl.sh`（PCC 的 Core CLI 适配层），但它**不保证**落到
+安装机上：xray / mihomo / sing-box 的安装器会顺手落一份，hysteria2 **完全不会**
+（面板只读 `$INSTALL_DIR/kctl.sh`）。结果是 RN 只有 2/4、CC 0/4，PCC 界面看着支持、
+实际全走回退路径。
+
+本模块把"分发"变成 PCC 安装器的一部分：
+  * `vendor/kctl/<project>/kctl.sh` 是**发布产物**（来自内核仓库，原样复制，见
+    `vendor/kctl/README.md` / `sources.json`）。
+  * 目标目录**只用 manifest 解析**：`manifests/projects/<id>.json` 的
+    `project.roles.<role>.install_dir`。不在代码里硬编码 `/root/catmi/*`
+    （唯一例外：`kernelcli._CANDIDATES` 的历史兜底，本模块不依赖它）。
+  * 只往**真实存在**的安装目录放；不存在 = 该内核在这个角色下没装 → 如实跳过。
+  * 同 sha256 不覆盖（不刷 mtime）；不同则先 `.bak-<epoch>` 再原子替换。
+  * 任何失败都只是 warn：kctl 是可选通道，**不能让 PCC 安装失败**。
+
+命令行（可独立运行，不依赖 pcc 包）
+----------------------------------
+    python3 server/pcc/kctldist.py dist   --role server [--dry-run] [--json]
+    python3 server/pcc/kctldist.py status [--probe] [--json]
+
+`dist` 永远以 0 退出（除非参数错误）：每个目标的成败都在结果里，由调用方打印。
+`status` 只读。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+#: 与 kernelcli.PROJECTS 一致；这里再写一遍是为了让本文件能独立运行（不 import 包）
+PROJECTS = ("xray", "mihomo", "sing-box", "hysteria2")
+ROLES = ("server", "client")
+
+#: 单个目标的状态取值（会出现在输出与 JSON 里，别随手改名）
+ACTION_CREATE = "create"          # 目标目录在、kctl 不在 → 新建
+ACTION_UPDATE = "update"          # 在但 sha256 与发布版不同 → 覆盖（留 .bak）
+ACTION_UPTODATE = "uptodate"      # 在且 sha256 相同 → 不动
+SKIP_NO_VENDOR = "skip-no-vendor"      # 发布版里没有这个项目
+SKIP_ABSENT = "skip-absent"            # 安装目录不存在 = 该内核没装
+SKIP_EMPTY = "skip-empty"              # 目录在但是空的（占位残留）→ 视为没装
+SKIP_NO_INSTALL_DIR = "skip-no-install-dir"  # manifest 没给 install_dir
+SKIP_SYNTAX = "skip-syntax"            # 发布版过不了 bash -n（绝不落地）
+SKIP_BROKEN = "skip-broken"            # 目标机上的旧文件异常（如不是普通文件）
+
+#: 需要"动文件"的动作（其余都是跳过/无操作）
+WRITE_ACTIONS = (ACTION_CREATE, ACTION_UPDATE)
+
+#: 备份后缀：<dest>.bak-<epoch>（与内核安装器的 kctl.sh.bak-<epoch> 同款，便于一把 ls 找回来）
+BAK_STAMP = ".bak-"
+
+
+# --------------------------------------------------------------------------- 路径
+def repo_root() -> str:
+    """PCC 安装根（$ROOT）。本文件在 `<root>/server/pcc/kctldist.py`。
+
+    开发机直接跑时同样成立（<repo>/server/pcc/…），所以不用猜。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(here) == "pcc" and os.path.basename(os.path.dirname(here)) == "server":
+        return os.path.dirname(os.path.dirname(here))
+    return os.path.dirname(here)
+
+
+def default_manifests_dir() -> str:
+    return os.environ.get("PCC_MANIFESTS_DIR") or os.path.join(repo_root(), "manifests")
+
+
+def default_vendor_dir() -> str:
+    return os.environ.get("PCC_KCTL_VENDOR") or os.path.join(repo_root(), "vendor", "kctl")
+
+
+def sha256_file(path: str) -> str:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+# --------------------------------------------------------------------------- manifest
+def load_manifests(manifests_dir: str) -> dict[str, dict]:
+    """读 `manifests/projects/*.json`，返回 {project_id: entry}。
+
+    entry = {"id", "kind", "install_dirs": {role: dir}, "service": {role: unit}}
+    只看 `project.kind == "kernel"`（share-service 之类不是内核，不分发 kctl）。
+    读不动/坏文件一律跳过，绝不抛错（安装器不能因为 manifest 坏就死）。
+    """
+    out: dict[str, dict] = {}
+    if not os.path.isdir(manifests_dir):
+        return out
+    # 仓库里是 manifests/projects/*.json；也容忍直接把 projects 目录传进来
+    scan = os.path.join(manifests_dir, "projects")
+    if not os.path.isdir(scan):
+        scan = manifests_dir
+    for name in sorted(os.listdir(scan)):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(scan, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        project = (doc or {}).get("project") or {}
+        pid = str(project.get("id") or "").strip()
+        if not pid:
+            continue
+        if str(project.get("kind") or "kernel").strip() != "kernel":
+            continue
+        roles = project.get("roles") or {}
+        install_dirs: dict[str, str] = {}
+        services: dict[str, str] = {}
+        for role, spec in roles.items():
+            spec = spec or {}
+            if not spec.get("supported"):
+                continue
+            d = str(spec.get("install_dir") or "").strip()
+            if d:
+                install_dirs[str(role)] = d
+            svc = str(spec.get("service_name") or "").strip()
+            if svc:
+                services[str(role)] = svc
+        out[pid] = {"id": pid, "kind": "kernel",
+                    "install_dirs": install_dirs, "services": services,
+                    "path": path}
+    return out
+
+
+def dirs_for(project: str, manifests_dir: str | None = None) -> list[str]:
+    """某个内核在 manifest 里声明过的**全部**安装目录（两个角色，去重、保序）。
+
+    给 `kernelcli.find_kctl()` 用：PCC 只应该在这些地方找 kctl，
+    `_CANDIDATES` 那份历史硬编码只作为兜底。
+    """
+    entries = load_manifests(manifests_dir or default_manifests_dir())
+    entry = entries.get(project) or {}
+    seen: list[str] = []
+    for role in ROLES + tuple(k for k in (entry.get("install_dirs") or {}) if k not in ROLES):
+        d = (entry.get("install_dirs") or {}).get(role)
+        if d and d not in seen:
+            seen.append(d)
+    return seen
+
+
+def read_sources(vendor_dir: str | None = None) -> dict[str, dict]:
+    """读 `vendor/kctl/sources.json`（发布版来历：commit / sha256 / bytes）。坏文件返回 {}。"""
+    path = os.path.join(vendor_dir or default_vendor_dir(), "sources.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh) or {}
+    except (OSError, ValueError):
+        return {}
+    projects = doc.get("projects")
+    return projects if isinstance(projects, dict) else {}
+
+
+def vendor_file(project: str, vendor_dir: str | None = None) -> str:
+    return os.path.join(vendor_dir or default_vendor_dir(), project, "kctl.sh")
+
+
+# --------------------------------------------------------------------------- plan
+def _dir_state(install_dir: str) -> str:
+    """目标安装目录的可分发性：present / absent / empty。"""
+    if not install_dir or not os.path.isdir(install_dir):
+        return "absent"
+    try:
+        if not os.listdir(install_dir):
+            return "empty"
+    except OSError:
+        return "absent"
+    return "present"
+
+
+def _syntax_ok(path: str) -> bool:
+    """`bash -n` 过一遍：发布版坏了就绝不落地（宁可没有，也不放个跑不起来的）。"""
+    try:
+        proc = subprocess.run(["bash", "-n", path], capture_output=True, text=True,
+                              timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def plan(role: str, manifests_dir: str | None = None,
+         vendor_dir: str | None = None, *, check_syntax: bool = True) -> list[dict]:
+    """算出"这一角色下四个内核各自的 kctl 该不该落地"。
+
+    返回按 PROJECTS 顺序的 list[dict]，字段：
+      project / role / install_dir / source（发布版路径）/ dest（落地路径）
+      action（ACTION_* / SKIP_*）/ current_sha256 / vendor_sha256 / reason（人读）
+    **纯只读**：不建目录、不动文件。
+    """
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    entries = load_manifests(mdir)
+    out: list[dict] = []
+    for pid in PROJECTS:
+        entry = entries.get(pid) or {}
+        install_dir = (entry.get("install_dirs") or {}).get(role, "")
+        src = vendor_file(pid, vdir)
+        item = {"project": pid, "role": role, "install_dir": install_dir,
+                "source": src, "dest": os.path.join(install_dir, "kctl.sh") if install_dir else "",
+                "action": "", "current_sha256": "", "vendor_sha256": "", "reason": ""}
+        if not install_dir:
+            item.update(action=SKIP_NO_INSTALL_DIR,
+                        reason="manifest 没有为该项目声明该角色的 install_dir")
+            out.append(item)
+            continue
+        if not os.path.isfile(src):
+            item.update(action=SKIP_NO_VENDOR, reason=f"发布版缺失：{src}")
+            out.append(item)
+            continue
+        item["vendor_sha256"] = sha256_file(src)
+        state = _dir_state(install_dir)
+        if state == "absent":
+            item.update(action=SKIP_ABSENT, reason=f"安装目录不存在（该内核未安装）：{install_dir}")
+            out.append(item)
+            continue
+        if state == "empty":
+            item.update(action=SKIP_EMPTY, reason=f"安装目录为空（视为未安装）：{install_dir}")
+            out.append(item)
+            continue
+        dest = item["dest"]
+        if os.path.exists(dest) and not os.path.isfile(dest):
+            item.update(action=SKIP_BROKEN, reason=f"目标已存在但不是普通文件：{dest}")
+            out.append(item)
+            continue
+        item["current_sha256"] = sha256_file(dest) if os.path.isfile(dest) else ""
+        if check_syntax and not _syntax_ok(src):
+            item.update(action=SKIP_SYNTAX, reason="发布版过不了 bash -n，拒绝落地")
+            out.append(item)
+            continue
+        if not item["current_sha256"]:
+            item.update(action=ACTION_CREATE, reason="安装目录里没有 kctl，补一份")
+        elif item["current_sha256"] == item["vendor_sha256"]:
+            item.update(action=ACTION_UPTODATE, reason="与发布版一致")
+        else:
+            item.update(action=ACTION_UPDATE, reason="与本发布版不同，覆盖并保留 .bak")
+        out.append(item)
+    return out
+
+
+# --------------------------------------------------------------------------- apply
+def _atomic_install(src: str, dest: str) -> None:
+    """同目录临时文件 + os.replace，避免半截文件被 PCC 读到。"""
+    d = os.path.dirname(dest)
+    tmp = os.path.join(d, f".kctl.sh.tmp-{os.getpid()}")
+    try:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def apply(items: list[dict], *, dry_run: bool = False,
+          stamp: str | None = None) -> list[dict]:
+    """执行 plan() 的结果，返回带 result/backup/message 的明细。
+
+    **绝不抛错**：每个目标独立成败；失败只是把 message 填上，调用方 warn。
+    """
+    stamp = stamp or str(int(time.time()))
+    out: list[dict] = []
+    for item in items:
+        res = dict(item)
+        action = item["action"]
+        # 非写入动作（uptodate / skip-*）"执行"后就是它自己，别把 uptodate 也报成跳过
+        res["result"] = action if action not in WRITE_ACTIONS else "pending"
+        res["backup"] = ""
+        res["message"] = item.get("reason", "")
+        if action not in WRITE_ACTIONS:
+            out.append(res)
+            continue
+        if dry_run:
+            res["result"] = "dry-run"
+            out.append(res)
+            continue
+        dest = item["dest"]
+        try:
+            if action == ACTION_UPDATE:
+                bak = f"{dest}{BAK_STAMP}{stamp}"
+                shutil.copy2(dest, bak)
+                res["backup"] = bak
+            _atomic_install(item["source"], dest)
+        except OSError as exc:
+            res["result"] = "failed"
+            res["message"] = f"落地失败：{exc}（已存在的旧版本原样保留）"
+            out.append(res)
+            continue
+        got = sha256_file(dest)
+        if got != item["vendor_sha256"]:
+            res["result"] = "failed"
+            res["message"] = "落地后 sha256 与发布版不一致"
+            out.append(res)
+            continue
+        res["result"] = "updated" if action == ACTION_UPDATE else "created"
+        out.append(res)
+    return out
+
+
+# --------------------------------------------------------------------------- status
+def _probe_kctl(path: str, timeout: float = 20.0) -> dict:
+    """跑 `bash <kctl> version --json`（只读），拿内核自报的版本。失败返回 {ok: False}。"""
+    if not (path and os.path.isfile(path)):
+        return {"ok": False, "error": "文件不存在"}
+    try:
+        proc = subprocess.run(["bash", path, "version", "--json"],
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc)}
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        data = doc.get("data") or {}
+        return {"ok": bool(doc.get("ok")), "code": doc.get("code"),
+                "schema": (doc.get("meta") or {}).get("schema"),
+                "project_version": data.get("project_version"),
+                "core_version": data.get("core_version")}
+    return {"ok": False, "error": f"没有 JSON 输出（rc={proc.returncode}）"}
+
+
+def _probe_revision(path: str, timeout: float = 40.0) -> int | None:
+    """能力修订号 = capabilities 里所有 `since` 的最大值（四核都发 since）。
+
+    hy2 的 `_KCTL_REV` 就是同一套语义（rev 12 = 多用户导出）。拿不到返回 None。
+    """
+    try:
+        proc = subprocess.run(["bash", path, "capabilities", "--json"],
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        cmds = ((doc.get("data") or {}).get("commands") or {})
+        since = [int(v.get("since")) for v in cmds.values()
+                 if isinstance(v, dict) and isinstance(v.get("since"), int)]
+        return max(since) if since else None
+    return None
+
+
+def status(manifests_dir: str | None = None, vendor_dir: str | None = None,
+           *, probe: bool = False) -> dict:
+    """四核 kctl 的分发状态（只读）。给 `proxyctl kctl status` 与诊断用。"""
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    entries = load_manifests(mdir)
+    sources = read_sources(vdir)
+    out: dict[str, dict] = {}
+    for pid in PROJECTS:
+        src = vendor_file(pid, vdir)
+        have_vendor = os.path.isfile(src)
+        vsha = sha256_file(src) if have_vendor else ""
+        meta = sources.get(pid) or {}
+        declared_sha = str(meta.get("sha256") or "")
+        installs: list[dict] = []
+        entry = entries.get(pid) or {}
+        for role in ROLES:
+            install_dir = (entry.get("install_dirs") or {}).get(role, "")
+            dest = os.path.join(install_dir, "kctl.sh") if install_dir else ""
+            exists = bool(dest) and os.path.isfile(dest)
+            cur = sha256_file(dest) if exists else ""
+            if not install_dir:
+                state = "no-install-dir"
+            elif _dir_state(install_dir) != "present":
+                # 目录不存在，或存在但是空的（占位残留）→ 与 plan() 口径一致：视为没装
+                state = "not-installed"
+            elif not exists:
+                state = "missing"
+            elif have_vendor and cur == vsha:
+                state = "uptodate"
+            elif have_vendor:
+                state = "stale"
+            else:
+                state = "present"
+            row = {"role": role, "install_dir": install_dir, "path": dest,
+                   "exists": exists, "state": state, "sha256": cur,
+                   "vendored": have_vendor}
+            if probe and exists:
+                row["reported"] = _probe_kctl(dest)
+                row["revision"] = _probe_revision(dest)
+            installs.append(row)
+        out[pid] = {
+            "project": pid,
+            # 可分发 = 发布版文件在 + sources.json 记录的 sha256 与文件实际 sha256 一致
+            "distributable": bool(have_vendor and (not declared_sha or declared_sha == vsha)),
+            "vendor": {
+                "path": src,
+                "exists": have_vendor,
+                "sha256": vsha,
+                "bytes": os.path.getsize(src) if have_vendor else 0,
+                "tampered": bool(declared_sha and vsha and declared_sha != vsha),
+                "commit": meta.get("commit") or "",
+                "commit_short": meta.get("commit_short") or "",
+                "commit_date": meta.get("commit_date") or "",
+                "repo": meta.get("repo") or "",
+            },
+            "installs": installs,
+        }
+    return {"schema": 1, "manifests": mdir, "vendor_dir": vdir, "projects": out}
+
+
+# --------------------------------------------------------------------------- 文本输出
+_STATE_LABEL = {
+    "uptodate": "已是最新",
+    "stale": "落后于发布版",
+    "missing": "缺失（该装但没装）",
+    "present": "已安装（无发布版可比）",
+    "not-installed": "未安装",
+    "no-install-dir": "manifest 未声明",
+}
+
+
+def _short(sha: str) -> str:
+    return (sha or "")[:12]
+
+
+def _disp_width(text: str) -> int:
+    """终端显示宽度：CJK/全角算 2 列（否则表格在中文标签下会歪）。"""
+    import unicodedata
+    width = 0
+    for ch in text:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F", "A") else 1
+    return width
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _disp_width(text))
+
+
+def format_status(doc: dict, *, probe: bool = False) -> list[str]:
+    """把 status() 的结果排成人读文本（不改调用方状态，便于单测）。"""
+    lines: list[str] = []
+    vendor_commits = {pid: (p["vendor"].get("commit_short") or "")
+                      for pid, p in doc["projects"].items()}
+    lines.append("kctl 分发状态（发布版来自 vendor/kctl，落点来自 manifests）")
+    lines.append(f"  发布版目录 : {doc['vendor_dir']}")
+    lines.append(f"  manifest   : {doc['manifests']}")
+    lines.append("")
+    for pid, item in doc["projects"].items():
+        v = item["vendor"]
+        if not item["distributable"]:
+            head = "不可分发"
+            if not v["exists"]:
+                head = "不可分发（发布版缺失）"
+            elif v.get("tampered"):
+                head = "不可分发（vendor 文件与 sources.json 不一致）"
+        else:
+            head = f"可分发 {vendor_commits.get(pid) or '?'} · {_short(v['sha256'])}…"
+        lines.append(f"  {_pad(pid, 11)}{head}")
+        for row in item["installs"]:
+            label = _STATE_LABEL.get(row["state"], row["state"])
+            path = row["path"] or "—"
+            extra = ""
+            if row.get("reported") is not None and row["reported"].get("ok"):
+                rep = row["reported"]
+                rev = row.get("revision")
+                extra = f"  内核自报 {rep.get('project_version') or '?'}"
+                if rev is not None:
+                    extra += f" · 修订号 {rev}"
+            lines.append(f"    {_pad(row['role'], 8)}{_pad(label, 22)}{path}{extra}")
+    lines.append("")
+    lines.append("  说明：install.sh --mode server|client 只会写**本机角色**那一行；"
+                 "另一角色的目录存在与否跟这台机器的分发无关（不是故障）。")
+    return lines
+
+
+def format_plan(items: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for item in items:
+        act = item["result"] if item.get("result") else item["action"]
+        dest = item["dest"] or "—"
+        msg = item.get("message") or ""
+        if act in ("created", "updated", "create", "update"):
+            head = "已更新" if act in ("updated", "update") else "已下发"
+            if item.get("backup"):
+                msg = f"{msg}（旧版备份 {item['backup']}）"
+            lines.append(f"  kctl {item['project']} {head}: {dest}  {msg}".rstrip())
+        elif act == "uptodate":
+            lines.append(f"  kctl {item['project']} 已是最新: {dest}")
+        elif act == "dry-run":
+            lines.append(f"  kctl {item['project']} 预演（未改动）: {dest}")
+        elif act == "failed":
+            lines.append(f"  kctl {item['project']} 失败: {dest}  {msg}")
+        else:
+            lines.append(f"  kctl {item['project']} 跳过: {msg}".rstrip())
+    return lines
+
+
+# --------------------------------------------------------------------------- CLI
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="kctldist",
+        description="四内核 kctl.sh 的分发（install.sh 调用）与状态（proxyctl 调用）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    for name in ("dist", "plan"):
+        p = sub.add_parser(name)
+        p.add_argument("--role", required=True, choices=list(ROLES))
+        p.add_argument("--manifests", default=default_manifests_dir())
+        p.add_argument("--vendor", default=default_vendor_dir())
+        p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--no-syntax-check", action="store_true",
+                       help="跳过 bash -n（只给测试用）")
+
+    p = sub.add_parser("status")
+    p.add_argument("--manifests", default=default_manifests_dir())
+    p.add_argument("--vendor", default=default_vendor_dir())
+    p.add_argument("--probe", action="store_true", help="额外跑一次 kctl version/capabilities（只读）")
+    p.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "status":
+        doc = status(args.manifests, args.vendor, probe=args.probe)
+        if args.json:
+            print(json.dumps(doc, ensure_ascii=False))
+        else:
+            print("\n".join(format_status(doc, probe=args.probe)))
+        return 0
+
+    items = plan(args.role, args.manifests, args.vendor,
+                 check_syntax=not args.no_syntax_check)
+    if args.cmd == "plan":
+        results = apply(items, dry_run=True) if args.dry_run else [
+            dict(i, result=i["action"]) for i in items]
+    else:
+        results = apply(items, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps({"role": args.role, "items": results}, ensure_ascii=False))
+    else:
+        print("\n".join(format_plan(results)))
+    # 分发**永远**返回 0：失败只 warn，不能把 PCC 安装带下来
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

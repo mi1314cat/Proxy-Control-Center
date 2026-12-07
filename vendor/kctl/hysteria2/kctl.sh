@@ -1,0 +1,6306 @@
+#!/usr/bin/env bash
+# kctl.sh —— hysteria2-core 的统一 CLI 薄适配层（PCC Core CLI v1.0）
+#
+# 设计约束（严格遵守）：
+#   * 本文件**不实现**任何配置生成 / 证书 / 服务控制逻辑；
+#   * 只做三件事：参数校验 → 读本项目已有产物/系统状态（写命令转交面板既有函数）→ 输出 JSON；
+#   * 绝不 source hy2-panel*.sh / fast-hy2.sh（它们末尾直接 main "$@"）：
+#     写命令以**独立进程 + 机器入口**调用 `hy2-panel-b.sh __node_create|__node_delete|__config_validate`
+#     （机器入口不打印 banner、不写 catmihy2、不进交互菜单，复用 create_server_config /
+#      node_delete_core / validate_node_cfg 等既有实现）；
+#   * HY2 只有服务端写能力（节点级）；客户端 / 服务控制仍为 UNSUPPORTED。
+#
+# ★ 可 source 约束（V-66 / V-67 / V-68）：
+#   本文件允许被外部脚本 source 后调用 main()，因此必须做到
+#     (a) 顶层**不产生任何变量赋值或 shell 选项变更**，只定义函数；
+#     (b) main() 自行保存/恢复 $- 与 pipefail，结束时不污染调用方；
+#     (c) _json_fail 只 return 不 exit（sourced 时 exit 会杀掉调用方 shell），
+#         进程退出码由「直接执行时脚本状态 = main 的返回值」保证。
+#   验证方式：
+#     bash -c 'source ./kctl.sh; main version --json; echo rc=$?; echo flags=$-'
+#     bash -c 'source ./kctl.sh; source ./kctl.sh; echo survived'
+#
+# 用法：
+#   kctl.sh version [--json]
+#   kctl.sh capabilities [--json]
+#   kctl.sh status [--json]
+#   kctl.sh service status [--json]
+#   kctl.sh service start|stop|restart          -> UNSUPPORTED
+#   kctl.sh server nodes [--json]               -> 节点列表 (只读; 含 cert_mode/cert_source/cert_stale,
+#                                                  ech{...config_list...}, hop{...}, ipv6{quic_risk...})
+#   kctl.sh server certs [--json]               -> 证书清单 (只读; copy|link、源路径、是否可读、是否落后于源)
+#   kctl.sh server firewall [--json]            -> 防火墙探测 (只读; backend/ports_open/hop_range_open/notes
+#                                                  /auto_rules[])
+#   kctl.sh server firewall allow --port P [--proto udp|tcp|both] [--comment X] [--json]
+#   kctl.sh server firewall deny  --port P [--proto udp|tcp|both] [--json]
+#       -> **唯一会改主机防火墙的两条命令**(server 写能力)。先探测后端再动手, 逐后端报告:
+#          ufw → ufw allow/delete <port>/<proto> comment pcc-auto-<port> (带标记, 幂等)
+#          nftables → 只建/改**独立表 inet pcc_auto**, 绝不碰别人的表/链
+#          iptables → -I INPUT ... -m comment --comment pcc-auto-<port> (便于回收)
+#          multiple → 每个生效后端各做一次; none → NO_FIREWALL/exit 7
+#          只放行**单个端口**(区间 → exit 2, "只传首端口即可"); allow 后必须复查规则真的在
+#          (复查不到 NOT_VERIFIED/exit 5); deny 只删 pcc-auto 标记的规则, 不动用户自己的规则
+#          改前把规则集快照到 /tmp/pcc-fw-backup/<UTC>-<action><port>/
+#          退出码: 0 OK / 2 参数(含区间) / 5 部分成功或复查未通过 / 6 非 root / 7 没后端 / 1 全失败
+#   kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto udp|tcp|both] [--json]
+#                                               -> 只读探测连续 N 个空闲端口 (供 PCC "填个数自动挑")；
+#                                                  复用面板 pick_free_hop_range (唯一实现)；
+#                                                  data{range,start,end,count,scanned_ms,skipped[],methods[]};
+#                                                  找不到 → CONFLICT/exit 5 + 建议(换 min/减小 count)；
+#                                                  非 root 可跑 (只 bind 探测, 不常驻、不写文件)
+#   kctl.sh server node create --name N --port P (--domain D | --cert C --key K) [--obfs PW] [--bandwidth up:down]
+#                               [--hop 起-止 | --hop-count N [--hop-base 起-止]] [--listen-host ::|0.0.0.0|IP]
+#                               [--ech on|off | --ech-mode off|own|public] [--ech-domain D] [--ech-public-name P]
+#                               [--congestion bbr|reno] [--bbr-profile standard|aggressive|conservative]
+#                               [--cert-mode copy|link|auto] [--json]
+#     --hop-count N (1-100): 只填个数, 面板自动在 --hop-base(默认 10000-65000, 即"五位数以上")里
+#                            找连续 N 个空闲端口; 与 --hop 互斥(exit 2); 找不到 → CONFLICT/exit 5
+#                            + 建议(换基准/减小 N); 给了 --port 时只试"从该端口起连续 N 个",
+#                            被占 → exit 5 建议换端口
+#     --ech-mode public: 需 --ech-domain, 校验该域名 HTTPS 记录的 ech= 就是本节点 configList;
+#                        域名没发布 ECH → exit 2; 发布的是别人的密钥(如 Cloudflare) → exit 5
+#   kctl.sh server node delete --name N [--json]        （幂等；备份到 /tmp/hy2-node-del-bak）
+#   kctl.sh server node remove --name N [--json]        （delete 的别名）
+#   kctl.sh server node start|stop|restart --name N [--json]
+#       -> 单元: default → hysteria-server.service, 其余 → hysteria-server@<name>.service
+#          start/restart 必须轮询 is-active (0.5s×10s) 看到 active 才算成功, 否则带内核
+#          FATAL 原文 (journalctl -u <unit> -n 20) + final_state 返回 (code=START_FAILED/RESTART_FAILED);
+#          stop 幂等 (本来没跑 → ok:true changed:false), 不 disable
+#   kctl.sh server relay probe --host H --port P [--proto tcp|udp] [--json]
+#       -> 在**本机**测目标可达性: TCP 真建连接; UDP 只证明去程包已发出 (诚实标注)
+#   kctl.sh server config validate --name N [--json]    -> {ok, errors[]}
+#   kctl.sh server relay list [--json]                  -> 中继配置结构 (只读, 非 root 可跑)
+#   kctl.sh server relay mapping list [--json]          -> 映射明细 (index/local/remote/proto/enabled)
+#   kctl.sh server relay mapping add --local <port|host:port> --remote <host:port> [--proto tcp|udp]
+#   kctl.sh server relay mapping remove (--index N | --local P)
+#       -> 写 $INSTALL_DIR/relay.conf (格式 "tcp 127.0.0.1:8080 10.0.0.6:80");
+#          local 1-65535 且本机端口必须空着 (复用 pick_free_hop_range 的探测口径);
+#          重复映射幂等 (added:false + exit 0); 同 local 不同 remote → CONFLICT/exit 5;
+#          写前备份 relay.conf 到 /tmp/hy2-relay-bak (备份失败拒绝写);
+#          remove 越界/不存在 → exit 4; 非 root → exit 6
+#   kctl.sh server relay apply [--json]
+#       -> 重新生成 client-relay.yaml (复用 relay_render_client_config) + 写/更新
+#          hysteria-relayclient.service + 重启; 判据 = 轮询 is-active 且 active+running+
+#          MainPID≠0 稳定 1.5s (与 node start 同一口径); 失败带内核 FATAL 原文并自动
+#          回滚上一份配置、回滚后也要确认 active; relay.conf 0 条映射 → 终态是"已停止"
+#          返回 {ok,code,applied,restarted,stopped,final_state,generated,service,
+#                kernel_error,log_tail,rolled_back,backup}
+#   kctl.sh server shunt show --name N [--json]         -> 该节点 ACL/outbounds 结构 (只读, 非 root 可跑)
+#   kctl.sh server shunt outbound add --name N --tag T --type socks5|http --addr H --port P
+#                                      [--user U] [--pass P] [--json]
+#   kctl.sh server shunt rule add --name N --match domain|keyword|ip|regexp \
+#                                      --value EXPR --outbound T [--json]     (重复=幂等)
+#   kctl.sh server shunt rule add --name N --match user --value <用户名> --outbound T
+#       -> **按用户分流**: 同一个节点、不同用户走不同出口 (写 acl.rules 的 `auth.id == "用户名"`)。
+#          需要内核 >= 2.14.0: 2.12.3 上 acl.rules 会被**静默忽略**(配置能起、规则不生效) →
+#          该版本一律 UNSUPPORTED/exit 3 (data 里给 required_kernel/kernel_version)。
+#          老节点若还是 acl.inline, 面板会把它整体迁进 acl.rules 的 legacy 块 (内核不允许两者并存);
+#          acl.file / acl.rulesFile 引外部文件的节点拒绝写 (CONFLICT/5)。写完不重启(再跑 apply)。
+#   kctl.sh server auth users list [--name N | --all] [--json]
+#       -> 只读: 列出节点 auth.userpass 里的**用户名**(不显示口令), 供 PCC 做按用户分流的下拉候选;
+#          唯一实现是面板 node_auth_summary(), kctl 不另写解析。
+#   kctl.sh server nodes 的每个节点都带 auth{type,user_count,users[]} (users 只有名字)
+#   kctl.sh server shunt rule delete --name N (--index I | --value EXPR) [--json]
+#   kctl.sh server shunt apply --name N [--backup BAK] [--json]
+#                                       -> 校验+预检通过才重启; 轮询 is-active 确认 active,
+#                                          失败自动回滚到写前备份 (回滚后也要 active)
+#   ★ 出站名(tag)只允许 [A-Za-z0-9_]（1-32 位）: hysteria 的 ACL 解析器 (Go 的 \w+) 不认
+#     - . @ : 空格 / + 与中文, 写进去内核会 FATAL invalid syntax、节点起不来 → 非法名
+#     一律 INVALID_ARGUMENT/exit 2 且不写文件。
+#   kctl.sh server shunt clear --name N --yes-i-mean-it [--json]
+#   kctl.sh client *                            -> UNSUPPORTED
+#
+# 参数入口（面板侧）：hy2-panel-b.sh server | client | (无参数=主菜单)；catmihy2 会透传参数。
+#
+# 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
+
+# ------------------------------------------------------------------ 输出
+# 注意：_KCTL_PROJECT / _KCTL_SCHEMA 由 main() 以 local 形式提供（bash 动态作用域）；
+# 若本函数在 main() 之外被调用（sourced 后手工触发），用兜底默认值，不依赖全局变量。
+_json_fail() {  # $1=code $2=message $3=data(json或空) $4=返回码
+  local code="$1" msg="$2" data="${3:-null}" rc="${4:-1}"
+  python3 - "$code" "$msg" "$data" "${_KCTL_PROJECT:-hysteria2}" "${_KCTL_SCHEMA:-1}" <<'PY'
+import json, sys
+code, msg, data, project, schema = sys.argv[1:6]
+try:
+    d = json.loads(data) if data and data != "null" else None
+except Exception:
+    d = None
+sys.stdout.write(json.dumps({
+    "ok": False, "code": code, "message": msg, "data": d,
+    "meta": {"schema": int(schema), "project": project},
+}, ensure_ascii=False) + "\n")
+PY
+  # ★ 绝不 exit：被 source 时 exit 会把调用方 shell 一起干掉。
+  #   这里只 return，退出码由 main() 末尾统一 return（直接执行时即脚本退出码）。
+  return "$rc"
+}
+
+_json_ok() {  # $1=data(json) $2=message
+  python3 - "$1" "${2:-}" "${_KCTL_PROJECT:-hysteria2}" "${_KCTL_SCHEMA:-1}" <<'PY'
+import json, sys
+data, msg, project, schema = sys.argv[1:5]
+try:
+    d = json.loads(data)
+except Exception:
+    d = None
+sys.stdout.write(json.dumps({
+    "ok": True, "code": "OK", "message": msg, "data": d,
+    "meta": {"schema": int(schema), "project": project},
+}, ensure_ascii=False) + "\n")
+PY
+}
+
+_human() {
+  python3 - "$1" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+d = doc.get("data")
+if not doc.get("ok"):
+    print(f"错误[{doc['code']}]: {doc.get('message','')}", file=sys.stderr)
+    sys.exit(0)
+if isinstance(d, dict):
+    for k, v in d.items():
+        if isinstance(v, (dict, list)):
+            print(f"{k}:")
+            print(json.dumps(v, ensure_ascii=False, indent=2))
+        else:
+            print(f"{k}: {v}")
+elif isinstance(d, list):
+    for it in d:
+        print(json.dumps(it, ensure_ascii=False) if not isinstance(it, str) else it)
+PY
+}
+
+_kctl_emit() {  # $1=json-string $2=message
+  # JSON 由 main() 以 local 提供；main() 之外调用时默认人类可读输出
+  if [[ "${JSON:-0}" == "1" ]]; then _json_ok "$1" "${2:-}"; else _human "$(_json_ok "$1" "${2:-}")"; fi
+}
+
+# ------------------------------------------------------------------ 路径发现
+# 路径均通过 main() 的 local _KCTL_SCRIPT_DIR 动态获得，无顶层副作用。
+_kctl_bin_path() {
+  local c
+  for c in "${HY2_ROOT:+$HY2_ROOT/hysteria}" /usr/local/bin/hysteria /usr/bin/hysteria; do
+    [[ -n "${c:-}" && -x "$c" ]] && { printf '%s' "$c"; return 0; }
+  done
+  command -v hysteria 2>/dev/null || true
+}
+
+_kctl_version_file() {
+  local c
+  for c in "${HY2_ROOT:+$HY2_ROOT/VERSION}" "${_KCTL_SCRIPT_DIR:-}/VERSION" /root/catmi/hy2/VERSION /opt/hysteria/VERSION /etc/hysteria/VERSION; do
+    [[ -n "${c:-}" && -f "$c" ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+_kctl_is_installed() {
+  local b; b="$(_kctl_bin_path)"
+  [[ -n "$b" ]] && return 0
+  compgen -G "/etc/hysteria/*.yaml" >/dev/null 2>&1 && return 0
+  [[ -n "${HY2_ETC:-}" ]] && compgen -G "${HY2_ETC}/*.yaml" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# ------------------------------------------------------------------ version
+_kctl_cmd_version() {
+  local ver="unknown" core="unknown" installed="false"
+  local vf
+  if vf="$(_kctl_version_file)"; then
+    ver="$(head -n1 "$vf" 2>/dev/null)"
+    [[ -z "$ver" ]] && ver="unknown"
+  fi
+  local b
+  if b="$(_kctl_bin_path)"; then
+    [[ -n "$b" ]] && core="$("$b" version 2>/dev/null | head -n1)"
+    [[ -z "$core" ]] && core="unknown"
+  fi
+  if _kctl_is_installed; then installed="true"; fi
+  _kctl_emit "$(python3 - "$_KCTL_PROJECT" "$ver" "$core" "$_KCTL_SCHEMA" "$installed" <<'PY'
+import json, sys
+p, v, c, s, inst = sys.argv[1:6]
+print(json.dumps({"project": p, "project_version": v, "core_version": c,
+                  "schema": int(s), "installed": inst == "true"}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ capabilities
+_kctl_cmd_capabilities() {
+  local reason="HY2 由 SSH 手工管理，PCC 仅只读"
+  _kctl_emit "$(python3 - "$_KCTL_SCHEMA" "$reason" <<'PY'
+import json, sys
+schema = int(sys.argv[1]); reason = sys.argv[2]
+ro = {"supported": False, "reason": reason, "isolated": False}
+iso = "HY2 没有来源/订阅概念：节点就是 /etc/hysteria/<name>.yaml，不按来源隔离（isolated 恒为 false）"
+cmds = {
+    "version": {"supported": True, "since": 1},
+    "status": {"supported": True, "since": 1},
+    "capabilities": {"supported": True, "since": 1},
+    "service.status": {"supported": True, "since": 1},
+    "server.nodes": {"supported": True, "since": 2, "isolated": False, "isolation": iso,
+                     "readonly": True, "root_required": False,
+                     "note": "每个节点额外给出 cert_mode(copy|link|selfsigned|in-place)、cert_source、"
+                             "cert_stale(副本是否已落后于源证书)、cert_readable_by_service；"
+                             "obfs{type,enabled,password_set} 与 auth{type,password_set} 只报"
+                             "存在性(不回显口令, 供中继向导从节点导入时展示摘要)；"
+                             "ech{enabled,key_path,config_list,public_name,parse_ok}(configList 直接从 pem 的 "
+                             "ECH CONFIGS 块取, 不用翻内核启动日志)；"
+                             "hop{enabled,range,first_port,range_length}(从 listen 的 起-止 解析出端口跳跃)；"
+                             "ipv6{addr_v6_effective,kernel_src_v6,src_v6_match,quic_risk,quic_risk_note,fix_hint}"
+                             "(多 IPv6 机器上回包源地址与节点地址不一致 → QUIC 握手超时, 只读诊断不改路由); "
+                             "firewall{first_port_open,hop_range_open,backend,auto_rules[]}"
+                             "(每节点自带防火墙判定 + pcc-auto 标记的规则, 与 server firewall 同一份探测实现)"},
+    "server.ports.free": {
+        "supported": True, "since": 6, "isolated": False, "isolation": iso,
+        "options": ["--count", "--min", "--max", "--proto"],
+        "readonly": True, "root_required": False, "restarts_service": False,
+        "defaults": {"count": "必填(1-100)", "min": "10000", "max": "65000", "proto": "both"},
+        "note": "只读探测连续 N 个空闲端口, 给 PCC『填个数自动挑区间 / 自动挑一个端口』用。"
+                "复用面板 pick_free_hop_range(唯一实现: ss 口径 + 别的节点 listen 整段 + "
+                "候选端口 TCP/UDP bind), kctl 不另写探测逻辑。"
+                "默认 --min 10000(用户要的五位数以上) --max 65000 --proto both"
+                "(hysteria 走 UDP, 但同端口号的 TCP 监听也算冲突, 所以默认两边都探); "
+                "返回 data{range:'30000-30009',start,end,count,scanned_ms,skipped[],methods[],proto,base}; "
+                "找不到连续窗口 → CONFLICT/exit 5 + 建议(提高 --min / 减小 --count / 换 --min --max); "
+                "count 不在 1-100 或 min/max/proto 非法 → INVALID_ARGUMENT/exit 2; "
+                "只 bind 探测、不常驻、不写文件、不碰防火墙 → 非 root 也能跑"},
+    "server.node.create": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name", "--domain", "--cert", "--key", "--port",
+                    "--obfs", "--bandwidth",
+                    "--hop", "--hop-count", "--hop-base", "--listen-host",
+                    "--ech", "--ech-mode", "--ech-domain", "--ech-public-name",
+                    "--congestion", "--bbr-profile", "--cert-mode"],
+        "defaults": {"cert_mode": "auto", "ech": "off", "ech_mode": "off",
+                     "congestion": "未设置(内核默认)", "bbr_profile": "未设置(内核按 standard)",
+                     "hop": "未开启(单端口)", "hop_base": "10000-65000"},
+        "note": "复用面板 create_server_config / node_add_noninteractive；创建后不启停服务。"
+                "--hop 起始-结束: 1024≤起≤止≤65535 且跨度≤10000, 起点即主监听端口"
+                "(--port 可省略, 给了就必须等于起点); "
+                "--hop-count N (1-100) ⚠与 --hop 互斥(同时给 exit 2): 只填个数, 由面板"
+                "pick_free_hop_range 在 --hop-base(默认 10000-65000, 即默认在 10000 以上/五位数找)"
+                "里只读探测(ss + TCP/UDP 双栈 bind)"
+                "找连续 N 个全空闲端口, 起点仍是主监听端口; 给了 --port 就只试『从该端口起连续 N 个』,"
+                "被占 → CONFLICT/exit 5 并给建议; 结果 data.hop_pick 带 range/skipped/scanned_ms; "
+                "只想先看看会选中哪一段(还不建节点)用 server.ports.free; "
+                "--listen-host ::|0.0.0.0|IP: 监听地址(空 = 双栈 \":端口\"; 实测 v2.12.3 接受 listen: \"[::]:32112\"); "
+                "--ech-mode off|own|public: own = hysteria ech 生成自有密钥对(自动登记 configList);"
+                "public = 额外校验 --ech-domain 的 HTTPS 记录里的 ech= 就是本节点这把"
+                "(域名没发布 ECH → exit 2; 发布了但密钥不同(如借用 Cloudflare) → exit 5); "
+                "--ech on|off: 面板用真内核版本判闸, 需 ≥2.12.3(--ech-domain 指定外层 public-name); "
+                "--congestion bbr|reno + --bbr-profile standard|aggressive|conservative"
+                "(仅 bbr; 内核字段名 bbrProfile, reno 带 profile → exit 2); "
+                "--cert-mode copy|link|auto: auto = 源在续期目录(/home/web/certs、/root/.acme.sh、"
+                "/etc/letsencrypt/live 等)时 link(符号链接直引, 续期自动跟随), 其它 copy"
+                "(副本不跟随续期, 会打印警告); link 会为 hysteria 用户补读权限"
+                "(setfacl u:hysteria:r-- + 续期目录默认 ACL), 做不到就明确报错、不静默降级为 copy; "
+                "非法参数一律 INVALID_ARGUMENT / exit 2 且不写任何文件",
+    },
+    "server.certs": {
+        "supported": True, "since": 5, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "只读列出 /etc/hysteria 里的证书/私钥/ECH 密钥: mode(copy|link|selfsigned)、源路径、"
+                "服务用户是否可读、副本是否已落后于源(cert_stale)、被哪个节点引用；"
+                "不复制、不改权限、不改任何文件",
+    },
+    "server.firewall": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "只读探测本机防火墙: backend(ufw|nftables|iptables|none|multiple)、installed/active/units、"
+                "ports_open(ufw/iptables/nft 三处解析出的放行条目)、每个节点的 first_port_open 与 "
+                "hop_range_open、auto_rules(pcc-auto-<port> 标记的规则)、notes。能识别用户机器的自定义单元 "
+                "nftables-ufw-panel.service (RemainAfterExit → active(exited) 表示规则已加载, 不是没开)。"
+                "不写规则、不改任何配置"},
+    # ---- 写: 端口放行 / 撤销放行 (唯一会改主机防火墙的两条命令) ----
+    "server.firewall.allow": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--port", "--proto", "--comment"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "defaults": {"proto": "udp", "comment": "(空)"},
+        "note": "**唯一会改主机防火墙的命令**。先探测后端(判定与 server firewall 同一份实现), 再按后端写: "
+                "ufw → `ufw allow <port>/<proto> comment pcc-auto-<port>`; nftables → 只建/改**独立表** "
+                "inet pcc_auto(绝不碰别人的表/链); iptables → `-I INPUT -p <proto> --dport <port> "
+                "-m comment --comment pcc-auto-<port> -j ACCEPT`; multiple → 每个生效后端各做一次并逐后端报告; "
+                "none → NO_FIREWALL/exit 7(没主机防火墙, 本来就不拦)。"
+                "只接受**单个端口**(区间 39871-39880 → exit 2 并提示只传首端口: 跳跃区间宿主侧只需首端口, "
+                "内核 PREROUTING 就 REDIRECT; 云安全组要整段)。"
+                "幂等: 重复 allow 同端口 → changed:false + skipped(already_present); "
+                "**写完必须复查**(ufw status / nft list / iptables -S), 复查不到 → NOT_VERIFIED/exit 5; "
+                "部分后端失败 → PARTIAL_APPLY/exit 5; 全失败 → APPLY_FAILED/exit 1; 非 root → exit 6。"
+                "改之前把 nft ruleset / ufw status numbered / iptables-save 快照到 "
+                "/tmp/pcc-fw-backup/<UTC>-allow<port>/。"
+                "data: backend/backends_active/applied[]/skipped[]/failed[]/"
+                "verified{port_open,by_backend} /backup/rollback_hint/notes[]/cloud_security_group:true",
+    },
+    "server.firewall.deny": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--port", "--proto"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "defaults": {"proto": "udp"},
+        "note": "allow 的对称撤销: **只删带 pcc-auto-<port> 标记的规则**, 用户手加的规则一条都不动"
+                "(用户机器上还有 catSafety-auto 等别的自动化注释, 那些也不是我们的)。"
+                "ufw 按 status numbered 的编号删(只删带标记的那几行, v4+v6 都删); "
+                "nft 只删独立表 inet pcc_auto 里带标记的规则(表空了就整表删); "
+                "iptables 用 -S 拿到的原始规则逐条 -D(只删带 comment 标记的)。"
+                "幂等: 本来就没有 → changed:false + skipped(not_present) + exit 0。"
+                "data 与 allow 对称: verified.port_open 表示**我们的规则是否还在放行**(成功撤销 = false), "
+                "verified.still_allowed_by_others 说明端口是否还被别人的规则开着",
+    },
+    "server.auth.users.list": {
+        "supported": True, "since": 10, "isolated": False, "isolation": iso,
+        "options": ["--name", "--all"],
+        "readonly": True, "root_required": False, "restarts_service": False,
+        "defaults": {"all": "不给 --name 时列全部节点"},
+        "note": "只读: 列出每个节点 auth.userpass 里的**用户名**(绝不回显口令), "
+                "给 PCC「按用户分流」做候选名单, 也给运维核对谁在用这个节点。"
+                "唯一实现是面板 node_auth_detail()/node_auth_summary()(机器入口 __auth_creds/__auth_users), "
+                "kctl 不另写 YAML 解析。server nodes 里每个节点的 auth{type,password_set,user_count,users[]} "
+                "与之同源同口径; server nodes 的 data.auth_source 会写明来源(panel:node_auth_summary() 或 unavailable)。"
+                "data: {count,user_total,mode,nodes:[{name,file,auth{type,user_count,users[]}}]}",
+    },
+    "server.node.delete": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name"], "idempotent": True,
+        "note": "复用 node_delete_core；先备份到 /tmp/hy2-node-del-bak 再删",
+    },
+    "server.node.remove": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name"], "alias_of": "server.node.delete",
+    },
+    # ---- 只读: 单节点导出 (四类客户端配置片段 + 分享链接; ECH 闸门) ----
+    "server.node.export": {
+        "supported": True, "since": 12, "isolated": False, "isolation": iso,
+        "options": ["--name", "--format", "--host", "--user", "--reveal"],
+        "readonly": True, "root_required": False, "restarts_service": False,
+        "defaults": {"format": "all", "host": "自动(节点 share.txt > 内核出口源地址 > hostname -I)",
+                     "user": "不指定——auth.type=userpass 的节点会返回 NEED_USER + users[]",
+                     "reveal": "关(凭据脱敏: 单口令保留前 6 位 / userpass 用户口令保留前 3 位)"},
+        "note": "从节点 yaml + 本机证书/指纹/obfs/ECH **只读**生成四类客户端配置 + 分享链接。"
+                "auth 事实**只**来自面板 node_auth_detail()(机器入口 __auth_creds), kctl 不另写 YAML auth 解析;"
+                "server nodes 的 auth{type,password_set,user_count,users[]} 与这里同源同口径。"
+                "userpass(多用户)节点: 必须 --user <用户名>(auth.userpass 的 key), 客户端 auth 渲染成 "
+                "\"用户名:口令\"(hysteria/mihomo/sing-box/xray 四家同一形态); "
+                "不给 --user → ok:false code=NEED_USER + data{users[](只有名字),user_count,hint,panel_path:'1→1→6',example} / exit 2; "
+                "给了不存在的用户 → USER_NOT_FOUND/exit 4 + users[]; 单口令节点给 --user → INVALID_ARGUMENT/exit 2。"
+                "口令只在 --reveal 时完整给出, 否则脱敏(userpass 的用户口令保留前 3 位+…); "
+                "userpass 节点未 --reveal 时**不生成分享链接**(链接必须含完整「用户名:口令」, 与其给半脱敏的"
+                "废链接不如明确说明, formats.share_url.reason 写原因); 单口令节点的分享链接保持既有行为"
+                "(始终完整凭据 + data.contains_credentials=true + warnings 标注《请勿公开》)。"
+                "data.auth 现在带 {auth_type,user,user_count,users[],credential_form,source}。"
+                "--format: hysteria(原生 yaml) | mihomo(proxies 片段) | sing-box(outbounds JSON) | "
+                "xray(整份客户端配置, 协议名 hysteria, 需 ≥26.3.27) | share-url(hysteria2:// URI) | "
+                "all(默认, 全给)。"
+                "凭据默认脱敏（auth/obfs 只给前缀+…），--reveal 才给完整；**分享链接例外**："
+                "里面必须是完整凭据才能用 → data.contains_credentials=true + warnings 明确标注"
+                "『请勿公开』。sni/insecure/pinSHA256 与面板 node_export_client 同口径"
+                "（sni 取证书 SAN，≠masquerade 域名；自签/未知签发者 → insecure=true + pinSHA256）。"
+                "端口跳跃: URI 用 mport=<起-止>，mihomo 用 ports+hop-interval，sing-box 用 "
+                "server_ports=['起:止']（注意 sing-box 是冒号），xray 用 "
+                "finalmask.quicParams.udpHop{ports,interval(秒,必填 ≥5)}。"
+                "ECH 闸门: 节点 ech 开启时，只有能携带 tls.ech 的客户端才给配置；实测 hysteria v2.12.3 / "
+                "mihomo 1.19.32(ech-opts.config) / sing-box 1.14.7(tls.ech.config, 必须 PEM) / "
+                "xray 26.3.27(tlsSettings.echConfigList) 四家都支持（xray 用假 ECH 值实测会 "
+                "CRYPTO_ERROR 0x150 malformed ECHConfigList，证明字段真被读）。"
+                "实测同时证明: 节点开 ECH **不是访问控制**（不带 ECH 的客户端照样连上，只是 SNI 明文）。"
+                "xray 注意: `run -test` 通过不代表字段生效（未知/搬家字段只 warning 或被静默丢弃）；"
+                "udpHop 漏 interval 时 -test 仍 OK、客户端拨号即 panic。"
+                "data: {name,host,port,port_spec,hop{},auth{password_set,password_masked},"
+                "obfs{},tls{sni,insecure,pin_sha256,ech{enabled,public_name,config_list,gate{}}},"
+                "formats{hysteria,mihomo,sing-box,xray,share_url}{supported,config,share_url,reason},"
+                "warnings[],share_url,contains_credentials,masked}",
+    },
+    # ---- 写: 节点启停 (systemd 单元; 状态机在面板 node_ctl_core, 唯一实现) ----
+    "server.node.start": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--name"], "root_required": True, "restarts_service": True,
+        "idempotent": True,
+        "note": "单元映射: default → hysteria-server.service, 其余 → hysteria-server@<name>.service。"
+                "等价 `systemctl enable --now <unit>`; **成功判据不是 systemctl 返回码**: "
+                "启动后轮询 is-active (0.5s×10s) 看到 active 才算成功 (进程可能立刻 FATAL 退出)。"
+                "失败返回内核 FATAL 原文 (journalctl -u <unit> -n 20) + final_state, "
+                "code=START_FAILED/exit 1; 本来就 active → ok:true changed:false 不重复启动。"
+                "建节点不会自动启动 (先看再动), 所以刚建完的节点必须显式 start。"
+                "data: ok/code/message/action/name/unit/file/changed/previous_state/final_state/"
+                "enabled/kernel_error/log_tail[]",
+    },
+    "server.node.stop": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--name"], "root_required": True, "restarts_service": True,
+        "idempotent": True, "destructive": True,
+        "note": "`systemctl stop <unit>` (不 disable: 单元仍 enabled =「已停止」, 下次开机还会起来; "
+                "disable 只在删除节点时做)。幂等: 本来就没跑 → ok:true changed:false (exit 0)。"
+                "停止会断掉所有在线连接 (改配置前先停是常规操作)。",
+    },
+    "server.node.restart": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--name"], "root_required": True, "restarts_service": True,
+        "note": "`systemctl restart <unit>`, 判据与 start 相同 (轮询 is-active 看到 active); "
+                "失败 code=RESTART_FAILED + kernel_error/log_tail + final_state, exit 1。",
+    },
+    "server.config.validate": {
+        "supported": True, "since": 2, "isolated": False, "isolation": iso,
+        "options": ["--name"], "note": "包装 validate_node_cfg，返回 {ok, errors[]}",
+    },
+    # ---- 只读: 一键体检（一次调用读全 14 项，PCC 的「体检」按钮只发一次请求）----
+    "server.doctor": {
+        "supported": True, "since": 11, "isolated": False, "isolation": iso,
+        "options": ["--name"], "readonly": True, "root_required": False,
+        "restarts_service": False, "network": False,
+        "defaults": {"name": "不给 --name 时：优先 default，其次在跑的节点，再其次第一个节点"},
+        "note": "只读聚合: 一次返回 14 项检查 (service.running / port.listening / firewall.first_port / "
+                "firewall.range_hint / cert.mode / cert.readable / ech.config / obfs / hop.conflict / "
+                "ipv6.quic / relay.state / auth.users / disk.space / kctl.version)，"
+                "每项给 level(ok|warn|error|unknown) + detail + evidence + why + docs + "
+                "fix{kind:action|command|none,action,params,command}。"
+                "**读不到就 unknown + 原因**（不填默认值假装正常）；unknown 的 fix 一律 kind=none + "
+                "look_at（不给修复按钮）。fix 只是'怎么修'的说明, kctl 绝不自动执行修复。"
+                "数据来源全部复用既有只读实现: server nodes / server firewall / server certs / relay list, "
+                "kctl 不另写第二份判定。每个子进程都带 timeout, 不做网络请求, 非 root 可跑, 不改任何文件。"
+                "data: {role,version{core,panel,kctl},scope{mode,node,nodes,other_nodes,note},"
+                "summary{ok,warn,error,unknown},checks[14],nodes[{name,level,unit,active,state,enabled,"
+                "reasons[]}],timing{}}",
+    },
+    # ---- 只读: 中继（tcpForwarding/udpForwarding）----
+    "server.relay.list": {
+        "supported": True, "since": 3, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "汇总 relay.conf / relay-server.conf / client-relay.yaml / "
+                "hysteria-relayclient.service 的状态；认证密码只回 auth_set，不回显明文。"
+                "每条 mapping 额外给 local/port/enabled（enabled = 已写进 client-relay.yaml），"
+                "并给 pending_apply/pending_count（有映射还没应用）",
+    },
+    "server.relay.probe": {
+        "supported": True, "since": 7, "isolated": False, "isolation": iso,
+        "options": ["--host", "--port", "--proto"], "readonly": True,
+        "root_required": False, "restarts_service": False,
+        "note": "在**本机**测一次目标可达性 (只发探测包/建连接, 不写文件、不改路由)。"
+                "TCP: 真建连接, 握手成功 = reachable:true (evidence=tcp_connect_ok); "
+                "超时/被拒/解析失败 = ok:false code=UNREACHABLE exit 1, 并给 evidence "
+                "(tcp_timeout|tcp_refused|dns_error|tcp_error)。"
+                "UDP: **只能证明去程包已发出** (evidence=udp_sent_only, reachable:null), "
+                "唯一负证据是对端 ICMP port unreachable (evidence=udp_icmp_unreachable, exit 1); "
+                "不要把 UDP 的 ok:true 当成'对端可达'。",
+    },
+    "server.relay.mapping.list": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False,
+        "note": "映射明细: index/line/local/remote/proto/enabled/port/malformed + "
+                "pending_apply/pending_count/applied_count + service{unit,active,enabled}。"
+                "enabled = 这条映射已写进 client-relay.yaml（真正生效还需单元 active）",
+    },
+    "server.relay.mapping.add": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--local", "--remote", "--proto"], "root_required": True,
+        "restarts_service": False, "idempotent": True,
+        "note": "写 $INSTALL_DIR/relay.conf（行格式保持 \"tcp 127.0.0.1:8080 10.0.0.6:80\"）。"
+                "--local 是**客户端本机**监听（端口或 host:port，默认 127.0.0.1），"
+                "--remote 是**从服务端看**的目标 host:port（最容易填错的就是这个）。"
+                "校验: local 1-65535 且本机端口必须空着（复用面板 pick_free_hop_range 的口径: "
+                "ss + v4/v6 真 bind）→ 被占 CONFLICT/exit 5；remote 必须 host:port；proto 只 tcp|udp。"
+                "重复映射（同 proto+同 local+同 remote）→ added:false + exit 0（幂等, 不重复写）；"
+                "同 local 已指向另一个 remote → CONFLICT/exit 5。"
+                "写前备份 relay.conf 到 /tmp/hy2-relay-bak；备份失败拒绝写 (code=BACKUP_FAILED)。"
+                "只改文件不重启: 要让映射生效必须再跑 server relay apply。",
+    },
+    "server.relay.mapping.remove": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": ["--index", "--local"], "root_required": True,
+        "restarts_service": False, "destructive": True,
+        "note": "按编号（与 server relay list 的 index 一致）或按本地端口删一条；"
+                "越界/不存在 → NOT_FOUND/exit 4；--index 与 --local 互斥 (exit 2)。"
+                "写前备份 relay.conf；只改文件不重启（删完要 apply 才生效）。",
+    },
+    "server.relay.apply": {
+        "supported": True, "since": 8, "isolated": False, "isolation": iso,
+        "options": [], "root_required": True, "restarts_service": True,
+        "note": "中继下发的**唯一状态机**（与面板菜单『客户端→9.中继管理→6 启动』同一实现）: "
+                "relay_render_client_config(唯一实现) → 备份旧 client-relay.yaml/单元 → "
+                "写 client-relay.yaml → 写/更新 hysteria-relayclient.service → daemon-reload → "
+                "restart → **轮询 is-active**（沿用 node start 的稳定性判据: active+running+"
+                "MainPID≠0 稳定 1.5s）→ 成功才算 ok。失败返回内核 FATAL 原文 + final_state，"
+                "并自动回滚到写前配置、回滚后也要确认 active (code=ROLLED_BACK/ROLLBACK_FAILED)。"
+                "relay.conf 0 条映射 → 终态是\"已停止\"(停掉并 disable 中继客户端), code=OK/stopped:true。"
+                "返回 {ok,code,applied,restarted,stopped,final_state,generated,service,"
+                "kernel_error,log_tail[],rolled_back,backup,conf_file}",
+    },
+    # ---- 中继服务端（relay-server.conf）: 只读 show / 唯一写 set ----
+    "server.relay.server.show": {
+        "supported": True, "since": 9, "isolated": False, "isolation": iso,
+        "options": [], "readonly": True, "root_required": False, "restarts_service": False,
+        "note": "只读展示中继服务端配置（$INSTALL_DIR/relay-server.conf 的 RS_ADDR/RS_AUTH/RS_SNI/RS_NODE）。"
+                "认证密码只回 auth_set，**绝不回显明文**；把关联节点(RS_NODE)的 obfs/ECH/端口跳跃事实也一并给出。"
+                "文件不存在时会像面板 relay_server_info 一样回退到本机 default 节点（fallback.used=true 明示）。"
+                "data: {conf_file,present,addr,sni,auth_set,node,fallback{},association{},"
+                "client_config{present},service{active,enabled},ready,pending_apply,note}",
+    },
+    "server.relay.server.set": {
+        "supported": True, "since": 9, "isolated": False, "isolation": iso,
+        "options": ["--addr", "--auth", "--sni", "--from-node"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "note": "写 $INSTALL_DIR/relay-server.conf（面板 relay_server_info 直接 source 的同一个文件）。"
+                "这是 PCC『中继与分流』向导第 1 步（服务端）**可编辑**的后端能力——本版之前 relay 只有只读"
+                "命令，第 1 步因此只能是空白。"
+                "--from-node <本机节点名>: 自动抄该节点的首端口(127.0.0.1:端口)、auth 密码、证书 SAN 当 sni，"
+                "并写 RS_NODE=<节点名>（渲染中继配置时靠它抄 obfs/ECH/跳跃）。显式 --addr/--auth/--sni 覆盖导入值。"
+                "局部更新: 没给的字段保持原值（只改 addr 不会丢 SNI/auth）。"
+                "写前把旧文件备份到 /tmp/hy2-relay-server-bak（备份失败 → BACKUP_FAILED/exit 1 且拒绝写）；"
+                "原子写（同目录临时文件 + fsync + rename，权限 0600）；内容没变 → changed:false + exit 0（幂等）。"
+                "**只改文件不重启**：要让配置生效还得跑 server relay apply。"
+                "非 root → exit 6；--addr 必须是 host:port（v6 用 [::1]:端口）；端口越界/非法 → INVALID_ARGUMENT/exit 2。"
+                "data: {ok,code,changed,conf_file,backup,addr,sni,node,auth_set,association{},pending_apply,note}",
+    },
+    "server.relay.add": {
+        "supported": False, "isolated": False, "deprecated": True,
+        "alias_of": "server.relay.mapping.add",
+        "reason": "已改名为 server.relay.mapping.add（旧键保留以兼容只读方, 不再有独立含义）",
+    },
+    "server.relay.remove": {
+        "supported": False, "isolated": False, "deprecated": True,
+        "alias_of": "server.relay.mapping.remove",
+        "reason": "已改名为 server.relay.mapping.remove（旧键保留以兼容只读方）",
+    },
+    # ---- 只读: 某节点的 ACL 分流 ----
+    "server.shunt.show": {
+        "supported": True, "since": 3, "isolated": False, "isolation": iso,
+        "options": ["--name"], "readonly": True, "root_required": False,
+        "note": "读 /etc/hysteria/<name>.yaml 的 acl(inline/rules/file) 与 outbounds 结构；"
+                "只回 username/password 是否存在，不回显明文",
+    },
+    "server.shunt.add": {
+        "supported": False, "isolated": False,
+        "reason": "加出站/加规则要交互输入代理地址与用户名密码，并需在写完后 systemctl restart 该节点才生效；"
+                  "请在面板『服务端→5.分流管理』里做",
+    },
+    # ---- 写: 分流 ACL + 出站 (全部复用面板 shunt_*_core, 唯一实现) ----
+    "server.shunt.outbound.add": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--tag", "--type", "--addr", "--port", "--user", "--pass"],
+        "root_required": True, "restarts_service": False,
+        "note": "复用面板 shunt_outbound_add_core（菜单与 kctl 同一实现）；写完不重启，"
+                "需另跑 server shunt apply 才生效；先备份到 /tmp/hy2-shunt-bak；"
+                "口令只回 has_user/has_pass，不回显明文；"
+                "--tag 只接受 [A-Za-z0-9_]（hysteria ACL 解析器不认 - . @ : 等字符），"
+                "非法 → INVALID_ARGUMENT/exit 2 且不写文件",
+    },
+    "server.shunt.rule.add": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--match", "--value", "--outbound"],
+        "root_required": True, "restarts_service": False, "idempotent": True,
+        "match_types": ["domain", "keyword", "ip", "regexp", "user"],
+        "note": "复用面板 shunt_rule_add_core；默认写 legacy inline 语法 出口(匹配器:值)；"
+                "--outbound 必须在节点 outbounds 里或为内建 direct/reject，否则 exit 4；"
+                "同一规则重复添加 → added:false + exit 0。"
+                "**--match user**（本次新增）= 按用户分流：--value 是 auth.userpass 里的用户名，"
+                "写进 acl.rules 的 `auth.id == \"用户名\"`（同一节点、不同用户不同出口）。"
+                "需要内核 >= 2.14.0：旧版(实测 2.12.3)会把 acl.rules **静默忽略**（配置能起、规则不生效），"
+                "所以旧内核一律 UNSUPPORTED/exit 3，data 给 {required_kernel,kernel_version}。"
+                "老节点若是 acl.inline 会整体迁进 acl.rules 的 legacy 块（内核不允许两者并存，"
+                "实测报 invalid config: acl: only one of ...）；acl.file/acl.rulesFile 节点拒绝写(5)。"
+                "写完不重启（再跑 server shunt apply）。data.acl_syntax 回报实际用的是 inline 还是 rules。",
+    },
+    "server.shunt.rule.delete": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--index", "--value"],
+        "root_required": True, "restarts_service": False,
+        "note": "复用面板 shunt_rule_del_core；--index 与 --value 二选一；越界/找不到 → exit 4；"
+                "删掉最后一条规则时 acl 段整体移除（回到 direct）",
+    },
+    "server.shunt.apply": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--backup"], "root_required": True, "restarts_service": True,
+        "note": "复用面板 shunt_apply_core：静态校验 + 内核预检（候选副本跑真内核解析）都通过才 "
+                "restart 该节点的 hysteria-server@<name>（default → hysteria-server）；"
+                "重启后轮询 systemctl is-active，必须看到 active 才算成功；"
+                "失败自动用写前备份回滚（--backup 可指定，默认取该节点最新备份）并再次确认 active；"
+                "结构化结果 ok/code/validated/restarted/rolled_back/unit/errors[]/log_tail；"
+                "code=ROLLED_BACK（回滚成功）或 ROLLBACK_FAILED（回滚后仍不 active）→ exit 1，"
+                "message 里带内核 FATAL 原文与手工恢复命令",
+    },
+    "server.shunt.clear": {
+        "supported": True, "since": 4, "isolated": False, "isolation": iso,
+        "options": ["--name", "--yes-i-mean-it"], "root_required": True,
+        "restarts_service": False, "destructive": True,
+        "note": "复用面板 shunt_clear_core：删 acl + outbounds 两段（其余配置保留，默认回到 direct）；"
+                "必须带 --yes-i-mean-it，否则 exit 2；先备份到 /tmp/hy2-shunt-bak",
+    },
+    "service.start": ro, "service.stop": ro, "service.restart": ro,
+    "client.list": ro, "client.import": ro, "client.remove": ro,
+    "client.check": ro, "client.apply": ro,
+    # 旧版泛化键：不再单独支持，保留键位以兼容只读方
+    "server.node": {"supported": False, "isolated": False,
+                    "reason": "请用 server nodes / server node create|delete|start|stop|restart / "
+                              "server config validate"},
+}
+print(json.dumps({
+    "schema": schema, "role": "server",
+    # 面板入口：无参数=主菜单，带角色参数直达（PCC 从内核入口点进来不再二次选择）
+    "entrypoints": {
+        "menu": "hy2-panel-b.sh",
+        "server": "hy2-panel-b.sh server",
+        "client": "hy2-panel-b.sh client",
+        "shortcut": "catmihy2 [server|client]",
+    },
+    "commands": cmds,
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ status (service + nodes)
+_kctl_cmd_status() {
+  _kctl_emit "$(python3 <<'PY'
+import json, subprocess, glob, os, shutil
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        return r.stdout.strip(), r.returncode, r.stderr.strip()
+    except Exception as e:
+        return "", 1, str(e)
+
+# service
+active, rc, err = run(["systemctl", "is-active", "hysteria-server.service"])
+if rc != 0:
+    if "Failed to connect" in err or "not been booted" in err:
+        active = "unknown"
+    else:
+        active = active or "inactive"
+enabled, rc2, _ = run(["systemctl", "is-enabled", "hysteria-server.service"])
+if rc2 != 0:
+    enabled = enabled or "unknown"
+
+out, rc3, _ = run(["systemctl", "list-units", "--all", "--plain", "hysteria-server@*"])
+instances = []
+if rc3 == 0:
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0].startswith("hysteria-server@") and parts[0].endswith(".service"):
+            instances.append(parts[0])
+instances = sorted(set(instances))
+
+# nodes
+nodes = []
+for path in sorted(glob.glob("/etc/hysteria/*.yaml")):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except Exception:
+        continue
+    listen = ""
+    sni = ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("listen:"):
+            listen = s.split(":", 1)[1].strip().strip('"').strip("'")
+        if s.startswith("sni:") and not sni:
+            sni = s.split(":", 1)[1].strip().strip('"').strip("'")
+    nodes.append({"name": os.path.splitext(os.path.basename(path))[0],
+                  "file": path, "listen": listen, "sni": sni})
+
+# installed
+bin_found = False
+hy2_root = os.environ.get("HY2_ROOT", "")
+cands = []
+if hy2_root:
+    cands.append(os.path.join(hy2_root, "hysteria"))
+cands += ["/usr/local/bin/hysteria", "/usr/bin/hysteria"]
+for c in cands:
+    if c and os.path.isfile(c) and os.access(c, os.X_OK):
+        bin_found = True
+        break
+if not bin_found:
+    try:
+        if shutil.which("hysteria"):
+            bin_found = True
+    except Exception:
+        pass
+config_found = bool(glob.glob("/etc/hysteria/*.yaml"))
+installed = bin_found or config_found
+
+data = {
+    "installed": installed,
+    "service": {
+        "primary": "hysteria-server.service",
+        "active": active,
+        "enabled": enabled,
+        "instances": instances,
+    },
+    "nodes": nodes,
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ service
+_kctl_cmd_service_status() {
+  _kctl_emit "$(python3 <<'PY'
+import json, subprocess, glob, os, shutil
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        return r.stdout.strip(), r.returncode, r.stderr.strip()
+    except Exception as e:
+        return "", 1, str(e)
+
+active, rc, err = run(["systemctl", "is-active", "hysteria-server.service"])
+if rc != 0:
+    if "Failed to connect" in err or "not been booted" in err:
+        active = "unknown"
+    else:
+        active = active or "inactive"
+enabled, rc2, _ = run(["systemctl", "is-enabled", "hysteria-server.service"])
+if rc2 != 0:
+    enabled = enabled or "unknown"
+
+out, rc3, _ = run(["systemctl", "list-units", "--all", "--plain", "hysteria-server@*"])
+instances = []
+if rc3 == 0:
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0].startswith("hysteria-server@") and parts[0].endswith(".service"):
+            instances.append(parts[0])
+instances = sorted(set(instances))
+
+bin_found = False
+hy2_root = os.environ.get("HY2_ROOT", "")
+cands = []
+if hy2_root:
+    cands.append(os.path.join(hy2_root, "hysteria"))
+cands += ["/usr/local/bin/hysteria", "/usr/bin/hysteria"]
+for c in cands:
+    if c and os.path.isfile(c) and os.access(c, os.X_OK):
+        bin_found = True
+        break
+if not bin_found:
+    try:
+        if shutil.which("hysteria"):
+            bin_found = True
+    except Exception:
+        pass
+config_found = bool(glob.glob("/etc/hysteria/*.yaml"))
+installed = bin_found or config_found
+
+data = {
+    "installed": installed,
+    "service": {
+        "primary": "hysteria-server.service",
+        "active": active,
+        "enabled": enabled,
+        "instances": instances,
+    },
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+_kctl_cmd_service() {
+  local op="${1:-status}"
+  case "$op" in
+    status) _kctl_cmd_service_status ;;
+    start|stop|restart)
+      _json_fail UNSUPPORTED "PCC 不接管 HY2 服务控制（HY2 由 SSH 手工管理）" "null" 3 ;;
+    *) _json_fail INVALID_ARGUMENT "未知操作: $op" "null" 2 ;;
+  esac
+}
+
+# ------------------------------------------------------------------ server (只读 + 节点写)
+# 节点目录: 生产 /etc/hysteria；设置 HY2_ROOT 时映射为 $HY2_ROOT/etc/hysteria（伪根测试）
+_kctl_etc_dir() {
+  if [[ -n "${HY2_ROOT:-}" ]]; then printf '%s/etc/hysteria' "$HY2_ROOT"; else printf '/etc/hysteria'; fi
+}
+
+# 只读证书事实: 每个证书/私钥的 copy|link、源路径、副本是否落后、服务用户是否可读、
+# 被哪个节点引用 —— server nodes 与 server certs **共用同一份**实现（只有这里算一次）。
+# 输出: {etc_dir, install_dir, service_user, certs:[...], nodes:{名: {...}}}
+_kctl_cert_facts_json() {
+  local etc install svc
+  etc="$(_kctl_etc_dir)"
+  install="$(_kctl_install_dir)"
+  svc="${HY2_SERVICE_USER:-hysteria}"
+  python3 - "$etc" "$install" "$svc" <<'PY'
+import datetime, glob, hashlib, json, os, pwd, subprocess, sys
+
+etc, install, svc = sys.argv[1:4]
+meta_dir = os.path.join(install, "certmeta")
+
+
+def sha(p):
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+uid = gid = None
+try:
+    _pw = pwd.getpwnam(svc)
+    uid, gid = _pw.pw_uid, _pw.pw_gid
+except Exception:
+    pass
+
+
+def readable(p):
+    """以服务用户身份试读; None = 无法判定(用户或工具缺失 / 当前不是 root)"""
+    if uid is None or not p:
+        return None
+    if os.geteuid() != 0:
+        # 非 root 切不了身份：setpriv/runuser 都会失败。**不要**把"没权限试"说成"服务用户读不到"。
+        return None
+    for cmd in (["setpriv", "--reuid", str(uid), "--regid", str(gid), "--clear-groups", "test", "-r", p],
+                ["runuser", "-u", svc, "--", "test", "-r", p],
+                ["sudo", "-n", "-u", svc, "test", "-r", p]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=5)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            return None
+        return r.returncode == 0
+    return None
+
+
+def domain_of(p):
+    if not p or not os.path.exists(p):
+        return ""
+    try:
+        out = subprocess.run(["openssl", "x509", "-in", p, "-noout", "-ext", "subjectAltName"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for part in out.replace("\n", ",").split(","):
+            part = part.strip()
+            if part.startswith("DNS:"):
+                return part[4:].strip().lower()
+        out = subprocess.run(["openssl", "x509", "-in", p, "-noout", "-subject"],
+                             capture_output=True, text=True, timeout=5).stdout
+        if "CN" in out:
+            cn = out.split("CN", 1)[1].lstrip(" =").split(",")[0].strip()
+            if cn:
+                return cn.lower()
+    except Exception:
+        pass
+    return ""
+
+
+def meta_for(name):
+    try:
+        with open(os.path.join(meta_dir, name + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+# 元数据索引: 按"证书/私钥的实际路径"精确匹配（同一域名可能有多份副本, 不能只按域名猜）
+meta_index = {}
+meta_by_domain = {}
+for mp in sorted(glob.glob(os.path.join(meta_dir, "*.json"))):
+    try:
+        m = json.load(open(mp, encoding="utf-8"))
+    except Exception:
+        continue
+    for k in ("cert_path", "key_path"):
+        val = m.get(k) or ""
+        if val:
+            meta_index.setdefault(os.path.abspath(val), m)
+    if m.get("domain"):
+        meta_by_domain.setdefault(m["domain"], []).append(m)
+
+
+def meta_lookup(path):
+    m = meta_index.get(os.path.abspath(path))
+    if m:
+        return m
+    dom = domain_of(path)
+    cands = meta_by_domain.get(dom) or []
+    return cands[0] if len(cands) == 1 else {}
+
+
+def guess_source(domain, kind):
+    """续期型目录里按域名猜源证书 (老节点没有 certmeta 元数据时用)"""
+    if not domain:
+        return ""
+    if kind == "key":
+        cands = ["/home/web/certs/%s_key.pem" % domain]
+    else:
+        cands = ["/home/web/certs/%s_cert.pem" % domain,
+                 "/etc/letsencrypt/live/%s/fullchain.pem" % domain,
+                 "/etc/letsencrypt/live/%s/cert.pem" % domain,
+                 "/root/.acme.sh/%s_ecc/fullchain.cer" % domain,
+                 "/root/.acme.sh/%s/fullchain.cer" % domain]
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return ""
+
+
+# ---- 节点 yaml: 名字 → 证书/私钥路径 ----
+node_certs = {}
+for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
+    base = os.path.basename(path)[:-5]
+    name = "default" if base == "config" else base
+    crt = key = echkey = ""
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except Exception:
+        text = ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("cert:") and not crt:
+            crt = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("key:") and not key:
+            key = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("keyPath:") and not echkey:
+            echkey = s.split(":", 1)[1].strip().strip('"').strip("'")
+    node_certs[name] = {"cert": crt, "key": key, "ech": echkey}
+
+# 反向: 文件 → 引用它的节点
+used_by = {}
+for name, pair in node_certs.items():
+    for p in (pair["cert"], pair["key"], pair["ech"]):
+        if p:
+            used_by.setdefault(os.path.realpath(p) if os.path.islink(p) else p, []).append(name)
+
+# ---- 证书文件事实 ----
+def file_facts(path, kind):
+    link = os.path.islink(path)
+    target = os.path.realpath(path) if link else path
+    dom = domain_of(path) if kind in ("cert", "unknown") else ""
+    meta = meta_lookup(path)
+    if kind == "ech":
+        mode, source, guessed = "ech", "", False
+    elif link:
+        mode, source, guessed = "link", target, False
+    elif meta.get("mode"):
+        mode, source, guessed = meta["mode"], (meta.get("cert_source") if kind != "key" else meta.get("key_source")) or "", False
+    elif os.path.basename(path).startswith("server-"):
+        mode, source, guessed = "selfsigned", "", False
+    elif os.path.basename(path).startswith("cert-") or os.path.basename(path).startswith("key-"):
+        mode = "copy"
+        source = guess_source(dom, kind)
+        guessed = bool(source)
+    else:
+        mode, source, guessed = "unknown", "", False
+    stale = None
+    source_missing = False
+    if mode == "copy" and source:
+        if os.path.exists(source):
+            stale = sha(target) != sha(source)
+        else:
+            source_missing = True
+    if mode == "link" and not os.path.exists(target):
+        source_missing = True
+    try:
+        stt = os.stat(target if os.path.exists(target) else path)
+        mtime = datetime.datetime.fromtimestamp(stt.st_mtime).astimezone().isoformat(timespec="seconds")
+        size = stt.st_size
+    except Exception:
+        mtime, size = "", 0
+    return {
+        "path": path, "target": target if link else path, "kind": kind,
+        "mode": mode, "source": source, "source_guessed": guessed,
+        "stale": stale, "source_missing": source_missing,
+        "readable_by_service": readable(path),
+        "domain": dom, "size": size, "mtime": mtime,
+        "is_symlink": link, "sha256": sha(path),
+        "used_by": sorted(set(used_by.get(path, []) + used_by.get(os.path.realpath(path), []))),
+    }
+
+
+certs = []
+for path in sorted(glob.glob(os.path.join(etc, "*"))):
+    base = os.path.basename(path)
+    if base.startswith(".hy2-wprobe") or not (os.path.isfile(path) or os.path.islink(path)):
+        continue
+    if base.endswith((".crt", ".cer", ".pem", ".key")):
+        if base.startswith("ech"):
+            kind = "ech"
+        elif base.endswith(".key"):
+            kind = "key"
+        elif base.endswith((".crt", ".cer", ".pem")):
+            kind = "cert"
+        else:
+            kind = "unknown"
+        certs.append(file_facts(path, kind))
+
+# ---- 节点视角的证书事实 ----
+nodes_facts = {}
+for name, pair in node_certs.items():
+    crt = pair["cert"]
+    entry = {"cert": crt, "key": pair["key"], "cert_mode": "", "cert_source": "",
+             "cert_stale": None, "cert_source_guessed": False,
+             "cert_source_missing": False, "cert_readable_by_service": None,
+             "cert_key_readable_by_service": None}
+    if crt:
+        hit = next((c for c in certs if c["path"] == crt), None)
+        if hit is None and os.path.exists(crt):
+            hit = file_facts(crt, "cert")      # 节点引用了 $HY2_ETC 之外的路径
+        if hit:
+            entry.update({
+                "cert_mode": hit["mode"], "cert_source": hit["source"],
+                "cert_stale": hit["stale"], "cert_source_guessed": hit["source_guessed"],
+                "cert_source_missing": hit["source_missing"],
+                "cert_readable_by_service": hit["readable_by_service"],
+            })
+        else:
+            entry["cert_mode"] = "missing"
+            entry["cert_source_missing"] = True
+    if pair["key"]:
+        khit = next((c for c in certs if c["path"] == pair["key"]), None)
+        entry["cert_key_readable_by_service"] = khit["readable_by_service"] if khit else readable(pair["key"])
+    nodes_facts[name] = entry
+
+print(json.dumps({
+    "etc_dir": etc, "install_dir": install, "service_user": svc,
+    "certs": certs, "nodes": nodes_facts,
+}, ensure_ascii=False))
+PY
+}
+
+_kctl_cmd_server_nodes() {
+  local etc facts fw authmap; etc="$(_kctl_etc_dir)"; facts="$(_kctl_cert_facts_json)"
+  # 每节点的 firewall{}（first_port_open / hop_range_open / backend / auto_rules）：
+  # 判定只算一次，复用 server firewall 的同一份探测实现（不抄第二份后端识别）。
+  fw="$(_kctl_fw_probe_json "$etc")"
+  # 每节点的 auth{type,password_set,user_count,users[]}：同样只算一次，
+  # 来自面板 node_auth_summary()（机器入口 __auth_users --all）——与
+  # `server node export` 的 auth 是**同一份解析**（唯一实现），kctl 不另写 YAML 扫描。
+  # 面板不可用/版本过旧时降级为 auth 未知（auth_source=unavailable），不假装有数据。
+  authmap="$(_kctl_auth_users_all_json raw)"
+  _kctl_emit "$(python3 - "$etc" "$facts" "$fw" "$authmap" <<'PY'
+import glob, json, os, re, subprocess, sys
+
+etc, facts_raw = sys.argv[1], sys.argv[2]
+try:
+    facts = json.loads(facts_raw)
+except Exception:
+    facts = {"certs": [], "nodes": {}}
+try:
+    fw_probe = json.loads(sys.argv[3] if len(sys.argv) > 3 else "{}") or {}
+except Exception:
+    fw_probe = {}
+try:
+    auth_doc = json.loads(sys.argv[4] if len(sys.argv) > 4 else "{}") or {}
+except Exception:
+    auth_doc = {}
+auth_by_name = {}
+for _n in (auth_doc.get("nodes") or []):
+    if isinstance(_n, dict) and _n.get("name"):
+        auth_by_name[str(_n["name"])] = _n.get("auth") or {}
+auth_source = "panel:node_auth_summary()" if auth_doc.get("ok") else "unavailable"
+auth_error = "" if auth_doc.get("ok") else str(auth_doc.get("error") or auth_doc.get("code") or "")
+fw_backend = (fw_probe.get("backend") or "")
+fw_by_node = {n.get("name"): n for n in (fw_probe.get("nodes") or []) if isinstance(n, dict)}
+fw_auto_all = fw_probe.get("auto_rules") or []
+
+def run(cmd, timeout=5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+def ech_config_info(b64):
+    """解析 ECHConfigList(单条) → {version, config_id, kem_id, public_name}; 失败返回 None。
+    这不是'能不能连'的判定, 只是把 pem 里已经登记的 configList 给人看 (含外层幌子域名)。"""
+    import base64
+    try:
+        raw = base64.b64decode(b64 + "=" * (-len(b64) % 4))
+    except Exception:
+        return None
+    try:
+        if len(raw) < 4:
+            return None
+        total = int.from_bytes(raw[0:2], "big")
+        body = raw[2:2 + total]
+        if len(body) < 4:
+            return None
+        ver = int.from_bytes(body[0:2], "big")
+        clen = int.from_bytes(body[2:4], "big")
+        c = body[4:4 + clen]
+        i = 1                                     # config_id
+        config_id = c[0]
+        kem_id = int.from_bytes(c[i:i + 2], "big"); i += 2
+        pk_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + pk_len
+        cs_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + cs_len
+        i += 1                                    # maximum_name_length
+        pn_len = c[i]; i += 1
+        public_name = c[i:i + pn_len].decode("ascii", "replace")
+        return {"version": "0x%04x" % ver, "config_id": config_id, "kem_id": "0x%04x" % kem_id,
+                "public_name": public_name}
+    except Exception:
+        return None
+
+
+def ip6_globals():
+    """本机全局 IPv6 (排除 link-local / 回环)"""
+    out = run(["ip", "-6", "addr", "show", "scope", "global"])
+    addrs, dev = [], ""
+    for line in out.splitlines():
+        line = line.rstrip()
+        if line and not line[0].isspace():
+            m = re.match(r"^\d+:\s+(\S+?)[@:]", line)
+            dev = m.group(1) if m else ""
+            continue
+        m = re.match(r"^\s+inet6\s+([0-9a-fA-F:]+)/(\d+)", line)
+        if m:
+            a = m.group(1).lower()
+            if a.startswith("fe80") or a == "::1":
+                continue
+            addrs.append({"addr": a, "prefix": int(m.group(2)), "dev": dev,
+                          "scope": "global"})
+    return addrs
+
+
+def v6_src_for(dst):
+    """内核回包/出包实际会选的源地址: ip -6 route get <dst>"""
+    out = run(["ip", "-6", "route", "get", dst], timeout=4)
+    m = re.search(r"\bsrc\s+([0-9a-fA-F:]+)", out)
+    if not m:
+        return "", out
+    return m.group(1).lower(), out
+
+
+def listen_host_kind(listen):
+    """:p / 0.0.0.0:p → dual; [::]:p → v6; 具体地址 → 对应族"""
+    h = listen
+    if h.startswith("["):
+        host = h[1:h.find("]")] if "]" in h else ""
+      # host 可以是 :: (v6 all) 或具体 v6
+        if host in ("::", "0:0:0:0:0:0:0:0"):
+            return "v6", ""
+        return ("v6" if ":" in host else "v4"), host
+    if ":" in h:
+        host = h.rsplit(":", 1)[0]
+        if host in ("", "*"):
+            return "dual", ""
+        if host in ("0.0.0.0",):
+            return "v4", ""
+        return ("v6" if ":" in host else "v4"), host
+    return "unknown", ""
+
+
+def cert_domain(crt):
+    if not crt or not os.path.isfile(crt):
+        return ""
+    out = run(["openssl", "x509", "-in", crt, "-noout", "-ext", "subjectAltName"])
+    for part in out.replace("\n", ",").split(","):
+        part = part.strip()
+        if part.startswith("DNS:"):
+            return part[4:].strip().lower()
+    out = run(["openssl", "x509", "-in", crt, "-noout", "-subject"])
+    if "CN" in out:
+        cn = out.split("CN", 1)[1].lstrip(" =").split(",")[0].strip()
+        if cn:
+            return cn.lower()
+    return ""
+
+install_dir = (os.environ.get("HY2_INSTALL_DIR") or os.environ.get("INSTALL_DIR")
+              or "/root/catmi/hy2")
+nodes = []
+for path in sorted(glob.glob(os.path.join(etc, "*.yaml"))):
+    base = os.path.basename(path)[:-5]
+    name = "default" if base == "config" else base
+    listen = sni = cert = ""
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except Exception:
+        text = ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("listen:") and not listen:
+            listen = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("sni:") and not sni:
+            sni = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("cert:") and not cert:
+            cert = s.split(":", 1)[1].strip().strip('"').strip("'")
+    # ---- obfs / auth 摘要 (PCC 中继向导"从我的节点导入"要展示 obfs/ECH/认证是否开了) ----
+    #   只报"有没有/什么类型", 绝不回显口令 (与 relay list 的 auth_set 同口径)
+    obfs_type, obfs_set = "", False
+    in_obfs = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            in_obfs = raw.startswith("obfs:")
+            continue
+        if not in_obfs:
+            continue
+        if s.startswith("type:"):
+            obfs_type = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("password:"):
+            obfs_set = bool(s.split(":", 1)[1].strip().strip('"').strip("'"))
+    # ---- auth: 由面板 node_auth_summary() 统一解析（见本函数开头 auth_by_name），
+    #      这里不再就地扫描 yaml —— 那份重复解析正是 export 对 userpass 渲染空 auth 的根因。
+    if not sni:
+        sni = cert_domain(cert)
+    # ---- 端口跳跃(hop): listen 形如 ":30000-30009" / "[::]:30000-30009" / "0.0.0.0:30000-30009" ----
+    #   单端口 ":32112" → enabled=false, range_length=1 (first_port 仍给出来, PCC 据此判端口冲突)
+    _lp = re.search(r":(\d+)(?:-(\d+))?$", listen)
+    if _lp:
+        _first = int(_lp.group(1))
+        _last = int(_lp.group(2)) if _lp.group(2) else _first
+        _ranged = bool(_lp.group(2))
+        hop = {"enabled": _ranged,
+               "range": ("%d-%d" % (_first, _last)) if _ranged else "",
+               "first_port": _first,
+               "range_length": (_last - _first + 1) if _ranged else 1}
+    else:
+        hop = {"enabled": False, "range": "", "first_port": 0, "range_length": 0}
+    unit = "hysteria-server.service" if name == "default" else "hysteria-server@%s.service" % name
+    state = run(["systemctl", "is-active", unit]) or "unknown"
+    if state not in ("active", "inactive", "failed", "activating", "deactivating"):
+        state = "unknown"
+    # enabled: 「已停止」与「未启用」的区别就在这里 ——
+    #   inactive + enabled  = 曾经起来过、现在停了 (跟着机器自启)
+    #   inactive + disabled = 建完从没启动过 (kctl 建节点不启动), 开机也不会起来
+    enabled = run(["systemctl", "is-enabled", unit]) or "unknown"
+    cf = (facts.get("nodes") or {}).get(name) or {}
+    # ---- ECH: 服务端只写 keyPath; configList 就在 pem 的 ECH CONFIGS 块里 (不再靠翻启动日志) ----
+    ech_path = ""
+    for raw in text.splitlines():
+        if raw.strip().startswith("keyPath:") and "ech" in raw[:40].lower():
+            ech_path = raw.split("keyPath:", 1)[1].strip().strip('"').strip("'")
+    if not ech_path:
+        # yaml 里 ech: 下一行的 keyPath (不依赖缩进风格)
+        lines = text.splitlines()
+        for i, raw in enumerate(lines):
+            if raw.strip() == "ech:":
+                for nxt in lines[i + 1:i + 4]:
+                    if nxt.strip().startswith("keyPath:"):
+                        ech_path = nxt.split("keyPath:", 1)[1].strip().strip('"').strip("'")
+                        break
+    ech_info = {"enabled": False, "key_path": ech_path, "config_list": "",
+                "config_list_source": "", "public_name": "", "parse_ok": None,
+                "dns_verified": None, "note": ""}
+    if ech_path:
+        ech_info["enabled"] = True
+        try:
+            pem = open(ech_path, encoding="utf-8", errors="replace").read()
+        except Exception:
+            pem = ""
+        m = re.search(r"BEGIN ECH CONFIGS-----?(.*?)-----END ECH CONFIGS", pem, re.S)
+        if m:
+            ech_info["config_list"] = "".join(m.group(1).split())
+            ech_info["config_list_source"] = "pem:ECH CONFIGS"
+        if ech_info["config_list"]:
+            info = ech_config_info(ech_info["config_list"])
+            if info:
+                ech_info["public_name"] = info["public_name"]
+                ech_info["parse_ok"] = True
+                ech_info["config_list_detail"] = info
+            else:
+                ech_info["parse_ok"] = False
+        else:
+            ech_info["note"] = "ech 已配置但没能从 pem 里取到 ECH CONFIGS 块"
+    # ---- 防火墙: 每个节点自带一份判定 + 由 pcc-auto 标记的规则（PCC 据此画「放行端口」/「撤销放行」）
+    #   没读到就是 null / 空列表，**不猜**（"没放行"和"没读到"在排障里是两件事）。
+    _fw = fw_by_node.get(name) or {}
+    entry = {
+        "ech": ech_info,
+        "name": name,
+        "file": path,
+        "listen": listen,
+        # 端口跳跃: enabled/range/first_port/range_length (从 listen 的 起-止 解析, 只读)
+        "hop": hop,
+        # obfs{type,enabled,password_set} / auth{type,password_set}: 只报存在性, 不回显口令
+        "obfs": {"type": obfs_type, "enabled": bool(obfs_type and obfs_type != "none"),
+                 "password_set": obfs_set},
+        # auth{type, password_set, user_count, users[]}: users 只有名字, 不含口令;
+        # user_count 供 PCC 判"这个节点能不能做按用户分流" (userpass 且 >=2 个用户才有意义)
+        "auth": auth_by_name.get(name) or {"type": "", "password_set": False,
+                                           "user_count": 0, "users": []},
+        "sni": sni,
+        "protocol": "hysteria2",          # HY2 服务端只有 hysteria2 一种协议
+        "state": state,
+        "active": state == "active",
+        # enabled/disabled/not-found/static: PCC 用 active+enabled 判「运行中·已停止·未启用」
+        "enabled": enabled,
+        "unit": unit,
+        # 证书: 副本(copy) 还是直引(link)、源路径、副本是否已落后于源 (cert_stale=true 就是坑)
+        "cert": cert,
+        "cert_mode": cf.get("cert_mode") or "",
+        "cert_source": cf.get("cert_source") or "",
+        "cert_source_guessed": bool(cf.get("cert_source_guessed")),
+        "cert_stale": cf.get("cert_stale"),
+        "cert_source_missing": bool(cf.get("cert_source_missing")),
+        "cert_readable_by_service": cf.get("cert_readable_by_service"),
+        "cert_key_readable_by_service": cf.get("cert_key_readable_by_service"),
+        # firewall{first_port_open, hop_range_open, backend, auto_rules[]}:
+        #   first_port_open  = 首端口是否已被宿主防火墙放行（跳跃时宿主只需首端口）
+        #   hop_range_open   = 整段是否都放行（宿主不必，但云安全组要）
+        #   backend          = 本机生效的防火墙后端（ufw|nftables|iptables|multiple|none）
+        #   auto_rules       = 本节点区间内带 pcc-auto- 标记的规则（生成本该字段时是 []）
+        "firewall": {
+            "first_port_open": (None if _fw.get("first_port_open") is None
+                                else bool(_fw.get("first_port_open"))),
+            "hop_range_open": (None if _fw.get("hop_range_open") is None
+                               else bool(_fw.get("hop_range_open"))),
+            "backend": fw_backend,
+            "auto_rules": _fw.get("auto_rules") or [],
+            "available": bool(fw_backend),
+        },
+    }
+    # ---- IPv6 / QUIC 源地址诊断 (只读; 绝不改路由) ----
+    # 背景: 机器上有多个全局 IPv6 时, hysteria 监听 [::]/:: 只决定"收"; 回包的源地址由内核按路由挑。
+    #       若内核挑的 src ≠ 客户端拨号的目标地址, QUIC 客户端会因"回包源地址不符"丢包 → 握手超时。
+    #       这是操作系统路由行为, 不是 hysteria 配置问题; 修法是给 v6 默认路由固定 src。
+    host_kind, host_addr = listen_host_kind(listen)
+    # hysteria 用的是 apernet/quic-go 的 OOBCapablePacketConn: 读 IP_PKTINFO/IPV6_PKTINFO,
+    # 回包源地址 = 客户端拨号的目标地址 (不按路由挑) → 多 v6 机器上 QUIC 照样能握手。
+    # 实测 v2.12.3: 从外部连"非默认 src 的 v6 地址"能连上; 同机裸 UDP 服务则回包源地址不符。
+    hbin = ""
+    for cand in ("/usr/local/bin/hysteria", "/usr/bin/hysteria"):
+        if os.path.isfile(cand):
+            hbin = cand
+            break
+    hver = ""
+    if hbin:
+        m = re.search(r"(\d+\.\d+\.\d+)", run([hbin, "version"], timeout=5))
+        hver = m.group(1) if m else ""
+    oob_ok = None
+    if hver:
+        try:
+            p1, p2, p3 = (int(x) for x in hver.split("."))
+            oob_ok = (p1, p2, p3) >= (2, 12, 3)      # 2.12.3 起实测带 OOB 源地址保留
+        except Exception:
+            oob_ok = None
+    globals6 = ip6_globals()
+    g6_addrs = [a["addr"] for a in globals6]
+    src6, route_line = v6_src_for("2606:4700:4700::1111")      # 内核出/回包实际会用的 v6 源地址
+    if not src6:
+        src6, route_line = v6_src_for("2001:4860:4860::8888")
+    share_host = ""
+    for cand in (os.path.join(install_dir, "nodes", name, "share.txt"),
+                 os.path.join(install_dir, "nodes", name, "client.yaml")):
+        try:
+            m = re.search(r"@\[([0-9a-fA-F:]+)\]:", open(cand, encoding="utf-8", errors="replace").read())
+            if m:
+                share_host = m.group(1).lower()
+                break
+        except Exception:
+            continue
+    addr_eff = None
+    if host_kind == "v6" and host_addr:
+        addr_eff = host_addr
+    elif host_kind == "v4":
+        addr_eff = None
+    elif share_host:
+        addr_eff = share_host
+    elif len(g6_addrs) == 1:
+        addr_eff = g6_addrs[0]
+    # else: 双栈/全 v6 且本机多个 v6 → 对外用哪个是"多选", 不能瞎猜, addr 留 null
+
+    risk, note, match = "unknown", "", None
+    if not g6_addrs:
+        risk = "no_v6_route"
+        note = "本机没有全局 IPv6 地址: 客户端用 v6 连必然失败 (Network is unreachable)"
+    elif not src6:
+        risk = "no_v6_route"
+        note = "ip -6 route get 取不到 IPv6 源地址 (可能没有 v6 默认路由): v6 出/回包不可用"
+    elif host_kind == "v4":
+        risk, match = "ok", None
+        note = "节点只监听 IPv4, 不涉及 IPv6 源地址问题"
+    elif addr_eff:
+        match = (addr_eff == src6)
+        if match:
+            risk = "ok"
+            note = "内核回包源地址与节点地址一致 (%s), QUIC 无源地址错配风险" % src6
+        else:
+            risk = "src_mismatch"
+            note = ("内核回包源地址 %s ≠ 节点地址 %s: 客户端连该 v6 会 QUIC 握手超时。"
+                    "修法(需你确认后执行, kctl 不会改): ip -6 route replace default via <GW> dev <DEV> src %s"
+                    % (src6, addr_eff, addr_eff))
+    else:
+        # 多 v6 / 双栈: 内核默认会用一个固定的 src 回包 (裸 UDP 服务会因此错配)
+        bad = [a for a in g6_addrs if a != src6]
+        if not bad:
+            risk, match = "ok", True
+            note = "所有全局 IPv6 都与内核回包源地址一致 (%s)" % src6
+        else:
+            match = False
+            if oob_ok:
+                risk = "os_src_mismatch_mitigated"
+                note = ("OS 层面: 本机有 %d 个全局 IPv6, 内核默认用 %s 回包 (裸 UDP 服务会有源地址错配); "
+                        "但 hysteria %s 用 quic-go 的 OOB(IPV6_PKTINFO) 保留回包源地址 = 客户端拨号的目标地址, "
+                        "实测从外部连 %s 也能正常握手。同一台机器上非 OOB 的 UDP 服务(某些 sing-box/TUIC 版本)才会"
+                        "出现『ping 通、QUIC 握手超时』。若仍超时, 按 quic_risk_note 的判别步骤先排除防火墙"
+                        % (len(g6_addrs), src6, hver, g6_addrs[0]))
+    entry["ipv6"] = {
+        "globals": g6_addrs,
+        "globals_detail": globals6,
+        "listen_host_kind": host_kind,          # dual | v4 | v6 | unknown
+        "share_host_v6": share_host,
+        "addr_v6_effective": addr_eff,          # 多个 v6 时为 null (不能瞎猜)
+        "kernel_src_v6": src6 or None,
+        "os_src_mismatch": (None if host_kind in ("v4", "unknown") or not g6_addrs else
+                            any(a != src6 for a in (g6_addrs if not addr_eff else [addr_eff]))),
+        "hysteria_version": hver or None,
+        "oob_src_preserved": oob_ok,            # quic-go OOB: 回包源地址 = 拨号目标地址
+        "mitigation": "hysteria/quic-go 的 OOBCapablePacketConn 用 IPV6_PKTINFO 保留回包源地址; "
+                      "实测 v2.12.3 从外部连非默认 v6 地址可正常 QUIC 握手",
+        "safe_v6_addr": src6 or None,           # 唯一能正常回包的 v6 (多个 v6 时)
+        "src_v6_match": match,
+        "quic_risk": risk,
+        "quic_risk_note": note,
+        "route_probe": route_line,
+        "fix_hint": (None if risk not in ("src_mismatch", "os_src_mismatch_mitigated") else
+                     "ip -6 route replace default via <GW> dev <DEV> src %s  # 只读建议, kctl 不会执行" %
+                     (addr_eff or "<节点对外 v6>")),
+    }
+
+    stale = entry["cert_stale"]
+    notes = []
+    if stale is True:
+        notes.append("副本与源证书内容不一致（续期后未重新复制）: 重新 node create 或改用 --cert-mode link")
+    if entry["cert_source_missing"]:
+        notes.append("证书源路径已不存在（link 断了或源被删）")
+    if entry["cert_readable_by_service"] is False:
+        notes.append("服务用户读不到证书: chmod 644 / setfacl -m u:<svc>:r--")
+    if entry["cert_key_readable_by_service"] is False:
+        notes.append("服务用户读不到私钥: chown root:<svc> + chmod 640 / setfacl -m u:<svc>:r--")
+    if notes:
+        entry["cert_notes"] = notes
+    nodes.append(entry)
+nodes.sort(key=lambda n: (n["name"] != "default", n["name"]))   # default 恒在首位（与面板一致）
+# auth_source: 每节点 auth{} 的唯一来源是面板 node_auth_summary()；不可用时降级为空的 auth{}，
+# 且这里明说"读不到"，不把缺数据装成"这个节点没有用户"。
+doc = {"count": len(nodes), "nodes": nodes, "auth_source": auth_source}
+if auth_error:
+    doc["auth_error"] = auth_error
+print(json.dumps(doc, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ server certs (只读)
+# 列出 $HY2_ETC 里的证书/私钥: 来源(copy 副本 vs link 直引)、源路径、服务用户是否可读、
+# 副本是否已落后于源、被哪个节点引用。**只读**: 不复制、不改权限、不重启。
+_kctl_cmd_server_certs() {
+  local facts; facts="$(_kctl_cert_facts_json)"
+  _kctl_emit "$(python3 - "$facts" <<'PY'
+import json, sys
+try:
+    doc = json.loads(sys.argv[1])
+except Exception:
+    doc = {"certs": [], "nodes": {}, "etc_dir": "", "service_user": ""}
+
+certs = doc.get("certs") or []
+nodes = doc.get("nodes") or {}
+stale = [c["path"] for c in certs if c.get("stale") is True]
+unreadable = [c["path"] for c in certs if c.get("readable_by_service") is False]
+missing = [c["path"] for c in certs if c.get("source_missing")]
+print(json.dumps({
+    "etc_dir": doc.get("etc_dir", ""),
+    "service_user": doc.get("service_user", ""),
+    "count": len(certs),
+    "stale_count": len(stale),
+    "unreadable_count": len(unreadable),
+    "source_missing_count": len(missing),
+    "certs": certs,
+    "nodes": nodes,
+    "note": "只读视图: 不复制、不改权限。stale=true 表示副本内容已和源证书不一致（续期后没重新复制）；"
+            "link 模式请确认源文件在续期后仍对服务用户可读（续期目录建议 setfacl -d -m u:<svc>:r--）。",
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ ports free (只读)
+# 给 PCC「填个数自动挑跳跃区间 / 自动挑一个空闲端口」用的**只读**命令。
+#   * 探测逻辑**不在这里重复实现**：全部交给面板 pick_free_hop_range（唯一实现），
+#     本函数只做参数校验 + 把面板 payload 收成 PCC 约定的 data 形状；
+#   * 不写文件、不常驻 bind、不碰防火墙 → 非 root 也能跑；
+#   * 找不到连续窗口 → CONFLICT/exit 5 并带建议（提高 --min / 减小 --count / 换 --min --max）。
+_kctl_cmd_server_ports_free() {
+  local count="" minp="10000" maxp="65000" proto="both"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --count) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--count 缺少取值" "null" 2; return 2; }; count="$2"; shift 2 ;;
+      --min)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--min 缺少取值" "null" 2; return 2; }; minp="$2"; shift 2 ;;
+      --max)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--max 缺少取值" "null" 2; return 2; }; maxp="$2"; shift 2 ;;
+      --proto) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server ports free 只认 --count/--min/--max/--proto)" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$count" ]] || { _json_fail INVALID_ARGUMENT "缺少 --count N (要找几个连续空闲端口, 1-100)" "null" 2; return 2; }
+  [[ "$count" =~ ^[0-9]+$ ]] && (( count >= 1 && count <= 100 )) || {
+    _json_fail INVALID_ARGUMENT "--count 应为 1-100 的整数 (当前 '$count')" "null" 2; return 2; }
+  case "$proto" in
+    udp|tcp|both) ;;
+    *) _json_fail INVALID_ARGUMENT "--proto 只允许 udp|tcp|both (当前 '$proto')" "null" 2; return 2 ;;
+  esac
+  for _p in "$minp" "$maxp"; do
+    [[ "$_p" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口必须是整数: '$_p'" "null" 2; return 2; }
+  done
+  (( minp >= 1024 )) || { _json_fail INVALID_ARGUMENT "--min 要 ≥1024 (低于它是系统保留端口): $minp" "null" 2; return 2; }
+  (( maxp <= 65535 )) || { _json_fail INVALID_ARGUMENT "--max 要 ≤65535: $maxp" "null" 2; return 2; }
+  (( minp <= maxp )) || { _json_fail INVALID_ARGUMENT "--min ($minp) 不能大于 --max ($maxp)" "null" 2; return 2; }
+  (( maxp - minp + 1 >= count )) || {
+    _json_fail INVALID_ARGUMENT "区间 $minp-$maxp 只有 $((maxp - minp + 1)) 个端口, 装不下 $count 个: 调小 --count 或放宽 --min/--max" "null" 2
+    return 2; }
+
+  _kctl_require_installed || return $?
+  # 唯一实现: 面板 pick_free_hop_range (ss 口径 + 别的节点 listen 整段 + TCP/UDP bind)
+  _hy2_machine_call __pick_hop_range --count "$count" --base "$minp-$maxp" --proto "$proto"
+  local prc=$?
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  local shaped prc2
+  # 面板 payload 收成 PCC 约定的 data 形状; python 先吐退出码, 再吐 code/message/data。
+  # (用 argv 传 payload: 这里同时用了 heredoc 当程序, stdin 已被占用)
+  shaped=$(python3 - "${_HY2_PAYLOAD:-}" "$proto" "$minp" "$maxp" "$count" <<'PY'
+import json, sys
+raw, proto, minp, maxp, count = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+try:
+    d = json.loads(raw or "null")
+except Exception:
+    d = None
+if not isinstance(d, dict):
+    d = {}
+# 失败时面板把明细放在 payload 里 (message 单独给), 这里合并回来
+if isinstance(d.get("payload"), dict):
+    merged = dict(d["payload"])
+    merged.setdefault("code", d.get("code"))
+    merged.setdefault("message", d.get("message"))
+    d = merged
+ok = bool(d.get("ok")) and str(d.get("code") or "").upper() not in ("CONFLICT", "INVALID_ARGUMENT", "INTERNAL")
+data = {
+    "range": d.get("range") or "",
+    "start": d.get("start"),
+    "end": d.get("end"),
+    "count": d.get("count", count),
+    "scanned_ms": d.get("scanned_ms"),
+    "skipped": d.get("skipped") or [],
+    "skipped_count": d.get("skipped_count", 0),
+    "methods": d.get("methods") or [],
+    "proto": d.get("proto") or proto,
+    "base": d.get("base") or [minp, maxp],
+    "candidates_scanned": d.get("candidates_scanned"),
+    "candidates_truncated": d.get("candidates_truncated"),
+    "probed_ports": d.get("probed_ports"),
+    "other_node_ranges": d.get("other_node_ranges") or [],
+}
+if d.get("suggestion"):
+    data["suggestion"] = d["suggestion"]
+if ok:
+    print(0)
+    print(json.dumps(data, ensure_ascii=False))
+else:
+    code = str(d.get("code") or "CONFLICT")
+    if code not in ("CONFLICT", "INVALID_ARGUMENT"):
+        code = "CONFLICT"
+    print(2 if code == "INVALID_ARGUMENT" else 5)
+    print(code)
+    print(d.get("message") or "在 %d-%d 里找不到连续 %d 个全空闲的端口" % (minp, maxp, count))
+    print(json.dumps(data, ensure_ascii=False))
+PY
+)
+  prc2=$(printf '%s\n' "$shaped" | sed -n '1p')
+  if [[ "$prc2" == "0" ]]; then
+    _kctl_emit "$(printf '%s\n' "$shaped" | sed -n '2p')" "ok"
+    return 0
+  fi
+  local ecode emsg edata
+  ecode=$(printf '%s\n' "$shaped" | sed -n '2p')
+  emsg=$(printf '%s\n' "$shaped" | sed -n '3p')
+  edata=$(printf '%s\n' "$shaped" | sed -n '4p')
+  if ! [[ "$prc2" =~ ^[0-9]+$ ]]; then
+    prc2=5; ecode="CONFLICT"; edata="null"
+    emsg="端口区间探测没有返回可用结果（面板输出无法解析）: ${_HY2_ERRLOG:-无}"
+  fi
+  [[ -n "$ecode" && "$ecode" != "null" ]] || ecode="CONFLICT"
+  [[ -n "$edata" && "$edata" != "null" ]] || edata="null"
+  _json_fail "$ecode" "${emsg:-在 $minp-$maxp 里找不到连续 $count 个全空闲的端口: 提高 --min / 减小 --count / 换 --min --max}" "$edata" "$prc2"
+  return "$prc2"
+}
+
+# ------------------------------------------------------------------ firewall (只读)
+# 端口跳跃/节点的 UDP 端口到底被谁放行了? 只读探测, 不写任何规则。
+# 判定口径 (与用户机器现状对齐, 三套并存时如实报 multiple):
+#   ufw 装了: command -v ufw 或 command -v iptables
+#   ufw 在跑: ufw status 含 "Status: active" 或 iptables -S 有 ^-A|ufw
+#             或 nft list table inet filter 命中 'ct state|comment "ufw|"ufw'
+#   nft 装了: command -v nft
+#   nft 在跑: systemctl is-active nftables / nftables-ufw-panel.service
+#             或 nft list ruleset 命中 'polkadot|ufw-panel|ct state'
+#   启用的单元: systemctl is-enabled ufw / nftables (enabled|static|indirect)
+# ★ 一定要识别用户机器上的自定义单元 nftables-ufw-panel.service:
+#   RemainAfterExit=yes → active(exited) 表示规则已加载, 不是"防火墙没开"
+#
+# ★ 结构化探测是**唯一实现**（_kctl_fw_probe_json）：`server firewall`（只读命令）与
+#   `server nodes`（每节点 firewall{}）都吃同一份判定 —— 两处各抄一遍后端识别必然漂移。
+_kctl_fw_probe_json() {  # $1=etc → 打印 JSON
+  python3 - "$1" <<'PY'
+import json, os, re, subprocess, sys
+
+etc = sys.argv[1]
+
+
+def run(cmd, timeout=6):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout or ""
+    except Exception:
+        return ""
+
+
+def have(b):
+    return bool(run(["bash", "-c", "command -v %s 2>/dev/null" % b]).strip())
+
+
+def unit_state(u):
+    act = run(["systemctl", "is-active", u]).strip().splitlines()
+    act = act[0].strip() if act else ""
+    en = run(["systemctl", "is-enabled", u]).strip().splitlines()
+    en = en[0].strip() if en else ""
+    for bad in ("not be booted", "Failed to", "No such file"):
+        if bad in act:
+            act = "unknown"
+        if bad in en:
+            en = "unknown"
+    return {"unit": u, "active": act or "unknown", "enabled": en or "unknown",
+            "running": act in ("active", "activating", "reloading", "exited")}
+
+
+installed = {"ufw": have("ufw") or have("iptables"), "iptables": have("iptables"),
+             "nft": have("nft"), "firewalld": have("firewall-cmd")}
+ufw_status = run(["ufw", "status"])
+ufw_verbose = run(["ufw", "status", "verbose"])
+iptables_S = run(["iptables", "-S"])
+nft_ruleset = run(["nft", "list", "ruleset"])
+nft_inet = run(["nft", "list", "table", "inet", "filter"])
+
+signals = {"ufw": [], "nftables": []}
+if "Status: active" in ufw_status:
+    signals["ufw"].append("ufw status = Status: active")
+if re.search(r"^-A\s+\S*ufw", iptables_S, re.M):
+    signals["ufw"].append("iptables -S 里有 ufw 链")
+if re.search(r'ct state|comment "ufw|"ufw', nft_inet):
+    signals["ufw"].append("nft inet filter 命中 ufw 规则 (ct state/comment ufw)")
+if unit_state("nftables")["running"]:
+    signals["nftables"].append("systemctl is-active nftables")
+if unit_state("nftables-ufw-panel.service")["running"]:
+    signals["nftables"].append("systemctl is-active nftables-ufw-panel.service (自定义 RemainAfterExit 单元)")
+if re.search(r"polkadot|ufw-panel", nft_ruleset):
+    signals["nftables"].append("nft list ruleset 命中 polkadot/ufw-panel")
+if re.search(r"ct state", nft_ruleset):
+    signals["nftables"].append("nft list ruleset 命中 ct state (注意: ufw 的 inet filter 规则也长这样)")
+
+active = {"ufw": bool(installed["ufw"]) and bool(signals["ufw"]),
+          "nftables": bool(installed["nft"]) and bool(signals["nftables"])}
+active["iptables"] = bool(installed["iptables"]) and bool(iptables_S.strip()) and not active["ufw"]
+
+units = {u: unit_state(u) for u in ("ufw", "nftables", "nftables-ufw-panel.service")}
+
+backends = [b for b, v in active.items() if v]
+if len(backends) > 1:
+    backend = "multiple"
+elif backends:
+    backend = backends[0]
+else:
+    backend = "none"
+
+
+def port_range(spec):
+    spec = spec.strip()
+    m = re.match(r"^(\d+)(?:[:\-](\d+))?$", spec)
+    if not m:
+        return None
+    a = int(m.group(1)); b = int(m.group(2) or m.group(1))
+    return (a, b)
+
+
+opened = []
+# ---- ufw ----
+for line in ufw_status.splitlines():
+    m = re.match(r"^\s*(\S+)\s+(ALLOW|DENY|REJECT|LIMIT)\b", line)
+    if m:
+        spec = m.group(1)
+        action = m.group(2)
+        rng = None
+        proto = ""
+        if "/" in spec:
+            spec2, proto = spec.split("/", 1)
+            rng = port_range(spec2)
+        else:
+            rng = port_range(spec)
+            for p in ("tcp", "udp"):
+                if " %s " % p in line or line.rstrip().endswith(p):
+                    proto = p
+                    break
+        if rng:
+            opened.append({"source": "ufw", "action": action, "start": rng[0], "end": rng[1],
+                           "proto": proto or "any", "raw": line.strip()})
+# ---- iptables (ufw 落下来的 ACCEPT 也在这里) ----
+for line in iptables_S.splitlines():
+    if "ACCEPT" not in line and "REDIRECT" not in line:
+        continue
+    m = re.search(r"--dport\s+(\d+)(?::(\d+))?", line)
+    if not m:
+        continue
+    proto = "tcp" if "-p tcp" in line else ("udp" if "-p udp" in line else "any")
+    kind = "ACCEPT" if "ACCEPT" in line else "REDIRECT"
+    opened.append({"source": "iptables", "action": kind, "start": int(m.group(1)),
+                   "end": int(m.group(2) or m.group(1)), "proto": proto, "raw": line.strip()})
+# ---- nft (内核自己建的 hysteria_<hash> 表是 REDIRECT; ufw 的 inet filter 是 ACCEPT) ----
+for line in nft_ruleset.splitlines():
+    m = re.search(r"(udp|tcp)?\s*dport\s+(\d+)(?:-(\d+))?\s+(accept|redirect to :(\d+))", line)
+    if not m:
+        continue
+    proto = m.group(1) or "any"
+    opened.append({"source": "nft", "action": "REDIRECT" if m.group(4).startswith("redirect") else "ACCEPT",
+                   "start": int(m.group(2)), "end": int(m.group(3) or m.group(2)),
+                   "proto": proto, "raw": line.strip(),
+                   "note": "内核自建 hysteria_* 表: 把区间端口 REDIRECT 到主端口 (不是放行)"})
+
+
+def covered(port, proto):
+    for o in opened:
+        if o["action"] != "ACCEPT":
+            continue
+        if o["start"] <= port <= o["end"] and o["proto"] in (proto, "any"):
+            return o
+    return None
+
+
+# ---- pcc-auto 标记规则: `kctl server firewall allow` 自己加的, `deny` 只删这些 ----
+#   标记写死成 pcc-auto-<port> 两个后端都认: ufw 的规则注释 / iptables 的 -m comment /
+#   nft 独立表 inet pcc_auto 里的 rule comment。deny 只按这个标记删 → 不碰用户手加的规则。
+#   ★ 用户机器上还有别的自动化写下的注释 (实测有 catSafety-auto), 那些**不是我们的**, 不能删。
+nft_pcc_auto = run(["nft", "list", "table", "inet", "pcc_auto"])
+pcc_auto_table_present = bool(nft_pcc_auto.strip()) and "No such file" not in nft_pcc_auto \
+    and "not found" not in nft_pcc_auto.lower()
+auto_rules = []
+for line in ufw_status.splitlines():
+    if "pcc-auto-" not in line:
+        continue
+    # `443/tcp (v6)   ALLOW IN   Anywhere (v6)  # ...`：ufw 的一条规则在 status 里是 v4+v6 两行，
+    # 两行都列出来（auto_rules 是"我们的规则清单"，少一行会让人以为 v6 没放行）
+    m = re.match(r"^\s*(\S+?)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\b", line)
+    if not m:
+        continue
+    spec = m.group(1)
+    p_port, p_proto = spec, ""
+    if "/" in spec:
+        p_port, p_proto = spec.split("/", 1)
+    auto_rules.append({"backend": "ufw", "action": m.group(2),
+                       "port": int(p_port) if re.match(r"^\d+$", p_port) else 0,
+                       "proto": p_proto or "both", "v6": "(v6)" in line,
+                       "raw": line.strip()})
+for line in iptables_S.splitlines():
+    if "pcc-auto-" not in line:
+        continue
+    m = re.search(r"--dport\s+(\d+)", line)
+    proto = "tcp" if "-p tcp" in line else ("udp" if "-p udp" in line else "any")
+    auto_rules.append({"backend": "iptables", "action": "ACCEPT" if "ACCEPT" in line else "OTHER",
+                       "port": int(m.group(1)) if m else 0, "proto": proto, "raw": line.strip()})
+for line in nft_pcc_auto.splitlines():
+    if "pcc-auto-" not in line:
+        continue
+    m = re.search(r"(?:udp|tcp)?\s*dport\s+(\d+)", line)
+    proto = "tcp" if re.search(r"\btcp\b", line) else ("udp" if re.search(r"\budp\b", line) else "any")
+    auto_rules.append({"backend": "nftables", "action": "accept" if "accept" in line else "other",
+                       "port": int(m.group(1)) if m else 0, "proto": proto, "raw": line.strip()})
+
+def auto_for(start, end):
+    return [r for r in auto_rules if r["port"] and start <= r["port"] <= end]
+
+# ---- 每个节点的端口/区间放行情况 ----
+nodes = []
+for fn in sorted(os.listdir(etc)) if os.path.isdir(etc) else []:
+    if not fn.endswith(".yaml"):
+        continue
+    name = "default" if fn == "config.yaml" else fn[:-5]
+    text = ""
+    try:
+        text = open(os.path.join(etc, fn), encoding="utf-8", errors="replace").read()
+    except Exception:
+        pass
+    m = re.search(r'^[ \t]*listen:[ \t]*["\']?[^:"\']*:(\d+)(?:-(\d+))?', text, re.M)
+    if not m:
+        continue
+    start = int(m.group(1)); end = int(m.group(2) or m.group(1))
+    first = covered(start, "udp")
+    if end == start:
+        full = first
+        missing = []
+    else:
+        missing = [p for p in range(start, end + 1) if not covered(p, "udp")][:10]
+        full = first if not missing else None
+    # 非 root 时 ufw/nft 往往读不到：那时 covered() 的 None 是"读不到"，**不是"没放行"**。
+    # 两者必须区分（否则会把"非 root"说成"端口没开"）→ 非 root 一律 None，让上层判 unknown。
+    _root = os.geteuid() == 0
+    nodes.append({
+        "name": name, "listen": "%d-%d" % (start, end) if end != start else str(start),
+        "port": start, "hop": end != start,
+        "first_port_open": (bool(first) if _root else None),
+        "hop_range_open": ((bool(full) if end != start else bool(first)) if _root else None),
+        "missing_sample": missing,
+        # 这个节点区间内由 pcc-auto 标记的规则（kctl 自己加的，可被 deny 回收）
+        "auto_rules": auto_for(start, end),
+    })
+
+# ---- nft 的 accept 不是终态：别的表里若有 policy drop / 针对端口的 drop，独立表里的 accept 救不了 ----
+# 与 firewall allow/deny 的复查同一口径（那边是逐端口取证，这里是全局取证）；只读 ruleset，
+# 读不到就 None（不冒充结论）。
+nft_shadow = None
+nft_blocked = False
+if installed["nft"]:
+    _rs = run(["nft", "list", "ruleset"], timeout=6)
+    if _rs:
+        _hard = [ln.strip() for ln in _rs.splitlines()
+                 if re.search(r"dport\s+\d+", ln) and re.search(r"\b(drop|reject)\b", ln)]
+        nft_shadow = {"policy_drop_present": bool(re.search(r"policy\s+drop", _rs)),
+                      "dport_drop_rule_count": len(_hard),
+                      "dport_drop_rules": _hard[:5]}
+        nft_blocked = bool(nft_shadow["policy_drop_present"] or nft_shadow["dport_drop_rule_count"])
+
+notes = []
+if not os.geteuid() == 0:
+    notes.append("非 root 运行: ufw status / nft list ruleset 可能读不到, 判定会不完整 (用 root 再跑一次)")
+if not installed["ufw"] and not installed["nft"] and not installed["iptables"]:
+    notes.append("没装 ufw/nft/iptables: 本机没有主机防火墙, 端口是否可达取决于云厂商安全组")
+if units["nftables-ufw-panel.service"]["active"] == "active":
+    notes.append("检测到 nftables-ufw-panel.service (active): 这是 RemainAfterExit 型单元, "
+                 "active(exited) 表示规则已加载, 不要当成'防火墙没开'")
+if signals["nftables"] and all("ct state" in x for x in signals["nftables"]):
+    notes.append("nftables 的判定只靠 'ct state' 一条命中, 而这条通常是 ufw 自己的 inet filter 规则: "
+                 "真正常驻的防火墙其实只有 ufw (systemd nftables 单元未启用) —— 两套同时命中时按 multiple 如实报, 但排障只看 ufw")
+if any(n["hop"] for n in nodes):
+    notes.append("端口跳跃: 宿主侧只需放行区间**首端口** —— 内核在 PREROUTING(dstnat) 就把其它端口 "
+                 "REDIRECT 到首端口, 且 nat 先于 filter/INPUT; 但**云安全组/NAT 网关在主机之外, 必须放行整段 UDP**")
+if any(n["hop"] and not n["hop_range_open"] and n["first_port_open"] for n in nodes):
+    notes.append("有节点开着跳跃但区间没在宿主防火墙整段放行: 宿主侧仍可用(靠 REDIRECT), "
+                 "云安全组若只放首端口 → 客户端跳到其它端口时被丢, 表现为 QUIC 握手超时")
+if any(n["hop"] and not n["first_port_open"] for n in nodes):
+    notes.append("有节点的跳跃**首端口**都没放行: 客户端必然连不上")
+
+print(json.dumps({
+    "backend": backend,
+    "backends_active": backends,
+    "installed": {"ufw": installed["ufw"], "nftables": installed["nft"],
+                  "iptables": installed["iptables"], "firewalld": installed["firewalld"]},
+    "active": active,
+    "units": units,
+    "signals": signals,
+    "ufw_status_head": [l for l in ufw_status.splitlines()][:4],
+    "ports_open": opened[:80],
+    "ports_open_count": len(opened),
+    "nodes": nodes,
+    # pcc-auto 标记的规则（allow 自己加的、deny 只删这些）+ 独立表是否已存在
+    "auto_rules": auto_rules,
+    "auto_rules_count": len(auto_rules),
+    # nft 语义取证：nft 的 accept 不是终态（别的表 policy drop / 端口 drop 会盖住它）
+    "nft_shadow": nft_shadow,
+    "nft_blocked": nft_blocked,
+    "pcc_auto_table_present": pcc_auto_table_present,
+    "marker_prefix": "pcc-auto-",
+    "hop_range_open": all(n["hop_range_open"] for n in nodes if n["hop"]) if any(n["hop"] for n in nodes) else None,
+    "notes": notes,
+    "scope": "只读: 不写 ufw/nft/iptables 规则, 不改任何配置",
+}, ensure_ascii=False))
+PY
+}
+
+_kctl_cmd_server_firewall() {
+  local etc; etc="$(_kctl_etc_dir)"
+  _kctl_emit "$(_kctl_fw_probe_json "$etc")" "ok"
+}
+
+# ------------------------------------------------------------------ firewall allow / deny (写)
+# 用户原话: "你做的这个启动放行我很喜欢, 但是它没有自动去开放端口。有什么好的方法吗?"
+# 所以这一节补的是**唯一会因为我们的命令行而改主机防火墙**的地方。安全约束写死：
+#   * 先探测后端（复用 _kctl_fw_probe_json，唯一判定），不猜；
+#   * ufw 生效 → `ufw allow <port>/<proto> comment 'pcc-auto-<port>'`（幂等：已有则 skipped）；
+#   * nftables 生效 → 只建/改**独立表 inet pcc_auto**，绝不碰别人的表/链；
+#   * iptables 生效 → `-I INPUT -p <proto> --dport <port> -m comment --comment pcc-auto-<port>`；
+#   * multiple → 在**每个生效后端**上各做一次，逐后端报告 applied/skipped/failed；
+#   * none → NO_FIREWALL（exit 7）：没主机防火墙，本来就不拦，不假装改了；
+#   * 只放行**单个端口**：区间语法（39871-39880 / 39871:39880）→ exit 2 + "只传首端口即可"
+#     （实测结论：跳跃区间在宿主侧只需首端口，内核 PREROUTING 就 REDIRECT；云安全组要整段）；
+#   * allow 之后**必须复查**（ufw status / nft list / iptables -S），复查不到 = NOT_VERIFIED；
+#   * deny 只删带 `pcc-auto-` 标记的规则 —— 用户手加的规则一条都不动
+#     （用户机器上还有 `catSafety-auto` 等别的自动化写的注释，那些也不是我们的）。
+# 退出码: 0 OK / 2 参数(含区间) / 5 部分成功或复查未通过 / 6 非 root / 7 没后端 / 1 全失败
+# 改防火墙前**先落一份规则集快照**（只读导出，不改任何东西）：
+#   ${PCC_FW_BACKUP_DIR:-/tmp/pcc-fw-backup}/<UTC>-<action><port>/
+#     nft.ruleset / ufw.status / iptables.save / meta.json(含恢复提示)
+# deny 也备份：撤销同样是一次改动，撤错了要能回到撤之前。
+_kctl_fw_backup_ruleset() {  # $1=port $2=action → 打印备份目录（失败打印空）
+  local port="$1" action="$2" base dir ts
+  base="${PCC_FW_BACKUP_DIR:-/tmp/pcc-fw-backup}"
+  ts="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo 0)"
+  dir="$base/$ts-${action}${port}"
+  mkdir -p "$dir" 2>/dev/null || return 1
+  { nft list ruleset 2>/dev/null || true; } > "$dir/nft.ruleset" 2>/dev/null || true
+  { ufw status numbered 2>/dev/null || true; } > "$dir/ufw.status" 2>/dev/null || true
+  { iptables-save 2>/dev/null || true; } > "$dir/iptables.save" 2>/dev/null || true
+  printf '{\n  "action": "%s",\n  "port": %s,\n  "at": "%s",\n  "restore_hint": "ufw: ufw --force delete <编号> 或 ufw delete allow %s/udp; nft: nft -f %s/nft.ruleset 会**整份覆盖**规则集，只在你确认要回到快照时用; iptables: iptables-restore < %s/iptables.save"\n}\n' \
+    "$action" "$port" "$ts" "$port" "$dir" "$dir" > "$dir/meta.json" 2>/dev/null || true
+  printf '%s' "$dir"
+  return 0
+}
+
+_kctl_cmd_server_firewall_op() {  # $1=allow|deny，其余为参数
+  local action="$1"; shift || true
+  local port="" proto="udp" comment=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port)    [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --proto)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      --comment) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--comment 缺少取值" "null" 2; return 2; }; comment="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server firewall $action 只认 --port/--proto/--comment)" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$port" ]] || { _json_fail INVALID_ARGUMENT "缺少 --port P（只放行单个端口；端口跳跃只传首端口）" "null" 2; return 2; }
+  if [[ "$port" =~ ^[0-9]+[:\-][0-9]+$ ]]; then
+    _json_fail INVALID_ARGUMENT \
+      "只接受单个端口，收到区间 '$port'：宿主侧只需放行跳跃区间的**首端口**（内核在 PREROUTING 就把其它端口 REDIRECT 到首端口），传首端口即可。云安全组要整段，但它在主机之外，PCC/kctl 改不到，只能去云控制台放行" \
+      "null" 2
+    return 2
+  fi
+  [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口非法: '$port'（1-65535 的整数）" "null" 2; return 2; }
+  port=$((10#$port))
+  (( port >= 1 && port <= 65535 )) || { _json_fail INVALID_ARGUMENT "端口越界: $port（1-65535）" "null" 2; return 2; }
+  case "$proto" in
+    udp|tcp|both) ;;
+    *) _json_fail INVALID_ARGUMENT "--proto 只允许 udp|tcp|both（当前 '$proto'）" "null" 2; return 2 ;;
+  esac
+  if [[ -n "$comment" ]]; then
+    if [[ "$comment" == *$'\n'* || "$comment" == *$'\r'* ]]; then
+      _json_fail INVALID_ARGUMENT "--comment 里不能有换行" "null" 2; return 2
+    fi
+    case "$comment" in
+      *[\"\'\#\;\{\}]*)
+        _json_fail INVALID_ARGUMENT "--comment 里不能有引号 / # / ; / {} （会被 ufw/nft/iptables 当语法）: '$comment'" "null" 2
+        return 2 ;;
+    esac
+    (( ${#comment} <= 120 )) || { _json_fail INVALID_ARGUMENT "--comment 太长（≤120 字符）" "null" 2; return 2; }
+  fi
+
+  # ★ 先判权限再探测：非 root 时 `ufw status` / `nft list` 读不全，会误报成"没有防火墙"，
+  #   那就会把"要 root"说成"没后端"。所以 6 排在 7 前面。
+  if [[ "$(id -u)" != "0" ]]; then
+    _json_fail PERMISSION "改防火墙要 root（ufw / nft / iptables 都要）" \
+      "$(printf '{"port":%d,"proto":"%s","action":"%s"}' "$port" "$proto" "$action")" 6
+    return 6
+  fi
+  local etc probe backend
+  etc="$(_kctl_etc_dir)"
+  probe="$(_kctl_fw_probe_json "$etc")"
+  # 改防火墙前先落一份规则集快照（见 _kctl_fw_backup_ruleset）；失败也继续，但会写进 notes
+  local fw_backup=""
+  fw_backup="$(_kctl_fw_backup_ruleset "$port" "$action" 2>/dev/null || true)"
+  backend="$(printf '%s' "$probe" | python3 -c 'import json,sys
+try:
+    print((json.load(sys.stdin) or {}).get("backend") or "none")
+except Exception:
+    print("none")' 2>/dev/null || true)"
+  [[ -n "$backend" ]] || backend="none"
+  if [[ "$backend" == "none" ]]; then
+    _json_fail NO_FIREWALL \
+      "没检测到生效的防火墙后端（ufw / nftables / iptables 都没有在跑）：本机可能本来就不拦端口，或者拦截发生在云安全组 / NAT 网关那一层 —— 那一层 PCC 改不到，只能去云控制台放行" \
+      "$(printf '{"backend":"none","port":%d,"proto":"%s","action":"%s"}' "$port" "$proto" "$action")" 7
+    return 7
+  fi
+  local out
+  out="$(python3 - "$probe" "$action" "$port" "$proto" "$comment" "$fw_backup" <<'PY'
+import json, re, shlex, subprocess, sys
+
+probe = json.loads(sys.argv[1] or "{}")
+action = sys.argv[2]
+port = int(sys.argv[3])
+proto_arg = sys.argv[4]
+user_comment = sys.argv[5] if len(sys.argv) > 5 else ""
+backup_dir = sys.argv[6] if len(sys.argv) > 6 else ""
+marker = "pcc-auto-%d" % port
+# 标记永远在最前面：deny 靠它认领规则；用户给的 --comment 只作为人类可读的尾巴
+comment = marker + ((" " + user_comment) if user_comment else "")
+protos = ["udp", "tcp"] if proto_arg == "both" else [proto_arg]
+backend = (probe.get("backend") or "none")
+backends = [b for b in (probe.get("backends_active") or []) if b in ("ufw", "nftables", "iptables")]
+# ★ ufw 生效时不再往 iptables 里插：ufw 的规则本来就落在 iptables 上，
+#   两套都写 = 撤的时候容易只撤一半，而且 ufw reload 会把直接插入的理解成"外来的"
+if "ufw" in backends and "iptables" in backends:
+    backends = [b for b in backends if b != "iptables"]
+if not backends:
+    backends = [backend] if backend in ("ufw", "nftables", "iptables") else []
+
+
+def run(cmd, timeout=25):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+    except Exception as e:                     # noqa: BLE001 - 命令缺失/超时都算这一后端的失败
+        return 1, "", "%s: %s" % (type(e).__name__, e)
+
+
+def nft_write(script):
+    try:
+        r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True,
+                           text=True, timeout=25)
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+    except Exception as e:                     # noqa: BLE001
+        return 1, "", "%s: %s" % (type(e).__name__, e)
+
+
+# ------------------------------------------------------------------ ufw
+# 行格式: `443/tcp                    ALLOW IN    Anywhere                   # catSafety-web`
+#         `443/tcp (v6)               ALLOW IN    Anywhere (v6)              # catSafety-web`
+#         `[ 1] 80/tcp                ALLOW IN    Anywhere                   # catSafety-web`
+UFW_ROW = re.compile(r"^\s*(?:\[\s*(\d+)\]\s+)?(\S+?)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\b(.*)$")
+
+
+def ufw_status():
+    return run(["ufw", "status"])[1]
+
+
+def ufw_numbered():
+    return run(["ufw", "status", "numbered"])[1]
+
+
+def ufw_matches(proto):
+    """→ (ours: 带 pcc-auto 标记的规则行, others: 用户自己放行的规则行)"""
+    ours, others = [], []
+    for line in ufw_status().splitlines():
+        m = UFW_ROW.match(line)
+        if not m:
+            continue
+        spec, act = m.group(2), m.group(3)
+        if act != "ALLOW":
+            continue
+        p, pr = (spec.split("/", 1) + [""])[:2] if "/" in spec else (spec, "")
+        if not re.match(r"^\d+$", p) or int(p) != port:
+            continue
+        if pr and pr not in (proto, "any"):
+            continue
+        (ours if marker in line else others).append(line.strip())
+    return ours, others
+
+
+# ------------------------------------------------------------------ nftables（独立表 inet pcc_auto）
+NFT_TABLE = "inet pcc_auto"
+NFT_CHAIN = "input"
+
+
+def nft_show(handles=True):
+    cmd = ["nft"] + (["-a"] if handles else []) + ["list", "table", "inet", "pcc_auto"]
+    return run(cmd)
+
+
+def nft_live():
+    """独立表里现有的规则（只解析我们那张表，绝不 list ruleset 再按文本删别人的东西）"""
+    rc, out, err = nft_show(True)
+    if rc != 0:
+        return []
+    rows = []
+    for line in out.splitlines():
+        if "dport" not in line:
+            continue
+        m = re.search(r"dport\s+(\d+)(?:\s*-\s*(\d+))?", line)
+        if not m:
+            continue
+        h = re.search(r"#\s*handle\s+(\d+)", line)
+        rows.append({"raw": line.strip(), "port": int(m.group(1)),
+                     "end": int(m.group(2) or m.group(1)),
+                     "proto": ("tcp" if re.search(r"\btcp\b", line) else
+                               ("udp" if re.search(r"\budp\b", line) else "any")),
+                     "marker": marker in line,
+                     "handle": int(h.group(1)) if h else 0})
+    return rows
+
+
+def nft_shadow():
+    """nft 的 accept **不是终态**：别的表里若有 policy drop / drop 规则，独立表里的 accept 救不了。
+    这里只做取证（读 ruleset），不做任何修改；读不到就返回 None（不冒充结论）。"""
+    rc, out, err = run(["nft", "list", "ruleset"], timeout=25)
+    if rc != 0:
+        return None
+    hard = [ln.strip() for ln in out.splitlines()
+            if re.search(r"dport\s+%d\b" % port, ln) and re.search(r"\b(drop|reject)\b", ln)]
+    return {"policy_drop_present": bool(re.search(r"policy\s+drop", out)),
+            "dport_drop_rules": hard[:5]}
+
+
+# ------------------------------------------------------------------ iptables
+def ipt_list():
+    return run(["iptables", "-S", "INPUT"])[1]
+
+
+def ipt_matches(proto):
+    ours, others = [], []
+    for line in ipt_list().splitlines():
+        if not line.startswith("-A INPUT"):
+            continue
+        m = re.search(r"--dport\s+(\d+)", line)
+        if not m or int(m.group(1)) != port:
+            continue
+        lp = "tcp" if "-p tcp" in line else ("udp" if "-p udp" in line else "any")
+        if lp not in (proto, "any"):
+            continue
+        (ours if marker in line else others).append(line.strip())
+    return ours, others
+
+
+# ------------------------------------------------------------------ allow
+def allow(backend_name, proto):
+    if backend_name == "ufw":
+        ours, others = ufw_matches(proto)
+        if ours:
+            return {"backend": "ufw", "proto": proto, "rule": ours[0],
+                    "changed": False, "skipped": "already_present"}
+        if others:
+            return {"backend": "ufw", "proto": proto, "rule": others[0],
+                    "changed": False, "skipped": "already_allowed_by_others"}
+        spec = "%d/%s" % (port, proto)
+        rc, out, err = run(["ufw", "allow", spec, "comment", comment])
+        if rc != 0:
+            raise RuntimeError((err or out).strip() or "ufw allow 返回 %d" % rc)
+        return {"backend": "ufw", "proto": proto,
+                "rule": "ufw allow %s comment '%s'" % (spec, comment), "changed": True}
+
+    if backend_name == "nftables":
+        rc, out, _ = nft_show(False)
+        table_present = rc == 0
+        script = ""
+        if not table_present:
+            script += "add table inet pcc_auto\n"
+        if not table_present or "chain input" not in out:
+            script += ("add chain inet pcc_auto input { type filter hook input priority 10 ; "
+                       "policy accept ; }\n")
+        if script:
+            rc, out, err = nft_write(script)
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "nft 建表/建链返回 %d" % rc)
+        same = [r for r in nft_live() if r["port"] == port and r["proto"] in (proto, "any")]
+        ours = [r for r in same if r["marker"]]
+        if ours:
+            return {"backend": "nftables", "proto": proto, "rule": ours[0]["raw"],
+                    "changed": False, "skipped": "already_present"}
+        if same:
+            return {"backend": "nftables", "proto": proto, "rule": same[0]["raw"],
+                    "changed": False, "skipped": "already_present_in_pcc_auto"}
+        rc, out, err = nft_write('add rule inet pcc_auto input %s dport %d accept comment "%s"\n'
+                                 % (proto, port, comment))
+        if rc != 0:
+            raise RuntimeError((err or out).strip() or "nft add rule 返回 %d" % rc)
+        return {"backend": "nftables", "proto": proto,
+                "rule": 'nft add rule inet pcc_auto input %s dport %d accept comment "%s"'
+                        % (proto, port, comment), "changed": True}
+
+    if backend_name == "iptables":
+        ours, others = ipt_matches(proto)
+        if ours:
+            return {"backend": "iptables", "proto": proto, "rule": ours[0],
+                    "changed": False, "skipped": "already_present"}
+        if others:
+            return {"backend": "iptables", "proto": proto, "rule": others[0],
+                    "changed": False, "skipped": "already_allowed_by_others"}
+        cmd = ["iptables", "-I", "INPUT", "1", "-p", proto, "--dport", str(port),
+               "-m", "comment", "--comment", comment, "-j", "ACCEPT"]
+        rc, out, err = run(cmd)
+        if rc != 0:
+            raise RuntimeError((err or out).strip() or "iptables -I 返回 %d" % rc)
+        return {"backend": "iptables", "proto": proto, "rule": " ".join(cmd), "changed": True}
+
+    raise RuntimeError("未知后端: %s" % backend_name)
+
+
+# ------------------------------------------------------------------ deny（只删带标记的）
+def deny(backend_name, proto):
+    if backend_name == "ufw":
+        ours, _ = ufw_matches(proto)
+        if not ours:
+            return {"backend": "ufw", "proto": proto, "rule": "", "changed": False,
+                    "skipped": "not_present"}
+        # 按编号删（从大到小，删一条后面编号会挪）：只删带 pcc-auto 标记的那几行
+        victims = []
+        for line in ufw_numbered().splitlines():
+            m = re.match(r"^\s*\[\s*(\d+)\]\s+(\S+?)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\b", line)
+            if not m or m.group(3) != "ALLOW" or marker not in line:
+                continue
+            spec = m.group(2)
+            p, pr = (spec.split("/", 1) + [""])[:2] if "/" in spec else (spec, "")
+            if not re.match(r"^\d+$", p) or int(p) != port:
+                continue
+            if pr and pr not in (proto, "any"):
+                continue
+            victims.append((int(m.group(1)), line.strip()))
+        if not victims:
+            return {"backend": "ufw", "proto": proto, "rule": ours[0], "changed": False,
+                    "skipped": "not_present"}
+        for idx, _raw in sorted(victims, reverse=True):
+            rc, out, err = run(["ufw", "--force", "delete", str(idx)])
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "ufw delete %d 返回 %d" % (idx, rc))
+        return {"backend": "ufw", "proto": proto,
+                "rule": "ufw --force delete %s (规则: %s)"
+                        % (",".join(str(i) for i, _ in sorted(victims, reverse=True)), ours[0]),
+                "changed": True}
+
+    if backend_name == "nftables":
+        targets = [r for r in nft_live()
+                   if r["port"] == port and r["proto"] in (proto, "any") and r["marker"]]
+        if not targets:
+            return {"backend": "nftables", "proto": proto, "rule": "", "changed": False,
+                    "skipped": "not_present"}
+        handles = []
+        for r in targets:
+            if not r["handle"]:
+                continue
+            rc, out, err = nft_write("delete rule inet pcc_auto input handle %d\n" % r["handle"])
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "nft delete rule 返回 %d" % rc)
+            handles.append(r["handle"])
+        # 我们自己的表空了就整表删掉（这张表是 kctl 建的，不留给谁）
+        if not nft_live():
+            nft_write("delete table inet pcc_auto\n")
+        return {"backend": "nftables", "proto": proto,
+                "rule": "nft delete rule inet pcc_auto input handle %s"
+                        % ",".join(str(h) for h in handles),
+                "changed": True}
+
+    if backend_name == "iptables":
+        ours, _ = ipt_matches(proto)
+        if not ours:
+            return {"backend": "iptables", "proto": proto, "rule": "", "changed": False,
+                    "skipped": "not_present"}
+        removed = []
+        for raw in ours:
+            toks = shlex.split(raw)             # -S 会给带空格的 comment 加引号，别用 split()
+            if toks[:2] != ["-A", "INPUT"]:
+                continue
+            rc, out, err = run(["iptables", "-D", "INPUT"] + toks[2:])
+            if rc != 0:
+                raise RuntimeError((err or out).strip() or "iptables -D 返回 %d" % rc)
+            removed.append(raw)
+        return {"backend": "iptables", "proto": proto,
+                "rule": "iptables -D INPUT ... (规则: %s)" % (removed[0] if removed else ""),
+                "changed": bool(removed)}
+
+    raise RuntimeError("未知后端: %s" % backend_name)
+
+
+# ------------------------------------------------------------------ 复查（命令返回码不算数）
+def verify(backend_name, proto):
+    """→ {"present": 该端口此刻是否被 ACCEPT 规则放行(任何人的规则都算),
+          "owned": 其中是否有 pcc-auto 标记的规则}"""
+    if backend_name == "ufw":
+        ours, others = ufw_matches(proto)
+        return {"present": bool(ours or others), "owned": bool(ours)}
+    if backend_name == "iptables":
+        ours, others = ipt_matches(proto)
+        return {"present": bool(ours or others), "owned": bool(ours)}
+    if backend_name == "nftables":
+        rows = [r for r in nft_live() if r["port"] == port and r["proto"] in (proto, "any")]
+        ours = [r for r in rows if r["marker"]]
+        return {"present": bool(rows), "owned": bool(ours)}
+    return {"present": False, "owned": False}
+
+
+# ------------------------------------------------------------------ 执行
+applied, skipped, failed = [], [], []
+for b in backends:
+    for p in protos:
+        try:
+            item = allow(b, p) if action == "allow" else deny(b, p)
+        except Exception as e:                 # noqa: BLE001 - 单后端失败不影响别的后端
+            failed.append({"backend": b, "proto": p, "error": str(e)})
+            continue
+        if item.get("skipped"):
+            skipped.append(item)
+        else:
+            applied.append(item)
+
+ver = {"by_backend": {}}
+for b in backends:
+    ver["by_backend"][b] = {p: verify(b, p) for p in protos}
+
+owned = any(v["owned"] for b in ver["by_backend"].values() for v in b.values())
+present = any(v["present"] for b in ver["by_backend"].values() for v in b.values())
+shadow = None
+nft_blocked = False
+if "nftables" in backends:
+    shadow = nft_shadow()
+    nft_blocked = bool(shadow and (shadow["policy_drop_present"] or shadow["dport_drop_rules"]))
+    ver["nft_note"] = ("nft 的 accept 不是终态：独立表 inet pcc_auto 里的 accept 不能覆盖别的表里的 "
+                       "policy drop / drop 规则（nftables 语义如此），所以这一条只算『显式记录』")
+    ver["nft_shadow"] = shadow
+    ver["nft_blocked"] = nft_blocked
+
+# 每个后端现在是否**真的**放行着这个端口（nft 独立表被别的表 drop 盖住时不算）
+effective = {}
+for b, pv in ver["by_backend"].items():
+    hit = any(v["present"] for v in pv.values())
+    effective[b] = hit and not (b == "nftables" and nft_blocked)
+
+# allow: port_open = 有生效的放行规则（你手加的也算 —— 目标达成）；deny: port_open = 我们的规则还在
+ver["port_open"] = bool(any(effective.values())) if action == "allow" else bool(owned)
+ver["owned"] = bool(owned)
+ver["effective_backends"] = [b for b, hit in effective.items() if hit]
+ver["still_allowed_by_others"] = bool(present and not owned)
+
+notes = []
+notes.append("云安全组 / NAT 网关在主机之外：这次只改了**本机**防火墙，云控制台那层必须你自己放行"
+             "（端口跳跃要放行整段 UDP，宿主侧只需首端口）")
+notes.append("标记 pcc-auto-%d 是回收凭据：`server firewall deny --port %d` 只删带这个标记的规则，"
+             "不会动你手加的规则" % (port, port))
+if "ufw" in backends and "iptables" in backends:
+    notes.append("ufw 生效时没有额外写 iptables：ufw 的规则本身就落在 iptables 上，写两套会撤不干净")
+if "iptables" in backends:
+    notes.append("iptables 规则**不持久化**：重启后需要重新放行（或用 iptables-persistent 自己存一份）")
+if "nftables" in backends:
+    notes.append("nftables 规则写在独立表 inet pcc_auto（不改别人的表/链），但该表不会自动持久化；"
+                 "另外它覆盖不了别的表里的 drop")
+if shadow and (shadow["policy_drop_present"] or shadow["dport_drop_rules"]):
+    notes.append("检测到别的表里有 policy drop / drop 规则：独立表里的 accept 打不开端口，"
+                 "真正生效的是 ufw/iptables 那一侧；要纯 nft 生效只能在你自己那张 filter 表里放行")
+if backup_dir:
+    notes.append("改之前的规则集快照：%s（nft.ruleset / ufw.status / iptables.save，恢复提示在 meta.json）"
+                 % backup_dir)
+else:
+    notes.append("规则集快照没写成（/tmp 不可写?）：这次改动没有留底，撤销请按 rollback_hint 手工做")
+if action == "allow" and any(s.get("skipped") == "already_allowed_by_others" for s in skipped):
+    notes.append("这个端口本来就被你手加的规则放行了：没有重复添加，也没有加 pcc-auto 标记 —— "
+                 "deny 不会删除它")
+
+ok = not failed and (ver["port_open"] if action == "allow" else not ver["port_open"])
+if not failed and not ok:
+    code, rc = "NOT_VERIFIED", 5
+    if action == "allow" and nft_blocked and ver["by_backend"].get("nftables"):
+        msg = ("规则写进了独立表 inet pcc_auto，但别的表里有 policy drop / drop 规则 —— "
+               "nftables 的 accept 不是终态，独立表的 accept 打不开端口；"
+               "只能在你自己那张 filter 表里放行，或改用 ufw/iptables")
+    else:
+        msg = ("规则写进去了但复查没看到：%s" % ("该端口仍没有 ACCEPT 规则" if action == "allow"
+                                              else "pcc-auto 规则仍然存在"))
+elif failed and applied:
+    code, rc = "PARTIAL_APPLY", 5
+    msg = ("部分后端成功：%s 成功；%s 失败（见 failed）"
+           % ("/".join(sorted({a["backend"] for a in applied})) or "无",
+              "/".join(sorted({f["backend"] for f in failed}))))
+elif failed and not applied:
+    code, rc = "APPLY_FAILED", 1
+    msg = "失败：%s（内核原文见 failed）" % "/".join(sorted({f["backend"] for f in failed}))
+else:
+    code, rc = "OK", 0
+    if action == "allow":
+        parts = ["%s %s" % (b, "已放行并复查到规则" if any(v["owned"] for v in pv.values())
+                            else ("本来就已放行（你手加的规则）" if b not in ver["effective_backends"]
+                                  else "本来就已放行")) for b, pv in ver["by_backend"].items()]
+        msg = "端口 %d/%s：%s" % (port, proto_arg, "；".join(parts))
+        if nft_blocked and "nftables" in ver["by_backend"]:
+            msg += "（注意：nft 独立表那条只算记录，别的表里有 drop，真正生效的是 %s）" % (
+                "/".join(ver["effective_backends"]) or "无")
+        if any(s.get("skipped") == "already_present" for s in skipped):
+            msg += "（幂等：重复放行没有新增规则）"
+    else:
+        msg = "端口 %d/%s：pcc-auto 规则已撤销并复查不到（用户手加的规则未动）" % (port, proto_arg)
+
+data = {
+    "action": action,
+    "port": port,
+    "proto": proto_arg,
+    "protos": protos,
+    "comment": comment,
+    "marker": marker,
+    "backend": backend,
+    "backends_active": backends,
+    "applied": applied,
+    "skipped": skipped,
+    "failed": failed,
+    "verified": ver,
+    "changed": bool([a for a in applied if a.get("changed")]),
+    "backup": backup_dir,
+    "rollback_hint": ("kctl.sh server firewall deny --port %d --proto %s"
+                      % (port, proto_arg) if action == "allow"
+                      else "kctl.sh server firewall allow --port %d --proto %s" % (port, proto_arg)),
+    "notes": notes,
+    "scope": ("只改本机防火墙：ufw 规则带 pcc-auto-<port> 注释 / nft 只动独立表 inet pcc_auto / "
+              "iptables 只插带 comment 的 ACCEPT；不改任何别人的表、链、规则，不改 /etc/hysteria"),
+    "cloud_security_group": True,
+}
+# 4 行协议（与 server ports free 同一套收口）: rc / code / message / data(纯 JSON)
+print(rc)
+print(code)
+print(msg)
+print(json.dumps(data, ensure_ascii=False))
+PY
+)"
+
+  local prc code msg data
+  prc=$(printf '%s\n' "$out" | sed -n '1p')
+  code=$(printf '%s\n' "$out" | sed -n '2p')
+  msg=$(printf '%s\n' "$out" | sed -n '3p')
+  data=$(printf '%s\n' "$out" | sed -n '4p')
+  if ! [[ "$prc" =~ ^[0-9]+$ ]]; then
+    _json_fail INTERNAL "防火墙 ${action} 没有产出可用结果（python3 未安装?）: ${out:-无输出}" "null" 1
+    return 1
+  fi
+  if [[ "$prc" == "0" ]]; then
+    _kctl_emit "$data" "${msg:-ok}"
+    return 0
+  fi
+  _json_fail "${code:-INTERNAL}" "${msg:-防火墙操作失败}" "${data:-null}" "$prc"
+  return "$prc"
+}
+
+# ------------------------------------------------------------------ server doctor (只读聚合)
+# 用户原话："PCC 面板界面很简单、清晰度足够高，操作自由度也很高，但要有很高的防呆，而且要足够简洁。"
+# 所以这里做的是**一次调用读全 14 项**，让 PCC 的「体检」按钮只发一次请求：
+#   * 每项都真读（systemctl / ss / 证书文件 / 防火墙探测 / relay 文档 / df），
+#     读不到就是 unknown + 一句"为什么读不到"，**绝不填默认值假装正常**；
+#   * 每项带 fix{kind: action|command|none}：action 是 PCC 可以派发的**既有写命令**
+#     （PCC 二次确认 + 影响预览后才执行，kctl 自己绝不自动修）；command 是可复制命令；
+#     unknown 一律 kind=none + look_at（"先去这里看"），不给修复按钮；
+#   * 全部子进程带 timeout、不做任何网络请求、不改任何文件、非 root 可跑。
+# 每项的判定依据（读什么 / 什么情况算 warn|error）写在 docs/FEATURES.zh.md §3.28。
+_kctl_cmd_server_doctor() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (server doctor 只认 --name N)" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$name" && ! "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; then
+    _json_fail INVALID_ARGUMENT "节点名非法: '$name'（小写字母/数字/下划线/短横，1-24 位）" "null" 2
+    return 2
+  fi
+  local etc nodes_doc fw relay_doc install self_path rev
+  etc="$(_kctl_etc_dir)"
+  install="$(_kctl_install_dir)"
+  self_path="${BASH_SOURCE[0]}"
+  rev="${_KCTL_REV:-11}"
+  # 复用既有只读实现，不抄第二份：server nodes（节点/cert/ech/hop/ipv6/firewall 事实）、
+  # server firewall（后端与放行判定）、relay list（映射/单元/待下发）。
+  nodes_doc="$(_kctl_cmd_server_nodes)"
+  fw="$(_kctl_fw_probe_json "$etc")"
+  relay_doc="$(_kctl_relay_doc)"
+  _kctl_emit "$(python3 - "$etc" "$install" "$self_path" "$rev" "$nodes_doc" "$fw" "$relay_doc" "$name" <<'PY'
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+etc, install, self_path, rev_s, nodes_raw, fw_raw, relay_raw, want = sys.argv[1:9]
+try:
+    REV = int(rev_s)
+except Exception:
+    REV = 0
+
+LEVELS = ("ok", "warn", "error", "unknown")
+RANK = {"ok": 0, "unknown": 1, "warn": 2, "error": 3}
+
+
+def run(cmd, timeout=5):
+    """子进程一律带超时；不做网络请求（只有 ss/systemctl/openssl/df 这类本机命令）。"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or ""), (r.stderr or ""), r.returncode
+    except FileNotFoundError:
+        return "", "not-found", 127
+    except subprocess.TimeoutExpired:
+        return "", "timeout", 124
+    except Exception as e:                                   # noqa: BLE001 - 读不到就如实说
+        return "", str(e), 1
+
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+def js(raw, default):
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) else default
+    except Exception:
+        return default
+
+
+def sha(p):
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+# ---- 上游只读文档（节点 / 防火墙 / 中继）：解析失败 = 这一批检查项统一 unknown ----
+nodes_doc = js(nodes_raw, {})
+nodes = []
+nodes_err = ""
+if nodes_doc.get("ok") is False:
+    nodes_err = str(nodes_doc.get("message") or nodes_doc.get("code") or "kctl server nodes 失败")
+elif isinstance((nodes_doc.get("data") or {}).get("nodes"), list):
+    nodes = [n for n in nodes_doc["data"]["nodes"] if isinstance(n, dict)]
+else:
+    nodes_err = "kctl server nodes 没给出 nodes 列表"
+fw = js(fw_raw, {})
+relay = js(relay_raw, {})
+relay_doc = relay if isinstance(relay, dict) else {}
+
+# ---- 本次体检针对哪个节点 ----
+names = [str(n.get("name") or "") for n in nodes if n.get("name")]
+if want:
+    target = next((n for n in nodes if str(n.get("name")) == want), None)
+    scope_mode = "name"
+else:
+    # 不指定时优先 default（default 是"这台机器的主节点"），否则跑着的，再否则第一个。
+    target = (next((n for n in nodes if str(n.get("name")) == "default"), None)
+              or next((n for n in nodes if n.get("active")), None)
+              or (nodes[0] if nodes else None))
+    scope_mode = "auto"
+target_name = str(target.get("name")) if target else None
+others = [x for x in names if x != target_name]
+if not nodes:
+    scope_note = "本机没有节点配置（%s/*.yaml 为空）：只有磁盘与 kctl 版本两项能查" % etc
+elif want and target is None:
+    scope_note = "节点 %r 不存在：节点相关的检查项全部标为 unknown（不拿别的节点顶替）" % want
+elif scope_mode == "auto" and len(names) > 1:
+    scope_note = ("本机有 %d 个节点，本次针对 %s（用 --name 指定其它节点）；其它节点：%s"
+                  % (len(names), target_name, "、".join(others)))
+else:
+    scope_note = "本次针对节点 %s" % target_name
+
+
+def check(cid, level, title, detail, evidence=None, fix=None, why="", docs=""):
+    level = level if level in LEVELS else "unknown"
+    if level == "unknown":
+        # 防呆硬约束：unknown 一律不给修复按钮（哪怕上游给了 action）
+        fix = fix or {}
+        if fix.get("kind") in ("action", "command"):
+            fix = {"kind": "none", "hint": fix.get("hint") or "状态读不到，先别动",
+                   "look_at": fix.get("look_at") or "按 detail 里的原因先把状态读出来"}
+    return {
+        "id": cid, "level": level, "title": title, "detail": detail,
+        "evidence": evidence if isinstance(evidence, dict) else {},
+        "fix": fix or {"kind": "none"},
+        "why": why, "docs": docs,
+    }
+
+
+def act(action, params, command, label, impact):
+    return {"kind": "action", "action": action, "params": params or {},
+            "command": command, "label": label, "impact": impact}
+
+
+def cmd(command, label, impact):
+    return {"kind": "command", "command": command, "label": label, "impact": impact}
+
+
+def look(hint, look_at):
+    return {"kind": "none", "hint": hint, "look_at": look_at}
+
+
+# ---- ssh helpers ----
+def ss_ports(flag):
+    """`ss -lnu` / `ss -lnt` → (set(ports), reason)。ss 不可用时 ports=None + reason。"""
+    out, err, rc = run(["ss", flag], timeout=6)
+    if rc != 0:
+        return None, "ss %s 跑不起来（rc=%s）: %s" % (flag, rc, (err or "").strip()[:120])
+    ports = set()
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local = parts[3] if len(parts) >= 5 else parts[-1]
+        m = re.search(r":(\d+)$", local)
+        if m:
+            ports.add(int(m.group(1)))
+    if not out.strip():
+        return None, "ss %s 没有输出（可能没有权限或内核不支持）" % flag
+    return ports, ""
+
+
+def hyst_version():
+    for cand in ("/usr/local/bin/hysteria", "/usr/bin/hysteria",
+                 os.path.join(install, "hysteria")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            out, _err, rc = run([cand, "version"], timeout=5)
+            if rc == 0:
+                m = re.search(r"(\d+\.\d+\.\d+)", out)
+                if m:
+                    return m.group(1)
+    return ""
+
+
+def panel_version():
+    for p in (os.path.join(install, "VERSION"), os.path.join(os.path.dirname(self_path), "VERSION"),
+              "/root/catmi/hy2/VERSION", "/opt/hysteria/VERSION", "/etc/hysteria/VERSION"):
+        if os.path.isfile(p):
+            v = read(p).strip().splitlines()
+            if v and v[0].strip():
+                return v[0].strip(), p
+    return "", ""
+
+
+PANEL_VER, PANEL_FILE = panel_version()
+
+HYST_VER = hyst_version()
+
+checks = []
+
+
+# ================================================================ 1) service.running
+def ck_service():
+    if target is None:
+        return check("service.running", "unknown", "服务在运行", scope_note, {"nodes": names},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.17 多节点"))
+    unit = str(target.get("unit") or "")
+    state = str(target.get("state") or "unknown")
+    enabled = str(target.get("enabled") or "unknown")
+    active = bool(target.get("active"))
+    kind = "default" if target_name == "default" else "instance"
+    pid, since = "", ""
+    out, _e, rc = run(["systemctl", "show", "-p", "MainPID", "--value", unit], timeout=4)
+    if rc == 0:
+        pid = out.strip()
+    out, _e, rc = run(["systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", unit], timeout=4)
+    if rc == 0:
+        since = out.strip()
+    ev = {"unit": unit, "unit_kind": kind, "unit_state": state, "enabled": enabled,
+          "main_pid": pid or None, "since": since or None,
+          "unit_mapping": ("default 节点 → 单实例单元 hysteria-server.service"
+                           if kind == "default" else
+                           "命名节点 → 多实例单元 hysteria-server@<名>.service（各节点互不影响）")}
+    fix_start = act("server.node.start", {"name": target_name},
+                    "kctl server node start --name %s" % target_name,
+                    "启动节点", "启动后该节点立刻开始监听端口；不会改动配置/证书")
+    if state == "unknown":
+        return check("service.running", "unknown", "服务在运行",
+                     "读不到 %s 的单元状态（无 systemd / systemctl 不可用 / D-Bus 异常）；"
+                     "不能据此认为它正常" % unit, ev,
+                     look("先确认这台机器有 systemd：systemctl status %s" % unit,
+                          "FEATURES.zh.md §3.17"),
+                     why="节点进程由 systemd 托管；单元没在跑，客户端就一定连不上。",
+                     docs="FEATURES.zh.md §3.17")
+    if active:
+        return check("service.running", "ok", "服务在运行",
+                     "%s is active（%s）" % (unit, ("since " + since) if since else "启动时间读不到"),
+                     ev, {"kind": "none"},
+                     why="节点进程由 systemd 托管；active 才代表它在监听并处理连接。",
+                     docs="FEATURES.zh.md §3.17")
+    if state == "failed":
+        return check("service.running", "error", "服务在运行",
+                     "%s is failed（enabled=%s）：进程启动后崩了，配置错误最常见" % (unit, enabled),
+                     ev, act("server.node.restart", {"name": target_name},
+                             "kctl server node restart --name %s" % target_name,
+                             "重启节点", "重启会短暂断开该节点上的所有在线连接"),
+                     why="节点进程由 systemd 托管；failed 说明它尝试启动过但没能稳定跑起来。",
+                     docs="FEATURES.zh.md §3.17")
+    level = "error" if enabled not in ("enabled", "enabled-runtime") else "warn"
+    detail = ("%s is %s（enabled=%s）：配置在，但服务没在跑" % (unit, state, enabled))
+    if enabled in ("enabled", "enabled-runtime"):
+        detail += "；单元是 enabled 的，机器重启后会自己起来"
+    else:
+        detail += "；单元也没 enabled，开机不会自己起来（建节点不会自动启动）"
+    return check("service.running", level, "服务在运行", detail, ev, fix_start,
+                 why="节点进程由 systemd 托管；停着的节点谁来都连不上。",
+                 docs="FEATURES.zh.md §3.17")
+
+
+checks.append(ck_service())
+
+
+# ================================================================ 2) port.listening
+UDP_PORTS, UDP_ERR = ss_ports("-lnu")
+TCP_PORTS, TCP_ERR = ss_ports("-lnt")
+
+
+def ck_port():
+    if target is None:
+        return check("port.listening", "unknown", "监听端口",
+                     scope_note, {}, look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.1"))
+    listen = str(target.get("listen") or "")
+    hop = target.get("hop") or {}
+    first = int(hop.get("first_port") or 0)
+    ev = {"listen": listen, "first_port": first, "expected_udp": [first] if first else [],
+          "hop": hop, "ss_available": UDP_PORTS is not None}
+    if not first:
+        return check("port.listening", "unknown", "监听端口",
+                     "节点 yaml 的 listen 读不到端口（listen=%r）：可能由 acme/默认值接管，kctl 不猜"
+                     % listen, ev,
+                     look("看一眼 %s" % (target.get("file") or "节点 yaml"),
+                          "FEATURES.zh.md §3.1"),
+                     why="监听端口是客户端拨号的入口；读不到就无法判断连不连得上。",
+                     docs="FEATURES.zh.md §3.1")
+    if UDP_PORTS is None:
+        return check("port.listening", "unknown", "监听端口",
+                     "读不到本机 UDP 监听表（%s），无法判断 %d 是否在监听" % (UDP_ERR, first),
+                     ev, look("手工跑一遍：ss -lnu | grep :%d" % first, "FEATURES.zh.md §3.1"),
+                     why="监听端口是客户端拨号的入口；读不到监听表就无法判断。",
+                     docs="FEATURES.zh.md §3.1")
+    listening = first in UDP_PORTS
+    ev["udp_expected_listening"] = listening
+    ev["udp_in_range"] = sorted(p for p in UDP_PORTS
+                                if first <= p <= first + max(0, int(hop.get("range_length") or 1)) - 1)
+    if not target.get("active"):
+        return check("port.listening", "unknown", "监听端口",
+                     "服务没在运行，端口自然不会监听（先把 service.running 修好，再回来看这一项）",
+                     ev, look("先修「服务在运行」这一项", "FEATURES.zh.md §3.1"),
+                     why="监听只有在服务跑起来之后才有意义；现在判它等于白白误报。",
+                     docs="FEATURES.zh.md §3.1")
+    if listening:
+        extra = ""
+        if hop.get("enabled"):
+            extra = ("；跳跃区间 %s 里内核只绑首端口，其余端口靠 PREROUTING REDIRECT 到首端口"
+                     % (hop.get("range") or ""))
+        return check("port.listening", "ok", "监听端口",
+                     "ss 显示 UDP :%d 正在监听（配置 listen=%s）%s" % (first, listen, extra),
+                     ev, {"kind": "none"},
+                     why="监听端口是客户端拨号的入口；UDP 在听，握手才有机会成功。",
+                     docs="FEATURES.zh.md §3.1")
+    detail = "服务是 active 的，但 ss 里没有 UDP :%d（配置 listen=%s）" % (first, listen)
+    if first in (TCP_PORTS or ()):
+        detail += "；该端口只有 TCP 在听（Hysteria 走 UDP，TCP 不算数）"
+    return check("port.listening", "error", "监听端口", detail, ev,
+                 act("server.node.restart", {"name": target_name},
+                     "kctl server node restart --name %s" % target_name,
+                     "重启节点", "重启会短暂断开该节点上的所有在线连接"),
+                 why="监听端口是客户端拨号的入口；服务在跑却没在听，客户端 100% 连不上。",
+                 docs="FEATURES.zh.md §3.1")
+
+
+checks.append(ck_port())
+
+
+# ================================================================ 3) firewall.first_port
+FW_BACKEND = str(fw.get("backend") or "")
+FW_BACKENDS = [str(x) for x in (fw.get("backends_active") or [])]
+FW_NODES = {str(x.get("name")): x for x in (fw.get("nodes") or []) if isinstance(x, dict)}
+
+
+def ck_firewall_first():
+    if target is None:
+        return check("firewall.first_port", "unknown", "首端口已放行", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.2.1"))
+    nfw = target.get("firewall") or {}
+    first = int((target.get("hop") or {}).get("first_port") or 0)
+    open_ = nfw.get("first_port_open")
+    backend = str(nfw.get("backend") or FW_BACKEND or "")
+    ev = {"port": first, "first_port_open": open_, "backend": backend,
+          "backends_active": FW_BACKENDS,
+          "ufw_active": bool((fw.get("active") or {}).get("ufw")),
+          "nftables_active": bool((fw.get("active") or {}).get("nftables")),
+          "iptables_active": bool((fw.get("active") or {}).get("iptables")),
+          "auto_rules": nfw.get("auto_rules") or [],
+          # nft 语义事实：nft 的 accept 不是终态（policy drop / 端口 drop 会盖住独立表里的 accept）
+          "nft_blocked": bool(fw.get("nft_blocked")),
+          "nft_shadow": fw.get("nft_shadow"),
+          "notes": (fw.get("notes") or [])[:6]}
+    if not first:
+        return check("firewall.first_port", "unknown", "首端口已放行",
+                     "读不到节点端口，无法判断放行状态", ev,
+                     look("先修「监听端口」这一项", "FEATURES.zh.md §3.2.1"),
+                     why="云主机默认只开很少的端口；没放行的话包在主机门口就被丢了。",
+                     docs="FEATURES.zh.md §3.2.1")
+    fix_allow = act("server.firewall.allow", {"node": target_name, "port": first, "proto": "udp"},
+                    "kctl server firewall allow --port %d --proto udp" % first,
+                    "放行 UDP %d" % first,
+                    "只改本机防火墙（ufw/nft/iptables），不动配置、不重启服务；"
+                    "云安全组在主机之外，仍需你手工放行")
+    if backend in ("", "none"):
+        # 非 root 时 ufw/nft 本来就读不到：这时候说"没有防火墙"是**假结论**，必须标 unknown。
+        if os.geteuid() != 0:
+            return check("firewall.first_port", "unknown", "首端口已放行",
+                         "非 root 运行：ufw status / nft list 读不到，判断不了首端口是否放行"
+                         "（用 root 再跑一次）", ev,
+                         look("root 下跑一次体检，或手工 ufw status | grep %d" % first,
+                              "FEATURES.zh.md §3.2.1"),
+                         why="云主机默认只开很少的端口；读不到防火墙就没法判断，不能当正常。",
+                         docs="FEATURES.zh.md §3.2.1")
+        level = "warn" if backend == "none" else "unknown"
+        detail = ("本机没有生效的主机防火墙（ufw/nft/iptables 都没检测到）；"
+                  "端口是否可达取决于云安全组" if backend == "none" else
+                  "读不到防火墙后端，无法判断首端口是否放行")
+        return check("firewall.first_port", level, "首端口已放行", detail, ev,
+                     look("到云控制台安全组确认 UDP %d 已放行" % first, "FEATURES.zh.md §3.2.1"),
+                     why="云主机默认只开很少的端口；主机防火墙与云安全组两道门都要开。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if open_ is True:
+        detail = "UDP %d 已被本机防火墙放行（后端=%s）" % (first, backend)
+        if backend == "multiple":
+            detail += "；注意本机同时有多个后端生效（%s），判定按并集" % "+".join(FW_BACKENDS)
+        # nft 单独生效时，nft 的 accept 不是终态 → 放行可能是假象（黄标，不是红标）
+        if backend == "nftables" and fw.get("nft_blocked"):
+            return check("firewall.first_port", "warn", "首端口已放行",
+                         detail + "；但 nft 里有 policy drop / 针对端口的 drop 规则："
+                         "nft 独立表里的 accept 盖不过别的表，实际可能仍然不通", ev,
+                         cmd("nft list ruleset | grep -n -E 'policy drop|dport %d'" % first,
+                             "先确认是哪条规则在挡（只读命令）",
+                             "只读命令；确认后手工调整那条 drop 规则，kctl 不会替你删别人的规则"),
+                         why="云主机默认只开很少的端口；nft 语义下 accept 不是终态。",
+                         docs="FEATURES.zh.md §3.2.1")
+        return check("firewall.first_port", "ok", "首端口已放行", detail, ev, {"kind": "none"},
+                     why="云主机默认只开很少的端口；主机这一道已经放行。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if open_ is False:
+        return check("firewall.first_port", "error", "首端口已放行",
+                     "UDP %d 没有在本机防火墙上放行（后端=%s）：客户端连不上" % (first, backend),
+                     ev, fix_allow,
+                     why="云主机默认只开很少的端口；没放行的话包在主机门口就被丢了。",
+                     docs="FEATURES.zh.md §3.2.1")
+    return check("firewall.first_port", "unknown", "首端口已放行",
+                 "防火墙探测没有给出首端口判定（first_port_open=None），不猜", ev,
+                 look("手工看：ufw status / nft list ruleset", "FEATURES.zh.md §3.2.1"),
+                 why="云主机默认只开很少的端口；读不到就无法判断。",
+                 docs="FEATURES.zh.md §3.2.1")
+
+
+checks.append(ck_firewall_first())
+
+
+# ================================================================ 4) firewall.range_hint
+def ck_firewall_range():
+    if target is None:
+        return check("firewall.range_hint", "unknown", "跳跃区间整段放行", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.2.1"))
+    hop = target.get("hop") or {}
+    nfw = target.get("firewall") or {}
+    first = int(hop.get("first_port") or 0)
+    rng = str(hop.get("range") or "")
+    backend = str(nfw.get("backend") or FW_BACKEND or "")
+    ev = {"hop_enabled": bool(hop.get("enabled")), "range": rng, "first_port": first,
+          "hop_range_open": nfw.get("hop_range_open"), "first_port_open": nfw.get("first_port_open"),
+          "backend": backend,
+          "why_host_needs_first_only": ("端口跳跃的 REDIRECT 由内核在 nat/PREROUTING 里做，"
+                                        "nat 先于 filter/INPUT：宿主防火墙只需放行首端口；"
+                                        "但云安全组/NAT 网关在主机之外，会被先丢包，必须放行整段 UDP")}
+    if not hop.get("enabled"):
+        return check("firewall.range_hint", "ok", "跳跃区间整段放行",
+                     "节点是单端口（%s），不需要整段放行" % (str(target.get("listen") or "?")),
+                     ev, {"kind": "none"},
+                     why="只有开了端口跳跃才涉及区间；单端口没有这个问题。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if nfw.get("first_port_open") is None:
+        return check("firewall.range_hint", "unknown", "跳跃区间整段放行",
+                     "连首端口是否放行都读不到（见「首端口已放行」），区间判定没有意义", ev,
+                     look("先让「首端口已放行」这一项能读到判定", "FEATURES.zh.md §3.2.1"),
+                     why="跳跃区间靠整段可达；首端口都判不了就不用谈整段。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if nfw.get("hop_range_open") is None:
+        return check("firewall.range_hint", "unknown", "跳跃区间整段放行",
+                     "读不到区间放行判定（防火墙探测没有给出 hop_range_open），不猜", ev,
+                     look("手工看：ufw status | grep %s" % (rng or "<区间>"),
+                          "FEATURES.zh.md §3.2.1"),
+                     why="跳跃区间靠整段可达；读不到就无法判断。",
+                     docs="FEATURES.zh.md §3.2.1")
+    if nfw.get("hop_range_open"):
+        return check("firewall.range_hint", "ok", "跳跃区间整段放行",
+                     "%s 整段放行（后端=%s）；宿主本来只需首端口，你放全了更省事" % (rng, backend),
+                     ev, {"kind": "none"},
+                     why="跳跃区间靠整段可达；放全了不会坏事。",
+                     docs="FEATURES.zh.md §3.2.1")
+    # 只提示：宿主侧确实只需首端口，真正需要整段的是云安全组 → 黄标不是红标
+    host_ok = nfw.get("first_port_open") is True
+    detail = ("区间 %s 没有在宿主防火墙整段放行；" % rng) + (
+        "宿主侧仍可用（只需首端口 + 内核 REDIRECT），但**云安全组必须整段放行 UDP**，"
+        "否则客户端跳到其它端口时会被丢，表现为 QUIC 握手超时" if host_ok else
+        "连首端口都没放行（见「首端口已放行」），先把首端口修好")
+    fix = (act("server.firewall.allow", {"node": target_name, "port": first, "proto": "udp"},
+               "kctl server firewall allow --port %d --proto udp" % first,
+               "放行首端口 UDP %d" % first,
+               "只改本机防火墙；云安全组在主机之外，仍需你手工放行整段")
+           if backend not in ("", "none") and not host_ok else
+           look("宿主侧不必整段；到云控制台安全组放行 UDP %s（整段）" % rng,
+                "FEATURES.zh.md §3.2.1 端口跳跃 × 防火墙"))
+    return check("firewall.range_hint", "warn", "跳跃区间整段放行", detail, ev, fix,
+                 why="端口跳跃会让客户端换端口；云安全组不认内核的 REDIRECT，只认它自己放行的范围。",
+                 docs="FEATURES.zh.md §3.2.1")
+
+
+checks.append(ck_firewall_range())
+
+
+# ================================================================ 5) cert.mode（含 cert.stale）
+def ck_cert_mode():
+    if target is None:
+        return check("cert.mode", "unknown", "证书模式与副本新鲜度", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.5"))
+    cert = str(target.get("cert") or "")
+    mode = str(target.get("cert_mode") or "")
+    stale = target.get("cert_stale")
+    ev = {"cert": cert, "mode": mode, "source": target.get("cert_source") or "",
+          "source_guessed": bool(target.get("cert_source_guessed")),
+          "source_missing": bool(target.get("cert_source_missing")),
+          "stale": stale, "is_symlink": bool(target.get("cert_mode") == "link")}
+    if not cert:
+        return check("cert.mode", "unknown", "证书模式与副本新鲜度",
+                     "节点 yaml 里没有 cert 字段（可能由 acme/内核自签提供），kctl 不猜", ev,
+                     look("看节点 yaml 的 tls 段：%s" % (target.get("file") or "?"),
+                          "FEATURES.zh.md §3.5"),
+                     why="证书决定 TLS 握手能不能过；读不到证书路径就无法判断。",
+                     docs="FEATURES.zh.md §3.5")
+    if mode in ("", "unknown"):
+        return check("cert.mode", "unknown", "证书模式与副本新鲜度",
+                     "认不出证书模式（既不是 link 也没有 certmeta 元数据），不猜", ev,
+                     look("kctl server certs 里看这份证书的来源", "FEATURES.zh.md §3.5.1"),
+                     why="copy 副本不跟随续期，link 才跟随；认不出就没法告诉你续期后会不会失效。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "missing" or target.get("cert_source_missing"):
+        src = str(target.get("cert_source") or "")
+        return check("cert.mode", "error", "证书模式与副本新鲜度",
+                     "证书源路径不存在（%s）：link 断了或源文件被删，节点启动/握手会失败"
+                     % (src or cert), ev,
+                     cmd("ls -l %s" % (cert or "<证书路径>"), "先确认证书文件还在不在",
+                         "只读命令；确认源被删后重建节点/重新签发证书"),
+                     why="证书是 TLS 的根；证书文件不在，握手必然失败。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if stale is True:
+        src = str(target.get("cert_source") or "<源证书>")
+        return check("cert.mode", "warn", "证书模式与副本新鲜度",
+                     "副本已落后于源证书：源续期过了，/etc/hysteria 里还是旧内容（客户端可能报证书过期）",
+                     ev,
+                     cmd("install -m 0644 %s %s && kctl server node restart --name %s"
+                         % (src, cert, target_name),
+                         "把源证书重新复制过来并重启节点",
+                         "只改证书副本并重启该节点（会短暂断开连接）；或改用 --cert-mode link 一劳永逸"),
+                     why="copy 副本不跟随续期；续期后不重新复制，客户端会看到过期证书。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "copy":
+        return check("cert.mode", "ok", "证书模式与副本新鲜度",
+                     "copy 副本与源一致；但它**不跟随续期**，源续期后要重新复制（建节点时用 --cert-mode link 可一劳永逸）",
+                     ev,
+                     cmd("kctl server certs", "看全部证书的 copy/link 与新鲜度",
+                         "只读命令，不改任何文件"),
+                     why="copy 副本不跟随续期；link 直引源证书才会自动跟随。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "link":
+        return check("cert.mode", "ok", "证书模式与副本新鲜度",
+                     "link 直引源证书（%s），续期自动跟随" % (target.get("cert_source") or "?"),
+                     ev, {"kind": "none"},
+                     why="link 直引源证书，续期自动跟随，不会出现旧副本。",
+                     docs="FEATURES.zh.md §3.5.1")
+    if mode == "selfsigned":
+        return check("cert.mode", "ok", "证书模式与副本新鲜度",
+                     "自签证书（不在续期链路上，没有副本落后问题）", ev, {"kind": "none"},
+                     why="自签证书由本机生成，不涉及续期复制。",
+                     docs="FEATURES.zh.md §3.5")
+    return check("cert.mode", "ok", "证书模式与副本新鲜度", "证书模式 %s，未发现副本落后" % mode,
+                 ev, {"kind": "none"},
+                 why="证书模式决定续期链路；当前未发现异常。",
+                 docs="FEATURES.zh.md §3.5")
+
+
+checks.append(ck_cert_mode())
+
+
+# ================================================================ 6) cert.readable
+def ck_cert_readable():
+    if target is None:
+        return check("cert.readable", "unknown", "服务用户能读证书/私钥", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.5"))
+    crt = target.get("cert_readable_by_service")
+    key = target.get("cert_key_readable_by_service")
+    cert = str(target.get("cert") or "")
+    ev = {"cert": cert, "cert_readable_by_service": crt,
+          "cert_key_readable_by_service": key,
+          "service_user": "hysteria（或 HY2_SERVICE_USER）"}
+    if not cert:
+        return check("cert.readable", "unknown", "服务用户能读证书/私钥",
+                     "节点 yaml 里没有 cert 字段，不知道要检查哪份文件", ev,
+                     look("看节点 yaml 的 tls 段", "FEATURES.zh.md §3.5"),
+                     why="服务用户读不到证书/私钥，节点起来也会 FATAL 退出。",
+                     docs="FEATURES.zh.md §3.5")
+    if crt is None and key is None:
+        _why_none = ("当前不是 root：切不到服务用户身份去试读（用 root 跑一次）"
+                     if os.geteuid() != 0 else
+                     "缺 setpriv/runuser，或机器上没有 hysteria 用户")
+        return check("cert.readable", "unknown", "服务用户能读证书/私钥",
+                     "无法以服务用户身份试读（%s）：不知道读不读得到，不填默认值" % _why_none, ev,
+                     look("root 下手工：setpriv --reuid hysteria --regid hysteria --clear-groups "
+                          "test -r %s" % (cert or "<证书>"), "FEATURES.zh.md §3.5"),
+                     why="hysteria 以服务用户身份运行；它读不到的证书等于没有证书。",
+                     docs="FEATURES.zh.md §3.5")
+    bad = []
+    if crt is False:
+        bad.append("证书")
+    if key is False:
+        bad.append("私钥")
+    if bad:
+        return check("cert.readable", "error", "服务用户能读证书/私钥",
+                     "hysteria 用户读不到%s：节点会启动失败（FATAL 读文件失败）" % "与".join(bad), ev,
+                     cmd("setfacl -m u:hysteria:r-- %s" % (cert or "<证书>"),
+                         "给服务用户补读权限",
+                         "只改文件 ACL，不重启；改完重启节点才生效"
+                         "（私钥还需要 chown root:hysteria + chmod 640）"),
+                     why="hysteria 以服务用户身份运行；它读不到的证书等于没有证书。",
+                     docs="FEATURES.zh.md §3.5")
+    detail = "hysteria 用户可以读证书与私钥"
+    if crt is None or key is None:
+        detail += "（其中%s的判定缺失：试读工具不可用）" % ("证书" if crt is None else "私钥")
+    return check("cert.readable", "ok", "服务用户能读证书/私钥", detail, ev, {"kind": "none"},
+                 why="hysteria 以服务用户身份运行；读得到才轮得到握手。",
+                 docs="FEATURES.zh.md §3.5")
+
+
+checks.append(ck_cert_readable())
+
+
+# ================================================================ 7) ech.config
+def ck_ech():
+    if target is None:
+        return check("ech.config", "unknown", "ECH 配置", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.4"))
+    ech = target.get("ech") or {}
+    enabled = bool(ech.get("enabled"))
+    ev = {"enabled": enabled, "key_path": ech.get("key_path") or "",
+          "parse_ok": ech.get("parse_ok"), "public_name": ech.get("public_name") or "",
+          "config_list_len": len(str(ech.get("config_list") or "")),
+          "config_list_source": ech.get("config_list_source") or ""}
+    if not enabled:
+        return check("ech.config", "ok", "ECH 配置", "未开启 ECH（无需检查）", ev, {"kind": "none"},
+                     why="ECH 是可选项；没开就没有可坏的地方。",
+                     docs="FEATURES.zh.md §3.4")
+    kp = str(ech.get("key_path") or "")
+    if kp and os.path.isfile(kp) and not os.access(kp, os.R_OK):
+        return check("ech.config", "unknown", "ECH 配置",
+                     "ECH 已配置，但当前用户读不到密钥 pem（%s）：判断不了 configList" % kp, ev,
+                     look("root 下跑一次体检；或看该 pem 的权限" , "FEATURES.zh.md §3.4.3"),
+                     why="ECH 参数在 pem 里；读不到就不能说它好或坏。",
+                     docs="FEATURES.zh.md §3.4.3")
+    if not kp or not os.path.isfile(kp):
+        return check("ech.config", "warn", "ECH 配置",
+                     "ECH 已配置但密钥文件不存在（%s）：内核会启动失败/回退" % (kp or "空"),
+                     ev, look("看节点 yaml 的 ech.keyPath；文件丢了要重建节点重新生成",
+                              "FEATURES.zh.md §3.4.3"),
+                     why="ECH 开启时内核要读 keyPath 里的密钥；读不到会 FATAL。",
+                     docs="FEATURES.zh.md §3.4.3")
+    if not ech.get("config_list"):
+        return check("ech.config", "warn", "ECH 配置",
+                     "ech 已配置，但没能从 pem 里取到 ECH CONFIGS 块：客户端拿不到 configList",
+                     ev, look("看 pem 里是否有 BEGIN ECH CONFIGS 块；没有就重建节点（--ech-mode own）",
+                              "FEATURES.zh.md §3.4.3"),
+                     why="客户端要拿 configList 才能加密 SNI；服务端 pem 里没有就等于没发布。",
+                     docs="FEATURES.zh.md §3.4.3")
+    if ech.get("parse_ok") is False:
+        return check("ech.config", "warn", "ECH 配置",
+                     "ECH configList 解析失败（形状不对）：客户端可能握手失败或退回明文 SNI", ev,
+                     look("重建节点（--ech-mode own）让内核重新生成 configList",
+                          "FEATURES.zh.md §3.4"),
+                     why="configList 是客户端加密 SNI 的参数；解不出来就用不了。",
+                     docs="FEATURES.zh.md §3.4")
+    pn = str(ech.get("public_name") or "")
+    return check("ech.config", "ok", "ECH 配置",
+                 "ECH configList 解析成功；public_name=%s（外层幌子域名）" % (pn or "未读到"),
+                 ev, {"kind": "none"},
+                 why="ECH 加密 SNI；解析成功说明客户端能拿到可用参数。",
+                 docs="FEATURES.zh.md §3.4")
+
+
+checks.append(ck_ech())
+
+
+# ================================================================ 8) obfs
+def ck_obfs():
+    if target is None:
+        return check("obfs", "unknown", "obfs 混淆", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.3"))
+    ob = target.get("obfs") or {}
+    enabled = bool(ob.get("enabled"))
+    typ = str(ob.get("type") or "")
+    pwd = bool(ob.get("password_set"))
+    ev = {"enabled": enabled, "type": typ, "password_set": pwd}   # 只报布尔，绝不回显口令
+    if not enabled:
+        return check("obfs", "ok", "obfs 混淆", "未开启 obfs（无需检查）", ev, {"kind": "none"},
+                     why="obfs 是可选项；没开就没有可坏的地方。",
+                     docs="FEATURES.zh.md §3.3")
+    if typ in ("", "none"):
+        return check("obfs", "warn", "obfs 混淆",
+                     "obfs 段存在但没有 type：内核/客户端都会拒绝", ev,
+                     look("看节点 yaml 的 obfs 段", "FEATURES.zh.md §3.3"),
+                     why="obfs 靠 type+password 一起工作；缺一个就握不上手。",
+                     docs="FEATURES.zh.md §3.3")
+    if not pwd:
+        return check("obfs", "error", "obfs 混淆",
+                     "%s 已开启但没设密码：客户端与服务端都连不上" % typ, ev,
+                     look("重建节点时带 --obfs <密码>", "FEATURES.zh.md §3.3"),
+                     why="salamander 混淆必须有密码；缺密码等于这把钥匙是空的。",
+                     docs="FEATURES.zh.md §3.3")
+    return check("obfs", "ok", "obfs 混淆", "%s 已开启，密码已设置（不回显）" % typ, ev,
+                 {"kind": "none"},
+                 why="obfs 掩盖 QUIC 特征；配置齐全就没问题。",
+                 docs="FEATURES.zh.md §3.3")
+
+
+checks.append(ck_obfs())
+
+
+# ================================================================ 9) hop.conflict
+def ck_hop_conflict():
+    if target is None:
+        return check("hop.conflict", "unknown", "跳跃区间不冲突", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.2"))
+    hop = target.get("hop") or {}
+    ev = {"hop_enabled": bool(hop.get("enabled")), "range": hop.get("range") or "",
+          "first_port": hop.get("first_port") or 0}
+    if not hop.get("enabled"):
+        return check("hop.conflict", "ok", "跳跃区间不冲突",
+                     "节点是单端口（%s），没有区间可冲突" % (str(hop.get("first_port") or "")),
+                     ev, {"kind": "none"},
+                     why="只有开了端口跳跃才涉及区间冲突。",
+                     docs="FEATURES.zh.md §3.2")
+    lo = int(hop.get("first_port") or 0)
+    hi = lo + int(hop.get("range_length") or 1) - 1
+    overlaps = []
+    for n2 in nodes:
+        if str(n2.get("name")) == target_name:
+            continue
+        h2 = n2.get("hop") or {}
+        f2 = int(h2.get("first_port") or 0)
+        if not f2:
+            continue
+        l2 = f2 + int(h2.get("range_length") or 1) - 1
+        if not (hi < f2 or l2 < lo):
+            overlaps.append({"node": str(n2.get("name")), "range": "%d-%d" % (f2, l2)})
+    ev["other_node_overlaps"] = overlaps
+    if overlaps:
+        return check("hop.conflict", "error", "跳跃区间不冲突",
+                     "区间 %d-%d 与其它节点重叠：%s（同一台机器上两个节点抢同一批端口）"
+                     % (lo, hi, "、".join("%s(%s)" % (o["node"], o["range"]) for o in overlaps)),
+                     ev,
+                     look("改其中一个节点的跳跃区间（重建节点时换 --hop 或 --hop-count）",
+                          "FEATURES.zh.md §3.2"),
+                     why="同一台机器上区间重叠，两个节点会抢同一批端口，谁先起谁赢。",
+                     docs="FEATURES.zh.md §3.2")
+    if UDP_PORTS is None:
+        return check("hop.conflict", "unknown", "跳跃区间不冲突",
+                     "与本机其它节点的区间不重叠；但读不到监听表（%s），没法判断其它进程占用"
+                     % UDP_ERR, ev,
+                     look("手工跑：ss -lnu | grep -E ':(%d|%d)'" % (lo, hi),
+                          "FEATURES.zh.md §3.2"),
+                     why="跳跃区间里如果有别的进程在收包，跳到那些端口就废了。",
+                     docs="FEATURES.zh.md §3.2")
+    udp_in = sorted(p for p in UDP_PORTS if lo < p <= hi)    # lo 是本节点自己的首端口
+    tcp_in = sorted(p for p in (TCP_PORTS or ()) if lo <= p <= hi)
+    ev["udp_occupied_in_range"] = udp_in[:20]
+    ev["tcp_listening_in_range"] = tcp_in[:20]
+    if udp_in:
+        return check("hop.conflict", "error", "跳跃区间不冲突",
+                     "区间 %d-%d 里这些 UDP 端口已经被别的进程监听：%s（客户端跳到这些端口时包会被别人先收走）"
+                     % (lo, hi, "、".join(str(p) for p in udp_in[:8])), ev,
+                     look("先确认这些端口属于谁（ss -lnup 需 root，或逐个 ss -lnu | grep）",
+                          "FEATURES.zh.md §3.2"),
+                     why="跳跃靠整段端口；区间里被别人占着，等于随机丢包。",
+                     docs="FEATURES.zh.md §3.2")
+    if tcp_in:
+        return check("hop.conflict", "warn", "跳跃区间不冲突",
+                     "区间 %d-%d 里有 TCP 监听（%s）；Hysteria 走 UDP，不算冲突，但同一端口号被别的程序"
+                     "占着时排障容易看错" % (lo, hi, "、".join(str(p) for p in tcp_in[:8])), ev,
+                     {"kind": "none"},
+                     why="TCP 与 UDP 是两套端口空间；这里只提醒，不影响 HY2。",
+                     docs="FEATURES.zh.md §3.2")
+    return check("hop.conflict", "ok", "跳跃区间不冲突",
+                 "区间 %d-%d 没有与其它节点/本机监听冲突" % (lo, hi), ev, {"kind": "none"},
+                 why="跳跃靠整段端口；没人抢就稳。",
+                 docs="FEATURES.zh.md §3.2")
+
+
+checks.append(ck_hop_conflict())
+
+
+# ================================================================ 10) ipv6.quic
+def ck_ipv6():
+    if target is None:
+        return check("ipv6.quic", "unknown", "IPv6 / QUIC 源地址", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.1.1"))
+    v6 = target.get("ipv6") or {}
+    risk = str(v6.get("quic_risk") or "unknown")
+    ev = {"quic_risk": risk, "listen_host_kind": v6.get("listen_host_kind"),
+          "globals": v6.get("globals") or [], "addr_v6_effective": v6.get("addr_v6_effective"),
+          "kernel_src_v6": v6.get("kernel_src_v6"),
+          "os_src_mismatch": v6.get("os_src_mismatch"),
+          "hysteria_version": v6.get("hysteria_version"),
+          "oob_src_preserved": v6.get("oob_src_preserved")}
+    why = "多 IPv6 的机器上，内核挑的回包源地址可能与客户端拨号的目标地址不一致，QUIC 就会握手超时。"
+    docs = "FEATURES.zh.md §3.1.1"
+    if risk == "ok":
+        return check("ipv6.quic", "ok", "IPv6 / QUIC 源地址", str(v6.get("quic_risk_note") or "无 v6 源地址错配风险"),
+                     ev, {"kind": "none"}, why=why, docs=docs)
+    if risk == "no_v6_route":
+        return check("ipv6.quic", "warn", "IPv6 / QUIC 源地址",
+                     str(v6.get("quic_risk_note") or "本机没有可用的全局 IPv6：v6 客户端连不上"), ev,
+                     {"kind": "none", "hint": "如果你只用 v4，把客户端地址改成 v4 即可；要用 v6 先修 v6 路由",
+                      "look_at": "FEATURES.zh.md §3.1.1"},
+                     why=why, docs=docs)
+    if risk == "os_src_mismatch_mitigated":
+        return check("ipv6.quic", "warn", "IPv6 / QUIC 源地址",
+                     str(v6.get("quic_risk_note") or
+                         "本机有多个全局 IPv6，内核默认回包源地址只有一个；"
+                         "hysteria 的 OOB 机制已实测能保留回包源地址，属于黄标"), ev,
+                     cmd(str(v6.get("fix_hint") or
+                             "ip -6 route replace default via <GW> dev <DEV> src <节点对外 v6>"),
+                         "固定 v6 默认路由的源地址（可选）",
+                         "改的是本机 v6 默认路由的 src，会影响本机所有 v6 出包；"
+                         "hysteria v2.12.3 起 OOB 已缓解，非必需"),
+                     why=why, docs=docs)
+    if risk == "src_mismatch":
+        return check("ipv6.quic", "warn", "IPv6 / QUIC 源地址",
+                     str(v6.get("quic_risk_note") or "内核回包源地址与节点地址不一致"), ev,
+                     cmd(str(v6.get("fix_hint") or
+                             "ip -6 route replace default via <GW> dev <DEV> src <节点对外 v6>"),
+                         "固定 v6 默认路由的源地址",
+                         "改的是本机 v6 默认路由的 src，会影响本机所有 v6 出包"),
+                     why=why, docs=docs)
+    return check("ipv6.quic", "unknown", "IPv6 / QUIC 源地址",
+                 "读不到 IPv6 源地址判定（quic_risk=%s），不猜" % risk, ev,
+                 look("看 kctl server nodes --json 里该节点的 ipv6 块", docs),
+                 why=why, docs=docs)
+
+
+checks.append(ck_ipv6())
+
+
+# ================================================================ 11) relay.state
+def ck_relay():
+    rl = relay_doc.get("relay") or {}
+    svc = relay_doc.get("service") or {}
+    srv = relay_doc.get("server") or {}
+    count = int(rl.get("count") or 0)
+    pending = int(rl.get("pending_count") or 0)
+    active = str(svc.get("active") or "unknown")
+    unit_present = bool(svc.get("unit_file_present"))
+    ev = {"count": count, "applied_count": int(rl.get("applied_count") or 0),
+          "pending_count": pending, "pending_apply": bool(rl.get("pending_apply")),
+          "unit": str(svc.get("unit") or ""), "unit_file": str(svc.get("unit_file") or ""),
+          "unit_file_present": unit_present, "unit_active": active,
+          "unit_enabled": str(svc.get("enabled") or "unknown"),
+          "server_conf_present": bool(srv.get("present")),
+          "server_addr_set": bool(srv.get("addr")), "server_auth_set": bool(srv.get("auth_set")),
+          "server_source": str(srv.get("source") or ""), "ready": bool(relay_doc.get("ready"))}
+    why = "中继是「本地端口 → 服务端内网」的转发；映射写了不 apply、或中继客户端没跑，转发就不生效。"
+    docs = "FEATURES.zh.md §3.15"
+    fix_apply = act("server.relay.apply", {},
+                    "kctl server relay apply",
+                    "应用映射（重新生成并重启中继客户端）",
+                    "会重写 client-relay.yaml 并重启 hysteria-relayclient.service，"
+                    "短暂断开经中继转发的连接；失败会自动回滚")
+    if count == 0:
+        return check("relay.state", "ok", "中继状态", "没有中继映射（未使用中继功能）", ev,
+                     {"kind": "none"}, why=why, docs=docs)
+    if not unit_present:
+        return check("relay.state", "error", "中继状态",
+                     "有 %d 条中继映射，但没有 hysteria-relayclient.service 单元文件：映射不会生效" % count,
+                     ev, fix_apply, why=why, docs=docs)
+    if active != "active":
+        return check("relay.state", "error", "中继状态",
+                     "中继客户端单元是 %s（有 %d 条映射）：经中继的转发目前不通" % (active, count),
+                     ev, fix_apply, why=why, docs=docs)
+    if not (srv.get("addr") and srv.get("auth_set")):
+        return check("relay.state", "error", "中继状态",
+                     "relay-server.conf 没就绪（缺 %s）：中继客户端连不上服务端"
+                     % "、".join(x for x, ok in (("RS_ADDR", bool(srv.get("addr"))),
+                                                 ("RS_AUTH", bool(srv.get("auth_set")))) if not ok),
+                     ev,
+                     look("到「中继与分流」向导第 1 步填服务端地址（或 kctl server relay server set --addr H:P --auth PWD）",
+                          "FEATURES.zh.md §3.26"),
+                     why=why, docs=docs)
+    if pending:
+        return check("relay.state", "warn", "中继状态",
+                     "有 %d 条映射还没应用（relay.conf 里有、client-relay.yaml 里没有）" % pending,
+                     ev, fix_apply, why=why, docs=docs)
+    return check("relay.state", "ok", "中继状态",
+                 "%d 条映射都已应用，中继客户端 active" % count, ev, {"kind": "none"},
+                 why=why, docs=docs)
+
+
+checks.append(ck_relay())
+
+
+# ================================================================ 12) auth.users
+def ck_auth():
+    if target is None:
+        return check("auth.users", "unknown", "认证与用户", scope_note, {},
+                     look("先建一个节点，或指定 --name", "FEATURES.zh.md §3.27"))
+    a = target.get("auth") or {}
+    typ = str(a.get("type") or "")
+    pwd = bool(a.get("password_set"))
+    users = a.get("users") if isinstance(a.get("users"), list) else []
+    n_users = int(a.get("user_count") or len(users))
+    ev = {"type": typ, "password_set": pwd, "user_count": n_users,
+          "users": [str(x) for x in users][:20],          # 只有用户名，绝不含口令
+          "users_truncated": len(users) > 20}
+    why = "认证是入口的钥匙；没有有效凭据，客户端就是连上也会被拒。"
+    docs = "FEATURES.zh.md §3.27"
+    if typ == "userpass":
+        if n_users == 0:
+            return check("auth.users", "warn", "认证与用户",
+                         "认证方式是 userpass，但一个用户都没有：谁都连不上", ev,
+                         look("在内核面板给该节点加用户（或重建节点时设置 userpass）", docs),
+                         why=why, docs=docs)
+        return check("auth.users", "ok", "认证与用户",
+                     "userpass：%d 个用户（%s）" % (n_users, "、".join(str(x) for x in users[:5])
+                                                   + ("…" if len(users) > 5 else "")),
+                     ev, {"kind": "none"}, why=why, docs=docs)
+    if typ in ("password", "") and pwd:
+        return check("auth.users", "ok", "认证与用户",
+                     "密码认证已设置（单口令；没法按用户区分流量）", ev, {"kind": "none"},
+                     why=why, docs=docs)
+    if typ in ("password", "") and not pwd:
+        return check("auth.users", "warn", "认证与用户",
+                     "没有读到有效认证口令（auth.type=%s，password_set=false）：客户端会被拒/内核可能拒启"
+                     % (typ or "空"), ev,
+                     look("看节点 yaml 的 auth 段，或重建节点时设置口令", docs),
+                     why=why, docs=docs)
+    if typ == "external":
+        return check("auth.users", "ok", "认证与用户",
+                     "external 认证（由外部 HTTP 服务校验，节点侧没有用户表）", ev, {"kind": "none"},
+                     why=why, docs=docs)
+    return check("auth.users", "unknown", "认证与用户",
+                 "认不出认证方式（auth.type=%r），不猜" % typ, ev,
+                 look("看节点 yaml 的 auth 段", docs), why=why, docs=docs)
+
+
+checks.append(ck_auth())
+
+
+# ================================================================ 13) disk.space
+def ck_disk():
+    targets = [("etc", etc), ("install", install)]
+    ev = {"threshold_mb": 200, "paths": {}}
+    seen = {}
+    free_mb = None
+    for label, p in targets:
+        try:
+            u = shutil.disk_usage(p)
+        except Exception as e:                        # noqa: BLE001
+            ev["paths"][label] = {"path": p, "error": str(e)[:120]}
+            continue
+        info = {"path": p, "total_mb": round(u.total / 1048576), "free_mb": round(u.free / 1048576),
+                "used_pct": round(u.used * 100.0 / u.total, 1) if u.total else None,
+                "device": (os.stat(p).st_dev if os.path.exists(p) else None)}
+        ev["paths"][label] = info
+        free_mb = info["free_mb"] if free_mb is None else min(free_mb, info["free_mb"])
+    ev["free_mb"] = free_mb
+    if free_mb is None:
+        return check("disk.space", "unknown", "磁盘空间",
+                     "读不到 /etc/hysteria 与安装目录所在分区（df 失败：%s）" % "、".join(
+                         "%s=%s" % (k, v.get("error")) for k, v in ev["paths"].items()),
+                     ev, look("手工看：df -h /etc/hysteria %s" % install, "FEATURES.zh.md §3.28"),
+                     why="证书续期、ECH 密钥、日志都要落盘；分区满了会写失败并让节点起不来。",
+                     docs="FEATURES.zh.md §3.28")
+    why = "证书续期、ECH 密钥、日志都要落盘；分区满了会写失败并让节点起不来。"
+    if free_mb < 200:
+        return check("disk.space", "warn", "磁盘空间",
+                     "剩余空间不足 200MB（最紧的分区只剩 %dMB）" % free_mb, ev,
+                     cmd("journalctl --vacuum-size=200M",
+                         "清掉多余的系统日志（可直接复制执行）",
+                         "只删旧 journal 日志，不动 /etc/hysteria；执行前先 journalctl --disk-usage 看占用"),
+                     why=why, docs="FEATURES.zh.md §3.28")
+    return check("disk.space", "ok", "磁盘空间",
+                 "最紧的分区剩余 %dMB（阈值 200MB）" % free_mb, ev, {"kind": "none"},
+                 why=why, docs="FEATURES.zh.md §3.28")
+
+
+checks.append(ck_disk())
+
+
+# ================================================================ 14) kctl.version
+def ck_versions():
+    core = HYST_VER
+    panel = PANEL_VER
+    self_sha = sha(self_path)
+    inst_kctl = os.path.join(install, "kctl.sh")
+    inst_sha = sha(inst_kctl) if os.path.isfile(inst_kctl) else ""
+    ev = {"core": core or None, "panel": panel or None, "panel_file": PANEL_FILE or None,
+          "kctl": REV, "self": self_path, "self_sha256": self_sha[:12] if self_sha else None,
+          "install_kctl": inst_kctl if os.path.isfile(inst_kctl) else None,
+          "install_kctl_sha256": inst_sha[:12] if inst_sha else None,
+          "versions_match": bool(inst_sha and self_sha and inst_sha == self_sha)}
+    why = ("PCC 调用的是安装目录里的 kctl.sh；它比面板/文档旧时，PCC 会缺能力（按钮变灰或直接不可用），"
+           "而且不同版本的判定口径可能不一样。")
+    docs = "FEATURES.zh.md §3.28"
+    EXPECTED = (
+        "version", "status", "capabilities", "service.status",
+        "server.nodes", "server.certs", "server.firewall", "server.firewall.allow",
+        "server.firewall.deny", "server.ports.free", "server.node.create",
+        "server.node.delete", "server.node.start", "server.node.stop", "server.node.restart",
+        "server.node.export", "server.config.validate", "server.relay.list", "server.relay.probe",
+        "server.relay.apply", "server.relay.mapping.list", "server.relay.mapping.add",
+        "server.relay.mapping.remove", "server.relay.server.show", "server.relay.server.set",
+        "server.auth.users.list", "server.shunt.show", "server.shunt.outbound.add",
+        "server.shunt.rule.add", "server.shunt.rule.delete", "server.shunt.apply",
+        "server.shunt.clear", "server.doctor",
+    )
+    if not os.path.isfile(inst_kctl) and not (os.path.isdir(install) and os.access(install, os.R_OK)):
+        return check("kctl.version", "unknown", "面板 / kctl 版本匹配",
+                     "读不到安装目录 %s（权限/非 root）：判断不了 PCC 调用的 kctl.sh 是哪一份" % install,
+                     ev, look("root 下跑一次体检", docs), why=why, docs=docs)
+    if not os.path.isfile(inst_kctl):
+        return check("kctl.version", "warn", "面板 / kctl 版本匹配",
+                     "安装目录没有 kctl.sh（%s）：PCC 找不到它，会认为 hysteria2 内核不可用" % inst_kctl,
+                     ev,
+                     cmd("bash install.sh", "重跑安装脚本把 kctl.sh 装到安装目录",
+                         "只补装 CLI 适配层/面板文件；不改任何现有节点配置"),
+                     why=why, docs=docs)
+    if inst_sha and self_sha and inst_sha == self_sha:
+        if not panel:
+            return check("kctl.version", "unknown", "面板 / kctl 版本匹配",
+                         "kctl 与安装目录那份一致，但读不到面板 VERSION 文件：无法确认版本匹配",
+                         ev, look("看 %s/VERSION 是否存在" % install, docs), why=why, docs=docs)
+        return check("kctl.version", "ok", "面板 / kctl 版本匹配",
+                     "面板 %s / kctl rev %d / 内核 %s；运行的就是安装目录那份" %
+                     (panel, REV, core or "未知"), ev, {"kind": "none"}, why=why, docs=docs)
+    # 两份不一样：读安装目录那份的 capabilities，列出它缺哪些能力（真正影响 PCC）
+    out, err, rc = run(["bash", inst_kctl, "capabilities", "--json"], timeout=8)
+    inst_caps = js(out, {})
+    if not inst_caps:
+        ev["install_capabilities_error"] = (err or out or "").strip()[:160] or "rc=%s" % rc
+        return check("kctl.version", "warn", "面板 / kctl 版本匹配",
+                     "运行中的 kctl 与安装目录那份不是同一个文件，而且读不出安装目录那份的能力清单"
+                     "（rc=%s）：PCC 可能调到一个旧版本" % rc, ev,
+                     look("对比两份文件：sha256sum %s %s" % (self_path, inst_kctl), docs),
+                     why=why, docs=docs)
+    inst_cmds = ((inst_caps.get("data") or {}).get("commands") or {})
+    missing = [k for k in EXPECTED
+               if not bool(((inst_cmds.get(k) or {}).get("supported")))]
+    ev["install_missing_capabilities"] = missing
+    if missing:
+        return check("kctl.version", "warn", "面板 / kctl 版本匹配",
+                     "安装目录的 kctl.sh 是旧版：缺 %d 项能力（%s%s）。PCC 调用的是安装目录那份，"
+                     "相关按钮会变灰/不可用" % (
+                         len(missing), "、".join(missing[:6]), "…" if len(missing) > 6 else ""),
+                     ev,
+                     cmd("bash install.sh", "重跑安装脚本，把新 kctl.sh 装到安装目录",
+                         "只更新 CLI 适配层/面板文件；不动 /etc/hysteria 里的节点与证书"),
+                     why=why, docs=docs)
+    return check("kctl.version", "ok", "面板 / kctl 版本匹配",
+                 "两份 kctl.sh 内容不同，但安装目录那份的能力清单齐全（没有缺项）", ev,
+                 {"kind": "none"}, why=why, docs=docs)
+
+
+checks.append(ck_versions())
+
+
+# ================================================================ 汇总
+# 每项"为什么重要"与文档章节的兜底表：即使目标节点不存在/读不到，也要给一句人话 + 去哪看，
+# 不能让 unknown 项留空（用户要的是"为什么 + 怎么修"，不是一串 id）。
+CHECK_META = {
+    "service.running": ("节点进程由 systemd 托管；单元没在跑，客户端就一定连不上。",
+                        "FEATURES.zh.md §3.17 多节点"),
+    "port.listening": ("监听端口是客户端拨号的入口；端口没在听，握手 100% 失败。",
+                       "FEATURES.zh.md §3.1 监听端口"),
+    "firewall.first_port": ("云主机默认只开很少的端口；没放行的话包在主机门口就被丢了。",
+                            "FEATURES.zh.md §3.2.1 端口跳跃 × 防火墙"),
+    "firewall.range_hint": ("端口跳跃会让客户端换端口；云安全组不认内核 REDIRECT，只认它自己放行的范围。",
+                            "FEATURES.zh.md §3.2.1 端口跳跃 × 防火墙"),
+    "cert.mode": ("copy 副本不跟随续期，link 才跟随；续期后不重拷客户端会看到过期证书。",
+                  "FEATURES.zh.md §3.5.1 证书直引 vs 复制"),
+    "cert.readable": ("hysteria 以服务用户身份运行；它读不到的证书等于没有证书。",
+                      "FEATURES.zh.md §3.5 SNI 与证书"),
+    "ech.config": ("ECH 加密 SNI；客户端要拿 configList 才能用，服务端 pem 里没有就等于没发布。",
+                   "FEATURES.zh.md §3.4 ECH"),
+    "obfs": ("obfs 靠 type + password 一起工作；缺一个就握不上手。",
+             "FEATURES.zh.md §3.3 obfs / salamander"),
+    "hop.conflict": ("跳跃靠整段端口；区间被别人占着或与别的节点重叠，等于随机丢包。",
+                     "FEATURES.zh.md §3.2 端口跳跃"),
+    "ipv6.quic": ("多 IPv6 机器上回包源地址可能不一致，QUIC 会握手超时（这是 OS 路由行为）。",
+                  "FEATURES.zh.md §3.1.1 QUIC 源地址问题"),
+    "relay.state": ("中继是「本地端口 → 服务端内网」；映射写了不 apply、或中继客户端没跑，转发就不生效。",
+                    "FEATURES.zh.md §3.15 relay_*"),
+    "auth.users": ("认证是入口的钥匙；没有有效凭据，客户端连上也会被拒。",
+                   "FEATURES.zh.md §3.27 按用户分流"),
+    "disk.space": ("证书续期、ECH 密钥、日志都要落盘；分区满了写失败会让节点起不来。",
+                   "FEATURES.zh.md §3.28 一键体检"),
+    "kctl.version": ("PCC 调用的是安装目录里的 kctl.sh；它比面板/文档旧时 PCC 会缺能力、判定口径也会漂。",
+                     "FEATURES.zh.md §3.28 一键体检"),
+}
+for _c in checks:
+    _wm = CHECK_META.get(_c.get("id")) or ("", "FEATURES.zh.md §3.28 一键体检")
+    if not _c.get("why"):
+        _c["why"] = _wm[0]
+    if not _c.get("docs"):
+        _c["docs"] = _wm[1]
+
+summary = {"ok": 0, "warn": 0, "error": 0, "unknown": 0}
+for c in checks:
+    summary[c["level"]] = summary.get(c["level"], 0) + 1
+
+# 每个节点一盏健康灯（PCC 的节点行直接用它，避免两处口径不一致）：
+#   error = 有 error 级检查项（服务/端口/证书/首端口）；warn = 只有 warn；ok = 都没问题
+#   注意：这盏灯只反映**服务侧可读的事实**，不是"体检全过"。
+node_health = []
+for n in nodes:
+    nm = str(n.get("name"))
+    level = "ok"
+    reasons = []
+    if not n.get("active"):
+        # 与 service.running 同一口径：停着但 enabled（开机自启）是黄标，不是红标
+        if str(n.get("enabled") or "") in ("enabled", "enabled-runtime"):
+            level = "warn"
+            reasons.append("service.stopped_but_enabled")
+        else:
+            level = "error"
+            reasons.append("service.not_running")
+    nfw = n.get("firewall") or {}
+    if nfw.get("first_port_open") is False and str(nfw.get("backend") or "") not in ("", "none"):
+        level = "error"
+        reasons.append("firewall.first_port")
+    if str(n.get("cert_mode")) == "missing" or n.get("cert_source_missing"):
+        level = "error"
+        reasons.append("cert.missing")
+    if n.get("cert_stale") is True or n.get("cert_readable_by_service") is False \
+            or n.get("cert_key_readable_by_service") is False:
+        if level != "error":
+            level = "warn"
+        reasons.append("cert.stale_or_unreadable")
+    if (n.get("ech") or {}).get("enabled") and (n.get("ech") or {}).get("parse_ok") is False:
+        if level != "error":
+            level = "warn"
+        reasons.append("ech.parse")
+    node_health.append({"name": nm, "level": level, "unit": str(n.get("unit") or ""),
+                        "active": bool(n.get("active")), "state": str(n.get("state") or ""),
+                        "enabled": str(n.get("enabled") or ""), "reasons": reasons})
+
+print(json.dumps({
+    "role": "server",
+    "version": {"core": HYST_VER or "unknown", "panel": PANEL_VER or "unknown",
+                "kctl": REV},
+    "scope": {"mode": scope_mode, "node": target_name, "nodes": names,
+              "other_nodes": others, "note": scope_note},
+    "summary": summary,
+    "checks": checks,
+    "nodes": node_health,
+    "timing": {"read_only": True, "network": False,
+               "note": "每项子进程都带 timeout（systemctl/ss/openssl/写盘检查）；一次调用读全，PCC 只发一次请求"},
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ node export (只读)
+# 单节点导出：从**节点 yaml + 本机证书/指纹/obfs/ECH** 生成四类客户端配置片段 + 分享链接。
+#
+# 设计约束（与全项目一致）：
+#   * **纯只读**：不写文件、不重启、不改任何配置、不需要 root；
+#   * 事实来源只有三处：节点 yaml（listen/tls/auth/obfs/ech/bandwidth）、证书文件（SAN + DER 指纹）、
+#     ECH pem（ECH CONFIGS 块）。sni / insecure / pinSHA256 的判定口径与面板 node_export_client 一致
+#     （sni 必须等于证书 SAN，否则 quic-go 服务端 TLS 校验直接 CRYPTO_ERROR 0x150）；
+#   * 凭据默认**脱敏**（auth/obfs 只给前缀 + …，--reveal 才给完整）；但分享链接例外：
+#     用户明确要"能直接用的链接"，链接里必须有完整凭据 → 结果里 warnings 明确标注含凭据；
+#   * ECH 闸门：节点开了 ECH 时，只有**能把 tls.ech 带走**的客户端才给配置。
+#     实测（v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7 / xray 26.3.27，真机差分测试见
+#     docs/ECH-GATE.md）：四家都支持；xray 的字段是 tlsSettings.echConfigList。
+_kctl_export_default_host() {  # $1=install_dir $2=name → 默认对外地址（**不含端口**）
+  local install="$1" name="$2" f raw="" h=""
+  # 1) 面板导出过的 share.txt / client.yaml 里的地址最可信（它知道本机对外该用哪个 v6）
+  for f in "$install/nodes/$name/share.txt" "$install/nodes/$name/client.yaml"; do
+    [[ -f "$f" ]] || continue
+    # 链接形态：hysteria2://<auth>@<host[:port]>?...#tag → 取 @ 与 ?/# 之间
+    raw="$(sed -n 's|^hysteria2://[^@]*@\([^/?#]*\).*|\1|p' "$f" 2>/dev/null | head -1)"
+    [[ -n "$raw" ]] && break
+    # 客户端 yaml 形态：server: <host>:<port|起-止>
+    raw="$(sed -n 's/^server: *\(.*\)$/\1/p' "$f" 2>/dev/null | head -1 | tr -d '"'"'"' ')"
+    [[ -n "$raw" ]] && break
+  done
+  if [[ -n "$raw" ]]; then
+    # 去端口（bracket-aware：裸 v6 有多个冒号，不能按第一个冒号切）
+    case "$raw" in
+      \[*\]:*) h="${raw%%]*}"; h="${h#[}" ;;   # [v6]:port / [v6]:起-止
+      \[*\])   h="${raw#[}"; h="${h%]}" ;;      # [v6]
+      *:*:*)     h="$raw" ;;                     # 裸 v6（例如 2001:db8::1）
+      *:*)       h="${raw%%:*}" ;;               # host:port
+      *)         h="$raw" ;;
+    esac
+    h="${h%.}"                       # 去掉 FQDN 末尾的点
+    [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+  fi
+  # 2) 内核实际选中的出口源地址（不联网、不查外网 API）
+  h="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)"
+  [[ -n "$h" ]] && { printf '%s' "$h"; return 0; }
+  # 3) 兜底 hostname -I 第一个非回环地址
+  h="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^$' | head -1)"
+  printf '%s' "${h:-127.0.0.1}"
+}
+
+_kctl_cmd_node_export() {
+  local name="" fmt="all" host="" reveal=0 user=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --format) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--format 缺少取值" "null" 2; }; fmt="$2"; shift 2 ;;
+      --host)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--host 缺少取值" "null" 2; }; host="$2"; shift 2 ;;
+      --user)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--user 缺少取值" "null" 2; }; user="$2"; shift 2 ;;
+      --reveal) reveal=1; shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (支持 --name N --format <hysteria|mihomo|sing-box|xray|share-url|all> --host H --user U --reveal)" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  if [[ -n "$user" ]]; then
+    # 用户名来自节点 auth.userpass 的 key；构成客户端的 "用户:口令"，不能含冒号/空白
+    printf '%s' "$user" | grep -Eq '^[^:[:space:]]{1,64}$' \
+      || { _json_fail INVALID_ARGUMENT "--user 非法: '$user'（要求 ≤64 字符且不含冒号/空白）" "null" 2; return 2; }
+  fi
+  case "$fmt" in
+    hysteria|mihomo|sing-box|xray|share-url|all) ;;
+    *) _json_fail INVALID_ARGUMENT "--format 只支持 hysteria|mihomo|sing-box|xray|share-url|all（收到 '$fmt'）" "null" 2; return 2 ;;
+  esac
+  if [[ -n "$host" ]]; then
+    # 只接受 IP / 域名（不含空格、不含 scheme）；v6 由 python 侧补方括号
+    # 只接受纯 IP/域名（可带 v6 方括号）；用 grep -E 而不是 [[ =~ ]]：后者的 [] 转义在各 bash 版本里不一致
+    printf '%s' "$host" | grep -Eq '^[A-Za-z0-9._:][A-Za-z0-9._:[:space:]-]*$|^\[[0-9A-Fa-f:.]+\]$' \
+      || { _json_fail INVALID_ARGUMENT "--host 非法（要求纯 IP/域名）: '$host'" "null" 2; return 2; }
+  fi
+
+  local f; f="$(_kctl_node_yaml "$name")"
+  if [[ ! -f "$f" ]]; then
+    _json_fail NOT_FOUND "节点不存在: $f（server nodes 可以看现有节点名）" "null" 4
+    return 4
+  fi
+
+  local etc install defhost
+  etc="$(_kctl_etc_dir)"; install="$(_kctl_install_dir)"
+  defhost="$(_kctl_export_default_host "$install" "$name")"
+
+  # ---- auth 事实：只从面板 node_auth_detail()（机器入口 __auth_creds）取，kctl 不解析 yaml ----
+  local authjson arc atype chosen ausers
+  authjson="$(_kctl_node_auth_json "$name" "$user")"; arc=$?
+  case "$arc" in
+    0) ;;
+    7) _json_fail MISSING_DEPENDENCY "缺少依赖: ${_KCTL_AUTH_ERR:-hy2-panel-b.sh}（节点 auth 的唯一实现在面板 node_auth_detail；export 不再自己解析 YAML）" "null" 7; return 7 ;;
+    4) _json_fail NOT_FOUND "节点不存在: $f（server nodes 可以看现有节点名）" "null" 4; return 4 ;;
+    *) _json_fail INVALID_ARGUMENT "${_KCTL_AUTH_ERR:-读取节点 auth 失败}" "null" 2; return 2 ;;
+  esac
+  atype="$(_json_field "$authjson" type)"
+  ausers="$(_json_field "$authjson" users)"
+  [[ -n "$atype" ]] || atype="password"
+  [[ -n "$ausers" ]] || ausers="[]"
+  if [[ "$atype" == "userpass" ]]; then
+    if [[ -z "$user" ]]; then
+      # 多用户节点但不指定用户：四种格式都渲染不出 auth —— 明确告诉调用方去选用户，
+      # 只列名字（口令一个都不给），并给出面板里看口令的路径 1→1→6。
+      _json_fail NEED_USER \
+        "该节点是多用户认证（auth.type=userpass），请指定 --user <用户名>；或到面板 1→1→6 查看口令" \
+        "$(python3 - "$name" "$ausers" <<'PY'
+import json, sys
+name, raw = sys.argv[1], sys.argv[2]
+try:
+    users = [str(u) for u in (json.loads(raw) or [])]
+except Exception:
+    users = []
+print(json.dumps({
+    "name": name, "auth_type": "userpass", "needs_user": True,
+    "users": users, "user_count": len(users),
+    "hint": "该节点是多用户认证，请指定 --user <用户名>；或到面板 1→1→6 查看口令",
+    "panel_path": "1→1→6",
+    "example": "kctl.sh server node export --name %s --user %s --reveal"
+               % (name, users[0] if users else "<用户名>"),
+}, ensure_ascii=False))
+PY
+)" 2
+      return 2
+    fi
+    chosen="$(_json_field "$authjson" user)"
+    if [[ -z "$chosen" ]]; then
+      _json_fail USER_NOT_FOUND "该节点没有用户 '$user'（auth.userpass 里只有列表里这些）" \
+        "$(python3 - "$name" "$user" "$ausers" <<'PY'
+import json, sys
+name, user, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    users = [str(u) for u in (json.loads(raw) or [])]
+except Exception:
+    users = []
+print(json.dumps({"name": name, "auth_type": "userpass", "needs_user": True,
+                  "requested_user": user, "users": users, "user_count": len(users),
+                  "hint": "用户名区分大小写；现有用户见 users[]"}, ensure_ascii=False))
+PY
+)" 4
+      return 4
+    fi
+  elif [[ -n "$user" ]]; then
+    # 单口令节点也接受 --user（面板菜单会统一问），但只有该用户真的是 userpass 用户才有意义
+    _json_fail INVALID_ARGUMENT "该节点是单口令认证（auth.type=$atype），不支持 --user；去掉 --user 直接导出" "null" 2
+    return 2
+  fi
+
+  _kctl_emit "$(python3 - "$etc" "$f" "$name" "$fmt" "$host" "$reveal" "$defhost" "$install" "$authjson" <<'PY'
+import base64, hashlib, json, os, re, subprocess, sys, urllib.parse
+
+etc, nodefile, name, fmt, host_override, reveal_s, pubhost, install, authraw = sys.argv[1:10]
+reveal = reveal_s == "1"
+try:
+    AUTH = json.loads(authraw or "{}")
+except Exception:
+    AUTH = {}
+
+HOP_INTERVAL = "30s"
+MIHOMO_HOP_INTERVAL = 10
+CERT_TRUST_ISSUERS = r"Let.?s Encrypt|ZeroSSL|Sectigo|Google Trust|DigiCert|GlobalSign|R[0-9]{2,}"
+
+# ------------------------------------------------------------------ 只读探测
+def run(cmd, text=True):
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=8)
+        if text:
+            return r.stdout.decode("utf-8", "replace").strip()
+        return r.stdout
+    except Exception:
+        return "" if text else b""
+
+def read(p):
+    try:
+        return open(p, encoding="utf-8", errors="replace").read()
+    except Exception:
+        return ""
+
+def der_sha256(p):
+    raw = run(["openssl", "x509", "-in", p, "-outform", "der"], text=False)
+    if not raw:
+        return ""
+    h = hashlib.sha256(raw).hexdigest()
+    # openssl 失败时 stdout 也为空 → 空 DER 的哈希要当"没有"
+    if h == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855":
+        return ""
+    return h
+
+def cert_domain(p):
+    if not p or not os.path.isfile(p):
+        return ""
+    out = run(["openssl", "x509", "-in", p, "-noout", "-ext", "subjectAltName"])
+    for part in out.replace("\n", ",").split(","):
+        part = part.strip()
+        if part.startswith("DNS:"):
+            v = part[4:].strip().lower()
+            if v and "*" not in v:
+                return v
+    out = run(["openssl", "x509", "-in", p, "-noout", "-subject"])
+    m = re.search(r"CN\s*=\s*([^,/]+)", out)
+    if m:
+        return m.group(1).strip().lower()
+    return ""
+
+def cert_trusted(p):
+    if not p or not os.path.isfile(p):
+        return False
+    out = run(["openssl", "x509", "-in", p, "-noout", "-issuer"])
+    return bool(re.search(CERT_TRUST_ISSUERS, out, re.I))
+
+def ech_config_detail(b64):
+    """解析 ECHConfigList(单条) → {version, config_id, kem_id, public_name}；失败 None。只读展示用。"""
+    try:
+        raw = base64.b64decode(b64 + "=" * (-len(b64) % 4))
+        if len(raw) < 4:
+            return None
+        total = int.from_bytes(raw[0:2], "big")
+        body = raw[2:2 + total]
+        ver = int.from_bytes(body[0:2], "big")
+        clen = int.from_bytes(body[2:4], "big")
+        c = body[4:4 + clen]
+        i = 1
+        config_id = c[0]
+        kem_id = int.from_bytes(c[i:i + 2], "big"); i += 2
+        pk_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + pk_len
+        cs_len = int.from_bytes(c[i:i + 2], "big"); i += 2 + cs_len
+        i += 1
+        pn_len = c[i]; i += 1
+        return {"version": "0x%04x" % ver, "config_id": config_id,
+                "kem_id": "0x%04x" % kem_id,
+                "public_name": c[i:i + pn_len].decode("ascii", "replace")}
+    except Exception:
+        return None
+
+# ------------------------------------------------------------------ 节点 yaml 事实
+text = read(nodefile)
+lines = text.splitlines()
+
+def top_block(key):
+    """顶层 key 下的缩进子行（不含空行/注释）。"""
+    out, on = [], False
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            on = (raw.split(":", 1)[0].strip() == key)
+            continue
+        if on:
+            out.append(raw)
+    return out
+
+def block_get(block, key):
+    for raw in block:
+        s = raw.strip()
+        if s.startswith(key + ":"):
+            return s.split(":", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+listen = ""
+for raw in lines:
+    if raw.startswith("listen:"):
+        listen = raw.split(":", 1)[1].strip().strip('"').strip("'")
+        break
+
+tls_block = top_block("tls")
+cert = block_get(tls_block, "cert")
+keyp = block_get(tls_block, "key")
+# ---- auth 事实: **只**来自面板 node_auth_detail()（bash 侧 __auth_creds 取回）----
+#   本文件不再解析 yaml 的 auth 段：以前这里另写了一份"只认 auth.password"的解析，
+#   与 server nodes 的解析各自漂移，userpass 节点就渲染出 auth: ""。
+auth_type = str(AUTH.get("type") or "password")
+auth_users = [str(u) for u in (AUTH.get("users") or [])]
+auth_user = str(AUTH.get("user") or "")
+auth_pw = ""
+auth_cred = ""
+if auth_type == "userpass":
+    # userpass 节点: 客户端 auth = "用户名:口令"（hysteria/mihomo/sing-box/xray 同一口径）
+    auth_pw = str(AUTH.get("user_password") or "")
+    auth_cred = ("%s:%s" % (auth_user, auth_pw)) if (auth_user and auth_pw) else ""
+else:
+    auth_pw = str(AUTH.get("password") or "")
+    auth_cred = auth_pw
+obfs_block = top_block("obfs")
+obfs_type = block_get(obfs_block, "type")
+obfs_pw = block_get(obfs_block, "password") if obfs_type == "salamander" else ""
+ech_block = top_block("ech")
+ech_path = block_get(ech_block, "keyPath")
+bw_block = top_block("bandwidth")
+bw_up_raw = block_get(bw_block, "up")
+bw_down_raw = block_get(bw_block, "down")
+bw_ignore = block_get(bw_block, "ignoreClientBandwidth")
+masq = ""
+m = re.search(r"url:\s*https?://([^/\s]+)", text)
+if m:
+    masq = m.group(1)
+
+# ---- 端口 / 跳跃 ----
+lp = re.search(r":(\d+)(?:-(\d+))?$", listen)
+first_port = int(lp.group(1)) if lp else 0
+last_port = int(lp.group(2)) if (lp and lp.group(2)) else first_port
+is_hop = bool(lp and lp.group(2))
+port_spec = ("%d-%d" % (first_port, last_port)) if is_hop else str(first_port)
+
+# ---- 证书事实（sni / insecure / pin）----
+sni = cert_domain(cert)
+if not sni:
+    sni = masq
+pin = der_sha256(cert) if cert else ""
+trusted = cert_trusted(cert)
+insecure = not trusted
+# sni 优先级与面板 node_export_client 一致: 证书 SAN > masquerade 域名
+
+# ---- ECH 事实 ----
+ech_b64 = ""
+ech_detail = None
+ech_note = ""
+if ech_path:
+    pem = read(ech_path)
+    mm = re.search(r"BEGIN ECH CONFIGS-----?(.*?)-----END ECH CONFIGS", pem, re.S)
+    if mm:
+        ech_b64 = "".join(mm.group(1).split())
+        ech_detail = ech_config_detail(ech_b64)
+    else:
+        ech_note = "节点写了 ech.keyPath 但 pem 里没有 ECH CONFIGS 块（配置不完整）"
+ech_enabled = bool(ech_path)
+
+# ---- 带宽（与面板同口径: 服务端 up/down 对偶给客户端 down/up）----
+def bw_num(v):
+    m = re.match(r"\s*([0-9.]+)", v or "")
+    return m.group(1) if m else ""
+
+cli_up = bw_num(bw_down_raw)      # server.down → client.up
+cli_down = bw_num(bw_up_raw)      # server.up   → client.down
+
+# ------------------------------------------------------------------ 对外地址
+host = (host_override or pubhost or "127.0.0.1").strip()
+if host.startswith("[") and host.endswith("]"):
+    host = host[1:-1]
+is_v6 = ":" in host
+host_disp = ("[%s]" % host) if is_v6 else host
+
+# ------------------------------------------------------------------ 凭据脱敏
+def mask(v, keep=6):
+    if not v:
+        return ""
+    if reveal:
+        return v
+    return v[:keep] + "…"
+
+# userpass 节点: auth 是 "用户名:口令"。用户名不是秘密（server auth users list 本来就列名），
+# 只把**口令**按 --reveal 脱敏（前 3 位 + …），用户名保持可读——不然用户不知道这份配置是谁的。
+AUTH_USER_MASK_KEEP = 3
+if auth_type == "userpass":
+    auth_disp = ("%s:%s" % (auth_user, mask(auth_pw, AUTH_USER_MASK_KEEP))) if auth_pw else ""
+else:
+    auth_disp = mask(auth_pw)
+obfs_disp = mask(obfs_pw)
+
+warnings = []
+if auth_type == "userpass":
+    if auth_pw:
+        warnings.append(
+            "该节点是多用户认证（auth.userpass）：本次导出的是用户 %s，客户端 auth 必须写成 "
+            "\"用户名:口令\" 的形态；口令%s"
+            % (auth_user,
+               "已完整给出（--reveal）" if reveal
+               else "已脱敏（只留前 %d 位，要能直接跑请重新加 --reveal）" % AUTH_USER_MASK_KEEP))
+        others = [u for u in auth_users if u != auth_user]
+        if others:
+            warnings.append("同一节点的其它用户（口令各不相同，别混用）：%s" % "、".join(others))
+    else:
+        warnings.append("节点是多用户认证（auth.userpass），但没取到所选用户的口令："
+                        "先 `server auth users list --name %s` 核对用户名，或节点 yaml 被改坏了" % name)
+else:
+    if auth_pw:
+        warnings.append("该节点的授权密码在配置里%s；要能直接用的完整配置请加 --reveal"
+                        % ("已完整给出（--reveal）" if reveal else "已脱敏（只显示前缀）"))
+    else:
+        warnings.append("节点 yaml 里没有 auth.password（被手工改坏了？）：导出的配置连不上，先修节点")
+# userpass 节点默认（未 --reveal）**不给分享链接**：链接里必须含完整「用户名:口令」，
+# 半脱敏的链接只会让人复制出一个连不上的地址。单口令节点的既有行为（链接始终完整 + 警告）不变。
+MASK_SHARE_FOR_USERPASS = (auth_type == "userpass" and not reveal)
+if MASK_SHARE_FOR_USERPASS:
+    warnings.append("分享链接本次没生成：userpass 的 hysteria2:// 链接必须带完整「用户名:口令」，"
+                    "而口令默认脱敏；要可直接导入的链接请加 --reveal（单口令节点的链接行为不变）")
+else:
+    warnings.append("分享链接（hysteria2://）里含**完整**授权密码与 obfs 密码，请勿公开发布")
+if is_hop:
+    warnings.append("节点开了端口跳跃（%s）：分享链接用 mport=%s，mihomo 用 ports，sing-box 用 "
+                    "server_ports，xray 用 finalmask.quicParams.udpHop{ports,interval}；"
+                    "客户端需每 30s 换端口才有抗封锁效果" % (port_spec, port_spec))
+if insecure:
+    warnings.append("证书不是公共 CA 签发（自签/未知签发者）：客户端必须 insecure=true，已附 pinSHA256 供校验")
+if ech_enabled:
+    warnings.append("节点已启用 ECH：只有能带 tls.ech 的客户端才能真正隐藏 SNI。实测 v2.12.3 / mihomo 1.19.32 / "
+                    "sing-box 1.14.7 都支持；不支持 tls.ech 的客户端仍能连上，但 SNI 明文暴露（ECH 不是访问控制）")
+if ech_note:
+    warnings.append(ech_note)
+
+# ------------------------------------------------------------------ hysteria 原生 yaml
+def hysteria_yaml():
+    L = []
+    L.append("# Hysteria 2 原生客户端配置 — 节点 %s（kctl server node export 生成）" % name)
+    L.append("# 用法: 存成 client.yaml, 然后 `hysteria client -c client.yaml`")
+    if not reveal and auth_pw:
+        L.append("# 注意: auth 已脱敏（只显示前缀），要能直接跑请重新用 --reveal 导出")
+    L.append("server: %s:%s" % (host_disp, port_spec))
+    L.append("auth: \"%s\"" % auth_disp)
+    L.append("tls:")
+    L.append("  sni: %s" % (sni or host))
+    L.append("  insecure: %s" % ("true" if insecure else "false"))
+    if insecure and pin:
+        L.append("  pinSHA256: %s" % pin)
+    if ech_b64:
+        L.append("  ech: %s" % ech_b64)
+        L.append("  # 上面这行是 ECH CONFIGS 的 base64（hysteria 的 tls.ech 收 base64 字符串；")
+        L.append("  # 也接受 pem 文件路径，但 base64 更省事。ECHKeys 里的私钥只留在服务端）")
+    if obfs_pw:
+        L.append("obfs:")
+        L.append("  type: salamander")
+        L.append("  salamander:")
+        L.append("    password: \"%s\"" % obfs_disp)
+    if is_hop:
+        L.append("transport:")
+        L.append("  udp:")
+        L.append("    hopInterval: %s" % HOP_INTERVAL)
+    L.append("socks5:")
+    L.append("  listen: 127.0.0.1:1080")
+    L.append("http:")
+    L.append("  listen: 127.0.0.1:8080")
+    return "\n".join(L) + "\n"
+
+# ------------------------------------------------------------------ mihomo 片段
+def mihomo_yaml():
+    L = ["# mihomo(Clash.Meta) proxies 片段 — 节点 %s" % name, "proxies:", "  - name: %s" % name,
+         "    type: hysteria2",
+         "    server: %s" % host_disp,
+         "    port: %d" % first_port,
+         "    password: \"%s\"" % auth_disp,
+         "    sni: %s" % (sni or host),
+         "    skip-cert-verify: %s" % ("true" if insecure else "false")]
+    if insecure and pin:
+        L.append("    fingerprint: %s" % pin)
+    if obfs_pw:
+        L.append("    obfs: salamander")
+        L.append("    obfs-password: \"%s\"" % obfs_disp)
+    if is_hop:
+        L.append("    ports: %s" % port_spec)
+        L.append("    hop-interval: %d" % MIHOMO_HOP_INTERVAL)
+    if cli_up and cli_down:
+        L.append("    up: \"%s Mbps\"" % cli_up)
+        L.append("    down: \"%s Mbps\"" % cli_down)
+    if ech_b64:
+        L.append("    ech-opts:")
+        L.append("      enable: true")
+        L.append("      config: \"%s\"" % ech_b64)
+    L.append("    alpn:")
+    L.append("      - h3")
+    return "\n".join(L) + "\n"
+
+# ------------------------------------------------------------------ sing-box 片段
+def singbox_json():
+    ob = {"type": "hysteria2", "tag": name, "server": host, "server_port": first_port,
+          "password": auth_disp}
+    if is_hop:
+        # sing-box 的端口跳跃: server_ports 用**冒号**（"59860:59875"；用连字符会
+        # FATAL bad port range），实测还必须一起给 hop_interval 才稳定连上
+        ob["server_ports"] = ["%d:%d" % (first_port, last_port)]
+        ob["hop_interval"] = 30
+    if cli_up:
+        try:
+            ob["up_mbps"] = int(float(cli_up))
+        except Exception:
+            pass
+    if cli_down:
+        try:
+            ob["down_mbps"] = int(float(cli_down))
+        except Exception:
+            pass
+    if obfs_pw:
+        ob["obfs"] = {"type": "salamander", "password": obfs_disp}
+    tls = {"enabled": True, "server_name": sni or host, "insecure": bool(insecure),
+           "alpn": ["h3"]}
+    if insecure and pin:
+        # sing-box 没有 pinSHA256 字段；用 certificate_public_key_sha256 只能校验证书公钥，
+        # 这里给官方支持的口径：insecure + 提示
+        tls["insecure"] = True
+    if ech_b64:
+        tls["ech"] = {"enabled": True,
+                      "config": "-----BEGIN ECH CONFIGS-----\n%s\n-----END ECH CONFIGS-----\n" % ech_b64}
+    ob["tls"] = tls
+    return json.dumps({"outbounds": [ob]}, ensure_ascii=False, indent=2) + "\n"
+
+# ------------------------------------------------------------------ xray 客户端配置
+#
+# ★ 下面每个字段名都是 **CC 上真 xray 26.3.27 实测**出来的，不是照抄文档
+#   （早前把 xray 判成"不支持 HY2"，就是把协议名写成了 hysteria2 得出的假结论）。
+#   docs/XRAY-HY2-EXPORT.md 里有逐条证据（谁生效、谁被静默丢弃、谁会让实例起不来）：
+#
+#   1) 协议名是 "hysteria"（**不是** hysteria2 —— 写成 hysteria2 才是
+#      `unknown config id: hysteria2`）。settings 只放 version/address/port；
+#      **auth 只认 streamSettings.hysteriaSettings.auth**：只写 settings.auth 时
+#      握手报 `auth failed`（实测 G 变体），所以两处都不能放错。
+#   2) 传输：26.3.27 **只认 streamSettings.network="hysteria"**。
+#      只写 method → 退回 TCP，日志 `dialing to tcp:198.51.100.10:59860` →
+#      `connection refused`（那是 UDP 端口）。network+method 双写与只写 network
+#      等价、无副作用；新版（main）反过来只认 method —— 所以两个都写。
+#   3) 带宽：真正生效的是 finalmask.quicParams.brutalUp/brutalDown，值是**带单位的字符串**
+#      （"50mbps"）。裸数字 "50" 被当 50 字节/秒 → 整份配置拒收：
+#      `BrutalUp must be at least 65536 bytes per second`；写 "bogus" →
+#      `strconv.ParseFloat: parsing "": invalid syntax`。会报错 ⇒ 这两个键确实被读。
+#      对照：hysteriaSettings.up/down **只打一行 warning**、`run -test` 仍 rc=0 ——
+#      所以"`-test` 通过"完全不能证明带宽被采纳（本仓库吃过这个亏）。
+#   4) 端口跳跃：26.3.27 的位置是 finalmask.quicParams.udpHop={ports,interval}，
+#      interval 是**数字秒**且 ≥5（写 1 → `Interval must be at least 5`）。
+#      **漏写 interval 不报错**，但客户端一拨号就 panic：
+#      udphop.hopLoop → `panic: non-positive interval for NewTicker` ——
+#      等于整个 xray 实例起不来，而 `-test` 依然 rc=0。这条是实测踩出来的坑。
+#      新版文档里的 `finalmask.udp:[{type:"udphop"}]` 在 26.3.27 **不存在**：
+#      整份配置拒收 `failed to build mask with type udphop > unknown config id: udphop`
+#      （同一个 "unknown config id" 句式，但这次是真的没有）。所以这里只发 quicParams
+#      形态：老版本真生效，新版本最坏是"不跳端口但能连"，不会像 mask 形态那样把配置打到起不来。
+#   5) 混淆：节点开 salamander 时客户端必须带
+#      finalmask.udp=[{type:"salamander",settings:{password}}]（全小写 finalmask，
+#      写 finalMask 不报错也不生效=静默失效）；不带就握手失败。
+#   6) ECH：tlsSettings.echConfigList，值是 std base64 的 ECHConfigList
+#      （就是节点 ech pem 里 ECH CONFIGS 块那串）。26.3.27 真的会用它：
+#      填 "AAAA" → 握手 `CRYPTO_ERROR 0x150 (local): tls: malformed ECHConfigList`；
+#      填真值 → 204。所以 ECH 闸门对 xray 也是 True。
+#   7) 自签证书：allowInsecure 已被内核移除（`The feature "allowInsecure" has been removed
+#      and migrated to "pinnedPeerCertSha256"`），钉扎键是 tlsSettings.pinnedPeerCertSha256，
+#      类型是**字符串**（26.3.27 喂数组 → `cannot unmarshal array … of type string`），
+#      值是叶子证书 DER 的 sha256 十六进制（实测钉真证书哈希 → 204）。
+XRAY_BW_MIN_BPS = 65536          # brutalUp/brutalDown 的下限（字节/秒）= 0.5 Mbps
+XRAY_HOP_INTERVAL = 30           # 秒；与 hysteria 原生 / mihomo hop-interval 同一口径
+
+def xray_bandwidth(mbps):
+    """<n> Mbps → xray 认的 "Nmbps" 字符串。低于内核下限就抬到 0.5Mbps。
+
+    不抬的后果不是"这条带宽不生效"，而是**整份 xray 配置拒收**（实例起不来），
+    所以宁可抬高 + 警告，也不能把 0.1Mbps 原样发下去。
+    """
+    try:
+        v = float(mbps)
+    except (TypeError, ValueError):
+        return "", None
+    if v <= 0:
+        return "", None
+    warn = None
+    if v * 1024 * 1024 / 8 < XRAY_BW_MIN_BPS:
+        warn = ("节点带宽 %s Mbps 低于 xray 的硬下限（brutalUp/brutalDown 必须 ≥65536 B/s ≈ 0.5Mbps，"
+                "否则整份配置被拒收），xray 配置里已抬到 0.5 Mbps；其它客户端仍按原值" % mbps)
+        v = 0.5
+    return ("%g" % round(v, 3)) + "mbps", warn
+
+def xray_json():
+    ss = {
+        # 两个都写：26.3.27 认 network，新版认 method（只写一个会在另一边退化）
+        "network": "hysteria", "method": "hysteria",
+        "security": "tls",
+    }
+    tls = {"serverName": sni or host, "alpn": ["h3"]}
+    if insecure and pin:
+        # allowInsecure 已被移除；自签/未知签发者只能钉扎（字符串，不是数组）
+        tls["pinnedPeerCertSha256"] = pin
+    if ech_b64:
+        tls["echConfigList"] = ech_b64
+    ss["tlsSettings"] = tls
+    ss["hysteriaSettings"] = {"version": 2, "auth": auth_disp}
+    fm = {}
+    qp = {}
+    up_txt, up_warn = xray_bandwidth(cli_up)       # client.up   = server.down
+    dn_txt, dn_warn = xray_bandwidth(cli_down)     # client.down = server.up
+    if up_warn:
+        warnings.append(up_warn)
+    if dn_warn and dn_warn != up_warn:
+        warnings.append(dn_warn)
+    if up_txt:
+        qp["brutalUp"] = up_txt
+    if dn_txt:
+        qp["brutalDown"] = dn_txt
+    if is_hop:
+        # interval 是数字秒、必须 ≥5 —— 漏写会让客户端 panic（见上面第 4 条）
+        qp["udpHop"] = {"ports": port_spec, "interval": XRAY_HOP_INTERVAL}
+    if qp:
+        fm["quicParams"] = qp
+    if obfs_pw:
+        # 全小写 finalmask.udp；节点开了 salamander 而客户端不带 = 握手一定失败
+        fm["udp"] = [{"type": "salamander", "settings": {"password": obfs_disp}}]
+    if fm:
+        ss["finalmask"] = fm
+    outbound = {
+        "tag": "hy2-" + name,
+        "protocol": "hysteria",
+        "settings": {"version": 2, "address": host, "port": first_port},
+        "streamSettings": ss,
+    }
+    # 完整可跑配置（xray 不接受"只有 outbound"的片段；其它格式给片段是因为能直接粘）
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+            {"tag": "socks-in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks",
+             "settings": {"udp": True}},
+            {"tag": "http-in", "listen": "127.0.0.1", "port": 8080, "protocol": "http"},
+        ],
+        "outbounds": [outbound, {"tag": "direct", "protocol": "freedom"}],
+    }
+    return json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+
+# ------------------------------------------------------------------ 分享链接（URI）
+def share_uri():
+    q = ["insecure=%d" % (1 if insecure else 0), "sni=%s" % urllib.parse.quote(sni or host, safe=""),
+         "alpn=h3"]
+    if obfs_pw:
+        q.append("obfs=salamander")
+        q.append("obfs-password=%s" % urllib.parse.quote(obfs_pw, safe=""))
+    else:
+        q.append("obfs=none")
+    if cli_up and cli_down:
+        q.append("upmbps=%s" % cli_up)
+        q.append("downmbps=%s" % cli_down)
+    if is_hop:
+        q.append("mport=%s" % port_spec)
+    if ech_b64:
+        q.append("ech=%s" % urllib.parse.quote(ech_b64, safe=""))
+    # userpass 节点的 auth 是 "用户名:口令"：':' 必须原样留在 userinfo 里（百分号编码后
+    # 整个 auth 会落进 Username()，客户端拿到的仍是 "用户名:口令"，实测同一条链接可用）
+    return "hysteria2://%s@%s:%d/?%s#%s" % (
+        urllib.parse.quote(auth_cred, safe=":"), host_disp, first_port, "&".join(q),
+        urllib.parse.quote(name, safe=""))
+
+uri = share_uri() if (auth_cred and not MASK_SHARE_FOR_USERPASS) else ""
+
+# ------------------------------------------------------------------ ECH 闸门
+ECH_UNSUPPORTED_REASON = (
+    "节点已启用 ECH：需要客户端提供 tls.ech 配置列表，而该客户端格式没有 ECH 字段；"
+    "如要跨客户端使用请关闭 ECH 或改用自签+pin")
+ECH_GATE_POLICY = (
+    "ECH 闸门只对『能不能把 tls.ech 带走』生效，不是访问控制。实测：节点开 ECH 时，"
+    "不带 ECH 的客户端**照样能连上**（服务端对 ECH 协商失败会回退到明文 SNI）——"
+    "所以别把 ECH 当白名单。")
+ech_support = {
+    "hysteria": {"supported": True, "field": "tls.ech(base64)"},
+    "mihomo": {"supported": True, "field": "ech-opts.config(base64)"},
+    "sing-box": {"supported": True, "field": "tls.ech.config(ECH CONFIGS pem)"},
+    # xray 26.3.27 实测：tlsSettings.echConfigList 是**真字段**、真的被用来握手
+    # （填 "AAAA" → CRYPTO_ERROR 0x150 "tls: malformed ECHConfigList"；填真值 → 204）。
+    # 「-test 通过」不算证据（未知字段也会 Configuration OK），上面的负向实验才算。
+    "xray": {"supported": True, "field": "tlsSettings.echConfigList(base64)"},
+}
+
+def gate_for(client):
+    """返回 (supported, reason)。ECH 关闭时不影响任何格式。"""
+    if not ech_enabled:
+        return True, ""
+    ok = ech_support.get(client, {}).get("supported", False)
+    if ok:
+        return True, ""
+    return False, ECH_UNSUPPORTED_REASON
+
+# ------------------------------------------------------------------ 组装输出
+formats = {}
+
+def want(k):
+    return fmt in ("all", k)
+
+if want("hysteria"):
+    ok, reason = gate_for("hysteria")
+    formats["hysteria"] = {
+        "supported": ok, "label": "hysteria 原生（官方客户端 / 支持 ECH 与端口跳跃）",
+        "config": hysteria_yaml() if ok else None,
+        "share_url": uri or None,
+        "lang": "yaml", "download_name": "%s.hysteria.client.yaml" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "tls.ech", "value": ech_b64 or None},
+        "credentials_masked": (not reveal) and bool(auth_cred),
+        "reason": reason,
+    }
+if want("mihomo"):
+    ok, reason = gate_for("mihomo")
+    formats["mihomo"] = {
+        "supported": ok, "label": "mihomo / Clash.Meta（proxies 片段）",
+        "config": mihomo_yaml() if ok else None,
+        "share_url": uri or None,
+        "lang": "yaml", "download_name": "%s.mihomo.yaml" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "ech-opts.config", "value": ech_b64 or None},
+        "credentials_masked": (not reveal) and bool(auth_cred),
+        "reason": reason,
+        "note": "mihomo 可以直接吃 hysteria2:// 链接（share_url），也可以粘贴上面的 proxies 片段",
+    }
+if want("sing-box"):
+    ok, reason = gate_for("sing-box")
+    formats["sing-box"] = {
+        "supported": ok, "label": "sing-box（outbounds 片段）",
+        "config": singbox_json() if ok else None,
+        "share_url": None,
+        "lang": "json", "download_name": "%s.singbox.json" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "tls.ech.config",
+                "value": ("-----BEGIN ECH CONFIGS-----\n%s\n-----END ECH CONFIGS-----\n" % ech_b64) if ech_b64 else None},
+        "credentials_masked": (not reveal) and bool(auth_cred),
+        "reason": reason,
+        "note": "sing-box 不认 hysteria2:// 链接（没有 share_url），只能用这段 JSON；"
+                "tls.ech.config 必须是 PEM（base64 会报 invalid ECH configs pem）",
+    }
+if want("xray"):
+    ok, reason = gate_for("xray")
+    formats["xray"] = {
+        "supported": ok, "label": "xray（≥26.x；协议名是 hysteria）",
+        "config": xray_json() if ok else None,
+        "share_url": None,
+        "lang": "json", "download_name": "%s.xray.json" % name,
+        "ech": {"supported": True, "embedded": bool(ech_b64),
+                "field": "tlsSettings.echConfigList", "value": ech_b64 or None},
+        "credentials_masked": (not reveal) and bool(auth_cred),
+        "reason": reason,
+        "min_version": "xray ≥26.3.27（CC 真机实测通过；finalmask/hysteria 传输是 26.x 才有）",
+        "contract": {
+            "protocol": "hysteria",
+            "settings": ["version", "address", "port"],
+            "streamSettings.effective": "network",
+            "streamSettings.method": "双写（新版认 method；26.3.27 只认 network）",
+            "auth_field": "streamSettings.hysteriaSettings.auth",
+            "bandwidth_field": "streamSettings.finalmask.quicParams.brutalUp/brutalDown（带单位字符串）",
+            "hop_field": "streamSettings.finalmask.quicParams.udpHop{ports,interval(秒,≥5)}",
+            "obfs_field": "streamSettings.finalmask.udp[0]{type:salamander,settings:{password}}",
+            "ech_field": "streamSettings.tlsSettings.echConfigList",
+            "pin_field": "streamSettings.tlsSettings.pinnedPeerCertSha256（字符串/hex，allowInsecure 已移除）",
+        },
+        "note": "给的是**整份**客户端配置（xray 没有片段形态）：outbounds[0] 就是本节点，"
+                "落盘后 `xray run -c <file>` 直接用，SOCKS 127.0.0.1:1080 / HTTP 127.0.0.1:8080。"
+                "两个坑：① `run -test` 通过**不代表**字段生效（未知/搬家的字段只打 warning 或"
+                "被静默丢弃），带宽/端口跳跃/混淆都要看运行时行为；② 端口跳跃的 udpHop.interval "
+                "漏写不会报配置错，但客户端拨号时直接 panic（整个实例起不来）。",
+    }
+if want("share-url"):
+    formats["share_url"] = {
+        "supported": bool(uri), "label": "分享链接（hysteria2:// URI，mihomo/Clash 可直接导入）",
+        "config": None, "share_url": uri or None, "lang": "uri", "download_name": "",
+        "ech": {"supported": True, "embedded": bool(ech_b64), "field": "ech=", "value": ech_b64 or None},
+        "credentials_masked": False,
+        "reason": "" if uri else (
+            "口令已脱敏（默认）：userpass 的分享链接必须带完整「用户名:口令」，加 --reveal 再导出"
+            if MASK_SHARE_FOR_USERPASS else
+            "节点缺 auth 凭据（auth.password，或 userpass 节点的 --user 口令），生成不了链接"),
+        "contains_credentials": True,
+    }
+
+doc = {
+    "name": name,
+    "file": nodefile,
+    "host": host,
+    "port": first_port,
+    "port_spec": port_spec,
+    "hop": {"enabled": is_hop, "range": port_spec if is_hop else "", "first_port": first_port,
+            "last_port": last_port, "range_length": (last_port - first_port + 1) if is_hop else 1,
+            "mihomo_field": "ports", "singbox_field": "server_ports", "uri_field": "mport",
+            "xray_field": "finalmask.quicParams.udpHop.ports（+interval 秒，必填）"},
+    "auth": {"auth_type": auth_type, "password_set": bool(auth_pw),
+             "password_masked": auth_disp,
+             "reveal": reveal, "needs_user": False,
+             "user": auth_user or None,
+             "user_count": len(auth_users) if auth_type == "userpass" else 0,
+             "users": auth_users if auth_type == "userpass" else [],
+             "credential_form": ("user:password" if auth_type == "userpass" else "password"),
+             "source": "panel:node_auth_detail()"},
+    "obfs": {"type": obfs_type or "none", "enabled": bool(obfs_type and obfs_type != "none"),
+             "password_set": bool(obfs_pw), "password_masked": mask(obfs_pw)},
+    "tls": {
+        "sni": sni or host, "insecure": insecure, "cert_trusted": trusted,
+        "pin_sha256": pin or None, "cert": cert or None, "key": keyp or None,
+        "cert_mode": "public-ca" if trusted else ("selfsigned-or-unknown" if cert else "missing"),
+        "ech": {
+            "enabled": ech_enabled, "key_path": ech_path or None,
+            "public_name": (ech_detail or {}).get("public_name", ""),
+            "config_list": ech_b64 or None,
+            "config_detail": ech_detail,
+            "gate": {
+                "active": ech_enabled,
+                "policy": ECH_GATE_POLICY,
+                "clients": ech_support,
+                "unsupported_reason": ECH_UNSUPPORTED_REASON,
+            },
+        },
+    },
+    "bandwidth": {"up": bw_up_raw or None, "down": bw_down_raw or None,
+                  "client_up": cli_up or None, "client_down": cli_down or None,
+                  "ignore_client_bandwidth": (bw_ignore == "true")},
+    "formats": formats,
+    "warnings": warnings,
+    "share_url": uri or None,
+    "contains_credentials": True,
+    "masked": not reveal,
+    "notes": [
+        "只读导出：没有写任何文件、没有重启服务。",
+        "sni/insecure/pinSHA256 的口径与面板 node_export_client 一致（sni 取证书 SAN，"
+        "不是 masquerade 域名——两者不一致时 quic-go 会 CRYPTO_ERROR 0x150）。",
+    ],
+}
+print(json.dumps(doc, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ relay server set/show (写 relay-server.conf)
+# 面板里"中继服务端"配置只活在一个文件里：$INSTALL_DIR/relay-server.conf
+#   RS_ADDR / RS_AUTH / RS_SNI / RS_NODE    （panel relay_server_info 直接 source 它）
+# PCC 向导第 1 步（服务端）一直空白，就是因为**没有任何 kctl 命令能写这个文件**，
+# 而本版 relay list/show 又都是只读。这里补上写能力，并保持与面板同一份文件格式。
+_kctl_relay_server_file() { printf '%s/relay-server.conf' "$(_kctl_install_dir)"; }
+
+_kctl_cmd_relay_server_show() {
+  local f; f="$(_kctl_relay_server_file)"
+  _kctl_emit "$(python3 - "$f" "$(_kctl_install_dir)" "$(_kctl_etc_dir)" <<'PY'
+import json, os, re, subprocess, sys
+
+conf, install, etc = sys.argv[1:4]
+
+def read(p):
+    try:
+        return open(p, encoding="utf-8", errors="replace").read()
+    except Exception:
+        return ""
+
+def node_file(name):
+    if not name:
+        return ""
+    return os.path.join(etc, "config.yaml" if name == "default" else "%s.yaml" % name)
+
+vals = {}
+present = os.path.isfile(conf)
+if present:
+    for line in read(conf).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        vals[k.strip()] = v.strip().strip('"').strip("'")
+
+addr = vals.get("RS_ADDR", "")
+auth = vals.get("RS_AUTH", "")
+sni = vals.get("RS_SNI", "")
+node = vals.get("RS_NODE", "")
+
+# 与面板 relay_server_info 一致的回退：文件缺项时回退到本机服务端 default 节点
+fallback = {"used": False, "source": ""}
+if not addr or not auth:
+    cfg = read(os.path.join(etc, "config.yaml"))
+    if cfg:
+        fallback["used"] = True
+        fallback["source"] = os.path.join(etc, "config.yaml")
+        if not addr:
+            m = re.search(r'^listen:\s*"?([^"\n]+)"?', cfg, re.M)
+            if m:
+                spec = m.group(1).strip()
+                pm = re.search(r":(\d+)", spec)
+                if pm:
+                    addr = "127.0.0.1:" + pm.group(1)
+        if not auth:
+            m = re.search(r"^auth:\s*\n\s+password:\s*(.+)$", cfg, re.M)
+            if m and not auth:
+                auth = m.group(1).strip().strip('"')
+
+# 关联节点（RS_NODE）的 obfs / ECH / 跳跃事实：中继渲染配置时要靠它抄对
+assoc = {"node": node or None, "file": None, "obfs": {"enabled": False, "type": ""},
+         "ech": {"enabled": False, "key_path": None, "config_list": None},
+         "hop": {"enabled": False, "range": ""}}
+nf = node_file(node)
+if node and os.path.isfile(nf):
+    t = read(nf)
+    assoc["file"] = nf
+    ob = re.search(r"^obfs:\s*\n\s+type:\s*(\S+)", t, re.M)
+    if ob:
+        assoc["obfs"] = {"enabled": True, "type": ob.group(1).strip().strip('"')}
+    ep = re.search(r"^ech:\s*\n\s+keyPath:\s*(.+)$", t, re.M)
+    if ep:
+        p = ep.group(1).strip().strip('"')
+        assoc["ech"] = {"enabled": True, "key_path": p, "config_list": None}
+        pem = read(p)
+        m = re.search(r"BEGIN ECH CONFIGS-----?(.*?)-----END ECH CONFIGS", pem, re.S)
+        if m:
+            assoc["ech"]["config_list"] = "".join(m.group(1).split())
+    lm = re.search(r'^listen:\s*"?[^"\n]*?:(\d+)(?:-(\d+))"?\s*$', t, re.M)
+    if lm and lm.group(2):
+        assoc["hop"] = {"enabled": True, "range": "%s-%s" % (lm.group(1), lm.group(2))}
+
+# 中继客户端配置 / 单元状态（只读）
+cr = os.path.join(install, "client-relay.yaml")
+unit = "hysteria-relayclient.service"
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+print(json.dumps({
+    "ok": True,
+    "conf_file": conf,
+    "present": present,
+    "addr": addr,
+    "sni": sni,
+    "auth_set": bool(auth),
+    "node": node or None,
+    "fallback": fallback,
+    "association": assoc,
+    "client_config": {"file": cr, "present": os.path.isfile(cr)},
+    "service": {"unit": unit, "active": run(["systemctl", "is-active", unit]) or "unknown",
+                "enabled": run(["systemctl", "is-enabled", unit]) or "unknown"},
+    "ready": bool(addr) and bool(auth),
+    "pending_apply": True,
+    "note": "改完 relay-server.conf 不会自动生效：要跑 server relay apply "
+            "（或面板『客户端→9.中继管理→6 启动』）重新生成 client-relay.yaml 并重启单元。",
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+_kctl_cmd_relay_server_set() {
+  local addr="" auth="" sni="" from_node="" have_auth=0 have_sni=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --addr)      [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--addr 缺少取值" "null" 2; return 2; }; addr="$2"; shift 2 ;;
+      --auth)      [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--auth 缺少取值" "null" 2; return 2; }; auth="$2"; have_auth=1; shift 2 ;;
+      --sni)       [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--sni 缺少取值" "null" 2; return 2; }; sni="$2"; have_sni=1; shift 2 ;;
+      --from-node) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--from-node 缺少取值" "null" 2; return 2; }; from_node="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1 (支持 --addr H:P --auth PWD --sni S --from-node NAME)" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$from_node" ]]; then
+    [[ "$from_node" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$from_node'" "null" 2; return 2; }
+    local nf; nf="$(_kctl_node_yaml "$from_node")"
+    [[ -f "$nf" ]] || { _json_fail NOT_FOUND "节点不存在: $nf" "null" 4; return 4; }
+    # 地址默认指向本机该节点（中继客户端与服务端同机时就是 127.0.0.1:首端口）
+    if [[ -z "$addr" ]]; then
+      local spec; spec="$(awk '/^listen:/{print $2; exit}' "$nf" | tr -d '"' | sed 's/.*://; s/^0\.0\.0\.0://')"
+      local first="${spec%%-*}"
+      [[ "$first" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "从节点 $from_node 的 listen 里取不到端口（listen 缺失或格式异常）" "null" 2; return 2; }
+      addr="127.0.0.1:$first"
+    fi
+    if (( ! have_auth )); then
+      auth="$(sed -n 's/^  password: //p' "$nf" | head -1 | tr -d '"')"
+      have_auth=1
+    fi
+    if (( ! have_sni )); then
+      local cert; cert="$(awk '/^  cert:/{print $2; exit}' "$nf" | tr -d '"')"
+      if [[ -n "$cert" && -f "$cert" ]]; then
+        sni="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | sed -n 's/.*DNS:\([^,]*\).*/\1/p' | head -1)"
+        # 导入到值就算"显式给了"：否则 python 侧会用旧值把它覆盖回空
+        [[ -n "$sni" ]] && have_sni=1
+      fi
+    fi
+  fi
+
+  # ---- 校验（先校验再落盘: 校验不过一个字节都不写）----
+  if [[ -z "$addr" && -z "$auth" && -z "$sni" ]]; then
+    _json_fail INVALID_ARGUMENT "至少给 --addr / --auth / --sni 之一，或 --from-node <节点名>" "null" 2; return 2
+  fi
+  if [[ -n "$addr" ]]; then
+    printf '%s' "$addr" | grep -Eq '^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):[0-9]{1,5}(-[0-9]{1,5})?$' \
+      || { _json_fail INVALID_ARGUMENT "--addr 必须是 host:port（v6 用 [::1]:端口；端口范围写 起始-结束）: '$addr'" "null" 2; return 2; }
+    local p0; p0="$(printf '%s' "$addr" | sed -E 's/^.*://; s/-.*$//')"
+    (( 10#$p0 >= 1 && 10#$p0 <= 65535 )) \
+      || { _json_fail INVALID_ARGUMENT "--addr 端口越界: $p0" "null" 2; return 2; }
+  fi
+  if [[ -n "$from_node" && -z "$auth" ]]; then
+    _json_fail INVALID_ARGUMENT "节点 $from_node 的 yaml 里没有 auth.password；请显式给 --auth" "null" 2; return 2
+  fi
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  local f; f="$(_kctl_relay_server_file)"
+  local dir; dir="$(dirname "$f")"
+  [[ -d "$dir" ]] || { _json_fail NOT_FOUND "安装目录不存在: $dir" "null" 4; return 4; }
+
+  _kctl_emit "$(python3 - "$f" "$addr" "$auth" "$sni" "$from_node" "$have_auth" "$have_sni" "$(_kctl_etc_dir)" <<'PY'
+import json, os, re, shutil, sys, tempfile, time
+
+conf, addr, auth, sni, node, have_auth, have_sni, etc = sys.argv[1:9]
+have_auth = have_auth == "1"; have_sni = have_sni == "1"
+
+# ---- 读旧值（未显式给的字段保持原样 = 幂等/局部更新）----
+old = {}
+if os.path.isfile(conf):
+    for line in open(conf, encoding="utf-8", errors="replace").read().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        old[k.strip()] = v.strip()
+
+if not addr:
+    addr = old.get("RS_ADDR", "")
+if not have_auth:
+    auth = old.get("RS_AUTH", "")
+if not have_sni:
+    sni = old.get("RS_SNI", "")
+# RS_NODE: --from-node 给了就用它；没给则保留旧值（手工改 addr 不丢节点关联）
+if not node:
+    node = old.get("RS_NODE", "")
+
+body = "# 中继服务端（HY2 中继客户端要连的对端）\n" \
+       "# 由 kctl server relay server set 写入；面板 relay_server_info 直接 source 这个文件\n" \
+       "RS_ADDR=%s\nRS_AUTH=%s\nRS_SNI=%s\nRS_NODE=%s\n" % (addr, auth, sni, node)
+
+# ---- 幂等：内容没变就不写、不备份 ----
+try:
+    cur = open(conf, encoding="utf-8", errors="replace").read()
+except Exception:
+    cur = None
+changed = (cur != body)
+backup = ""
+if changed:
+    # ---- 备份（备份失败一律拒绝写，和 relay.conf 同一口径）----
+    if cur is not None:
+        bak_dir = "/tmp/hy2-relay-server-bak"
+        try:
+            os.makedirs(bak_dir, exist_ok=True)
+            backup = os.path.join(bak_dir, "%s-relay-server.conf" % time.strftime("%Y%m%d-%H%M%S", time.gmtime()))
+            shutil.copy2(conf, backup)
+        except Exception as e:
+            print(json.dumps({"ok": False, "code": "BACKUP_FAILED",
+                              "message": "备份 relay-server.conf 失败，拒绝写入: %s" % e,
+                              "conf_file": conf}, ensure_ascii=False))
+            raise SystemExit(0)
+    # ---- 原子写：同目录临时文件 + fsync + rename ----
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".relay-server.", dir=os.path.dirname(conf) or ".", text=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, conf)
+        try:
+            os.chmod(conf, 0o600)   # 里面有 auth 密码
+        except Exception:
+            pass
+    except Exception as e:
+        print(json.dumps({"ok": False, "code": "WRITE_FAILED",
+                          "message": "写 relay-server.conf 失败: %s" % e, "conf_file": conf},
+                         ensure_ascii=False))
+        raise SystemExit(0)
+
+# ---- 关联节点事实（obfs/ECH/跳跃），让用户一眼看出"这条中继会抄到哪些参数" ----
+assoc = {"node": node or None, "obfs": {"enabled": False, "type": ""},
+         "ech": {"enabled": False}, "hop": {"enabled": False, "range": ""}}
+nf = ""
+if node:
+    nf = os.path.join(etc, "config.yaml" if node == "default" else "%s.yaml" % node)
+    if os.path.isfile(nf):
+        t = open(nf, encoding="utf-8", errors="replace").read()
+        ob = re.search(r"^obfs:\s*\n\s+type:\s*(\S+)", t, re.M)
+        if ob:
+            assoc["obfs"] = {"enabled": True, "type": ob.group(1).strip().strip('"')}
+        if re.search(r"^ech:\s*\n\s+keyPath:", t, re.M):
+            assoc["ech"] = {"enabled": True}
+        lm = re.search(r'^listen:\s*"?[^"\n]*?:(\d+)(?:-(\d+))"?\s*$', t, re.M)
+        if lm and lm.group(2):
+            assoc["hop"] = {"enabled": True, "range": "%s-%s" % (lm.group(1), lm.group(2))}
+
+print(json.dumps({
+    "ok": True, "code": "OK", "changed": changed,
+    "conf_file": conf, "backup": backup or None,
+    "addr": addr, "sni": sni, "node": node or None,
+    "auth_set": bool(auth),
+    "association": assoc,
+    "node_file": nf or None,
+    "message": ("已写入 %s（%s）" % (conf, "有变更" if changed else "内容未变，幂等跳过")),
+    "pending_apply": True,
+    "note": "relay-server.conf 改完**不会**自动生效：跑 server relay apply 重新生成 "
+            "client-relay.yaml 并重启 hysteria-relayclient 才算应用（PCC 向导第 3 步）。",
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ relay probe (只读)
+# 「中继连不上, 到底是本机到服务端不通, 还是别的原因?」—— 在**本机**测一次目标可达性。
+#   本命令只发探测包/建连接: 不写文件、不改路由、不启停服务。
+#   TCP: 真建一次连接 (三次握手成功 = 对端在该端口监听且本机可达它)。
+#   UDP: 只能说"去程包已发出" —— UDP 是无连接协议, 对端不监听也不会主动回包;
+#        唯一能拿到的负证据是对端回 ICMP port unreachable (connected socket 上表现为 ECONNREFUSED),
+#        所以 UDP 的 reachable 默认是 null(未知), 不拿"没报错"冒充"通了"。
+_kctl_cmd_relay_probe() {
+  local host="" port="" proto="tcp"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--host 缺少取值" "null" 2; return 2; }; host="$2"; shift 2 ;;
+      --port) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --proto) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$host" ]] || { _json_fail INVALID_ARGUMENT "缺少 --host" "null" 2; return 2; }
+  [[ -n "$port" ]] || { _json_fail INVALID_ARGUMENT "缺少 --port" "null" 2; return 2; }
+  if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    _json_fail INVALID_ARGUMENT "端口非法: '$port' (1-65535)" "null" 2; return 2
+  fi
+  proto=$(printf '%s' "$proto" | tr 'A-Z' 'a-z')
+  if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
+    _json_fail INVALID_ARGUMENT "协议非法: '$proto' (只支持 tcp|udp)" "null" 2; return 2
+  fi
+
+  local doc rc
+  doc=$(python3 - "$host" "$port" "$proto" "$_KCTL_SCHEMA" <<'PYPROBE'
+import json, socket, sys, time
+
+host, port, proto, schema = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+res = {"host": host, "port": port, "proto": proto, "reachable": None, "sent": False,
+       "evidence": "", "elapsed_ms": 0, "errno": None, "error": "", "note": "",
+       "scope": "在本机发起的一次探测; 不写文件、不改路由、不启停服务"}
+t0 = time.time()
+
+
+def done(ok, code, message, rc):
+    res["elapsed_ms"] = int((time.time() - t0) * 1000)
+    print(json.dumps({"ok": ok, "code": code, "message": message, "data": res,
+                      "meta": {"schema": schema, "project": "hysteria2"}},
+                     ensure_ascii=False))
+    raise SystemExit(rc)
+
+
+if proto == "tcp":
+    try:
+        s = socket.create_connection((host, port), timeout=5)
+        s.close()
+        res.update(reachable=True, sent=True, evidence="tcp_connect_ok")
+        done(True, "OK", "TCP 连接成功 %s:%d (对端在该端口监听且本机可达)" % (host, port), 0)
+    except socket.timeout:
+        res.update(reachable=False, evidence="tcp_timeout",
+                   error="timeout: 5s 内 TCP 握手没完成")
+        res["note"] = ("SYN 没有回应: 端口没开 / 防火墙 DROP / 路由黑洞 —— 本机分不出是哪一个; "
+                       "云安全组只放行了别的端口时也长这样")
+        done(False, "UNREACHABLE", "TCP %s:%d 不可达 (超时)" % (host, port), 1)
+    except ConnectionRefusedError as e:
+        res.update(reachable=False, evidence="tcp_refused", errno=e.errno, error=str(e))
+        res["note"] = "收到 RST: 包能到对端主机, 但那个端口没人监听 (或被 REJECT 规则拒绝)"
+        done(False, "UNREACHABLE", "TCP %s:%d 被拒绝 (端口没监听)" % (host, port), 1)
+    except socket.gaierror as e:
+        res.update(reachable=False, evidence="dns_error",
+                   error=str(e), note="域名没解析出来, 连包都没发出去")
+        done(False, "UNREACHABLE", "解析不了主机名 %s: %s" % (host, e), 1)
+    except OSError as e:
+        res.update(reachable=False, evidence="tcp_error", errno=e.errno, error=str(e))
+        res["note"] = "连 TCP 都没建立起来 (没有路由 / 网络不可达)"
+        done(False, "UNREACHABLE", "TCP %s:%d 失败: %s" % (host, port, e), 1)
+else:
+    # UDP: 诚实口径 —— 只证明"去程包已发出"
+    note_ok = ("UDP 无连接: 这里只证明**去程包已从本机发出**, 不能证明对端在监听/放行 "
+               "(UDP 不主动回包)。要判断 HY2 是否真的可用, 用真实客户端 "
+               "hysteria client -c 跑一次看有没有 connected to server")
+    try:
+        fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(fam, socket.SOCK_DGRAM)
+        sock.settimeout(1.5)
+        ai = socket.getaddrinfo(host, port, fam, socket.SOCK_DGRAM)[0]
+        sock.connect(ai[4][:2])
+        sock.send(b"\x00" * 1200)          # 1200B: QUIC Initial 的典型大小, 只为穿过常见 MTU
+        res.update(sent=True, evidence="udp_sent_only", reachable=None, note=note_ok)
+        try:
+            sock.recv(2048)
+            res.update(evidence="udp_reply", reachable=True,
+                       note="收到对端 UDP 回包: 对端确实在回 (HY2 正常时不会有明文回包)")
+        except socket.timeout:
+            pass
+        except ConnectionRefusedError as e:
+            res.update(reachable=False, evidence="udp_icmp_unreachable",
+                       errno=e.errno, error=str(e),
+                       note=("收到 ICMP port unreachable: 对端主机在, 但该 UDP 端口没监听 "
+                             "(或被 REJECT)。这是 UDP 唯一能拿到的负证据"))
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        if res["reachable"] is False:
+            done(False, "UNREACHABLE",
+                 "UDP %s:%d 收到 ICMP 不可达 (端口没监听/被拒)" % (host, port), 1)
+        done(True, "OK",
+             "UDP 探测包已发出 %s:%d (仅证明去程, 不代表对端可达)" % (host, port), 0)
+    except socket.gaierror as e:
+        res.update(sent=False, reachable=False, evidence="dns_error", error=str(e),
+                   note="域名没解析出来, 包没发出去")
+        done(False, "UNREACHABLE", "解析不了主机名 %s: %s" % (host, e), 1)
+    except OSError as e:
+        res.update(sent=False, reachable=False, evidence="udp_send_failed",
+                   errno=e.errno, error=str(e), note="包都没发出去 (没有路由 / 网络不可达)")
+        done(False, "UNREACHABLE", "UDP %s:%d 发送失败: %s" % (host, port, e), 1)
+PYPROBE
+)
+  rc=$?
+  if [[ -z "$doc" ]]; then
+    _json_fail INTERNAL "relay probe 没有产出结果 (python3 未安装?)" "null" 1; return 1
+  fi
+  if [[ "${JSON:-0}" == "1" ]]; then
+    printf '%s\n' "$doc"
+  else
+    _human "$doc"
+  fi
+  return "$rc"
+}
+
+# ------------------------------------------------------------------ relay (只读)
+# 中继 = Hysteria **客户端**的 tcpForwarding / udpForwarding：在客户端机器监听本地端口，
+# 经隧道转发到服务器网络里的目标地址。面板把它做成"客户端→9.中继管理"，
+# 产物散在 4 个地方（relay.conf / relay-server.conf / client-relay.yaml / systemd 单元），
+# 本命令只把这些文件的状态汇总成一份 JSON，不写、不重启、不回显认证密码。
+_kctl_install_dir() {
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    printf '%s/root/catmi/hy2' "$HY2_ROOT"
+  else
+    printf '%s' "${INSTALL_DIR:-/root/catmi/hy2}"
+  fi
+}
+
+_kctl_unit_dir() {
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    printf '%s/etc/systemd/system' "$HY2_ROOT"
+  else
+    printf '/etc/systemd/system'
+  fi
+}
+
+# 中继只读汇总（唯一实现）：列表 / mapping list 共用这一份 python，
+#   mapping 明细里的 `enabled` = 这条映射已经写进 client-relay.yaml（真正生效还需单元 active）。
+_kctl_relay_doc() {
+  local install etc unitd
+  install="$(_kctl_install_dir)"
+  etc="$(_kctl_etc_dir)"
+  unitd="$(_kctl_unit_dir)"
+  python3 - "$install" "$etc" "$unitd" <<'PY'
+import json, os, re, subprocess, sys
+
+install_dir, etc_dir, unit_dir = sys.argv[1:4]
+UNIT = "hysteria-relayclient.service"
+LOCAL_RE = re.compile(r"^\[?([A-Za-z0-9._:-]+)\]?:(\d{1,5})$")
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+def run(cmd, timeout=5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip(), r.returncode
+    except Exception:
+        return "", 1
+
+# ---- client-relay.yaml: 实际喂给原生客户端的配置（先读, mapping 的 enabled 要用）----
+client_relay = os.path.join(install_dir, "client-relay.yaml")
+cr = {"file": client_relay, "present": os.path.isfile(client_relay),
+      "tcp_forwarding": 0, "udp_forwarding": 0, "has_socks5": False}
+text = read(client_relay)
+applied_triples = set()
+if cr["present"]:
+    section = ""
+    cur = {}
+    for raw in text.splitlines():
+        if re.match(r"^[A-Za-z]", raw):
+            section = raw.split(":", 1)[0].strip()
+            continue
+        s = raw.strip()
+        if s.startswith("- listen:"):
+            if cur.get("listen") and cur.get("remote"):
+                applied_triples.add((cur.get("proto"), cur["listen"], cur["remote"]))
+            cur = {"listen": s.split(":", 1)[1].strip(),
+                   "proto": "tcp" if section == "tcpForwarding" else
+                            ("udp" if section == "udpForwarding" else "")}
+            if section == "tcpForwarding":
+                cr["tcp_forwarding"] += 1
+            elif section == "udpForwarding":
+                cr["udp_forwarding"] += 1
+        elif s.startswith("remote:") and cur:
+            cur["remote"] = s.split(":", 1)[1].strip()
+    if cur.get("listen") and cur.get("remote"):
+        applied_triples.add((cur.get("proto"), cur["listen"], cur["remote"]))
+    cr["has_socks5"] = bool(re.search(r"(?m)^socks5:", text))
+
+# ---- relay.conf: 每行 "<proto> <listen> <remote>"（面板 relay_add / kctl mapping add 写入）----
+conf = os.path.join(install_dir, "relay.conf")
+mappings = []
+if os.path.isfile(conf):
+    for physical, raw in enumerate(read(conf).splitlines(), start=1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        item = {
+            "index": len(mappings) + 1,   # 面板 relay_list 的编号（按非空行计数）
+            "line": physical,             # 物理行号（保留注释/空行的删除要用它）
+            "proto": parts[0].lower() if parts else "",
+            "raw": s,
+        }
+        if len(parts) >= 3:
+            item["listen"], item["remote"] = parts[1], parts[2]
+            item["local"] = parts[1]
+            m = LOCAL_RE.match(parts[1])
+            item["port"] = int(m.group(2)) if m else 0
+            # enabled = 这条映射已经写进了 client-relay.yaml（应用过）
+            item["enabled"] = (item["proto"], item["listen"], item["remote"]) in applied_triples
+        else:
+            item["malformed"] = True       # 少于 3 段: 面板会静默跳过, 这里标出来
+            item["local"] = ""
+            item["port"] = 0
+            item["enabled"] = False
+        mappings.append(item)
+pending = [m for m in mappings if not m.get("enabled")]
+
+# ---- relay-server.conf: RS_ADDR / RS_AUTH / RS_SNI（只报是否已设, 不回显值）----
+srv_conf = os.path.join(install_dir, "relay-server.conf")
+srv = {"file": srv_conf, "present": os.path.isfile(srv_conf),
+       "source": "relay-server.conf", "addr": "", "auth_set": False, "sni": ""}
+if srv["present"]:
+    for raw in read(srv_conf).splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k == "RS_ADDR":
+            srv["addr"] = v
+        elif k == "RS_AUTH":
+            srv["auth_set"] = bool(v)
+        elif k == "RS_SNI":
+            srv["sni"] = v
+        elif k == "RS_NODE":
+            srv["node"] = v
+else:
+    # 与面板 relay_server_info 一致的回退: 本机客户端 config.yaml + 服务端 default 节点
+    srv["source"] = "local_default"
+    for raw in read(os.path.join(install_dir, "config.yaml")).splitlines():
+        if raw.startswith("server:"):
+            srv["addr"] = raw.split(":", 1)[1].strip()
+            break
+    cfg = read(os.path.join(etc_dir, "config.yaml"))
+    port = ""
+    for raw in cfg.splitlines():
+        if raw.strip().startswith("listen:"):
+            m = re.search(r"(\d+)", raw.split(":", 1)[1])
+            port = m.group(1) if m else ""
+            break
+    if port and not srv["addr"]:
+        srv["addr"] = "127.0.0.1:" + port
+    m = re.search(r"url:\s*https://([^/\s]+)", cfg)
+    if m:
+        srv["sni"] = m.group(1)
+    for raw in cfg.splitlines():
+        if raw.startswith("  password:"):
+            srv["auth_set"] = bool(raw.split(":", 1)[1].strip())
+            break
+
+# ---- systemd 单元（只读查询）----
+unit_path = os.path.join(unit_dir, UNIT)
+active, rc1 = run(["systemctl", "is-active", UNIT])
+enabled, rc2 = run(["systemctl", "is-enabled", UNIT])
+service = {
+    "unit": UNIT,
+    "unit_file": unit_path,
+    "unit_file_present": os.path.isfile(unit_path),
+    "active": active or "unknown",
+    "enabled": enabled or "unknown",
+}
+
+data = {
+    "install_dir": install_dir,
+    "relay": {"conf_file": conf, "present": os.path.isfile(conf),
+              "count": len(mappings), "mappings": mappings,
+              "applied_count": len(applied_triples),
+              "pending_count": len(pending),
+              "pending_apply": bool(pending)},
+    "server": srv,
+    "client_config": cr,
+    "service": service,
+    "ready": bool(mappings) and bool(srv["addr"]) and srv["auth_set"],
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+}
+
+_kctl_cmd_relay_list() {
+  _kctl_emit "$(_kctl_relay_doc)" "ok"
+}
+
+# 只取映射明细（PCC 的「映射表」用；与 relay list 同一份 python，不另写解析）
+_kctl_cmd_relay_mapping_list() {
+  local doc; doc="$(_kctl_relay_doc)"
+  _kctl_emit "$(printf '%s' "$doc" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+relay = d.get("relay") or {}
+svc = d.get("service") or {}
+srv = d.get("server") or {}
+print(json.dumps({
+    "conf_file": relay.get("conf_file", ""),
+    "present": bool(relay.get("present")),
+    "count": relay.get("count", 0),
+    "applied_count": relay.get("applied_count", 0),
+    "pending_count": relay.get("pending_count", 0),
+    "pending_apply": bool(relay.get("pending_apply")),
+    "mappings": relay.get("mappings") or [],
+    "server": {"addr": srv.get("addr", ""), "sni": srv.get("sni", ""),
+               "auth_set": bool(srv.get("auth_set")),
+               "source": srv.get("source", "")},
+    "service": {"unit": svc.get("unit", ""), "unit_file": svc.get("unit_file", ""),
+                "unit_file_present": bool(svc.get("unit_file_present")),
+                "active": svc.get("active", "unknown"),
+                "enabled": svc.get("enabled", "unknown")},
+}, ensure_ascii=False))')" "ok"
+}
+
+# ------------------------------------------------------------------ relay 写命令
+#   三条写命令都只做**参数校验 + 退出码映射**，真正的校验/备份/写文件/重启在面板
+#   hy2-panel-b.sh 的 relay_mapping_*_core / relay_apply_core（唯一实现，菜单共用）。
+_hy2_machine_relay() {  # $1=成功消息; 其余=机器入口参数
+  local okmsg="$1"; shift
+  _hy2_machine_call "$@"
+  local spawn_rc=$?
+  local prc="${_HY2_RC:-1}"
+  # 只有"面板根本没跑起来"才是 spawn_rc=7；面板自己返回 7（缺 systemd）必须原样透传,
+  # 否则 apply 的 MISSING_DEPENDENCY 会被误报成"缺少 hy2-panel-b.sh"。
+  if [[ $spawn_rc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7
+    return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code msg rc
+    code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "$okmsg"
+}
+
+_kctl_cmd_relay_mapping_add() {
+  local local_spec="" remote="" proto="tcp"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --local)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--local 缺少取值" "null" 2; return 2; }; local_spec="$2"; shift 2 ;;
+      --remote) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--remote 缺少取值" "null" 2; return 2; }; remote="$2"; shift 2 ;;
+      --proto)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--proto 缺少取值" "null" 2; return 2; }; proto="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$local_spec" ]] || { _json_fail INVALID_ARGUMENT "缺少 --local <端口|host:port>" "null" 2; return 2; }
+  [[ -n "$remote" ]] || { _json_fail INVALID_ARGUMENT "缺少 --remote <host:port>（从服务端视角的目标地址）" "null" 2; return 2; }
+  proto=$(printf '%s' "$proto" | tr 'A-Z' 'a-z')
+  [[ "$proto" == "tcp" || "$proto" == "udp" ]] \
+    || { _json_fail INVALID_ARGUMENT "协议非法: '$proto' (只支持 tcp|udp)" "null" 2; return 2; }
+
+  # ---- 参数校验（本地先挡住, 不把明显错的串递给面板）----
+  local lport="" lhost=""
+  if [[ "$local_spec" =~ ^[0-9]{1,5}$ ]]; then
+    lhost="127.0.0.1"; lport="$local_spec"
+  elif [[ "$local_spec" =~ ^\[?([A-Za-z0-9._:-]+)\]?:([0-9]{1,5})$ ]]; then
+    lhost="${BASH_REMATCH[1]}"; lport="${BASH_REMATCH[2]}"
+  else
+    _json_fail INVALID_ARGUMENT "本地监听应为端口或 host:port（如 8080 / 127.0.0.1:8080）: '$local_spec'" "null" 2; return 2
+  fi
+  [[ "$lhost" =~ ^[A-Za-z0-9._:-]+$ ]] \
+    || { _json_fail INVALID_ARGUMENT "本地监听地址非法: '$lhost'" "null" 2; return 2; }
+  (( 10#$lport >= 1 && 10#$lport <= 65535 )) \
+    || { _json_fail INVALID_ARGUMENT "本地端口非法: '$lport'（1-65535）" "null" 2; return 2; }
+  if [[ ! "$remote" =~ ^\[?([A-Za-z0-9._:-]+)\]?:([0-9]{1,5})$ ]]; then
+    _json_fail INVALID_ARGUMENT "远端地址必须是 host:port（从**服务端**看的地址，如 10.0.0.6:80）: '$remote'" "null" 2
+    return 2
+  fi
+  local rport="${BASH_REMATCH[2]}"
+  (( 10#$rport >= 1 && 10#$rport <= 65535 )) \
+    || { _json_fail INVALID_ARGUMENT "远端端口非法: '$rport'（1-65535）" "null" 2; return 2; }
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_relay "added" __relay_mapping_add --local "$local_spec" --remote "$remote" --proto "$proto"
+}
+
+_kctl_cmd_relay_mapping_remove() {
+  local index="" local_port=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --index) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--index 缺少取值" "null" 2; return 2; }; index="$2"; shift 2 ;;
+      --local) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--local 缺少取值" "null" 2; return 2; }; local_port="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$index" && -n "$local_port" ]]; then
+    _json_fail INVALID_ARGUMENT "--index 与 --local 二选一" "null" 2; return 2
+  fi
+  if [[ -z "$index" && -z "$local_port" ]]; then
+    _json_fail INVALID_ARGUMENT "缺少 --index N 或 --local P" "null" 2; return 2
+  fi
+  if [[ -n "$index" ]]; then
+    [[ "$index" =~ ^[0-9]+$ ]] && (( 10#$index >= 1 )) \
+      || { _json_fail INVALID_ARGUMENT "序号非法: '$index'（从 1 开始）" "null" 2; return 2; }
+  else
+    [[ "$local_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$local_port >= 1 && 10#$local_port <= 65535 )) \
+      || { _json_fail INVALID_ARGUMENT "本地端口非法: '$local_port'（1-65535）" "null" 2; return 2; }
+  fi
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  if [[ -n "$index" ]]; then
+    _hy2_machine_relay "removed" __relay_mapping_remove --index "$index"
+  else
+    _hy2_machine_relay "removed" __relay_mapping_remove --local "$local_port"
+  fi
+}
+
+_kctl_cmd_relay_apply() {
+  if [[ $# -gt 0 ]]; then
+    _json_fail INVALID_ARGUMENT "server relay apply 不接受参数（配置来自 relay.conf / relay-server.conf）: $1" "null" 2
+    return 2
+  fi
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_relay "applied" __relay_apply
+}
+
+# ------------------------------------------------------------------ shunt (只读)
+# 分流 = 服务端 yaml 里的 acl(+ outbounds)。面板"服务端→5.分流管理"按节点编辑，
+# 这里只把某个节点当前的 ACL/出站结构读出来给 PCC 展示；不写、不重启。
+_kctl_node_yaml() {  # $1=节点名 → 节点 yaml 路径（与面板 node_file 一致: default → config.yaml）
+  local etc; etc="$(_kctl_etc_dir)"
+  if [[ "$1" == "default" ]]; then printf '%s/config.yaml' "$etc"; else printf '%s/%s.yaml' "$etc" "$1"; fi
+}
+
+_kctl_cmd_shunt_show() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+
+  local f; f="$(_kctl_node_yaml "$name")"
+  if [[ ! -f "$f" ]]; then
+    _json_fail NOT_FOUND "节点不存在: $f" "null" 4; return 4
+  fi
+  _kctl_emit "$(python3 - "$f" "$name" <<'PY'
+import json, re, sys
+
+path, name = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+except Exception as e:
+    print(json.dumps({"name": name, "file": path, "unreadable": str(e)}, ensure_ascii=False))
+    raise SystemExit(0)
+
+def indent_of(s):
+    return len(s) - len(s.lstrip(" "))
+
+def redact_url(u):
+    """http 出站把账号密码写在 url 里 (http://user:pass@host:port)，JSON 里必须脱敏。"""
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*://)([^/@]+)@(.*)$", u)
+    if not m:
+        return u, False, False
+    userinfo = m.group(2)
+    return m.group(1) + "***@" + m.group(3), bool(userinfo), ":" in userinfo
+
+def block(start, base_indent):
+    """返回 (结束行号, 子行列表)；子行保留原样。"""
+    out = []
+    i = start + 1
+    while i < len(lines):
+        s = lines[i]
+        if not s.strip():
+            out.append(s)
+            i += 1
+            continue
+        if indent_of(s) <= base_indent:
+            break
+        out.append(s)
+        i += 1
+    return i, out
+
+listen = ""
+for s in lines:
+    if s.startswith("listen:"):
+        listen = s.split(":", 1)[1].strip().strip('"').strip("'")
+        break
+
+# ---------------- ACL ----------------
+acl = {"present": False, "syntax": "none", "count": 0, "rules": [],
+       "file": "", "rules_file": ""}
+for idx, s in enumerate(lines):
+    if s.rstrip() != "acl:":
+        continue
+    acl["present"] = True
+    _, body = block(idx, 0)
+    key = ""
+    for raw in body:
+        st = raw.strip()
+        if not st:
+            continue
+        ind = indent_of(raw)
+        if ind <= 2 and st.endswith(":"):
+            key = st[:-1].strip()
+            if key in ("inline", "rules"):
+                acl["syntax"] = "inline" if key == "inline" else "rules"
+            continue
+        if ind <= 2 and ":" in st:
+            k, v = st.split(":", 1)
+            k = k.strip(); v = v.strip().strip('"').strip("'")
+            if k == "file":
+                acl["file"] = v
+                if acl["syntax"] == "none":
+                    acl["syntax"] = "file"
+            elif k == "rulesFile":
+                acl["rules_file"] = v
+                if acl["syntax"] == "none":
+                    acl["syntax"] = "rulesFile"
+            key = ""
+            continue
+        if st.startswith("- "):
+            val = st[2:].strip()
+            if key == "rules":
+                item = {}
+                k2, _, v2 = val.partition(":")
+                if k2.strip() in ("outbound", "match", "hijack", "sniff"):
+                    item[k2.strip()] = v2.strip()
+            else:
+                acl["rules"].append(val)
+    break
+
+if acl["syntax"] == "rules":
+    # 新版 acl.rules 是 "列表项为 map" 的写法, 逐项收 {outbound, match, ...}
+    acl["rule_objects"] = []
+    for idx, s in enumerate(lines):
+        if s.rstrip() != "acl:":
+            continue
+        _, body = block(idx, 0)
+        cur = None
+        key = ""
+        for raw in body:
+            st = raw.strip()
+            ind = indent_of(raw)
+            if ind <= 2 and st.endswith(":"):
+                key = st[:-1].strip()
+                continue
+            if key == "rules" and st.startswith("- "):
+                cur = {}
+                acl["rule_objects"].append(cur)
+                k2, _, v2 = st[2:].partition(":")
+                if k2.strip():
+                    cur[k2.strip()] = v2.strip()
+                continue
+            if key == "rules" and cur is not None and ":" in st:
+                k2, v2 = st.split(":", 1)
+                cur[k2.strip()] = v2.strip()
+        break
+    acl["count"] = len(acl["rule_objects"])
+else:
+    acl["count"] = len(acl["rules"])
+
+# ---------------- outbounds ----------------
+ob = {"present": False, "count": 0, "default": "", "items": []}
+for idx, s in enumerate(lines):
+    if s.rstrip() != "outbounds:":
+        continue
+    ob["present"] = True
+    _, body = block(idx, 0)
+    cur = None
+    sect = ""
+    for raw in body:
+        st = raw.strip()
+        if not st:
+            continue
+        if st.startswith("- name:") or st.startswith("-  name:"):
+            cur = {"name": st.split(":", 1)[1].strip().strip('"').strip("'"),
+                   "type": "", "addr": "", "url": "",
+                   "has_username": False, "has_password": False}
+            ob["items"].append(cur)
+            sect = ""
+            continue
+        if cur is None:
+            continue
+        if st.endswith(":") and indent_of(raw) <= 4:
+            sect = st[:-1].strip()
+            continue
+        if ":" in st:
+            k, v = st.split(":", 1)
+            k = k.strip(); v = v.strip().strip('"').strip("'")
+            if k == "name":
+                cur["name"] = v
+            elif k == "type":
+                cur["type"] = v
+            elif k == "addr" and not cur["addr"]:
+                cur["addr"] = v
+            elif k == "url" and not cur["url"]:
+                safe, u_has_user, u_has_pass = redact_url(v)
+                cur["url"] = safe
+                cur["has_username"] = cur["has_username"] or u_has_user
+                cur["has_password"] = cur["has_password"] or u_has_pass
+            elif k == "username":
+                cur["has_username"] = bool(v)
+            elif k == "password":
+                cur["has_password"] = bool(v)   # 只报是否存在, 不回显密码
+    break
+ob["count"] = len(ob["items"])
+if ob["items"]:
+    ob["default"] = ob["items"][0].get("name", "")
+
+if acl["present"] and ob["present"]:
+    mode = "acl+outbounds"
+elif acl["present"]:
+    mode = "acl"
+elif ob["present"]:
+    mode = "outbounds"
+else:
+    mode = "direct"
+
+print(json.dumps({
+    "name": name,
+    "file": path,
+    "listen": listen,
+    "mode": mode,                       # direct = 没有 ACL/出站, 全走直连
+    "shunted": bool(acl["present"] or ob["present"]),
+    "acl": acl,
+    "outbounds": ob,
+    # 出站不参与命中判定时, Hysteria 只走 outbounds 第一项; 有 ACL 时未命中规则也是第一项
+    "note": "ACL 规则自上而下命中第一条; 都不命中时走 outbounds 第一项(default)",
+}, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+_kctl_require_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    _json_fail PERMISSION "该命令需要 root 权限（HY2 节点写在 /etc/hysteria）" "null" 6
+    return 6
+  fi
+  return 0
+}
+
+# 写命令的前置: 本机必须已安装 HY2（有内核或 /etc/hysteria/*.yaml），否则拒绝。
+# 伪根（HY2_ROOT，回归测试）放行。这样在"没装 HY2 的机器"上 kctl 写命令
+# 直接 exit 7，不会去拉起面板脚本。
+_kctl_require_installed() {
+  if [[ -n "${HY2_ROOT:-}" ]] || _kctl_is_installed; then return 0; fi
+  _json_fail MISSING_DEPENDENCY "本机未检测到 HY2 安装（无 hysteria 二进制且 /etc/hysteria/*.yaml 不存在）" "null" 7
+  return 7
+}
+
+# 调用面板的机器入口: $1=__子命令, 其余=选项
+#   结果: _HY2_PAYLOAD(最后一行 JSON) / _HY2_RC / _HY2_ERRLOG(面板 stderr 尾部)
+_hy2_machine_call() {
+  local sub="$1"; shift
+  _HY2_PAYLOAD=""; _HY2_RC=1; _HY2_ERRLOG=""
+
+  local panel="${_KCTL_SCRIPT_DIR:-.}/hy2-panel-b.sh"
+  if [[ ! -f "$panel" ]]; then
+    _HY2_ERRLOG="缺少 hy2-panel-b.sh (应在 ${_KCTL_SCRIPT_DIR:-.}/)"
+    return 7
+  fi
+  # 版本闸门: 老版面板不认机器入口，会被当成"无参数"进交互主菜单（取 flock/写快捷方式）。
+  # 先静态确认机器入口存在，绝不把老面板拉起来。
+  if ! grep -q '__HY2_JSON__' "$panel" 2>/dev/null; then
+    _HY2_ERRLOG="hy2-panel-b.sh 版本过旧: 不支持机器入口（需要含 __HY2_JSON__ 的 2.1.6+ 面板）"
+    return 7
+  fi
+  local errf out rc
+  errf="$(mktemp 2>/dev/null || printf '/tmp/.kctl-hy2-%s.err' "$$")"
+  # 超时保护: 有 coreutils timeout 就限 120s，避免面板异常时挂住 PCC
+  local -a _pre=()
+  command -v timeout >/dev/null 2>&1 && _pre=(timeout 120)
+  # HY2_ETC / INSTALL_DIR 为空时面板用生产默认值（/etc/hysteria、/root/catmi/hy2）
+  out=$(HY2_ROOT="${HY2_ROOT:-}" \
+        HY2_ETC="${_HY2_ETC:-}" \
+        INSTALL_DIR="${_HY2_INSTALL_DIR:-}" \
+        HY2_PANEL_LOCK="${_HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}" \
+        "${_pre[@]}" bash "$panel" "$sub" "$@" 2>"$errf"); rc=$?
+  _HY2_RC="$rc"
+  _HY2_ERRLOG="$(tail -n 6 "$errf" 2>/dev/null)"
+  [[ $rc -eq 124 ]] && _HY2_ERRLOG="面板机器入口执行超时(120s); stderr 尾部: ${_HY2_ERRLOG}"
+  rm -f "$errf"
+  _HY2_PAYLOAD="$(printf '%s\n' "$out" | grep -F '__HY2_JSON__' | tail -1 | sed 's/^.*__HY2_JSON__//')"
+  return 0
+}
+
+_hy2_payload_field() {  # $1=字段名 → 字符串 (JSON 里没有则空)
+  printf '%s' "${_HY2_PAYLOAD:-}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); raise SystemExit(0)
+v = d.get(sys.argv[1])
+print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v))' "$1"
+}
+
+_json_field() {  # $1=JSON 文本 $2=字段名 → 标量原样 / 列表·对象给紧凑 JSON / 没有给空
+  printf '%s' "${1:-}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); raise SystemExit(0)
+v = d.get(sys.argv[2]) if isinstance(d, dict) else None
+print("" if v is None else (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v))' -- "$2"
+}
+
+# 节点 auth 事实（**唯一实现在面板 node_auth_detail / 机器入口 __auth_creds**）
+#   $1=节点名 [$2=用户名]
+#   成功: stdout 一行 auth JSON {type,user_count,users[],password_set,password,user,user_password}
+#   失败: 返回码 = 2 参数 / 4 节点不存在 / 7 缺面板 / 1 其它; 原因放 _KCTL_AUTH_ERR
+#   ★ kctl 绝不自己解析节点 yaml 的 auth：export 曾经只认 auth.password（重复实现），
+#     userpass 节点因此导出空的 auth —— 收敛到面板这一份之后，server nodes 的
+#     auth{user_count,users[]} 与 export 的 auth 永远同源同口径。
+_kctl_node_auth_json() {
+  local name="$1" user="${2:-}"
+  _KCTL_AUTH_ERR=""
+  local -a args=(--name "$name")
+  [[ -n "$user" ]] && args+=(--user "$user")
+  _hy2_machine_call __auth_creds "${args[@]}"
+  local rc=$?
+  if [[ $rc -eq 7 ]]; then
+    _KCTL_AUTH_ERR="${_HY2_ERRLOG:-hy2-panel-b.sh}"
+    return 7
+  fi
+  local code; code="$(_hy2_payload_field code)"
+  if [[ -n "$code" ]]; then
+    _KCTL_AUTH_ERR="$(_hy2_payload_field message)"
+    case "$code" in
+      NOT_FOUND) return 4 ;;
+      INVALID_ARGUMENT) return 2 ;;
+      *) return 1 ;;
+    esac
+  fi
+  local auth; auth="$(_hy2_payload_field auth)"
+  [[ -n "$auth" && "$auth" != "null" ]] || auth='{"type":"","user_count":0,"users":[],"password_set":false,"password":"","user":"","user_password":""}'
+  printf '%s' "$auth"
+  return 0
+}
+
+# 所有节点的 auth 摘要（只列名，不含口令）—— 一次面板调用取回（__auth_users --all）。
+#   $1（可选）= "raw"：失败时也打印 {"ok":false,...} 供调用方降级（server nodes 用）。
+_kctl_auth_users_all_json() {
+  local keep_raw="${1:-}"
+  _hy2_machine_call __auth_users --all
+  local rc=$?
+  local failjson
+  if [[ $rc -eq 7 ]]; then
+    failjson="$(python3 -c 'import json,sys; print(json.dumps({"ok": False, "code": "MISSING_DEPENDENCY", "error": sys.argv[1], "nodes": [], "count": 0}, ensure_ascii=False))' "${_HY2_ERRLOG:-hy2-panel-b.sh}")"
+    [[ "$keep_raw" == "raw" ]] && printf '%s' "$failjson"
+    return 7
+  fi
+  local code; code="$(_hy2_payload_field code)"
+  if [[ -n "$code" ]]; then
+    failjson="$(python3 -c 'import json,sys; print(json.dumps({"ok": False, "code": sys.argv[1], "error": sys.argv[2], "nodes": [], "count": 0}, ensure_ascii=False))' "$code" "$(_hy2_payload_field message)")"
+    [[ "$keep_raw" == "raw" ]] && printf '%s' "$failjson"
+    return 1
+  fi
+  printf '%s' "$_HY2_PAYLOAD"
+  return 0
+}
+
+_kctl_cmd_node_create() {
+  local name="" domain="" cert="" key="" port="" obfs="" bw=""
+  local hop="" ech="" ech_domain="" congestion="" bbr_profile="" cert_mode=""
+  local hop_count="" hop_base="" ech_mode="" ech_public_name="" hop_pick="" listen_host=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --domain)     [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--domain 缺少取值" "null" 2; return 2; }; domain="$2"; shift 2 ;;
+      --cert)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--cert 缺少取值" "null" 2; return 2; }; cert="$2"; shift 2 ;;
+      --key)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--key 缺少取值" "null" 2; return 2; }; key="$2"; shift 2 ;;
+      --port)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --obfs)       [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--obfs 缺少取值" "null" 2; return 2; }; obfs="$2"; shift 2 ;;
+      --bandwidth)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bandwidth 缺少取值" "null" 2; return 2; }; bw="$2"; shift 2 ;;
+      --hop)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--hop 缺少取值" "null" 2; return 2; }; hop="$2"; shift 2 ;;
+      --hop-count)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--hop-count 缺少取值" "null" 2; return 2; }; hop_count="$2"; shift 2 ;;
+      --hop-base)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--hop-base 缺少取值" "null" 2; return 2; }; hop_base="$2"; shift 2 ;;
+      --ech-mode)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech-mode 缺少取值" "null" 2; return 2; }; ech_mode="$2"; shift 2 ;;
+      --ech-public-name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech-public-name 缺少取值" "null" 2; return 2; }; ech_public_name="$2"; shift 2 ;;
+      --listen-host) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--listen-host 缺少取值" "null" 2; return 2; }; listen_host="$2"; shift 2 ;;
+      --ech)        [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech 缺少取值" "null" 2; return 2; }; ech="$2"; shift 2 ;;
+      --ech-domain) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--ech-domain 缺少取值" "null" 2; return 2; }; ech_domain="$2"; shift 2 ;;
+      --congestion) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--congestion 缺少取值" "null" 2; return 2; }; congestion="$2"; shift 2 ;;
+      --bbr-profile) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--bbr-profile 缺少取值" "null" 2; return 2; }; bbr_profile="$2"; shift 2 ;;
+      --cert-mode)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--cert-mode 缺少取值" "null" 2; return 2; }; cert_mode="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name' (a-z0-9_- , 1-24 位)" "null" 2; return 2; }
+  if [[ -n "$cert" || -n "$key" ]]; then
+    [[ -n "$cert" && -n "$key" ]] || { _json_fail INVALID_ARGUMENT "--cert 与 --key 必须同时提供" "null" 2; return 2; }
+    [[ -z "$domain" ]] || { _json_fail INVALID_ARGUMENT "--domain 与 --cert/--key 二选一" "null" 2; return 2; }
+  elif [[ -z "$domain" ]]; then
+    _json_fail INVALID_ARGUMENT "需要 --domain（自签证书）或 --cert/--key（已有证书）" "null" 2; return 2
+  fi
+  [[ -n "$cert_mode" && ( -z "$cert" ) ]] && { _json_fail INVALID_ARGUMENT "--cert-mode 只能与 --cert/--key 一起用" "null" 2; return 2; }
+
+  # ---- 端口跳跃: --hop 与 --hop-count 互斥 (同时给 → exit 2, 不猜用户意图) ----
+  [[ -n "$hop" && -n "$hop_count" ]] && {
+    _json_fail INVALID_ARGUMENT "--hop 与 --hop-count 互斥: --hop 是你自己填起止 (如 30000-31000), --hop-count 是只填个数让面板自动找空闲区间 (如 10); 二选一" "null" 2
+    return 2; }
+  [[ -n "$hop_base" && -z "$hop_count" ]] && {
+    _json_fail INVALID_ARGUMENT "--hop-base 只能与 --hop-count 一起用" "null" 2; return 2; }
+  if [[ -n "$hop_count" ]]; then
+    [[ "$hop_count" =~ ^[0-9]+$ ]] && (( hop_count >= 1 && hop_count <= 100 )) || {
+      _json_fail INVALID_ARGUMENT "--hop-count 应为 1-100 的整数 (当前 '$hop_count')" "null" 2; return 2; }
+    [[ -n "$port" ]] && { [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口非法: '$port'" "null" 2; return 2; }; }
+    _kctl_require_root || return $?
+    _kctl_require_installed || return $?
+    # 自动找区间: 只读探测, 唯一实现在面板 pick_free_hop_range (ss + TCP/UDP 双栈 bind)
+    # 默认基准 = 10000-65000: 与用户「五位数以上」一致, 不再从 30000 起(那是面板交互的旧默认)
+    local -a _pargs=(__pick_hop_range --count "$hop_count" --base "${hop_base:-10000-65000}")
+    [[ -n "$port" ]] && _pargs+=(--start "$port")
+    _hy2_machine_call "${_pargs[@]}"
+    local prc=$?
+    if [[ $prc -eq 7 ]]; then _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7; fi
+    hop_pick="$_HY2_PAYLOAD"
+    local pick_ok; pick_ok="$(_hy2_payload_field ok)"
+    # _hy2_payload_field 把 JSON 布尔交给 python print → "True"/"False"; 两种写法都认
+    if [[ "$pick_ok" != "true" && "$pick_ok" != "True" ]]; then
+      local pcode pmsg; pcode="$(_hy2_payload_field code)"; pmsg="$(_hy2_payload_field message)"
+      # 面板 / 探测脚本: 2 参数, 5 找不到连续空闲窗口 (CONFLICT) → 原样透给 PCC
+      [[ "$pcode" == "CONFLICT" ]] || pcode="INVALID_ARGUMENT"
+      local prc2=2; [[ "$pcode" == "CONFLICT" ]] && prc2=5
+      _json_fail "$pcode" "${pmsg:-找不到连续空闲端口区间}" "${_HY2_PAYLOAD:-null}" "$prc2"
+      return "$prc2"
+    fi
+    hop=$(printf '%s' "$_HY2_PAYLOAD" | python3 -c 'import json,sys;print(json.load(sys.stdin)["range"])' 2>/dev/null)
+    [[ "$hop" =~ ^[0-9]+-[0-9]+$ ]] || { _json_fail INTERNAL "自动挑选端口区间失败: 面板返回里没有 range" "$_HY2_PAYLOAD" 1; return 1; }
+  fi
+
+  # ---- 端口跳跃区间: 格式/范围/跨度 (与面板 hop_validate_range strict 同规则, 先本地挡) ----
+  local hop_start="" hop_end=""
+  if [[ -n "$hop" ]]; then
+    [[ "$hop" =~ ^[0-9]+-[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "端口跳跃区间格式应为 起始-结束 (如 30000-31000): '$hop'" "null" 2; return 2; }
+    hop_start="${hop%%-*}"; hop_end="${hop##*-}"
+    (( hop_start >= 1024 )) || { _json_fail INVALID_ARGUMENT "端口跳跃起始端口必须 ≥1024 (当前 $hop_start)" "null" 2; return 2; }
+    (( hop_start <= hop_end )) || { _json_fail INVALID_ARGUMENT "端口跳跃区间起点大于终点: $hop" "null" 2; return 2; }
+    (( hop_end <= 65535 )) || { _json_fail INVALID_ARGUMENT "端口跳跃结束端口必须 ≤65535 (当前 $hop_end)" "null" 2; return 2; }
+    (( hop_end - hop_start <= 10000 )) || { _json_fail INVALID_ARGUMENT "端口跳跃跨度过大: $((hop_end - hop_start)) 个端口 (上限 10000)" "null" 2; return 2; }
+    if [[ -z "$port" ]]; then port="$hop_start"
+    elif [[ "$port" != "$hop_start" ]]; then
+      _json_fail INVALID_ARGUMENT "--port ($port) 与 --hop 起点 ($hop_start) 不一致: 端口跳跃时主监听端口恒为区间起点, 请把 --port 设为 $hop_start 或省略" "null" 2
+      return 2
+    fi
+  fi
+  [[ "$port" =~ ^[0-9]+$ ]] || { _json_fail INVALID_ARGUMENT "缺少或非法 --port: '$port' (给了 --hop 时可省略, 取区间起点)" "null" 2; return 2; }
+
+  # ---- ECH: 三种模式 off|own|public (--ech on|off 是兼容别名: on == own) ----
+  #   off   : 不写 ech 块 (默认; 内核 v2.12.3 支持但必须自己生成密钥, 没有"默认 ECH")
+  #   own   : hysteria ech 生成自有密钥对 → 服务端 ech.keyPath, 客户端拿 configList
+  #   public: 自有密钥对 + 校验 --ech-domain 的 HTTPS 记录里发布的 ech= 就是本节点这把
+  #           (别人的公开 ECH 私钥不在你手里 → 服务端解不开, 面板会拒绝)
+  case "${ech:-off}" in
+    on|off) ech="${ech:-off}" ;;
+    *) _json_fail INVALID_ARGUMENT "--ech 只允许 on|off (当前 '$ech')" "null" 2; return 2 ;;
+  esac
+  [[ "$ech" == "on" && "$ech_mode" == "off" ]] && {
+    _json_fail INVALID_ARGUMENT "--ech on 与 --ech-mode off 互相矛盾: 二选一" "null" 2; return 2; }
+  case "${ech_mode:-}" in
+    ""|off|own|public) ;;
+    *) _json_fail INVALID_ARGUMENT "--ech-mode 只允许 off|own|public (当前 '$ech_mode')" "null" 2; return 2 ;;
+  esac
+  # 归一: mode 为空时由 --ech 推导
+  if [[ -z "$ech_mode" ]]; then
+    [[ "$ech" == "on" ]] && ech_mode="own" || ech_mode="off"
+  fi
+  [[ "$ech_mode" != "off" ]] && ech="on"
+  if [[ "$ech_mode" == "public" && -z "$ech_domain" ]]; then
+    _json_fail INVALID_ARGUMENT "--ech-mode public 必须给 --ech-domain <你实际连的域名, 其 HTTPS 记录里要有 ech=>" "null" 2; return 2
+  fi
+  for _d in "$ech_domain" "$ech_public_name"; do
+    [[ -n "$_d" ]] || continue
+    [[ "$_d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { _json_fail INVALID_ARGUMENT "域名非法: '$_d'" "null" 2; return 2; }
+  done
+  if [[ "$ech_mode" == "off" && ( -n "$ech_domain" || -n "$ech_public_name" ) ]]; then
+    _json_fail INVALID_ARGUMENT "--ech-domain/--ech-public-name 需要 --ech-mode own|public (当前 off)" "null" 2; return 2
+  fi
+  if [[ -n "$ech_public_name" && "$ech_mode" == "off" ]]; then
+    _json_fail INVALID_ARGUMENT "--ech-public-name 需要 --ech-mode own|public" "null" 2; return 2
+  fi
+
+  # ---- 拥塞控制: 内核只认 type=bbr|reno, bbrProfile=standard|aggressive|conservative ----
+  case "${congestion:-}" in
+    ""|bbr|reno) ;;
+    *) _json_fail INVALID_ARGUMENT "--congestion 只允许 bbr|reno (当前 '$congestion')" "null" 2; return 2 ;;
+  esac
+  case "${bbr_profile:-}" in
+    "") ;;
+    standard|aggressive|conservative)
+      [[ "$congestion" == "bbr" ]] || { _json_fail INVALID_ARGUMENT "--bbr-profile 只能与 --congestion bbr 一起用" "null" 2; return 2; } ;;
+    *) _json_fail INVALID_ARGUMENT "--bbr-profile 只允许 standard|aggressive|conservative (当前 '$bbr_profile')" "null" 2; return 2 ;;
+  esac
+
+  # ---- 监听地址: 空 = 双栈 wildcard (":端口"); 可给 :: / 0.0.0.0 / 具体 IPv4|IPv6 ----
+  if [[ -n "$listen_host" ]]; then
+    listen_host="${listen_host#[}"; listen_host="${listen_host%]}"
+    local _ok=1
+    python3 -c 'import ipaddress,sys
+try: ipaddress.ip_address(sys.argv[1])
+except Exception: raise SystemExit(1)' "$listen_host" 2>/dev/null || _ok=0
+    (( _ok == 1 )) || {
+      _json_fail INVALID_ARGUMENT "--listen-host 非法: '$listen_host' (只接受 :: / 0.0.0.0 / IPv4 / IPv6 字面量)" "null" 2; return 2; }
+  fi
+
+  # ---- 证书安装模式 (默认 auto: 续期目录直引, 其它复制) ----
+  case "${cert_mode:-auto}" in
+    copy|link|auto) cert_mode="${cert_mode:-auto}" ;;
+    *) _json_fail INVALID_ARGUMENT "--cert-mode 只允许 copy|link|auto (当前 '$cert_mode')" "null" 2; return 2 ;;
+  esac
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+
+  # 用数组传参: 避免 ${x:+--opt "$x"} 展开后被空白二次分词
+  local -a _hargs=(__node_create --name "$name" --port "$port")
+  [[ -n "$domain" ]] && _hargs+=(--domain "$domain")
+  [[ -n "$cert" ]] && _hargs+=(--cert "$cert" --key "$key")
+  [[ -n "$obfs" ]] && _hargs+=(--obfs "$obfs")
+  [[ -n "$bw" ]] && _hargs+=(--bandwidth "$bw")
+  [[ -n "$hop" ]] && _hargs+=(--hop "$hop")
+  [[ "$ech" == "on" ]] && _hargs+=(--ech on)
+  [[ -n "$ech_domain" ]] && _hargs+=(--ech-domain "$ech_domain")
+  [[ -n "$ech_mode" ]] && _hargs+=(--ech-mode "$ech_mode")
+  [[ -n "$ech_public_name" ]] && _hargs+=(--ech-public-name "$ech_public_name")
+  [[ -n "$congestion" ]] && _hargs+=(--congestion "$congestion")
+  [[ -n "$bbr_profile" ]] && _hargs+=(--bbr-profile "$bbr_profile")
+  [[ -n "$cert" ]] && _hargs+=(--cert-mode "$cert_mode")
+  [[ -n "$listen_host" ]] && _hargs+=(--listen-host "$listen_host")
+  _hy2_machine_call "${_hargs[@]}"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code; code="$(_hy2_payload_field code)"
+    [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    # 面板 rc: 1 校验/内部, 2 参数, 5 冲突 → 与 kctl 退出码一致
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 会返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  # 把自动挑选端口区间的探测细节 (选中区间/被跳过候选/扫描耗时) 并进返回
+  if [[ -n "${hop_pick:-}" ]]; then
+    _HY2_PAYLOAD=$(python3 - "$_HY2_PAYLOAD" "$hop_pick" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1]); p = json.loads(sys.argv[2])
+except Exception:
+    print(sys.argv[1]); raise SystemExit(0)
+d["hop_pick"] = p
+print(json.dumps(d, ensure_ascii=False))
+PY
+)
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "created"
+}
+
+_kctl_cmd_node_delete() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  [[ "$name" == "default" ]] && { _json_fail CONFLICT "default 节点不通过 kctl 删除（走面板卸载流程）" "null" 5; return 5; }
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_call __node_delete --name "$name"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code; code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 会返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "deleted"   # 幂等: removed:false 也是 OK/exit 0
+}
+
+_kctl_cmd_node_ctl() {
+  # $1=start|stop|restart; 其余 --name N
+  # 服务控制转交面板机器入口 __node_start|__node_stop|__node_restart
+  # （状态机在 hy2-panel-b.sh 的 node_ctl_core，唯一实现：必须轮询到 active 才算成功）
+  local action="$1"; shift || true
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  local msg="ok"
+  case "$action" in
+    start)   msg="started" ;;
+    stop)    msg="stopped" ;;
+    restart) msg="restarted" ;;
+  esac
+  _kctl_shunt_machine "$msg" "__node_${action}" --name "$name"
+}
+
+_kctl_cmd_config_validate() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  _hy2_machine_call __config_validate --name "$name"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code; code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    local msg; msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    local rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 会返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "ok"     # data.ok = 配置是否合法; 命令本身成功即 exit 0
+}
+
+# ------------------------------------------------------------------ auth (只读)
+# 列出节点 auth.userpass 里的用户名 —— **只列名, 绝不回显口令**。
+# 唯一实现是面板 node_auth_summary()（机器入口 __auth_users）: kctl 不另写一份 YAML 解析,
+# "按用户分流"的候选名单与 server nodes 的 auth.users[] 因此永远同源同口径。
+# 用途: ① PCC 做「按用户分流」时给下拉候选; ② 运维核对"到底有哪些用户能用这个出口"。
+_kctl_cmd_server_auth_users() {
+  # 用法: server auth users list [--name N | --all]
+  local name="" want_all=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --all)  want_all=1; shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  if [[ -n "$name" ]]; then
+    _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  fi
+  _kctl_require_installed || return $?
+  local etc; etc="$(_kctl_etc_dir)"
+  local -a names=()
+  if [[ -n "$name" ]]; then
+    names=("$name")
+  else
+    local f b
+    for f in "$etc"/*.yaml; do
+      [[ -f "$f" ]] || continue
+      b="$(basename -- "$f" .yaml)"
+      [[ "$b" == "config" ]] && b="default"
+      names+=("$b")
+    done
+    if [[ ${#names[@]} -eq 0 ]]; then
+      _json_fail NOT_FOUND "没有任何节点配置: ${etc}/*.yaml" "null" 4; return 4
+    fi
+  fi
+  local rows="" n auth file code msg erc
+  for n in "${names[@]}"; do
+    _hy2_machine_call __auth_users --name "$n"
+    if [[ $? -eq 7 ]]; then
+      _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7; return 7
+    fi
+    code="$(_hy2_payload_field code)"
+    if [[ -n "$code" ]]; then
+      msg="$(_hy2_payload_field message)"
+      if [[ -n "$name" ]]; then      # 点名要的那个节点不存在 → 直接失败, 不静默跳过
+        erc=1
+        case "$code" in NOT_FOUND) erc=4 ;; INVALID_ARGUMENT) erc=2 ;; esac
+        _json_fail "$code" "${msg:-节点不存在: $n}" "null" "$erc"; return "$erc"
+      fi
+      continue
+    fi
+    auth="$(_hy2_payload_field auth)"
+    [[ -n "$auth" && "$auth" != "null" ]] || auth='{"type":"","user_count":0,"users":[]}'
+    file="$(_hy2_payload_field file)"
+    rows+="${n}"$'\t'"${file}"$'\t'"${auth}"$'\n'
+  done
+  _kctl_emit "$(printf '%s' "$rows" | python3 -c '
+import json, sys
+nodes = []
+for line in sys.stdin.read().splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t")
+    if len(parts) < 3:
+        continue
+    name, path, raw = parts[0], parts[1], parts[2]
+    try:
+        a = json.loads(raw)
+    except Exception:
+        a = {"type": "", "user_count": 0, "users": []}
+    nodes.append({"name": name, "file": path or None, "auth": a})
+total = sum(int((n["auth"] or {}).get("user_count") or 0) for n in nodes)
+print(json.dumps({"count": len(nodes), "user_total": total,
+                  "mode": ("all" if not len(sys.argv) > 1 else sys.argv[1]),
+                  "nodes": nodes}, ensure_ascii=False))
+' "$([[ -n "$name" ]] && echo single || echo all)")" "ok"
+}
+
+# ------------------------------------------------------------------ shunt 写命令
+# 分流写命令一律转交面板机器入口 (hy2-panel-b.sh __shunt_*)：
+#   配置生成 / 备份 / 校验 / 重启都只有面板那一份实现（shunt_*_core），
+#   kctl 只做参数校验 + 退出码映射 + 单行 JSON 包装。
+_kctl_shunt_machine() {  # $1=成功消息; 其余=机器入口参数
+  local okmsg="$1"; shift
+  _hy2_machine_call "$@"
+  local prc=$?
+  # _hy2_machine_call 只在缺面板时返回 7; 面板自己的退出码在 _HY2_RC 里
+  [[ $prc -ne 7 ]] && prc="${_HY2_RC:-1}"
+  if [[ $prc -eq 7 ]]; then
+    _json_fail MISSING_DEPENDENCY "缺少依赖: ${_HY2_ERRLOG:-hy2-panel-b.sh}" "null" 7
+    return 7
+  fi
+  if [[ $prc -ne 0 || -z "$_HY2_PAYLOAD" ]]; then
+    local code msg rc
+    code="$(_hy2_payload_field code)"; [[ -z "$code" ]] && code="INTERNAL"
+    msg="$(_hy2_payload_field message)"
+    [[ -z "$msg" ]] && msg="hy2-panel-b.sh 机器入口调用失败 (rc=$prc) ${_HY2_ERRLOG}"
+    rc="$prc"; [[ "$rc" == "0" || -z "$rc" ]] && rc=1
+    [[ "$rc" == "124" ]] && rc=8          # timeout(1) → 8 超时
+    # 注意: 不能用 `A && _json_fail || _json_fail` —— _json_fail 返回 rc(非0), 会二次输出
+    if ((${#_HY2_PAYLOAD})); then
+      _json_fail "$code" "$msg" "$_HY2_PAYLOAD" "$rc"
+    else
+      _json_fail "$code" "$msg" "null" "$rc"
+    fi
+    return "$rc"
+  fi
+  _kctl_emit "$_HY2_PAYLOAD" "$okmsg"
+}
+
+_kctl_shunt_node_name_ok() {  # 与面板 sanitize_node_name 的合法集合一致
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]
+}
+
+# ---- 出站名(tag)字符集: 与面板 shunt_tag_check() 同一套规则, kctl 侧只做快速失败 ----
+#   权威闸在面板 shunt_outbound_add_core / shunt_rule_add_core / shunt_rule_del_core,
+#   这里重复一份是为了在"还没调用面板"时就给出同样的 INVALID_ARGUMENT/exit 2。
+#   依据(真实内核 v2.14.0 实测): ACL 解析器只认 Go 的 \w = [0-9A-Za-z_],
+#   名字里带 - . @ : 空格 / + 或中文 → 内核 FATAL invalid syntax, 节点起不来。
+_kctl_shunt_tag_desc() {
+  printf 'ASCII 字母 A-Z a-z、数字 0-9、下划线 _'
+}
+
+_kctl_shunt_tag_msg() {  # $1=取值 $2=角色 [$3=1 允许内建名] → 非法时打印消息并返回 1
+  local tag="${1:-}" what="${2:-出站名}" allow_builtin="${3:-0}" bad
+  if [[ -z "$tag" ]]; then
+    printf '%s不能为空。允许的字符集: %s（1-32 位）' "$what" "$(_kctl_shunt_tag_desc)"
+    return 1
+  fi
+  if [[ "$tag" =~ [^A-Za-z0-9_] ]]; then
+    bad=$(printf '%s' "$tag" | grep -ao '[^A-Za-z0-9_]' | tr -d '\n' | head -c 24)
+    printf "%s含非法字符 '%s': '%s'。允许的字符集 = %s（1-32 位）; hysteria 的 ACL 解析器只认这一集; 连字符 -、点 .、@、冒号 :、空格、斜杠 /、加号 +、中文都会让内核 FATAL『invalid syntax』导致节点起不来。请改用例如 pccs5 / pcc_ccs_s5" \
+      "$what" "$bad" "$tag" "$(_kctl_shunt_tag_desc)"
+    return 1
+  fi
+  if (( ${#tag} > 32 )); then
+    printf '%s过长: %d 字符（最多 32 位）。允许的字符集: %s' "$what" "${#tag}" "$(_kctl_shunt_tag_desc)"
+    return 1
+  fi
+  if [[ "$allow_builtin" != "1" ]]; then
+    case "$tag" in
+      direct|reject|default)
+        printf "%s '%s' 是内核内建名 (direct / reject / default), 不能作为新的出站名; 请换一个（允许的字符集: %s）" \
+          "$what" "$tag" "$(_kctl_shunt_tag_desc)"
+        return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+_kctl_shunt_rule_tag_prefix() {  # $1=规则文本/表达式 → 是 TAG(matcher:...) 形态则打印 TAG
+  local v="${1:-}"
+  if [[ "$v" =~ ^([^()[:space:]]+)\((domain|suffix|keyword|ip|regexp|geoip|geosite|all): ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$v" =~ ^([^()[:space:]]+)\(all\)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+  return 0
+}
+
+_kctl_shunt_require_root_installed() {  # 写命令公共前置: root + 已安装
+  _kctl_require_root || return $?
+  _kctl_require_installed || return $?
+  return 0
+}
+
+_kctl_cmd_shunt_outbound_add() {
+  local name="" tag="" typ="" addr="" port="" usr="" pwd=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --tag)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--tag 缺少取值" "null" 2; return 2; }; tag="$2"; shift 2 ;;
+      --type) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--type 缺少取值" "null" 2; return 2; }; typ="$2"; shift 2 ;;
+      --addr) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--addr 缺少取值" "null" 2; return 2; }; addr="$2"; shift 2 ;;
+      --port) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--port 缺少取值" "null" 2; return 2; }; port="$2"; shift 2 ;;
+      --user) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--user 缺少取值" "null" 2; return 2; }; usr="$2"; shift 2 ;;
+      --pass) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--pass 缺少取值" "null" 2; return 2; }; pwd="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  [[ -n "$tag" ]] || { _json_fail INVALID_ARGUMENT "缺少 --tag（出站名）" "null" 2; return 2; }
+  local tagmsg
+  if ! tagmsg="$(_kctl_shunt_tag_msg "$tag" "出站名" 0)"; then
+    _json_fail INVALID_ARGUMENT "$tagmsg" "null" 2; return 2
+  fi
+  case "$typ" in
+    socks5|http) ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 --type（socks5|http）" "null" 2; return 2 ;;
+    *) _json_fail INVALID_ARGUMENT "--type 只支持 socks5|http: '$typ'" "null" 2; return 2 ;;
+  esac
+  [[ -n "$addr" ]] || { _json_fail INVALID_ARGUMENT "缺少 --addr（代理主机名/IP）" "null" 2; return 2; }
+  if [[ "$addr" == *"://"* || "$addr" == *[[:space:]]* ]]; then
+    _json_fail INVALID_ARGUMENT "--addr 只写主机名/IP（不要协议前缀/空格；http 的 URL 由 user/pass 自动拼）: '$addr'" "null" 2
+    return 2
+  fi
+  [[ "$port" =~ ^[0-9]{1,5}$ ]] || { _json_fail INVALID_ARGUMENT "缺少或非法 --port: '$port'" "null" 2; return 2; }
+  (( 10#$port >= 1 && 10#$port <= 65535 )) || { _json_fail INVALID_ARGUMENT "--port 越界: $port（应为 1-65535）" "null" 2; return 2; }
+
+  _kctl_shunt_require_root_installed || return $?
+  local -a _hargs=(__shunt_outbound_add --name "$name" --tag "$tag" --type "$typ" --addr "$addr" --port "$port")
+  [[ -n "$usr" ]] && _hargs+=(--user "$usr")
+  [[ -n "$pwd" ]] && _hargs+=(--pass "$pwd")
+  _kctl_shunt_machine "added" "${_hargs[@]}"
+}
+
+_kctl_cmd_shunt_rule_add() {
+  local name="" match="" value="" ob=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)     [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --match)    [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--match 缺少取值" "null" 2; return 2; }; match="$2"; shift 2 ;;
+      --value)    [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--value 缺少取值" "null" 2; return 2; }; value="$2"; shift 2 ;;
+      --outbound) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--outbound 缺少取值" "null" 2; return 2; }; ob="$2"; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  case "$match" in
+    domain|keyword|ip|regexp|user) ;;
+    "") _json_fail INVALID_ARGUMENT "缺少 --match（domain|keyword|ip|regexp|user）" "null" 2; return 2 ;;
+    *) _json_fail INVALID_ARGUMENT "--match 只支持 domain|keyword|ip|regexp|user: '$match'" "null" 2; return 2 ;;
+  esac
+  if [[ "$match" == "user" ]]; then
+    # 按用户分流: --value 是 auth.userpass 里的用户名, 会写进 `auth.id == "<名字>"` 表达式
+    [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "缺少 --value（用户名 / auth.id, 区分大小写）" "null" 2; return 2; }
+    (( ${#value} <= 64 )) || { _json_fail INVALID_ARGUMENT "--value 用户名过长: ${#value} 字符（最多 64）" "null" 2; return 2; }
+    [[ "$value" != *'"'* && "$value" != *'\'* && "$value" != *[[:cntrl:]]* ]] \
+      || { _json_fail INVALID_ARGUMENT "--value 用户名不能含双引号 / 反斜杠 / 控制字符（它要写进 auth.id == \"...\" 表达式）: '$value'" "null" 2; return 2; }
+  else
+    [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "缺少 --value（匹配表达式）" "null" 2; return 2; }
+    [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || { _json_fail INVALID_ARGUMENT "--value 不能含换行" "null" 2; return 2; }
+  fi
+  [[ -n "$ob" ]] || { _json_fail INVALID_ARGUMENT "缺少 --outbound（出站名 / direct / reject）" "null" 2; return 2; }
+  local tagmsg
+  if ! tagmsg="$(_kctl_shunt_tag_msg "$ob" "规则里的出站名" 1)"; then
+    _json_fail INVALID_ARGUMENT "$tagmsg" "null" 2; return 2
+  fi
+
+  _kctl_shunt_require_root_installed || return $?
+  _kctl_shunt_machine "added" __shunt_rule_add --name "$name" --match "$match" --value "$value" --outbound "$ob"
+}
+
+_kctl_cmd_shunt_rule_delete() {
+  local name="" index="" value="" has_index=0 has_value=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)  [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --index) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--index 缺少取值" "null" 2; return 2; }; index="$2"; has_index=1; shift 2 ;;
+      --value) [[ $# -ge 2 ]] || { _json_fail INVALID_ARGUMENT "--value 缺少取值" "null" 2; return 2; }; value="$2"; has_value=1; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  (( has_index + has_value == 1 )) || { _json_fail INVALID_ARGUMENT "--index 与 --value 必须且只能给一个" "null" 2; return 2; }
+  if (( has_index )); then
+    [[ "$index" =~ ^[0-9]{1,6}$ ]] && (( 10#$index >= 1 )) \
+      || { _json_fail INVALID_ARGUMENT "--index 非法: '$index'（从 1 开始）" "null" 2; return 2; }
+  else
+    [[ -n "$value" ]] || { _json_fail INVALID_ARGUMENT "--value 不能为空" "null" 2; return 2; }
+    local vtag tagmsg
+    vtag="$(_kctl_shunt_rule_tag_prefix "$value")"
+    if [[ -n "$vtag" ]] && ! tagmsg="$(_kctl_shunt_tag_msg "$vtag" "规则里的出站名" 1)"; then
+      _json_fail INVALID_ARGUMENT "$tagmsg；如需删除历史遗留的非法出站名规则, 请改用 --index <编号> 按编号删除 (编号见 server shunt show)" "null" 2
+      return 2
+    fi
+  fi
+
+  _kctl_shunt_require_root_installed || return $?
+  local -a _hargs=(__shunt_rule_del --name "$name")
+  if (( has_index )); then _hargs+=(--index "$index"); else _hargs+=(--value "$value"); fi
+  _kctl_shunt_machine "removed" "${_hargs[@]}"
+}
+
+_kctl_cmd_shunt_apply() {
+  local name="" backup="" has_backup=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)   [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --backup) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--backup 缺少取值" "null" 2; return 2; }; backup="$2"; has_backup=1; shift 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  if (( has_backup )); then
+    [[ -f "$backup" && -s "$backup" ]] || { _json_fail INVALID_ARGUMENT "--backup 不是存在的非空文件: $backup" "null" 2; return 2; }
+  fi
+
+  _kctl_shunt_require_root_installed || return $?
+  local -a _hargs=(__shunt_apply --name "$name")
+  (( has_backup )) && _hargs+=(--backup "$backup")
+  # 机器入口返回 0=APPLIED / 1=失败(五态之一, code 在 payload 里) → _kctl_shunt_machine
+  # 会把 code/errors/log_tail 原样放进 data 并透传 exit 1 (ROLLED_BACK / ROLLBACK_FAILED 同理)
+  _kctl_shunt_machine "applied" "${_hargs[@]}"
+}
+
+_kctl_cmd_shunt_clear() {
+  local name="" guard=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) [[ $# -ge 2 && -n "$2" ]] || { _json_fail INVALID_ARGUMENT "--name 缺少取值" "null" 2; return 2; }; name="$2"; shift 2 ;;
+      --yes-i-mean-it) guard=1; shift ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2; return 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { _json_fail INVALID_ARGUMENT "缺少 --name" "null" 2; return 2; }
+  _kctl_shunt_node_name_ok "$name" || { _json_fail INVALID_ARGUMENT "节点名非法: '$name'" "null" 2; return 2; }
+  # 清空不可逆: 必须显式带护栏参数
+  (( guard == 1 )) || { _json_fail INVALID_ARGUMENT "清空分流是不可逆操作, 必须带 --yes-i-mean-it" "null" 2; return 2; }
+
+  _kctl_shunt_require_root_installed || return $?
+  _kctl_shunt_machine "cleared" __shunt_clear --name "$name" --yes-i-mean-it
+}
+
+_kctl_server() {
+  local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    nodes)  _kctl_cmd_server_nodes ;;
+    doctor) _kctl_cmd_server_doctor "$@" ;;
+    certs)  _kctl_cmd_server_certs ;;
+    auth)   # 只读: 节点 auth.userpass 的用户名 (server auth users list)
+      local aop="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$aop" in
+        users)
+          local aop2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$aop2" in
+            list|"") _kctl_cmd_server_auth_users "$@" ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server auth users $aop2 (仅 list)" "null" 2 ;;
+          esac ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server auth users list" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server auth $aop (仅 users list)" "null" 2 ;;
+      esac ;;
+    ports)  # 只读: 连续空闲端口探测 (供 PCC 填个数自动挑)
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        free) _kctl_cmd_server_ports_free "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server ports {free}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server ports $op (仅 free 只读)" "null" 2 ;;
+      esac ;;
+    firewall)  # 无子命令 = 只读探测; allow|deny = 唯一会改主机防火墙的两个写命令
+      local fwop="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$fwop" in
+        allow) _kctl_cmd_server_firewall_op allow "$@" ;;
+        deny)  _kctl_cmd_server_firewall_op deny "$@" ;;
+        "")    _kctl_cmd_server_firewall ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server firewall $fwop (只读探测 / allow --port P / deny --port P)" "null" 2 ;;
+      esac ;;
+    node)
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        create)         _kctl_cmd_node_create "$@" ;;
+        export)         _kctl_cmd_node_export "$@" ;;
+        delete|remove)  _kctl_cmd_node_delete "$@" ;;
+        start)          _kctl_cmd_node_ctl start "$@" ;;
+        stop)           _kctl_cmd_node_ctl stop "$@" ;;
+        restart)        _kctl_cmd_node_ctl restart "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server node {create|delete|start|stop|restart|export}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server node $op (create|delete|start|stop|restart|export)" "null" 2 ;;
+      esac ;;
+    config)
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        validate) _kctl_cmd_config_validate "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server config {validate}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server config $op (validate)" "null" 2 ;;
+      esac ;;
+    relay)   # 中继: list/probe 只读; mapping add|remove|list 与 apply 是写命令(转交面板)
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        list)  _kctl_cmd_relay_list "$@" ;;
+        probe) _kctl_cmd_relay_probe "$@" ;;
+        mapping)
+          local op2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op2" in
+            add)    _kctl_cmd_relay_mapping_add "$@" ;;
+            remove|delete|rm) _kctl_cmd_relay_mapping_remove "$@" ;;
+            list)   _kctl_cmd_relay_mapping_list "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server relay mapping {list|add|remove}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server relay mapping $op2 (list|add|remove)" "null" 2 ;;
+          esac ;;
+        server)
+          # 中继**服务端**（relay-server.conf）: show 只读 / set 写（PCC 向导第 1 步）
+          local op3="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op3" in
+            show) _kctl_cmd_relay_server_show "$@" ;;
+            set)  _kctl_cmd_relay_server_set "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server relay server {show|set}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server relay server $op3 (show 只读 / set 写)" "null" 2 ;;
+          esac ;;
+        apply) _kctl_cmd_relay_apply "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server relay {list|mapping list|mapping add|mapping remove|relay server show|relay server set|apply|probe}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server relay $op (list 汇总 / mapping list|add|remove / server show|set / apply 下发 / probe 本机探测)" "null" 2 ;;
+      esac ;;
+    shunt)   # 某节点的 ACL/outbounds: show 只读, 其余写命令转交面板 shunt_*_core
+      local op="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      case "$op" in
+        show) _kctl_cmd_shunt_show "$@" ;;
+        outbound)
+          local op2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op2" in
+            add) _kctl_cmd_shunt_outbound_add "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt outbound {add}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server shunt outbound $op2 (add)" "null" 2 ;;
+          esac ;;
+        rule)
+          local op2="${1:-}"; [[ $# -gt 0 ]] && shift || true
+          case "$op2" in
+            add)           _kctl_cmd_shunt_rule_add "$@" ;;
+            delete|remove) _kctl_cmd_shunt_rule_delete "$@" ;;
+            "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt rule {add|delete}" "null" 2 ;;
+            *) _json_fail INVALID_ARGUMENT "未知操作: server shunt rule $op2 (add|delete)" "null" 2 ;;
+          esac ;;
+        apply) _kctl_cmd_shunt_apply "$@" ;;
+        clear) _kctl_cmd_shunt_clear "$@" ;;
+        "") _json_fail INVALID_ARGUMENT "缺少操作: server shunt {show|outbound add|rule add|rule delete|apply|clear}" "null" 2 ;;
+        *) _json_fail INVALID_ARGUMENT "未知操作: server shunt $op (show|outbound add|rule add|rule delete|apply|clear)" "null" 2 ;;
+      esac ;;
+    "") _json_fail INVALID_ARGUMENT "缺少子命令: server {doctor|nodes|certs|firewall|ports free|node|config|relay|shunt}" "null" 2 ;;
+    *) _json_fail INVALID_ARGUMENT "未知 server 子命令: $sub (doctor|nodes|certs|firewall[ allow|deny]|ports free|auth users list|node|config|relay[ list|mapping|apply|probe]|shunt)" "null" 2 ;;
+  esac
+}
+
+# ------------------------------------------------------------------ 分发
+main() {
+  # ---- 保存调用方 shell 选项：source 后调用 main 不得污染调用方 ----
+  local _saved_opts="$-" _saved_pipefail="off"
+  [[ -o pipefail ]] && _saved_pipefail="on"
+
+  # ---- 全部状态收敛为本函数的 local（bash 动态作用域，子函数可见）----
+  #   这样顶层只有函数定义，source 两次幂等、不改变调用方环境。
+  local _KCTL_SCHEMA=1
+  # 能力修订号（capabilities 里最大的 since）：node export 的 --user(多用户) = 12。PCC 用它判断"这份 kctl 有多新"。
+  local _KCTL_REV=12
+  local _KCTL_PROJECT="hysteria2"
+  local JSON=0
+  local _KCTL_SCRIPT_DIR
+  _KCTL_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" \
+    || _KCTL_SCRIPT_DIR="$PWD"
+
+  # ---- 伪根/测试挂钩（HY2_ROOT）：同时映射节点目录与产物目录，交给面板机器入口 ----
+  #   生产不设置 HY2_ROOT 时三者均为空 → 面板用 /etc/hysteria、/root/catmi/hy2 默认值。
+  local _HY2_ETC="" _HY2_INSTALL_DIR="" _HY2_PANEL_LOCK=""
+  if [[ -n "${HY2_ROOT:-}" ]]; then
+    _HY2_ETC="$HY2_ROOT/etc/hysteria"
+    _HY2_INSTALL_DIR="$HY2_ROOT/root/catmi/hy2"
+    _HY2_PANEL_LOCK="$HY2_ROOT/tmp/hy2-panel-machine.lock"
+    mkdir -p "$HY2_ROOT/tmp" 2>/dev/null || true
+  elif [[ -n "${HY2_ETC:-}" ]]; then
+    # 与面板一致: HY2_ETC 本身也是可测试性挂钩 (伪根验证直接指到目录)
+    _HY2_ETC="$HY2_ETC"
+    _HY2_INSTALL_DIR="${INSTALL_DIR:-}"
+    _HY2_PANEL_LOCK="${HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}"
+  elif [[ -n "${INSTALL_DIR:-}" ]]; then
+    # 只给 INSTALL_DIR (真机验证: 产物写临时目录, 节点配置仍读 /etc/hysteria):
+    # 必须把它透给面板, 否则 kctl 读的是临时目录、面板写的却是生产目录 —— 两份真相。
+    _HY2_INSTALL_DIR="$INSTALL_DIR"
+    _HY2_ETC=""
+    _HY2_PANEL_LOCK="${HY2_PANEL_LOCK:-/tmp/hy2-panel-machine.lock}"
+  fi
+
+  set -u
+  set -o pipefail
+
+  # ★ --json 必须在任何可能失败的逻辑**之前**解析
+  local _a
+  local -a _rest=()
+  for _a in "$@"; do
+    if [[ "$_a" == "--json" ]]; then JSON=1; else _rest+=("$_a"); fi
+  done
+  set -- ${_rest[@]+"${_rest[@]}"}
+
+  local CMD="${1:-}"
+  shift || true
+
+  local _rc=0
+  case "$CMD" in
+    version)      _kctl_cmd_version;      _rc=$? ;;
+    capabilities) _kctl_cmd_capabilities; _rc=$? ;;
+    status)       _kctl_cmd_status;       _rc=$? ;;
+    client)
+      local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
+      _json_fail UNSUPPORTED "HY2 由 SSH 手工管理，PCC 仅只读 (client${sub:+ $sub})" "null" 3
+      _rc=$? ;;
+    server)
+      _kctl_server "$@"; _rc=$? ;;
+    service)
+      local op="${1:-status}"; [[ $# -gt 0 ]] && shift || true
+      _kctl_cmd_service "$op"; _rc=$? ;;
+    ""|-h|--help)
+      echo "用法: kctl.sh {version|capabilities|status|client|server|service} [--json]" >&2
+      echo "      kctl.sh server doctor [--name N] [--json]   # 一键体检: 一次读全 14 项 (只读, 不修)" >&2
+      echo "      kctl.sh server {nodes|certs|firewall|ports free|node create|node delete|node start|node stop|node restart|config validate|relay list|relay mapping|relay apply|relay probe|shunt ...} ..." >&2
+      echo "      kctl.sh server firewall allow|deny --port P [--proto udp|tcp|both] [--comment X]   # 放行/撤销单个端口" >&2
+      echo "      kctl.sh server node start|stop|restart --name N   # 启停节点 (轮询 is-active 确认; stop 幂等)" >&2
+      echo "      kctl.sh server relay probe --host H --port P [--proto tcp|udp]   # 本机测目标可达性" >&2
+      echo "      kctl.sh server relay mapping add --local P --remote H:P [--proto tcp|udp]  # 加一条映射(写 relay.conf)" >&2
+      echo "      kctl.sh server relay mapping remove (--index N | --local P)      # 删一条映射" >&2
+      echo "      kctl.sh server relay apply                                      # 重新生成配置+重启+确认 active(失败回滚)" >&2
+      echo "      kctl.sh server relay server show|set --addr H:P [--auth P] [--sni S] [--from-node N]   # 中继服务端(写 relay-server.conf)" >&2
+      echo "      kctl.sh server node export --name N --format hysteria|mihomo|sing-box|xray|share-url|all [--host H] [--reveal]   # 单节点导出" >&2
+      echo "      kctl.sh server ports free --count N [--min 10000] [--max 65000] [--proto both]   # 只读探测连续空闲端口" >&2
+      echo "      kctl.sh server node create --hop-count N   # 只填个数, 自动找连续 N 个空闲端口" >&2
+      echo "      kctl.sh server node create --ech-mode own|public --ech-domain D   # ECH 三种模式" >&2
+      echo "      kctl.sh server shunt {show|outbound add|rule add|rule delete|apply|clear} --name N ..." >&2
+      if [[ "$JSON" == "1" ]]; then
+        _json_fail INVALID_ARGUMENT "缺少命令" "null" 2; _rc=$?
+      else
+        _rc=2
+      fi ;;
+    *)
+      _json_fail UNSUPPORTED "未知命令: $CMD" "null" 3; _rc=$? ;;
+  esac
+
+  # ---- 恢复调用方 shell 选项（sourced 场景 main 结束后不得残留 -u / pipefail）----
+  case "$_saved_opts" in
+    *u*) set -u ;;
+    *)   set +u ;;
+  esac
+  if [[ "$_saved_pipefail" == "on" ]]; then set -o pipefail; else set +o pipefail; fi
+
+  # 直接执行时脚本退出码 = 本返回值；sourced 时返回给调用方而不是 exit。
+  return "$_rc"
+}
+
+# 只有被直接执行时才进入 dispatch；被 source 时仅定义函数，不改变调用方状态。
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -112,6 +112,19 @@ export default function ClientSubPanel() {
   }, [push])
   useEffect(() => { void load() }, [load])
 
+  // 手动重探四核能力：kctl.sh 刚被 install.sh 下发/更新时，缓存里的能力可能还是旧的。
+  // 后端 GET /api/kernels/cli?refresh=1 就是"清缓存重探"，这里复用它（不再新开接口）。
+  const refreshCaps = async () => {
+    setBusy('caps')
+    try {
+      const c = await api.get<{ kernels: Record<string, any> }>('/api/kernels/cli?refresh=1')
+      setCliInfo(c.kernels ?? {})
+      push('ok', '已重探四核能力（kctl.sh 有变动时点这里）')
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
   const addSource = async () => {
     if (!url.trim()) return
     setBusy('add')
@@ -229,7 +242,14 @@ export default function ClientSubPanel() {
       {Object.keys(cliInfo).length > 0 && (
         <Card>
           <CardHeader title="各内核导入路径" icon={<Link2 size={13} />} dense
-            subtitle="PCC 如何把订阅写进该内核：走它的 CLI，还是回退到 PCC 写片段" />
+            subtitle="PCC 如何把订阅写进该内核：走它的 CLI，还是回退到 PCC 写片段"
+            right={
+              <button className="btn-ghost btn-sm" onClick={() => void refreshCaps()}
+                disabled={busy === 'caps'}
+                title="清空能力缓存后重探（kctl.sh 刚装/刚更新时用；缓存 TTL 30s）">
+                {busy === 'caps' ? <Spinner /> : <RefreshCw size={12} />} 重探能力
+              </button>
+            } />
           <div className="divide-y divide-line">
             {['xray', 'mihomo', 'sing-box'].map((k) => {
               const info = cliInfo[k] ?? {}
@@ -243,6 +263,14 @@ export default function ClientSubPanel() {
                   {info.available
                     ? <span className="text-[10.5px] text-faint">已发现 kctl.sh</span>
                     : <span className="text-[10.5px] text-faint">未发现 kctl.sh</span>}
+                  {/* 只对本机角色（server/client）的落点提示：另一角色的目录存在与否
+                      跟这台机器的 install.sh --mode update 无关，不该引导用户去修。 */}
+                  {info.vendor?.role === role && info.vendor?.state === 'stale' && (
+                    <Badge tone="warn">kctl 落后于发布版 · 跑一次 install.sh --mode update</Badge>
+                  )}
+                  {info.vendor?.role === role && info.vendor?.state === 'missing' && (
+                    <Badge tone="warn">该装但没装 kctl.sh · 跑一次 install.sh --mode update</Badge>
+                  )}
                   {path === 'fragment' && (
                     <span className="text-[10.5px] text-faint">
                       · 该内核尚未声明 isolated，PCC 用独立片段 + tag 去重写入

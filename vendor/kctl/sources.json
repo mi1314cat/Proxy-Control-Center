@@ -1,0 +1,55 @@
+{
+  "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh 的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
+  "schema": 1,
+  "generated_at": "2026-12-07T01:45:21Z",
+  "projects": {
+    "xray": {
+      "repo": "https://github.com/mi1314cat/xray-core",
+      "worktree": "kernel-projects/xray--core",
+      "commit": "460339135fdb5c5eddc31f9b844d38ffd9f3c55b",
+      "commit_short": "4603391",
+      "commit_date": "2026-12-05T17:04:59+08:00",
+      "commit_subject": "fix(发布包): 客户端包按已清洗的树重打，包内不再含真实地址",
+      "path": "kctl.sh",
+      "bytes": 21948,
+      "sha256": "9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c",
+      "schema": 1
+    },
+    "mihomo": {
+      "repo": "https://github.com/mi1314cat/mihomo-core",
+      "worktree": "kernel-projects/mihomo--core",
+      "commit": "12f8bfdd4d6a3f784aa3b1b562b5e72ee493f845",
+      "commit_short": "12f8bfd",
+      "commit_date": "2026-12-05T15:58:53+08:00",
+      "commit_subject": "fix(security): 还原 fake-ip-filter 的厂商域名并同步 src/VERSION",
+      "path": "kctl.sh",
+      "bytes": 42599,
+      "sha256": "59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d",
+      "schema": 1
+    },
+    "sing-box": {
+      "repo": "https://github.com/mi1314cat/sing-box-core",
+      "worktree": "kernel-projects/sing-box-core",
+      "commit": "3310cb6c25930066eadf155104d4b3483adf8653",
+      "commit_short": "3310cb6",
+      "commit_date": "2026-12-05T13:27:59+08:00",
+      "commit_subject": "chore(version): 重新生成 VERSION 使其与 src 内容一致 (V-10)",
+      "path": "kctl.sh",
+      "bytes": 27364,
+      "sha256": "3511260bb2c1b4adf29a55672a34bf22490c96f3e64eb7154ceaf2cda6b7e5c0",
+      "schema": 1
+    },
+    "hysteria2": {
+      "repo": "https://github.com/mi1314cat/hysteria2-core",
+      "worktree": "kernel-projects/hysteria2-core",
+      "commit": "4a5af8e098454b9fadba4db9c07cf41623d5610c",
+      "commit_short": "4a5af8e",
+      "commit_date": "2026-12-07T09:29:05+08:00",
+      "commit_subject": "feat(kctl+panel): 多用户节点导出支持 --user（补齐 since 12）+ 面板补单节点导出/中继服务端入口",
+      "path": "kctl.sh",
+      "bytes": 331988,
+      "sha256": "c6ab083360c54ded5d57939c50993676b7a62aa6dcd96a0a2b3d310c72db1e99",
+      "schema": 1
+    }
+  }
+}

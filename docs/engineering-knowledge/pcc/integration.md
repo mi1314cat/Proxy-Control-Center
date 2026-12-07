@@ -92,6 +92,10 @@ GET /api/client/hysteria2/overview[?node=<节点名>]
 | 路径 | 为什么不可用 |
 |---|---|
 | `kctl.sh` CLI 通道（mihomo/xray/hy2） | **生产机上没有 kctl.sh**（V-00）。只有 sing-box 因整仓 clone 而有，而它又未声明 `isolated` |
+
+> **2026-12-07 更新**：V-00「`kctl.sh` 没随安装下发」已修 —— PCC 现在自带发布产物
+> `vendor/kctl/` 并随 `install.sh --mode server|client|update` 按 manifest 下发到内核安装根，
+> 见 **§8 kctl 分发**。上表其余各行的"能力是否可用"仍以各自缺陷为准（分发到位 ≠ 能力达标）。
 | sing-box CLI 客户端导入 | 未声明 `isolated`；且原生 JSON 路径前缀机制有缺陷（V-02） |
 | PCC 直接写任何内核配置 | 明令禁止（D-004）；历史事故 R-01 |
 | hysteria2 写操作 | ~~产品决策只读（D-006）~~ → 2026-12-05 已修订：写操作**可以**做，但只能走内核自己的 PTY 菜单（PCC 不生成配置）；kctl 仍无写命令 |
@@ -113,3 +117,95 @@ GET /api/client/hysteria2/overview[?node=<节点名>]
 | 按内核名写 if/elif 分支 | `kernelcli.py:1-16` |
 | 在目标机上安装/常驻任何组件 | `inventory.py:1-10`（零安装） |
 | 假装某能力可用（探测失败就回退或报错） | `kernelcli.py:1-16`、`client_sub.py:609-631` |
+
+## 8. kctl 分发（2026-12-07，已修 V-00 的"没随安装下发"）
+
+### 8.1 为什么需要 PCC 自己分发
+
+`kctl.sh` 是 PCC 的 Core CLI 适配层，必须**留在内核安装根**让 `kernelcli.find_kctl()`
+按路径找到。但它会不会落地取决于**内核自己的安装器**：
+
+| 内核 | 内核安装器是否下发 `kctl.sh` | 实测（2026-12-07） |
+|---|---|---|
+| xray | 会（`install.sh` → `kctl_land()`） | RN `/root/catmi/xray` 无、CC `/opt/xray-browser-dialer` 无 |
+| mihomo | 会（`install.sh` → `_fetch_kctl()`、`core_mgmt.sh` → `_m_kctl_install_from()`） | RN `/root/catmi/mihomo` 无、CC `/root/catmi/mihomo-client` 无 |
+| sing-box | 会（`install.sh` → `kctl_sync()`） | RN 有但**比发布版旧**（20095B vs 27364B）、CC `/opt/sb-client` 无 |
+| hysteria2 | **不会**（面板只读 `$INSTALL_DIR/kctl.sh`） | RN 有（手工放、恰好等于 HEAD）、CC `/root/catmi/hy2_client` 目录都没有 |
+
+结论：这是**分发链断裂**，不是内核缺文件。PCC 因此自带一份发布产物并随安装下发。
+
+### 8.2 发布产物：`vendor/kctl/`
+
+```
+vendor/kctl/
+  README.md            # 四份副本的来历（内核仓库 / commit / sha256 / 字节），以及更新流程
+  sources.json         # 机器可读版（`proxyctl kctl status` 显示"发布版"用它）
+  xray/kctl.sh         # 原样复制，未做任何修改
+  mihomo/kctl.sh
+  sing-box/kctl.sh
+  hysteria2/kctl.sh
+```
+
+- **发布产物，不是源码**：改动一律回内核仓库，然后 `bash scripts/sync_vendor_kctl.sh`
+  重新复制并重写 `sources.json`。该脚本在**内核仓库工作树脏时拒绝复制**
+  （历史教训：hy2 的 rev 12 曾在脏工作树里躺了很久）。
+- `sources.json` 里的 sha256 与文件实际 sha256 不一致 → `proxyctl kctl status`
+  报"不可分发（vendor 文件与 sources.json 不一致）"（防止有人手改 vendor 却忘了更新清单）。
+
+### 8.3 落点解析：只用 manifest，不硬编码
+
+`install.sh --mode server|client|update` → `server/pcc/kctldist.py dist --role <role>`：
+
+1. 读 `manifests/projects/*.json`，只取 `project.kind == "kernel"`；
+2. 落点 = `project.roles.<role>.install_dir`（**唯一事实来源**，代码里没有 `/root/catmi/*`）；
+3. 只看该角色：server 模式动 server 目录，client 模式动 client 目录。
+
+| project | server 落点 | client 落点 |
+|---|---|---|
+| xray | `/root/catmi/xray/kctl.sh` | `/opt/xray-browser-dialer/kctl.sh` |
+| mihomo | `/root/catmi/mihomo/kctl.sh` | `/root/catmi/mihomo-client/kctl.sh` |
+| sing-box | `/root/catmi/sing-box/kctl.sh` | `/opt/sb-client/kctl.sh` |
+| hysteria2 | `/root/catmi/hy2/kctl.sh` | `/root/catmi/hy2_client/kctl.sh` |
+
+### 8.4 落地语义（与内核安装器的 `kctl_land` 同款约束）
+
+| 情况 | 动作 | 输出 |
+|---|---|---|
+| 安装目录不存在 / 为空 | 跳过，**不创建目录** | `kctl <p> 跳过: 安装目录不存在（该内核未安装）` |
+| 目录在、没有 kctl | 原子落地（同目录临时文件 + `os.replace`）、`chmod 755` | `kctl <p> 已下发` |
+| 在、sha256 相同 | **不动文件**（不刷 mtime、不产 `.bak`） | `kctl <p> 已是最新` |
+| 在、sha256 不同 | 先 `cp` 成 `kctl.sh.bak-<epoch>` 再原子替换 | `kctl <p> 已更新（旧版备份 …）` |
+| 发布版过不了 `bash -n` | **拒绝落地**，旧文件原样保留 | `kctl <p> 跳过: 发布版过不了 bash -n` |
+| 目标不是普通文件 / 写不进去 | 记 failed，继续下一个；**安装器不失败** | `kctl <p> 失败: …` |
+
+- 任何失败都只 `warn`：kctl 是可选通道，**绝不能让 PCC 安装失败**（`install.sh` 的
+  `kctl_distribute()` 只有 warn + `return 0`，没有 `die`）。
+- 回滚：`cp -a /root/catmi/<x>/kctl.sh.bak-<epoch> /root/catmi/<x>/kctl.sh`。
+- 升级 PCC 时 `$ROOT/vendor/kctl` 也会被一起换掉（`install_vendor()`），所以
+  `proxyctl kctl status` 比对的是"当前发布版"，不是旧副本。
+
+### 8.5 状态与能力缓存
+
+| 入口 | 作用 |
+|---|---|
+| `proxyctl kctl status` | 四核 × 两角色：该在哪 / 在不在 / 与发布版 sha256 是否一致；`--json` 机器可读，`--probe` 额外跑一次 `kctl version/capabilities`（只读） |
+| `GET /api/kernels/cli` | UI 用；每核多一个 `vendor:{distributable,installed,state,installed_path,vendor_sha256,vendor_commit}` 字段（`state` = `uptodate`/`stale`/`missing`/`not-installed`） |
+| `GET /api/kernels/cli?refresh=1` | **手动刷新**（复用既有接口，不新增）：清 capabilities 缓存后重探 |
+| UI「各内核导入路径 → 重探能力」 | 上面那个接口的按钮；`state=stale/missing` 时该内核行会显示"跑一次 `install.sh --mode update`" |
+
+**能力缓存 TTL 从 300s 降到 30s**（`kernelcli._CAPS_TTL`）：300s 是"内核 CLI 一辈子不变"
+年代的取值。现在 kctl 由 PCC 分发，`--mode update` 会换掉它，300s 的后果是
+**装完 kctl 界面还显示"CLI 不可用"，得等 5 分钟才自愈**——最容易被当成 bug 的那种。
+代价：每核最多每 30s 跑一次 `kctl capabilities`（实测 20–60ms/次，且只有真正读能力时才触发）。
+
+### 8.6 怎么验证
+
+```bash
+python3 -m unittest tests.test_kctldist -v          # 47 项：路径解析/幂等/失败不阻断/TTL
+proxyctl kctl status                               # 四核状态
+proxyctl kctl status --probe                       # 再带内核自报版本 + 能力修订号
+bash install.sh --mode update --role server        # 真机下发（RN）
+```
+
+（2026-12-07 真机结果见 `docs/PROJECT-REVIEW.md` 与该日的交付说明。）
+
