@@ -262,6 +262,51 @@ ss -lntp | grep 26542                        # 自检：应当是 0.0.0.0:26542
 
 ---
 
+### 3.5 三类 inbound：代理入口 / TUN / 控制口（2026-12 CC 只读核对）
+
+用户原话："客户端 SB 内核的局域网分发，它其实有两个链接，我记得还有一个，
+**后面有一个 TUN 的东西**。"
+
+旧实现只把 `inbounds[].listen` 是 `mixed/socks/http` 的当入口，其余类型被**静默丢掉** ——
+于是"sing-box 还有一条 TUN"在页面上根本不存在。现在 `lan.classify_inbound()` 分三类：
+
+| 类型 | 归类 | 页面位置 | 给不给 URL |
+|---|---|---|---|
+| `mixed` / `socks` / `http` | `proxy` | 「局域网代理入口」 | **给**（`socks5://<LAN IP>:<port>` 等，带复制 + 实测可连） |
+| `tun`（含 mihomo 顶层 `tun.enable: true`） | `tun` | 「TUN / 透明代理」 | **不给**（虚拟网卡，不是端口） |
+| `redirect` / `tproxy` / `dns` / `dokodemo-door` / `metrics` / `api` / 未知 | `control` | 一行说明（"非代理口"） | 不给 |
+
+`tun` 段落必须说清"它是什么 / 影响什么"：TUN 是虚拟网卡，内核把整机流量从这块网卡
+抓走按路由表全量送进代理（含没配代理的 App），只对**装了这份配置的那台设备**生效，
+对局域网里其它设备没有作用；`auto_route` / `strict_route` / `address` / `mtu` 原样显示。
+
+**CC 实机（2026-12，只读）**—— sing-box 客户端真正在听的只有两个口，配置里没有 `tun`：
+
+| 地址:端口 | 协议 | 来源文件 | 归类 |
+|---|---|---|---|
+| `0.0.0.0:2080` | mixed（TCP，socks+http 同口） | `/opt/sb-client/conf/00-mixed.json` | proxy → `http://192.0.2.178:2080`、`socks5://192.0.2.178:2080` |
+| `0.0.0.0:19090` | clash_api 控制口 | `/opt/sb-client/conf/01-clash.json` | control（不是代理口，早已排除） |
+| `0.0.0.0:9293` | HTTP 配置分发（`sb-client-sub.service`，python3） | `/opt/sb-client/share-state/sub_server.py` | 分发链接，**不是**代理口 |
+
+用户记的"后面那个 TUN"是**分发服务的第二条链接**（同一份配置的两个变体）：
+
+| 链接 | 返回的 `inbounds` | 用途 |
+|---|---|---|
+| `http://<LAN IP>:9293/sub/<token>` | `null`（不含入站） | 节点 + DNS + 路由，代理口由设备自己配 |
+| `http://<LAN IP>:9293/sub/<token>/tun` | `[{type:tun, tag:tun-in, address:[172.19.0.1/30, fdfe:dcba:9876::1/126], mtu:9000, auto_route:true, strict_route:true}]` | 手机 / Windows 用：设备上建虚拟网卡，全局接管 |
+
+所以 `/api/kernels/lan`（= `/api/client/lan`）里 sing-box 的条目**同时**包含：
+
+- `lan_urls` / `proxy_inbounds`：`http://192.0.2.178:2080`、`socks5://192.0.2.178:2080`；
+- `tun`：`present=true`、`label="TUN 模式（透明代理，作用于本机路由）"`、`what` / `affects`、
+  `entries[]`（`origin=distribution`、`copyable=false`、`copy_url=""`），`copy_urls` 恒为 `[]`；
+- `lan_distributions[]`：两条链接（token 只给掩码），`tun_variant=true`；
+- `entries_by_kind = {proxy:1, tun:1, control:0}`。
+
+上一页 `## 3.2` / `## 3.3` 是 2026-12-06 的快照（当时 HY2 客户端未安装、kctl 缺失）；
+现在 CC 上 HY2 客户端已装（`hysteria-client.service` active，`socks5 26542` / `http 26543`），
+kctl 也带 `client.lan`。
+
 ## 4. 页面结构（`/egress`，Client 角色）
 
 ```text
@@ -275,9 +320,13 @@ ss -lntp | grep 26542                        # 自检：应当是 0.0.0.0:26542
    最近一次应用 + 自检结果 + 卡在哪个阶段
    体检按钮 → 检查清单（文件/格式/systemd/git/直连/proxy）
    回滚 / 拒绝记录（时间 + 阶段 + 原因）
-② 局域网接入（含 HY2）
+② 局域网接入（含 HY2）—— **四内核同一套卡片模板**
    本机 LAN IP · 公网不要暴露
-   每个内核一张卡：当前监听 / 仅本机 or 全部网卡 / 局域网 URL + 复制 + 实测可连
+   每个内核一张卡，卡内分两栏：
+     ①「局域网代理入口」：当前监听 / 仅本机 or 全部网卡 / 局域网 URL + 复制 + 实测可连
+     ②「TUN / 透明代理」：它是什么·影响什么 + address/auto_route/mtu（**没有复制按钮**）
+        + sing-box 的配置分发两条链接（`/sub/<token>` 与 `/sub/<token>/tun`，token 掩码）
+   非代理口的数量与类型只给一行说明（redirect / dns / tproxy…）
    未开放 → 「开放到局域网」→ 内核没能力时展示建议命令（可复制）
 ③ 真连测试（proxy-panel 式）
    表格：内核 / 地址 / 协议 / GitHub 通不通 / 延迟 / 卡在哪一步
@@ -294,6 +343,15 @@ ss -lntp | grep 26542                        # 自检：应当是 0.0.0.0:26542
   五个失败阶段（本机假 HTTP/SOCKS5 代理覆盖 dns/tcp/proxy/tls/http）、
   写白名单、预检拒绝不落盘、自检失败逐字节回滚、**写坏了也能回滚**、
   救命通道（文件损坏 / 文件被换成目录）、`set_choice` 的 consent/拒绝/回滚/socks5 拒绝。
+- `tests/test_lan_tun.py`（20）：三分类（proxy/tun/control）、TUN 恒不给 URL、
+  代理口与 TUN 并存、mihomo `tun.enable`、控制口即使真在听也排除、
+  分发两条链接（含"没有 tun 变体"与"没有分发服务"两种反向）、TUN 模板用 `ast` 读字面量
+  （读不到就不显示，不编造）、只读（文件 sha256 不变）、页面结构（两栏 + TUN 段无 CopyButton）。
+- `tests/test_core_card_uniform.py`（14）：四核卡片 `Object.keys` 完全一致、
+  `CORE_CARD_FIELDS`/`CORE_CARD_LABELS` 单一来源、节点列一律数字、
+  局域网接入解析四核共用、`shortVersion('v2.12.3')==='2.12.3'`（版本列不再一半带 v）、
+  徽标随 traits 走（把 singleProtocol 换到 sing-box 上它就显示）、
+  页面源码里没有按内核名分支 / 没有 HY2 独占段落。
 - `tests/test_egress_lan.py`（28）：LAN IP 只取私网、四内核监听口径
   （mihomo allow-lan 默认 false、sing-box/xray 省略 listen = 0.0.0.0）、
   HY2 卡片契约、`open_to_lan` 的"缺能力就说缺 / 补了能力就真调 / 已开放就短路"、

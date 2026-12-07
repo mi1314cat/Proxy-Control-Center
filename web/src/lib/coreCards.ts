@@ -61,10 +61,92 @@ export interface CoreCard {
   entry: CoreEntry
   /** 一句话状态（给人看的，不是给程序看的） */
   stateLabel: string
-  /** 局域网接入（只有 HY2 客户端有）：`socks5=127.0.0.1:26542;http=…` */
+  /** 局域网接入（后端 `/api/cores` 的 `listen` 字段；目前只有 HY2 客户端上报）：
+   *  `socks5=127.0.0.1:26542;http=…` */
   listen: string
-  /** HY2 客户端才有的「单协议 · 无客户端订阅」标记 */
+  /** 局域网接入的**解析结果**（四核同一套解析，不是 HY2 专用） */
+  listenRows: ListenRow[]
+  /** 这个内核对外的节点协议集合（`/api/cores` 的 `protocols`，可能是空 = 判不了） */
+  protocols: string[]
+  /** 这个内核只有一种协议（内核本性，与装没装无关） */
   singleProtocol: boolean
+  /** 这个内核有客户端订阅/节点导入能力 */
+  clientSubscription: boolean
+  /** 语义徽标（**数据驱动**：谁能显示就显示，不按 kernel 名字特判样式） */
+  badges: CoreBadge[]
+}
+
+/** 卡片上的**语义徽标**：不是样式分支，是「这个内核是什么」的事实。
+ *
+ *  用户要求："目标是一套卡片模板，HY2 只多『单协议 / 无客户端订阅』这类语义徽标
+ *  （且其它内核若也有类似特性也应能显示）"。
+ *
+ *  所以徽标由 `coreBadges()` 从**内核天性**（`KERNEL_TRAITS`）+ 数据算出来，
+ *  页面只负责 `c.badges.map(...)`。任何内核只要特性成立就显示同一枚徽标 ——
+ *  `Cores.tsx` 里不再有 `c.id === 'hysteria2' && <Badge>…` 这种写法（有测试钉住）。
+ */
+export interface CoreBadge {
+  /** 稳定的 id（测试与埋点用，不要用它判样式） */
+  id: 'single-protocol' | 'no-client-subscription'
+  label: string
+  title: string
+  tone: 'accent' | 'info' | 'neutral'
+}
+
+/** 内核天性（不是"这台机器现在怎么样"，而是"这个内核本身是什么"）。 */
+export interface KernelTraits {
+  /** 只有一种协议（Hysteria2 的协议就是它自己） */
+  singleProtocol: boolean
+  /** 有客户端订阅 / 节点导入能力 */
+  clientSubscription: boolean
+}
+
+/** 四内核的天性表。任何一条为真，卡片上就出现对应徽标 —— 与内核名无关。 */
+export const KERNEL_TRAITS: Record<string, KernelTraits> = {
+  xray: { singleProtocol: false, clientSubscription: true },
+  mihomo: { singleProtocol: false, clientSubscription: true },
+  'sing-box': { singleProtocol: false, clientSubscription: true },
+  hysteria2: { singleProtocol: true, clientSubscription: false },
+}
+
+/** 内核 → 语义徽标（纯函数：同一份模板，四核都能显示同一枚徽标）。 */
+export function coreBadges(traits: KernelTraits | undefined | null): CoreBadge[] {
+  const t = traits ?? { singleProtocol: false, clientSubscription: true }
+  const out: CoreBadge[] = []
+  if (t.singleProtocol) {
+    out.push({
+      id: 'single-protocol', label: '单协议', tone: 'accent',
+      title: '这个内核只有一种协议：一个协议走天下，不需要在多个协议之间选',
+    })
+  }
+  if (!t.clientSubscription) {
+    out.push({
+      id: 'no-client-subscription', label: '无客户端订阅', tone: 'neutral',
+      title: '这个内核没有客户端订阅/节点导入：节点在它自己的工作区里维护',
+    })
+  }
+  return out
+}
+
+/** 卡片正文的**字段顺序**（四核完全一致；页面按它画，测试按它断言）。
+ *
+ *  用户反馈："HY2 内核的样式和其它内核不一致" —— 根因是页面里按 kernel 名字
+ *  换标签/换单位/加独占段落。字段集合写在这里之后，四张卡不可能再长得不一样。
+ */
+export const CORE_CARD_FIELDS = [
+  'role', 'version', 'installed', 'service', 'enabled', 'nodes', 'lan',
+] as const
+export type CoreCardField = (typeof CORE_CARD_FIELDS)[number]
+
+/** 字段 → 中文标签（页面与测试共用，避免两边各写一份）。 */
+export const CORE_CARD_LABELS: Record<CoreCardField, string> = {
+  role: '角色',
+  version: '内核版本',
+  installed: '安装状态',
+  service: '服务状态',
+  enabled: '开机自启',
+  nodes: '节点',
+  lan: '局域网接入',
 }
 
 /** 把后端 `/api/cores` 的行按**当前角色**索引成 `{内核id: 行}`。
@@ -94,8 +176,10 @@ function runningOf(status: string): boolean {
 export function shortVersion(raw: string | null | undefined): string {
   const s = String(raw ?? '').trim()
   if (!s) return ''
-  const m = s.match(/v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.\-]+)?/)
-  return m ? m[0] : s
+  // 前缀 `v` 统一去掉：`hysteria version` 输出 `v2.12.3`，而 mihomo/sing-box/xray
+  // 的输出是不带 v 的数字 —— 同一列里一半带 v 一半不带，就是"样式不一致"。
+  const m = s.match(/v?(\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.\-]+)?)/)
+  return m ? m[1] : s
 }
 
 /** 这台主机需不需要清点一次？
@@ -141,12 +225,16 @@ export function shouldAutoScan(lastScanAt: number | null | undefined,
 export function buildCoreCards(
   cores: CoreState[] | null | undefined,
   role: Role,
-  opts: { versionFallback?: boolean } = {},
+  opts: { versionFallback?: boolean; traits?: Record<string, KernelTraits> } = {},
 ): CoreCard[] {
   const byKernel = indexCores(cores, role)
+  const traitsOf = (id: string): KernelTraits =>
+    (opts.traits ?? KERNEL_TRAITS)[id] ?? { singleProtocol: false, clientSubscription: true }
   return KERNEL_ORDER.map((id) => {
     const core = byKernel.get(id)
     const installed = Boolean(core?.installed)
+    const traits = traitsOf(id)
+    const listen = core?.listen || ''
     const serviceStatus = core?.service_status ?? ''
     const engineVersion = core?.engine_version || ''
     const projectVersion = core?.project_version || ''
@@ -171,8 +259,13 @@ export function buildCoreCards(
       stateLabel: installed
         ? (runningOf(serviceStatus) ? '已安装 · 运行中' : '已安装 · 未运行')
         : '未安装',
-      listen: core?.listen || '',
-      singleProtocol: id === 'hysteria2',
+      listen,
+      // 局域网接入的解析对**四个内核**都用同一份实现（HY2 是目前唯一上报的内核）
+      listenRows: parseListen(listen),
+      protocols: parseProtocols(core?.protocols),
+      singleProtocol: traits.singleProtocol,
+      clientSubscription: traits.clientSubscription,
+      badges: coreBadges(traits),
     }
   }) as CoreCard[]
 }
@@ -204,6 +297,14 @@ export function installSummary(cards: CoreCard[]): string {
   return `缺少 ${miss.length} 个内核：${miss.map((c) => c.name).join('、')}`
 }
 
+/** `/api/cores` 的 `protocols` 可能是数组、逗号串或 null：统一成数组（判不了就是空）。 */
+export function parseProtocols(raw: string[] | string | null | undefined): string[] {
+  if (Array.isArray(raw)) return raw.map((p) => String(p).trim()).filter(Boolean)
+  const text = String(raw ?? '').trim()
+  if (!text) return []
+  return text.split(/[,;\s]+/).map((p) => p.trim()).filter(Boolean)
+}
+
 /** HY2 客户端的「局域网接入」：把 `socks5=127.0.0.1:26542;http=…` 解析成可渲染的行。
  *
  *  解析口径与后端 `readers._hy2_client_listen()` 同源：`;` 分隔条目、`=` 分左右。
@@ -218,7 +319,7 @@ export interface ListenRow {
   port: number | null
 }
 
-export function parseHy2ClientListen(listen: string | null | undefined): ListenRow[] {
+export function parseListen(listen: string | null | undefined): ListenRow[] {
   const out: ListenRow[] = []
   for (const part of String(listen ?? '').split(';')) {
     const s = part.trim()
@@ -235,6 +336,10 @@ export function parseHy2ClientListen(listen: string | null | undefined): ListenR
   }
   return out
 }
+
+/** 旧名（兼容）：解析口径与内核无关，`parseListen` 才是本名。
+ *  HY2 是**目前唯一**上报 `listen` 的内核，但实现对四个内核通用。 */
+export const parseHy2ClientListen = parseListen
 
 /** 「局域网接入」一行的可读文案：`SOCKS5 127.0.0.1:26542`。 */
 export function listenRowLabel(row: ListenRow): string {

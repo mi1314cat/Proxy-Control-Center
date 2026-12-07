@@ -26,6 +26,7 @@
 """
 from __future__ import annotations
 
+import ast
 import ipaddress
 import json
 import os
@@ -63,6 +64,80 @@ HY2_DEFAULT_SOCKS_PORT = 26542
 SCHEME_OF_TYPE = {
     "mixed": "mixed", "socks": "socks5", "socks5": "socks5", "http": "http",
 }
+
+# --------------------------------------------------------------------------- 入站三分类
+# 用户问题（原话）：
+#     "客户端 SB 内核的局域网分发，它其实有两个链接，我记得还有一个，
+#      **后面有一个 TUN 的东西**。"
+#
+# 实机核实（CC，2026-12）：sing-box 客户端真正在听的只有 `mixed` 0.0.0.0:2080
+# （`00-mixed.json`）和 clash_api 0.0.0.0:19090（`01-clash.json`，控制口）；
+# 但 LAN 配置分发服务 `sb-client-sub.service`（0.0.0.0:9293）给了**两条链接**：
+#   * `/sub/<token>`     → 出站 + DNS + 路由，**不带入站**（设备自己配 socks/http）
+#   * `/sub/<token>/tun` → 同上 + `TUN_INBOUND`（`type: tun`, auto_route/strict_route）
+# 也就是"后面那个 TUN"是一条**配置**，不是端口。所以一个 inbound 不能只按
+# "listen 是不是 0.0.0.0"来判定"这是不是局域网入口"——必须先按类型分成三类。
+PROXY_TYPES = ("mixed", "socks", "socks5", "http")
+TUN_TYPES = ("tun", "tun-in")
+#: 内核自己的透明代理接管方式 / 控制口：**不是**局域网设备能填的代理端口
+CONTROL_TYPES = ("redirect", "tproxy", "dns", "dokodemo-door", "metrics",
+                 "api", "clash", "direct")
+
+TUN_LABEL = "TUN 模式（透明代理，作用于本机路由）"
+TUN_WHAT = ("TUN 不是监听端口，是一块虚拟网卡：内核把整机流量从这块网卡抓走，"
+            "按路由表全量送进代理（包括没配代理的 App）。")
+TUN_AFFECTS = ("影响范围：**装上这份配置的那台设备**全局走代理（手机 = 系统 VPN，"
+               "Windows = 虚拟网卡 + 路由表）；关掉内核/删掉配置就恢复正常路由。"
+               "它对本机局域网里的**其它**设备没有作用。")
+CONTROL_LABEL = "透明代理/控制口（redirect / tproxy / dns）"
+
+
+def classify_inbound(typ: str) -> str:
+    """内核 inbound 类型 → ``proxy`` / ``tun`` / ``control``。
+
+    * ``proxy``：mixed / socks / http —— **局域网设备能填的代理端口**，
+      也是唯一该给"可复制 URL"的一类；
+    * ``tun``：虚拟网卡，**没有端口**。要显示成"TUN 模式（透明代理，作用于本机路由）"，
+      **不能**当成"局域网入口"，更不能给 URL（填不进代理设置）；
+    * ``control``：redirect / tproxy / dns / dokodemo-door / metrics / api ——
+      内核自己的接管方式或控制口，同样不是 LAN 代理口。
+
+    未知类型一律算 ``control``：宁可少列一个入口，也不把一个看不懂的端口
+    当成"局域网设备填这个"推给用户。
+    """
+    t = (typ or "").strip().lower()
+    if t in PROXY_TYPES:
+        return "proxy"
+    if t in TUN_TYPES:
+        return "tun"
+    return "control"
+
+
+def _tun_entry(*, tag: str, source: str, inbound: dict | None = None,
+               origin: str = "config", note: str = "") -> dict:
+    """一条 TUN 记录（**没有端口、没有可复制 URL**，只有"它是什么/影响什么"）。"""
+    inbound = inbound or {}
+    address = inbound.get("address") or inbound.get("addresses") or []
+    if isinstance(address, str):
+        address = [address]
+    return {
+        "kind": "tun",
+        "origin": origin,              # config | distribution
+        "type": str(inbound.get("type") or "tun"),
+        "tag": tag or str(inbound.get("tag") or ""),
+        "label": TUN_LABEL,
+        "what": TUN_WHAT,
+        "affects": TUN_AFFECTS,
+        "address": [str(a) for a in address if str(a).strip()],
+        "auto_route": inbound.get("auto_route"),
+        "strict_route": inbound.get("strict_route"),
+        "stack": str(inbound.get("stack") or ""),
+        "mtu": inbound.get("mtu"),
+        "source": source,
+        "copyable": False,
+        "copy_url": "",
+        "note": note or ("不是端口：这是虚拟网卡，代理设置里没有可以填它的地方"),
+    }
 
 
 # --------------------------------------------------------------------------- LAN IP
@@ -229,12 +304,13 @@ def _inbound(scheme: str, host: str, port: int, source: str,
 
 
 # --------------------------------------------------------------------------- 解析
-def _hysteria_inbounds(d: str) -> tuple[list[dict], list[str]]:
+def _hysteria_inbounds(d: str) -> tuple[list[dict], list[str], dict]:
+    """HY2 客户端没有 TUN/透明代理入站：它只有 socks5 / http 两个本地代理口。"""
     out: list[dict] = []
     notes: list[str] = []
     files = _conf_files("hysteria2", d)
     if not files:
-        return out, ["没有找到客户端配置（current.yaml / config.yaml）"]
+        return out, ["没有找到客户端配置（current.yaml / config.yaml）"], _empty_extras()
     text = egress.read_text(files[0])
     seen = False
     for section, scheme in (("socks5", "socks5"), ("http", "http")):
@@ -253,15 +329,16 @@ def _hysteria_inbounds(d: str) -> tuple[list[dict], list[str]]:
                                   "内核写法是回环地址 → 只有本机能用")))
     if not seen:
         notes.append("配置里没有 socks5 / http 入站：HY2 客户端默认不开放任何本地代理端口")
-    return out, notes
+    return out, notes, _empty_extras()
 
 
-def _mihomo_inbounds(d: str) -> tuple[list[dict], list[str]]:
+def _mihomo_inbounds(d: str) -> tuple[list[dict], list[str], dict]:
     out: list[dict] = []
     notes: list[str] = []
+    extras = _empty_extras()
     files = _conf_files("mihomo", d)
     if not files:
-        return out, ["没有找到 mihomo 配置（conf/config.yaml）"]
+        return out, ["没有找到 mihomo 配置（conf/config.yaml）"], extras
     text = egress.read_text(files[0])
     allow = re.search(r"^allow-lan\s*:\s*(true|false)", text, re.MULTILINE | re.IGNORECASE)
     # mihomo 的 allow-lan 默认 false（只听回环）。没写就按内核默认来，别把"仅本机"说成"已开放"。
@@ -286,15 +363,45 @@ def _mihomo_inbounds(d: str) -> tuple[list[dict], list[str]]:
                             allow_lan=allow_lan, note=note))
     if allow is None and out:
         notes.append("没写 allow-lan 就按内核默认（false）算：局域网连不上")
-    return out, notes
+    # mihomo 的 TUN 不在 inbounds 里，是顶层 `tun:` 段（`enable: true` 才是真的开着）。
+    # 它同样是虚拟网卡、同样没有端口 —— 归到 tun 一类，别当成"局域网入口"。
+    tun = re.search(r"^tun\s*:\s*\n((?:[ \t]+.*\n?)*)", text, re.MULTILINE)
+    if tun:
+        body = tun.group(1)
+        on = re.search(r"^[ \t]+enable\s*:\s*(true|false)", body,
+                       re.MULTILINE | re.IGNORECASE)
+        if on and on.group(1).lower() == "true":
+            details: dict = {}
+            for key in ("address", "auto-route", "strict-route", "stack", "mtu"):
+                m2 = re.search(rf"^[ \t]+{key}\s*:\s*([^\n#]+)", body, re.MULTILINE)
+                if m2:
+                    details[key.replace("-", "_")] = m2.group(1).strip().strip("'\"")
+            extras["tun"].append(_tun_entry(
+                tag="tun", source=f"{os.path.basename(files[0])}:tun",
+                inbound={"type": "tun", "tag": "tun",
+                         "address": details.get("address") or [],
+                         "auto_route": details.get("auto_route"),
+                         "strict_route": details.get("strict_route"),
+                         "stack": details.get("stack") or "",
+                         "mtu": details.get("mtu")},
+                note="mihomo 的 `tun.enable: true`：虚拟网卡接管本机流量，没有监听端口"))
+    return out, notes, extras
 
 
-def _json_inbounds(kernel: str, d: str) -> tuple[list[dict], list[str]]:
+def _json_inbounds(kernel: str, d: str) -> tuple[list[dict], list[str], dict]:
+    """sing-box / xray 的 ``inbounds[]`` **按类型分成三类**（见 ``classify_inbound``）。
+
+    以前这里只认 ``SCHEME_OF_TYPE`` 里的 mixed/socks/http，其余（``tun`` / ``redirect`` /
+    ``tproxy`` / ``dns``）被**静默丢掉** —— 于是"sing-box 明明还有一条 TUN"在页面上
+    根本不存在。现在：代理口进 ``out``，TUN 进 ``extras['tun']``（虚拟网卡，不给 URL），
+    其余进 ``extras['control']``（透明代理/控制口，也不是给局域网设备填的）。
+    """
     out: list[dict] = []
     notes: list[str] = []
+    extras = _empty_extras()
     files = _conf_files(kernel, d)
     if not files:
-        return out, [f"没有找到 {kernel} 配置"]
+        return out, [f"没有找到 {kernel} 配置"], extras
     for path in files:
         text = egress.read_text(path)
         if not text:
@@ -303,15 +410,40 @@ def _json_inbounds(kernel: str, d: str) -> tuple[list[dict], list[str]]:
             doc = json.loads(text)
         except ValueError:
             continue
+        base = os.path.basename(path)
         for ib in doc.get("inbounds") or []:
             if kernel == "sing-box":
                 typ = str(ib.get("type") or "")
-                scheme = SCHEME_OF_TYPE.get(typ)
-                port = ib.get("listen_port") or ib.get("port")
             else:
                 typ = str(ib.get("protocol") or "")
-                scheme = SCHEME_OF_TYPE.get(typ)
-                port = ib.get("port")
+            kind = classify_inbound(typ)
+            src = f"{base}:{typ or '?'}"
+            if kind == "tun":
+                # TUN：虚拟网卡，**没有监听端口**。绝不参与 lan_urls。
+                tag = str(ib.get("tag") or "")
+                extras["tun"].append(_tun_entry(
+                    tag=tag, source=src, inbound=dict(ib, type=typ or "tun")))
+                continue
+            if kind == "control":
+                # redirect / tproxy / dns / dokodemo-door / metrics / api：
+                # 内核自己的接管方式或控制口，不是局域网设备填的代理地址。
+                port = ib.get("listen_port") or ib.get("port") or 0
+                listen = ib.get("listen")
+                host = str(listen) if listen not in (None, "") else "0.0.0.0"
+                extras["control"].append({
+                    "kind": "control", "type": typ or "?",
+                    "tag": str(ib.get("tag") or ""),
+                    "listen": (f"{host}:{port}" if port else ""),
+                    "bind_port": int(port) if str(port).isdigit() else 0,
+                    "source": src,
+                    "label": CONTROL_LABEL,
+                    "copyable": False,
+                    "note": "不是代理端口：内核自己的透明代理/控制口，局域网设备不要填",
+                })
+                continue
+            scheme = SCHEME_OF_TYPE.get(typ)
+            port = (ib.get("listen_port") or ib.get("port")) if kernel == "sing-box" \
+                else ib.get("port")
             if not scheme or not port:
                 continue
             listen = ib.get("listen")
@@ -319,10 +451,8 @@ def _json_inbounds(kernel: str, d: str) -> tuple[list[dict], list[str]]:
             note = ""
             if listen in (None, ""):
                 note = "没写 listen：内核默认监听全部网卡（0.0.0.0）"
-            out.append(_inbound(scheme, host, int(port),
-                                f"{os.path.basename(path)}:{typ}",
-                                note=note))
-    return out, notes
+            out.append(_inbound(scheme, host, int(port), src, note=note))
+    return out, notes, extras
 
 
 _COLLECT = {
@@ -331,6 +461,11 @@ _COLLECT = {
     "sing-box": lambda d: _json_inbounds("sing-box", d),
     "xray": lambda d: _json_inbounds("xray", d),
 }
+
+
+def _empty_extras() -> dict:
+    """解析结果的"非代理"侧：``tun``（虚拟网卡）+ ``control``（控制口/透明代理口）。"""
+    return {"tun": [], "control": []}
 
 
 # --------------------------------------------------------------------------- 真实监听
@@ -679,6 +814,146 @@ def _generic_action(kernel: str, inbounds: list[dict]) -> dict:
     }
 
 
+
+# --------------------------------------------------------------------------- 配置分发（两条链接）
+# CC 实测（只读，2026-12）：`sb-client-sub.service` 的 ExecStart 是
+#   python3 /opt/sb-client/share-state/sub_server.py --port 9293 --token-file …/sub-token
+# 它就是个 HTTP 服务，给局域网设备**分发 sing-box 配置**，而且有**两条**路径：
+#   /sub/<token>       → 出站 + DNS + 路由，inbounds 为 null（代理口由设备自己配）
+#   /sub/<token>/tun   → 同上 + tun 入站（虚拟网卡，auto_route/strict_route 打开）
+# 用户记的"后面有一个 TUN 的东西"就是第二条。它不是端口、不是代理入口，
+# 所以绝不能混进 lan_urls；但它**必须**出现在页面上（否则用户以为只剩一个）。
+DIST_UNITS = ("sb-client-sub.service", "sing-box-sub.service", "sb-sub.service")
+DIST_DEFAULT_PORT = 9293
+
+
+def _unit_arg(text: str, flag: str) -> str:
+    """从单元/命令行文本里取 ``--flag value``（也接受 ``--flag=value``）。"""
+    m = re.search(rf"{re.escape(flag)}(?:\s*=\s*|\s+)(\"[^\"]*\"|'[^']*'|[^\s\"']+)",
+                  text or "")
+    return m.group(1).strip("\"'") if m else ""
+
+
+def _mask_token(token: str) -> str:
+    t = (token or "").strip()
+    if not t:
+        return ""
+    return t if len(t) <= 8 else f"{t[:4]}…{t[-4:]}"
+
+
+def _sub_tun_inbound(script: str) -> dict | None:
+    """从分发脚本里读出 ``TUN_INBOUND`` 模板（``ast`` 解析一个字面量字典，不执行任何代码）。
+
+    读不到就返回 ``None`` —— 宁可不显示地址/MTU，也不编一个。
+    """
+    try:
+        tree = ast.parse(script)
+    except (SyntaxError, ValueError):
+        return None
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        if not any(isinstance(t, ast.Name) and t.id == "TUN_INBOUND" for t in targets):
+            continue
+        value = getattr(node, "value", None)
+        if value is None:
+            return None
+        try:
+            data = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            return None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _lan_distributions(kernel: str, d: str) -> list[dict]:
+    """内核自带的「LAN 配置分发」链接（目前只有 sing-box 有）。
+
+    **只读**：读单元文件的 ExecStart 参数 + token 文件 + 分发脚本里的 TUN 模板，
+    不请求那条 URL（PCC 不替用户去拉配置）。``proxy_url``/``tun_url`` 都带 token，
+    页面用 masked 版本显示；``tun_url`` 不是代理地址，**不给复制**。
+    """
+    if kernel != "sing-box":
+        return []
+    unit_name = ""
+    unit_text = ""
+    for name in DIST_UNITS:
+        path = os.path.join(_unit_dir(), name)
+        if os.path.isfile(path):
+            unit_name = name
+            unit_text = egress.read_text(path)
+            break
+    m = re.search(r"([^\s'\"]+\.py)", unit_text or "")
+    script_path = m.group(1) if m else os.path.join(
+        d or "", "share-state", "sub_server.py")
+    if not (d and os.path.isfile(script_path)):
+        alt = os.path.join(d or "", "share-state", "sub_server.py")
+        script_path = alt if os.path.isfile(alt) else script_path
+    script_text = egress.read_text(script_path) if os.path.isfile(script_path) else ""
+    port_text = _unit_arg(unit_text, "--port") or _unit_arg(unit_text, "--listen")
+    port = int(port_text) if port_text.isdigit() else 0
+    if not port:
+        mm = re.search(r"--port\D{0,3}(\d+)", script_text)
+        port = int(mm.group(1)) if mm else 0
+    if not port and (unit_name or script_text):
+        port = DIST_DEFAULT_PORT
+    token_file = _unit_arg(unit_text, "--token-file")
+    if not (token_file and os.path.isfile(token_file)):
+        # 单元里写的是绝对路径（CC: /opt/sb-client/share-state/sub-token）；
+        # 目录被搬过/单元是模板时按内核目录兜底找一次。
+        token_file = os.path.join(d or "", "share-state", "sub-token")
+    token = ""
+    if token_file and os.path.isfile(token_file):
+        token = egress.read_text(token_file).strip()
+    if not (unit_name or script_text):
+        return []
+    tun_template = _sub_tun_inbound(script_text) if script_text else None
+    tun_variant = bool(tun_template) or ('"type": "tun"' in (script_text or ""))
+    host = (local_ips() or ["127.0.0.1"])[0]
+    tok = _mask_token(token) or "<token>"
+    base = f"http://{host}:{port}/sub/{tok}" if port else ""
+    listening = False
+    if port:
+        try:
+            listening = tcp_probe("127.0.0.1", port, timeout=0.6)
+        except (OSError, ValueError):
+            listening = False
+    dist = {
+        "kernel": "sing-box",
+        "kind": "subscription",
+        "unit": unit_name,
+        "present": bool(unit_name or script_text),
+        "listening": listening,
+        "port": port,
+        "path": "/sub/<token>",
+        "tun_path": "/sub/<token>/tun",
+        "token_masked": _mask_token(token),
+        "token_present": bool(token),
+        "proxy_url_masked": base,
+        "tun_url_masked": f"{base}/tun" if base else "",
+        "tun_variant": tun_variant,
+        "tun_inbound": tun_template or None,
+        "script": script_path,
+        "note": ("这是**配置链接**，不是代理端口：`/sub/<token>` 只给节点+DNS+路由"
+                 "（入站由设备自己配），`/sub/<token>/tun` 才带 tun 入站 —— "
+                 "后者给手机/Windows 用，会在那台设备上建虚拟网卡"),
+        "tun_entry": None,
+    }
+    if tun_variant:
+        dist["tun_entry"] = _tun_entry(
+            tag=str((tun_template or {}).get("tag") or "tun-in"),
+            source=f"{unit_name or 'sub_server.py'}:/sub/<token>/tun",
+            inbound=dict(tun_template or {"type": "tun"}),
+            origin="distribution",
+            note=("这条不是端口：是配置分发里的 TUN 变体（导入后由那台设备自己建虚拟网卡），"
+                  "所以**没有可复制的代理 URL**"))
+        dist["tun_entry"]["url_masked"] = dist["tun_url_masked"]
+    return [dist]
+
+
 # --------------------------------------------------------------------------- 汇总
 def entry(kernel: str) -> dict:
     """单个内核的局域网入口视图（**只读**，不发任何写操作）。
@@ -690,7 +965,8 @@ def entry(kernel: str) -> dict:
     unit = _unit_state(kernel)
     binary = _has_binary(kernel)
     config_files = _conf_files(kernel, d) if d else []
-    config_inbounds, notes = (_COLLECT.get(kernel) or (lambda _d: ([], [])))(d) if d else ([], [])
+    collect = _COLLECT.get(kernel) or (lambda _d: ([], [], _empty_extras()))
+    config_inbounds, notes, extras = collect(d) if d else ([], [], _empty_extras())
     if not d:
         notes = ["没有找到该内核的客户端目录"] + notes
 
@@ -727,6 +1003,33 @@ def entry(kernel: str) -> dict:
         except (ValueError, IndexError):
             reachable[url] = False
 
+    # ---- 三类分开：代理入口（有 URL）/ TUN（虚拟网卡，没有 URL）/ 控制口（不是入口）
+    distributions = _lan_distributions(kernel, d)
+    tun_entries = [dict(t) for t in (extras.get("tun") or [])]
+    for dist in distributions:
+        entry_tun = dist.get("tun_entry")
+        if entry_tun:
+            tun_entries.append(dict(entry_tun))
+    control_entries = list(extras.get("control") or [])
+    tun_view = {
+        "present": bool(tun_entries),
+        "label": TUN_LABEL,
+        "what": TUN_WHAT,
+        "affects": TUN_AFFECTS,
+        # TUN 恒无"可复制 URL"：它是虚拟网卡，不是一个能填进代理设置里的地址。
+        "copy_urls": [],
+        "entries": tun_entries,
+        "note": ("TUN/透明代理**不是**局域网入口：它只对装了这份配置的那台设备生效，"
+                 "局域网里其它设备填不了它"),
+    }
+    if tun_entries and not lan_urls:
+        notes = notes + ["本机这个内核只有 TUN（透明代理），没有代理端口："
+                         "局域网设备拿不到可填的 socks5/http 地址"]
+    if control_entries:
+        notes = notes + [f"另有 {len(control_entries)} 个非代理口（"
+                         + "、".join(sorted({str(c.get("type")) for c in control_entries}))
+                         + "）已单独归类，没有当成局域网入口"]
+
     lan_open = bool(lan_urls)
     cap = _client_lan_capability(kernel)
     if kernel == "hysteria2":
@@ -755,6 +1058,17 @@ def entry(kernel: str) -> dict:
         "config": config_files[0] if config_files else "",
         "service": unit,
         "inbounds": inbounds,
+        # 三类入口的显式分栏（页面按这个画，不自己猜）：
+        #   proxy_inbounds → 「局域网代理入口」（有可复制 URL）
+        #   tun            → 「TUN / 透明代理」（虚拟网卡，没有 URL）
+        #   control_entries→ 控制口/透明代理口（只作说明）
+        "proxy_inbounds": inbounds,
+        "tun": tun_view,
+        "has_tun": bool(tun_entries),
+        "control_entries": control_entries,
+        "lan_distributions": distributions,
+        "entries_by_kind": {"proxy": len(inbounds), "tun": len(tun_entries),
+                            "control": len(control_entries)},
         "port_source": port_source,
         "listener_check": listener_check,
         "install": _install_info(kernel, installed=installed, unit=unit, d=d,

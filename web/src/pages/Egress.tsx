@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
   AlertTriangle, CheckCircle2, CircleSlash, Gauge, Globe2, HardDriveDownload,
-  History, Laptop, Plug, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Wifi, XCircle,
+  History, Laptop, Network, Plug, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Wifi,
+  XCircle,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api, ApiError } from '../lib/api'
@@ -97,6 +98,67 @@ interface LanAction {
   kernel_side_todo?: string
   already_open?: boolean
 }
+/** TUN = **虚拟网卡**，不是端口：没有可复制的代理 URL（后端也恒不给 copy_url）。 */
+interface LanTunEntry {
+  kind: 'tun'
+  origin: 'config' | 'distribution'
+  type: string
+  tag: string
+  label: string
+  what: string
+  affects: string
+  address: string[]
+  auto_route?: boolean | null
+  strict_route?: boolean | null
+  stack?: string
+  mtu?: number | null
+  source: string
+  copyable: false
+  copy_url: ''
+  note: string
+  url_masked?: string
+}
+interface LanTun {
+  present: boolean
+  label: string
+  what: string
+  affects: string
+  /** 恒为空数组：TUN 没有"填进代理设置"的地址 */
+  copy_urls: string[]
+  entries: LanTunEntry[]
+  note: string
+}
+/** 非代理口（redirect / tproxy / dns / api…）：只作说明，不是给设备填的入口。 */
+interface LanControlEntry {
+  kind: 'control'
+  type: string
+  tag: string
+  listen: string
+  bind_port: number
+  source: string
+  label: string
+  copyable: false
+  note: string
+}
+/** 内核自带的 LAN 配置分发（sing-box 有）：两条链接，一条不带入站、一条带 TUN。 */
+interface LanDistribution {
+  kernel: string
+  kind: 'subscription'
+  unit: string
+  present: boolean
+  listening: boolean
+  port: number
+  path: string
+  tun_path: string
+  token_masked: string
+  token_present: boolean
+  proxy_url_masked: string
+  tun_url_masked: string
+  tun_variant: boolean
+  tun_inbound?: Record<string, unknown> | null
+  script: string
+  note: string
+}
 interface LanEntry {
   kernel: string
   label: string
@@ -105,6 +167,13 @@ interface LanEntry {
   config: string
   service: { unit: string; present: boolean; enabled: string }
   inbounds: LanInbound[]
+  /** 三分类（后端给出，页面不猜）：代理入口 / TUN / 控制口 */
+  proxy_inbounds?: LanInbound[]
+  tun?: LanTun
+  has_tun?: boolean
+  control_entries?: LanControlEntry[]
+  lan_distributions?: LanDistribution[]
+  entries_by_kind?: { proxy: number; tun: number; control: number }
   lan_open: boolean
   lan_urls: string[]
   lan_reachable: Record<string, boolean>
@@ -655,10 +724,15 @@ export default function Egress() {
 
 /* ------------------------------------------------------------------ 局域网卡片 */
 function LanCard({ e, busy, onOpen }: { e: LanEntry; busy: string | null; onOpen: () => void }) {
-  const isHy2 = e.kernel === 'hysteria2'
+  // 四内核**同一套模板**（用户："HY2 的样式和其它内核不一致"）：卡片边框、标题行、
+  // 两栏布局、说明文字一律相同；内核之间的差异只走"语义徽标 + 数据"，
+  // 不再按 `kernel === 'hysteria2'` 换配色或加独占的一句话。
+  const tun = e.tun ?? null
+  const distributions = e.lan_distributions ?? []
+  const controls = e.control_entries ?? []
+  const proxyInbounds = e.proxy_inbounds ?? e.inbounds
   return (
-    <div className={clsx('rounded-lg border p-2.5',
-      isHy2 ? 'border-accent/40 bg-accent/5' : 'border-line')}>
+    <div className="rounded-lg border border-line p-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <ProjectMark projectId={e.kernel} name={e.label} size="sm" />
         <span className="text-[12.5px] font-medium">{e.label}</span>
@@ -667,18 +741,23 @@ function LanCard({ e, busy, onOpen }: { e: LanEntry; busy: string | null; onOpen
           : e.lan_open
             ? <Badge tone="ok" dot>已对局域网开放</Badge>
             : <Badge tone="warn" dot>仅本机</Badge>}
+        {tun?.present && <Badge tone="info">TUN 模式</Badge>}
         {e.installed && e.service?.present && (
           <span className="text-[10.5px] text-faint">{e.service.unit}</span>
         )}
-        {isHy2 && <span className="text-[10.5px] text-accent">HY2 只有单一协议，SOCKS5 就是它的 LAN 入口</span>}
       </div>
 
-      <div className="mt-1.5 grid gap-1.5 text-[11px] sm:grid-cols-2">
+      {/* ---------------------------------------------- ① 局域网代理入口（有 URL） */}
+      <div className="mt-2 flex items-center gap-1.5 text-[10.5px] font-medium text-muted">
+        <Wifi size={11} /> 局域网代理入口
+        <span className="font-normal text-faint">（socks5 / http，能填进设备的代理设置）</span>
+      </div>
+      <div className="mt-1 grid gap-1.5 text-[11px] sm:grid-cols-2">
         <div>
           <div className="text-[10.5px] text-faint">当前监听</div>
-          {e.inbounds.length === 0 ? (
-            <div className="text-muted">没有解析到入站（配置里没写 socks5 / http）</div>
-          ) : e.inbounds.map((i) => (
+          {proxyInbounds.length === 0 ? (
+            <div className="text-muted">没有代理端口（配置里没写 socks5 / http / mixed）</div>
+          ) : proxyInbounds.map((i) => (
             <div key={`${i.scheme}-${i.listen}`} className="flex flex-wrap items-center gap-1.5">
               <Badge>{i.scheme}</Badge>
               <code className="font-mono text-[10.5px]">{i.listen}</code>
@@ -706,6 +785,61 @@ function LanCard({ e, busy, onOpen }: { e: LanEntry; busy: string | null; onOpen
           ))}
         </div>
       </div>
+
+      {controls.length > 0 && (
+        <div className="mt-1.5 text-[10.5px] text-faint">
+          另有 {controls.length} 个非代理口（{Array.from(new Set(controls.map((c) => c.type))).join(' / ')}）：
+          内核自己的透明代理/控制口，<b className="text-muted">不是</b>给设备填的入口。
+        </div>
+      )}
+
+      {/* ---------------------------------------------- ② TUN / 透明代理（没有 URL） */}
+      {tun?.present && (
+        <div className="mt-2 rounded-md border border-line bg-elevated p-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-medium text-muted">
+            <Network size={11} /> TUN / 透明代理
+            <Badge tone="neutral">不是端口</Badge>
+            <span className="font-normal text-faint">{tun.label}</span>
+          </div>
+          <div className="mt-1 space-y-0.5 text-[10.5px] leading-relaxed text-muted">
+            <div>{tun.what}</div>
+            <div>{tun.affects}</div>
+            <div className="text-faint">{tun.note}</div>
+          </div>
+          <div className="mt-1 space-y-0.5">
+            {tun.entries.map((t) => (
+              <div key={`${t.origin}-${t.tag}-${t.source}`} className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <Badge tone="neutral">TUN</Badge>
+                {t.tag && <code className="font-mono text-[10px]">{t.tag}</code>}
+                {t.address.length > 0 && (
+                  <code className="font-mono text-[10px] text-faint">{t.address.join(', ')}</code>
+                )}
+                {t.auto_route != null && (
+                  <span className="text-faint">auto_route={String(t.auto_route)}</span>
+                )}
+                {t.strict_route != null && (
+                  <span className="text-faint">strict_route={String(t.strict_route)}</span>
+                )}
+                {t.mtu != null && <span className="text-faint">mtu={String(t.mtu)}</span>}
+                <span className="truncate text-faint" title={t.source}>
+                  {t.origin === 'distribution' ? '来自配置分发' : '来自内核配置'}：{t.source}
+                </span>
+              </div>
+            ))}
+          </div>
+          {distributions.length > 0 && (
+            <div className="mt-1.5 border-t border-line pt-1.5 text-[10px] leading-relaxed text-faint">
+              <div>
+                配置分发（{distributions[0].unit || '分发服务'} · 端口 {distributions[0].port || '?'}）有
+                <b className="text-muted">两条链接</b>：
+              </div>
+              <div className="font-mono">{distributions[0].path} —— 节点+DNS+路由，不带入站</div>
+              <div className="font-mono">{distributions[0].tun_path} —— 同上 + TUN 入站（手机/Windows 用这个）</div>
+              <div>上面这两条是<b className="text-muted">配置链接</b>，不是代理地址，所以这里不给复制按钮（token 也只显示掩码）。</div>
+            </div>
+          )}
+        </div>
+      )}
 
       {e.notes.length > 0 && (
         <div className="mt-1 text-[10.5px] text-faint">{e.notes.join('；')}</div>

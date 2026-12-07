@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Boxes, ChevronRight, Download, RefreshCw, TerminalSquare, Lock,
+  Boxes, ChevronRight, Download, RefreshCw, TerminalSquare,
 } from 'lucide-react'
 import { api, fmtTime, KERNEL_LABEL, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  buildCoreCards, installSummary, missingCores, parseHy2ClientListen, shouldAutoScan,
+  CORE_CARD_FIELDS, CORE_CARD_LABELS, buildCoreCards, installSummary, listenRowLabel,
+  missingCores, shouldAutoScan,
 } from '../lib/coreCards'
 import {
   Badge, Card, CardHeader, EmptyState, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
@@ -22,7 +23,13 @@ import {
  *    2. HY2 那张卡是 `installed ? 渲染 : null` —— 未安装时**整张卡消失**，
  *       于是"四个内核"实际只剩三个，客户端角色下 HY2 客户端检测失败时更是直接少一个。
  *  现在四张卡由 `buildCoreCards()` 统一产出（纯函数，见 lib/coreCards.ts），
- *  页面只负责画：名称 / 角色 / 版本 / 安装状态 / 服务状态 / 入口。 */
+ *  页面只负责画：名称 / 角色 / 版本 / 安装状态 / 服务状态 / 入口。
+ *
+ *  ⚠️ 第二条硬规则（用户："HY2 内核的样式和其他的还是有点不一致"）：**四张卡同一个模板**。
+ *  字段顺序由 `CORE_CARD_FIELDS` 决定，内核之间的差异只允许是 `c.badges` 里的语义徽标
+ *  （单协议 / 无客户端订阅…）。页面里**不许**再出现"按内核名判断/换样式"的写法 ——
+ *  那正是"版本那一列一半带 v、一半不带"、以及 HY2 卡上曾经多出一段重复服务状态
+ *  说明的来源（见 tests/test_core_card_uniform.py 的差异清单）。 */
 export default function Cores() {
   const { role, projects } = useStore()
   const { push } = useToast()
@@ -147,28 +154,31 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
         )}
       </div>
 
-      {/* 四个内核：**不按 installed 过滤**，一张都不能少 */}
+      {/* 读数口径：四核通用的一句话，不再只挂在某一张卡上（见 tests/test_core_card_uniform.py） */}
+      <div className="text-[10.5px] leading-relaxed text-faint">
+        卡片上的「服务状态：」一律是本机 systemd 的读数（运行中（正常）/ 未运行），
+        只是读数、不需要处理；四张卡用同一套模板，内核之间的差异只体现在语义徽标上。
+      </div>
+
+      {/* 四个内核：**不按 installed 过滤**，一张都不能少；
+          四张卡**同一个模板**（字段由 CORE_CARD_FIELDS 决定，差异只走语义徽标）。 */}
       <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-4">
         {cards.map((c) => {
           const info = kernelInfo(c.id)
-          const listenRows = c.id === 'hysteria2' && currentRole === 'client'
-            ? parseHy2ClientListen(c.listen)
-            : []
           return (
             <div key={c.id} className={clsx(
               'card card-hover group flex flex-col p-4',
               c.installed ? '' : 'border-dashed')}>
+              {/* 标题行：名称 + 状态 + 语义徽标（徽标由数据算，不按内核名特判） */}
               <div className="flex items-start gap-3">
-                <ProjectMark projectId={c.id} name={KERNEL_LABEL[c.id] ?? c.name} size="lg" />
+                <ProjectMark projectId={c.id} name={c.name} size="lg" />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-[14px] font-semibold">{c.name}</span>
                     <StatusPill state={c.installed ? c.serviceStatus : 'n/a'} />
-                    {c.singleProtocol && (
-                      <Badge tone="accent" title="Hysteria2 只有一种协议，也没有客户端订阅/导入">
-                        <Lock size={10} /> 单协议
-                      </Badge>
-                    )}
+                    {c.badges.map((b) => (
+                      <Badge key={b.id} tone={b.tone} title={b.title}>{b.label}</Badge>
+                    ))}
                   </div>
                   <div className="mt-0.5 truncate font-mono text-[10px] text-faint">
                     {info?.repository ?? c.id}
@@ -176,19 +186,21 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                 </div>
               </div>
 
-              {/* 名称 / 角色 / 版本 / 安装状态 / 服务状态 / 入口 —— 六项一个不少 */}
+              {/* 固定字段组：顺序 = CORE_CARD_FIELDS，四核一个字段都不差
+                  （角色 / 内核版本 / 安装状态 / 服务状态 / 开机自启 / 节点） */}
               <div className="mt-3 grid grid-cols-2 gap-x-2 gap-y-1.5 text-[11px]">
                 <div>
-                  <div className="text-faint">角色</div>
+                  <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[0]]}</div>
                   <div>{roleLabel}</div>
                 </div>
                 <div>
-                  <div className="text-faint">内核版本</div>
+                  <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[1]]}</div>
                   <div className="truncate tabular-nums" title={c.engineVersion || c.version}>
                     {c.version || '—'}
                   </div>
                   {/* 项目版本与内核版本**分开显示**：mihomo 的项目版本是提交哈希
-                      （52f8a1b…）、xray 的 dialer 是 2.8.17，混在一起会被当成内核版本。 */}
+                      （52f8a1b…）、xray 的 dialer 是 2.8.17，混在一起会被当成内核版本。
+                      没有项目版本的内核（HY2 客户端）这一行不出现 —— 不是"少一个字段"。 */}
                   {c.projectVersion && c.projectVersion !== c.version && (
                     <div className="truncate text-[10px] text-faint" title={`项目版本 ${c.projectVersion}`}>
                       项目 {c.projectVersion}
@@ -196,51 +208,45 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   )}
                 </div>
                 <div>
-                  <div className="text-faint">安装状态</div>
+                  <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[2]]}</div>
                   <div>{c.installed ? <Badge tone="ok">已安装</Badge> : <Badge tone="warn">未安装</Badge>}</div>
                 </div>
                 <div>
-                  <div className="text-faint">服务状态</div>
+                  <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[3]]}</div>
                   <div className={clsx(c.installed
                     ? (c.running ? 'text-ok' : 'text-warn')
                     : 'text-faint')}>
-                    {c.installed ? (c.running ? '运行中' : (c.serviceStatus || '未运行')) : '—'}
+                    {c.installed
+                      ? (c.running ? '运行中（正常）' : (c.serviceStatus || '未运行'))
+                      : '—'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-faint">开机自启</div>
+                  <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[4]]}</div>
                   <div className={clsx(c.enabled == null ? 'text-faint' : c.enabled ? 'text-ok' : 'text-warn')}>
                     {c.enabled == null ? (c.installed ? '未知' : '—') : c.enabled ? '已启用' : '未启用'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-faint">{c.singleProtocol ? '协议' : '节点'}</div>
-                  <div className="tabular-nums">{c.singleProtocol ? '1 种' : c.nodeCount}</div>
+                  <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[5]]}</div>
+                  <div className="tabular-nums">{c.nodeCount}</div>
+                  <div className="truncate text-[10px] text-faint"
+                    title={c.protocols.length ? `协议：${c.protocols.join(' / ')}` : '这个内核没上报协议'}>
+                    协议 {c.protocols.length ? c.protocols.join(' / ') : '—'}
+                  </div>
                 </div>
               </div>
 
-              {/* HY2：服务状态读数（**中性说明**，不是告警）。
-                  用户反馈这一段曾被读成"提示/故障"，所以写成「服务状态：…（不需要处理）」。 */}
-              {c.id === 'hysteria2' && (
-                <div className="mt-2 text-[10.5px] leading-relaxed text-muted"
-                  title="这一行只是本机服务状态的读数，不需要处理">
-                  服务状态：{c.installed
-                    ? (c.running ? '运行中（正常）' : '未运行')
-                    : '无（这个内核没装）'}（不需要处理）
-                </div>
-              )}
-
-              {/* HY2 客户端：局域网接入（socks5/http 端口）——从配置里真读出来的 */}
-              {listenRows.length > 0 && (
-                <div className="mt-2 rounded-md border border-line bg-elevated px-2 py-1.5 text-[10.5px] leading-relaxed">
-                  <div className="text-faint">局域网接入</div>
-                  {listenRows.map((r) => (
-                    <div key={r.kind} className="font-mono">
-                      {(r.kind || '').toUpperCase()} {r.address}
-                    </div>
+              {/* 「局域网接入」：四核**同一块**（有数据就列，没有就一条横线）。
+                  以前这块只在 HY2 卡上出现，是"HY2 样式和别人不一样"的来源之一。 */}
+              <div className="mt-2 rounded-md border border-line bg-elevated px-2 py-1.5 text-[10.5px] leading-relaxed">
+                <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[6]]}</div>
+                {c.listenRows.length === 0
+                  ? <div className="text-muted">—（这个内核不向本页上报端口；完整入口见「局域网出口」）</div>
+                  : c.listenRows.map((r) => (
+                    <div key={`${r.kind}-${r.address}`} className="font-mono">{listenRowLabel(r)}</div>
                   ))}
-                </div>
-              )}
+              </div>
 
               <div className="mt-3 flex items-center justify-between border-t border-line pt-2.5 text-[11px]">
                 <span className="flex items-center gap-1 text-faint">

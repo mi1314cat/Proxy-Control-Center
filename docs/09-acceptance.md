@@ -54,7 +54,10 @@
 |---|---|---|
 | Xray LAN 分发识别 | ✅ 已验证 | `xbd-share.service` active，端口 18090，URL `http://192.0.2.10:18090/` |
 | Mihomo LAN 分发识别 | ✅ 已验证 | `lan_server.py` **裸进程**（无 systemd，pid 188768、ppid=1），`0.0.0.0:19100`；已如实标注「主机重启需重新拉起」 |
-| Sing-box LAN 分发识别 | ✅ 已验证 | `sb-client-sub.service` active，9293，`/sub/<token>` 与 `/tun` |
+| Sing-box LAN 分发识别 | ✅ 已验证 | `sb-client-sub.service` active，9293，`/sub/<token>` 与 `/sub/<token>/tun` |
+| Sing-box 两个入口（代理口 + TUN） | ✅ 已验证（2026-12 只读） | `/api/kernels/lan` 的 sing-box 条目同时有 `lan_urls`（`http://192.0.2.178:2080`/`socks5://…:2080`）与 `tun.present=true`（`TUN 模式（透明代理，作用于本机路由）`；分发 TUN 变体 `tun-in`、`auto_route=true`、`mtu=9000`、`copyable=false`） |
+| inbound 三分类 | ✅ 已验证 | `lan.classify_inbound()`：mixed/socks/http→proxy（有 URL）、tun→虚拟网卡（无 URL）、redirect/tproxy/dns→control（只说明）；`tests/test_lan_tun.py`（20） |
+| 四核卡片同一套模板 | ✅ 已验证 | `CORE_CARD_FIELDS` 单一来源；HY2 只多「单协议 / 无客户端订阅」语义徽标（由 `KERNEL_TRAITS`+`coreBadges()` 算）；版本列统一 `2.12.3`（不再一半带 v）；`tests/test_core_card_uniform.py`（14） |
 | HY2 按实际能力报告 | ✅ 已验证 | 审计确认**没有**分发 → 返回 `supported=false` 并注明「原项目不提供」，不虚构 |
 | 真实服务状态/端口 | ✅ 已验证 | 全部来自 `systemctl is-active` + `ss -lntp` |
 | 复制局域网地址 | ✅ 已实现（前端 `LanDistribution.tsx`，clipboard + toast） |
