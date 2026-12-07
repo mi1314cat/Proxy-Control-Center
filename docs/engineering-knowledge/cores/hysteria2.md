@@ -291,6 +291,20 @@
 > PCC **不生成 yaml、不写 `/etc/hysteria`**，只做参数校验 + 透传 + 把内核的
 > code/message 原样显示；表单默认值取自面板"回车即用"的值（`server/pcc/hy2.py`
 > `CREATE_DEFAULTS`，每项标注 `hy2-panel-b.sh:行号`）。建完**不会自动启动**。
+>
+> **增补（2026-12-07 · RN 运行态：内核已升级到 2.14.0）**：目标机 RN 的 hysteria 内核已从
+> `v2.12.3`（commit `e1366b17`）升级到 **`v2.14.0`**（commit `c2b181e0`，`linux/amd64`，
+> sha256 `fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2`；旧版备份
+> `/usr/local/bin/hysteria-2.12.3.bak`，sha256 `8c7a68a9…`，一键回滚脚本
+> `/root/hy2-upgrade-backups/rollback-2.12.3.sh`）。3 个现役节点 `hnode1401` / `hnode2113` /
+> `rnhy2-1` 全部重启验证通过（单节点断流 2.4–2.6s，真实客户端 `connected to server` 并拿到出口 IP），
+> `kctl server doctor` 报 `core: 2.14.0`、0 error（warn 仍是既有的 firewall.range_hint / ipv6.quic）。
+> **对本档案结论的影响**：2.14.0 把 ACL 换成 expr 引擎（`acl.rules` / `acl.rulesFile`，可按
+> `auth.id`、`client.ip` 匹配；legacy `acl.file`/`acl.inline` 仍兼容），于是**按用户分流在 RN 上
+> 从"写入被版本闸拒绝 / 静默不生效"变成真正可用**：真内核实测 alice→IPv6 出口、bob→IPv4 出口
+> （同一节点、同一目标，`--match user` 由 kctl 写入 `acl.rules`）；同一份配置在 2.12.3 备份二进制上
+> 仍被静默忽略（alice 照样走 v4），说明硬闸的必要性不变。本档案其余静态审读结论（kctl 只读边界、
+> 面板函数契约等）**不受内核升级影响**，仍是 `515dee0` 时点的事实。证据：`/tmp/hy2-upgrade/`（RN）。
 
 | 项 | 核验结果 | 证据 |
 |---|---|---|
