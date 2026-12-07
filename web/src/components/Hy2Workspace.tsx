@@ -53,10 +53,11 @@ export const HY2_FEATURES: Hy2Feature[] = [
     what: '服务端不只监听一个 UDP 端口，而是监听一整段（例如 30000-31000），'
       + '客户端在这些端口之间定时切换、每次重连换一个口。'
       + '解决的是"单个端口被 QoS／封锁打点"的问题：换端口不用改配置，封锁方很难持续命中。',
-    when: '端口经常被墙、UDP 被限速时值得开。别用在：云厂商安全组只能放行少量端口的机器'
-      + '（整段都要放行），或者端口跨度开得过大（几万个端口＝上万条防火墙规则）。'
+    when: '端口经常被墙、UDP 被限速时值得开。别用在：端口跨度开得过大'
+      + '（几万个端口＝上万条本机防火墙规则），或者机器资源很少。'
       + '建节点表单里能直接填（起点必须等于监听端口），前提是这台机器的 kctl 支持 --hop。',
-    risk: '安全组只放行首个端口时，跳跃等于没开——客户端连其它端口会全部失败。',
+    risk: '本机的首端口没放行时跳不起来（客户端连首端口就失败）；'
+      + '另外端口跨度开太大，本机防火墙规则会变多。',
   },
   {
     key: 'obfs',
@@ -200,7 +201,7 @@ const CREATE_HELP: Record<string, FieldHelp> = {
     when: '必填，范围 1-65535。填完离开输入框会当场校验：不和已有节点的监听/跳跃区间冲突、'
       + '不被本机别的程序占着；冲突时给"为什么不行 + 建议值"，一键改用建议端口。'
       + '点「随机」只是按面板 generate_port 同区间摇号（不探测占用）。',
-    risk: '换端口 = 所有客户端都要重新导入；云厂商安全组/防火墙要放行 UDP，只放行 TCP 等于没开。',
+    risk: '换端口 = 所有客户端都要重新导入；HY2 走的是 UDP —— 本机防火墙要放行的是 UDP，只放行 TCP 等于没开。',
   },
   domain: {
     name: '伪装域名 / 自签证书的 SNI',
@@ -272,7 +273,8 @@ const CREATE_HELP: Record<string, FieldHelp> = {
     when: '面板建节点时会问（默认关闭）。**起点必须等于监听端口**（内核硬要求，不一致会 exit 2）：'
       + '填个数模式会自动把端口设成挑出来的区间起点；手工区间模式改端口会同步改起点。'
       + '自动挑选依赖这台机器的 kctl 有 `--hop-count` 和 `server ports free`（缺任意一个按钮就置灰并说明原因）。',
-    risk: '安全组只放行首个端口时跳跃等于没开；没有 nft/iptables 时内核起不来或只有首端口可用；'
+    risk: '本机首端口没放行时跳不起来（内核 REDIRECT 也只管本机这一层）；'
+      + '没有 nft/iptables 时内核起不来或只有首端口可用；'
       + '跳跃开着时客户端 hopInterval 固定 30s，不能随机区间。',
   },
   congestion: {
@@ -448,7 +450,8 @@ export interface Hy2FirewallImpact {
   backend_notes: string[]
   will_do: { backend: string; proto: string; command: string }[]
   wont_touch: string[]
-  cloud_security_group: { required: boolean; text: string }
+  // 注意：后端仍会返回 cloud_security_group（诊断用），但界面**不展示**它
+  cloud_security_group?: { required: boolean; text: string }
   rollback: string
   why_single_port: string
 }
@@ -513,7 +516,8 @@ export interface Hy2FirewallResult {
   changed: boolean
   backup: string
   rollback_hint: string
-  cloud_security_group: { required: boolean; text: string }
+  // 注意：后端仍会返回 cloud_security_group（诊断用），但界面**不展示**它
+  cloud_security_group?: { required: boolean; text: string }
   notes: string[]
   scope: string
   /** 失败时唯一要看的根因（内核原文，不是"失败了"） */
@@ -1281,7 +1285,7 @@ export function Hy2CreateNode({ view, onCreated }:
 
           {/* ---------------- 端口（自动挑一个空闲端口 + 冲突校验） */}
           <Field label="监听端口（UDP）" required
-            hint={`范围 ${c.port_min}-${c.port_max}；HY2 走 QUIC/UDP，安全组要放行 UDP`}>
+            hint={`范围 ${c.port_min}-${c.port_max}；HY2 走 QUIC/UDP（放行时选 UDP）`}>
             <div className="flex flex-wrap items-center gap-1.5">
               <input className="input h-8 w-32 font-mono text-[12px]" value={form.port}
                 inputMode="numeric" placeholder={`${freeMin}-${freeMax} 自动挑`}
@@ -1630,7 +1634,7 @@ export function Hy2CreateNode({ view, onCreated }:
                         </div>
                         <div className="text-[10.5px] leading-relaxed text-faint">
                           格式「起点-终点」，要求 1024 ≤ 起点 ≤ 终点 ≤ 65535、跨度 ≤{' '}
-                          {fHop.constraints?.span_max ?? 10000} 个端口（整段都要在安全组放行）
+                          {fHop.constraints?.span_max ?? 10000} 个端口（跨度越小，本机规则越少）
                         </div>
                       </div>
                     )}
@@ -2106,7 +2110,6 @@ function firewallImpact(view: Hy2Overview, port: number, proto: string,
   return {
     backends, protos, willDo,
     wontTouch: fw.wont_touch || [],
-    cloudSecurityGroup: fw.cloud_security_group,
     backendNotes: backends.map((b) => fw.backends?.[b]).filter(Boolean) as string[],
     rollback: action === 'allow'
       ? `kctl.sh server firewall deny --port ${port} --proto ${proto}`
@@ -2193,8 +2196,8 @@ function Hy2FirewallOutcome({ result }: { result: Hy2FirewallResult }) {
 
 /** 「放行端口 / 撤销放行」弹窗：**先看影响再动手**（与删除节点同一套"先看再动"）。
  *
- *  预览里必须回答三件事：会调哪个后端、加/删什么规则、**不会**动什么；
- *  还有一句醒目的：云安全组在主机之外，PCC 改不到，必须去云控制台。
+ *  预览里必须回答三件事：会调哪个后端、加/删什么规则、**不会**动什么。
+ *  （主机之外的网络策略不在这里讲：它不是本机操作，讲了只会让人以为"点这个按钮没用"。）
  */
 function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
   view: Hy2Overview
@@ -2354,17 +2357,9 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
               ) : null}
             </div>
 
-            {/* ---- 云安全组：每次都要醒目说 ---- */}
-            <div className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2">
-              <div className="mb-1 flex items-center gap-1.5 text-[11.5px] font-semibold text-danger">
-                <AlertTriangle size={12} /> 云安全组在主机之外 —— 这一步 PCC 改不到
-              </div>
-              <div className="text-[11.5px] text-muted">
-                {impact.cloudSecurityGroup?.text
-                  || '这里只放行本机防火墙；云控制台的安全组/防火墙策略必须你自己放行（跳跃要整段 UDP）。'}
-              </div>
-              {impact.cloudSecurityGroup?.how
-                ? <div className="mt-1 text-[10.5px] text-faint">{impact.cloudSecurityGroup.how}</div> : null}
+            <div className="rounded-lg border border-line bg-elevated px-2.5 py-2 text-[10.5px] leading-relaxed text-faint">
+              这一步只改<b className="text-muted">本机</b>防火墙；主机之外那一层（服务器服务商控制台的
+              入站规则、上游交换机 ACL）PCC 看不到也改不到。
             </div>
 
             <div className="text-[10.5px] text-faint">
@@ -2549,14 +2544,14 @@ export function Hy2NodesTab() {
               risk="启动会立刻占用配置里的 UDP 端口；端口被占/证书没权限时内核会 FATAL 退出，界面上会原样显示那段原文。"
               source="kctl server nodes 的 state/enabled + kctl server node start 的 final_state（hysteria2-core/docs/FEATURES.zh.md §3.17 / §3.22）" />
             <Help name="首端口放行（为什么需要放行首端口）"
-              what="Hysteria 走 UDP。开了端口跳跃时，宿主机防火墙**只需放行区间首端口**（内核在 PREROUTING 就把其它端口 REDIRECT 到首端口）；但**云厂商安全组在宿主机之外，必须放行整段 UDP**。这里显示的是 `kctl server firewall` 对首端口的真实判定，「放行端口」按钮会真的替你写规则（走 kctl，改前先备份规则集）。"
+              what="Hysteria 走 UDP。开了端口跳跃时，宿主机防火墙**只需放行区间首端口**（内核在 nat/PREROUTING 就把其它端口 REDIRECT 到首端口，nat 先于 filter）。这里显示的是 `kctl server firewall` 对首端口的真实判定，「放行端口」按钮会真的替你写规则（走 kctl，改前先备份规则集）。"
               when="「—」表示没读到（不是没放行）；看到 ✗ 就点「放行端口」，再点「启动」，否则客户端表现为 QUIC 握手超时。跳跃区间只传**首端口**（传整段会被内核拒绝）。"
-              risk="放行只改**本机**防火墙；云安全组在主机之外，PCC 改不到，必须去云控制台放行（跳跃要整段 UDP）。"
+              risk="放行只改**本机**防火墙；主机之外的网络策略（例如服务器服务商控制台上的入站规则）PCC 看不到也改不到，需要你自己确认。"
               source="kctl server firewall 的 first_port_open / notes（hysteria2-core/docs/FEATURES.zh.md §3.21 / §3.2.1）" />
             <Help name="放行端口会动什么（ufw / nftables / iptables 的区别）"
               what="点「放行端口」时，PCC 只透传 `kctl server firewall allow --port P`：内核先探测**本机生效的后端**，再按后端写一条带 `pcc-auto-<端口>` 标记的规则 —— ufw → `ufw allow 端口/协议 comment ...`；nftables → 只写 PCC 自己的**独立表** `inet pcc_auto`（绝不改别人的表/链）；iptables → `-I INPUT` 插一条带 comment 的 ACCEPT。写完会用 `ufw status` / `nft list` / `iptables -S` **复查**，复查不到就是「未通过」，不会假装成功。「撤销放行」只删带这个标记的规则，你手加的规则一条都不动。"
               when="三个后端一句话区别：**ufw** = 给人类看的 iptables 前端，规则落在 iptables 上、重启仍在；**nftables** = 新一代规则引擎、表链各自独立（但 nft 的 accept 不是终态：别的表有 policy drop 时独立表打不开端口，真正生效的是 ufw/iptables 那侧）；**iptables** = 老牌引擎、`-I INPUT` 插一条 ACCEPT 但默认不持久化，重启后要重新放行。"
-              risk="**云安全组 / NAT 网关在主机之外，这个按钮改不到**：云控制台那层必须你自己放行，跳跃要放行整段 UDP，否则客户端跳到第二个端口就被云防火墙丢了（症状同样是 QUIC 握手超时）。"
+              risk="**这个按钮只动本机**：主机之外那一层（服务器服务商控制台的入站规则、上游交换机 ACL）PCC 看不到也改不到；如果本机已放行但还是连不上，再去看那一层。"
               source="kctl server firewall allow|deny 的契约与 notes（hysteria2-core/docs/FEATURES.zh.md §3.23）" />
             <button className="btn-ghost btn-sm" onClick={() => void load()}>
               <RefreshCw size={12} /> 刷新
@@ -2576,7 +2571,13 @@ export function Hy2NodesTab() {
                   <th>状态<span className="ml-1 text-[10px] font-normal text-faint">运行中·已停止·未启用</span></th>
                   <th>单元</th>
                   <th>证书模式<span className="ml-1 text-[10px] font-normal text-faint">copy/link</span></th>
-                  <th>首端口<span className="ml-1 text-[10px] font-normal text-faint">已放行？</span></th>
+                  <th>首端口<span className="ml-1 text-[10px] font-normal text-faint">本机放行？</span>
+                    <Help name="为什么本机只需放行首端口"
+                      what="Hysteria 走 UDP。开了端口跳跃时，宿主防火墙**只需放行区间首端口**：内核在 nat/PREROUTING 里把其它端口 REDIRECT 到首端口，而 nat 先于 filter/INPUT，所以包进不了会被 filter 丢的那一层。这里显示的是 `kctl server firewall` 对首端口的真实判定。"
+                      when="看到「未放行」就点「放行端口」，再点「启动」，否则客户端表现为 QUIC 握手超时。跳跃区间只传**首端口**（传整段会被内核拒绝）。"
+                      risk="「放行端口」只改**本机**防火墙（改前备份规则集、只删 pcc-auto 标记的规则）。"
+                      source="kctl server firewall 的 first_port_open / notes（hysteria2-core/docs/FEATURES.zh.md §3.21 / §3.2.1）" />
+                  </th>
                   <th className="text-right">操作</th>
                 </tr>
               </thead>
@@ -2638,10 +2639,14 @@ export function Hy2NodesTab() {
                       </td>
                       <td>
                         <div className="flex flex-wrap items-center gap-1">
+                          {/* 只讲**本机**这一层：首端口放行了吗。
+                              区间是否全部放行属于主机之外的网络策略（服务商控制台/上游 ACL），
+                              既不是本机可用性问题、也不是 PCC 能改的 → 界面上不并列显示、不标黄
+                              （2026-12 用户原话："这个可以不显示，不然看起来不简洁"）。 */}
                           {n.first_port_open === true
-                            ? <Badge tone="ok">已放行</Badge>
+                            ? <Badge tone="ok" dot>{`首端口 ${nodeFirstPort(n) || ''} 已放行`}</Badge>
                             : n.first_port_open === false
-                              ? <Badge tone="bad">未放行</Badge>
+                              ? <Badge tone="bad" dot>{`首端口 ${nodeFirstPort(n) || ''} 未放行`}</Badge>
                               : <span className="text-faint" title={fw?.reason || '防火墙状态没读到（PCC 不猜）'}>—</span>}
                           {/* 未放行 → 直接给「放行端口」（不再只是一句静态提示）；
                               已放行但有 pcc-auto 规则 → 给「撤销放行」。缺能力时置灰 + 原因。 */}
@@ -2666,8 +2671,8 @@ export function Hy2NodesTab() {
                             </button>
                           ) : null}
                         </div>
-                        {n.hop?.enabled && n.hop_range_open === false
-                          ? <div className="mt-0.5 text-[10px] text-warn" title="宿主侧靠 REDIRECT 仍可用；云安全组要整段放行">区间未整段</div>
+                        {n.hop?.enabled
+                          ? <div className="mt-0.5 text-[10px] text-faint">跳跃由内核对其它端口做 REDIRECT（本机只看首端口）</div>
                           : null}
                       </td>
                       <td>
@@ -2732,12 +2737,6 @@ export function Hy2NodesTab() {
                 （改前备份规则集、只删 pcc-auto 标记的规则）</>
             : <> · <Lock size={10} className="mx-1 inline align-[-1px]" />放行能力不可用：{fwOps.reason}</>}
         </div>
-        {fw?.cloud_security_group?.text ? (
-          <div className="border-t border-danger/20 bg-danger-soft/40 px-3 py-2 text-[10.5px] leading-relaxed text-danger">
-            <AlertTriangle size={10} className="mr-1 inline align-[-1px]" />
-            {fw.cloud_security_group.text}
-          </div>
-        ) : null}
         {fw?.notes?.length ? (
           <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-muted">
             {fw.notes.slice(0, 3).map((x, i) => <div key={i}>· {x}</div>)}

@@ -717,10 +717,19 @@ class ShareUiContractTest(unittest.TestCase):
         self.workspace = _read(WEB, "components", "Hy2Workspace.tsx")
         self.wizard = _read(WEB, "components", "Hy2RelayWizard.tsx")
 
-    def test_drawer_has_two_mode_switch_and_single_primary_button(self):
+    def test_drawer_is_a_two_step_flow_now(self):
+        """2026-12 简化：旧版「节点配置 / 订阅链接」二段切换 → 改成两步流程。
+
+        第一步只问「分享给谁 + 范围」，第二步同时给订阅链接与配置片段；
+        旧的 Segmented 切换被移除（两样东西不再互斥）。
+        """
+        self.assertIn("第 1 步 / 2", self.drawer)
+        self.assertIn("第 2 步 / 2", self.drawer)
         self.assertIn("节点配置", self.drawer)
         self.assertIn("订阅链接", self.drawer)
-        self.assertIn("Segmented", self.drawer)
+        self.assertIn("分享给谁", self.drawer)
+        self.assertIn("高级选项", self.drawer)
+        self.assertNotIn("function Segmented(", self.drawer)
 
     def test_drawer_warns_about_credentials(self):
         self.assertIn("分享链接与订阅链接含凭据，请勿公开发布", self.drawer)

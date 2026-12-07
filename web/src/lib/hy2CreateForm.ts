@@ -144,7 +144,7 @@ export function checkHop(x: CreateExtras, port: string, field?: CreateExtraField
     const n = Number(raw)
     if (n < min || n > max) {
       errs.push(`「要几个端口」要在 ${min}-${max} 之间，现在是 ${n}`
-        + '（内核 --hop-count 的上限就是 100：整段都要在安全组/防火墙放行）')
+        + '（内核 --hop-count 的上限就是 100：跨度太大本机规则会变多）')
     }
     // 起点必须等于端口：自动挑选会把端口设成区间起点；用户又手改了端口时这里拦住。
     const portNum = Number(port.trim())
@@ -172,7 +172,7 @@ export function checkHop(x: CreateExtras, port: string, field?: CreateExtraField
   if (end > max) errs.push(`端口跳跃的终点要 ≤${max}：${end}`)
   if (end - start > spanMax) {
     errs.push(`端口跳跃跨度最多 ${spanMax} 个端口，现在是 ${end - start} 个`
-      + '（整段都要在安全组/防火墙放行，开太大撑不住）')
+      + '（跨度开太大本机防火墙规则会变多，撑不住）')
   }
   // ★ 联动校验：起点必须等于监听端口。内核规定「跳跃时主监听端口恒为区间起点」，
   //   不一致直接 exit 2，所以这里要拦住并说清怎么改。

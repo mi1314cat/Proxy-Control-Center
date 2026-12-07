@@ -147,10 +147,20 @@ class FirstPortAndRiskTest(unittest.TestCase):
         # null = 没读到，不许显示成"未放行"
         self.assertIn("防火墙状态没读到", self.panel)
 
-    def test_hop_range_marker_mentions_the_cloud_security_group_trap(self):
-        self.assertIn("n.hop_range_open === false", self.panel)
-        self.assertIn("区间未整段", self.panel)
-        self.assertIn("云安全组", self.panel)
+    def test_hop_range_marker_is_gone_and_only_local_state_shows(self):
+        """产品决定（2026-12）：节点行**只讲本机这一层**。
+
+        以前"已放行"旁边还并列一句黄色的"区间未整段"，看起来像自相矛盾；
+        云厂商侧的策略（安全组/上游 ACL）不属于本机可用性 → 界面不显示、不标黄。
+        """
+        self.assertNotIn("n.hop_range_open === false", self.panel)
+        self.assertNotIn("区间未整段", self.panel)
+        self.assertNotIn("云安全组", self.panel)
+        # 首端口仍是唯一的那一档本机状态
+        self.assertIn("首端口", self.panel)
+        self.assertIn("已放行", self.panel)
+        # 跳跃只留一句中性说明（不是黄条）
+        self.assertIn("本机只看首端口", self.panel)
 
     def test_buttons_are_greyed_with_a_reason_when_capability_missing(self):
         self.assertIn("const opsDisabled = (a: string) => !opOf(a)?.supported", self.panel)
@@ -184,8 +194,12 @@ class HelpAnswersTheTwoQuestionsTest(unittest.TestCase):
 
     def test_help_explains_why_the_first_port_must_be_opened(self):
         self.assertIn("为什么需要放行首端口", self.panel)
-        self.assertIn("云厂商安全组在宿主机之外", self.panel)
+        # 原理：nat 先于 filter → 宿主只放首端口就够（原来那句"云厂商安全组…"已按产品决定撤掉）
         self.assertIn("REDIRECT", self.panel)
+        self.assertIn("nat 先于 filter", self.panel)
+        # 主机之外的策略只在 risk 里留一句"自己确认"，不再是指令式的黄条
+        self.assertIn("主机之外的网络策略", self.panel)
+        self.assertNotIn("云厂商安全组在宿主机之外", self.panel)
 
     def test_help_cites_its_source(self):
         # 帮助文案要能追到内核说明书（本项目既有口径：不写没来源的解释）

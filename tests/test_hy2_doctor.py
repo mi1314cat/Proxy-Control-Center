@@ -326,7 +326,10 @@ class DoctorPassthroughTest(_Base):
         self.assertEqual([c["id"] for c in body["checks"]], CHECK_IDS)
         by_id = {c["id"]: c for c in body["checks"]}
         self.assertEqual(by_id["service.running"]["level"], "error")
-        self.assertEqual(by_id["firewall.range_hint"]["level"], "warn")
+        # firewall.range_hint 的**展示级别**被降级成 info（产品决定：主机之外的策略不进界面），
+        # 但内核原始 level 必须原样留着 —— 这条测试盯的就是"降级不等于重算"。
+        self.assertEqual(by_id["firewall.range_hint"]["level"], "info")
+        self.assertEqual(by_id["firewall.range_hint"]["kernel_level"], "warn")
         self.assertEqual(by_id["cert.readable"]["level"], "ok")
         self.assertEqual(by_id["relay.state"]["level"], "unknown")
 
@@ -339,9 +342,15 @@ class DoctorPassthroughTest(_Base):
 
     def test_summary_counts_and_all_ok(self):
         _, body = self.get()
-        self.assertEqual(body["summary"], {"ok": 5, "warn": 3, "error": 2, "unknown": 4})
+        # info 单独一档：不算进 warn（否则摘要就是黄的，用户会以为机器坏了）
+        self.assertEqual(body["summary"],
+                         {"ok": 5, "warn": 2, "error": 2, "unknown": 4, "info": 1})
+        self.assertEqual(body["summary"]["ok"] + body["summary"]["warn"]
+                         + body["summary"]["error"] + body["summary"]["unknown"]
+                         + body["summary"]["info"], 14)
         self.assertEqual(body["total"], 14)
         self.assertFalse(body["all_ok"])
+        self.assertTrue(any("提示" in n for n in body["notes"]), body["notes"])
 
     def test_all_ok_when_every_check_ok(self):
         self.doctor = {**DOCTOR_DATA,
@@ -496,8 +505,17 @@ class DoctorAvailabilityTest(_Base):
         self.doctor = {**DOCTOR_DATA, "summary": {"ok": 14, "warn": 0, "error": 0, "unknown": 0}}
         self.write_kctl()
         _, body = self.get()
-        self.assertEqual(body["summary"], {"ok": 5, "warn": 3, "error": 2, "unknown": 4})
+        self.assertEqual(body["summary"],
+                         {"ok": 5, "warn": 2, "error": 2, "unknown": 4, "info": 1})
         self.assertTrue(any("不一致" in n for n in body["notes"]))
+
+    def test_info_downgrade_does_not_trigger_false_mismatch(self):
+        """内核 summary 按它自己的 level 统计（range_hint=warn）：降级**不能**被误报成不一致。"""
+        _, body = self.get()
+        self.assertFalse(any("不一致" in n for n in body["notes"]), body["notes"])
+        info = {c["id"]: c for c in body["checks"]}["firewall.range_hint"]
+        self.assertIsNone(info["fix"]["dispatch"])
+        self.assertEqual(info["fix"]["kind"], "none")
 
     def test_bad_node_name_is_400_and_no_kctl_call(self):
         status, body = self.get("?node=Bad%20Name")
@@ -527,8 +545,11 @@ class DoctorCopyTest(unittest.TestCase):
         src = self._read("web", "src", "lib", "hy2Doctor.ts")
         for tone in ("'ok'", "'warn'", "'bad'", "'neutral'"):
             self.assertIn(tone, src)
-        # 排序：error 在 warn 前、ok 压底
-        self.assertIn("['error', 'warn', 'unknown', 'ok']", src)
+        # 排序：error 在 warn 前、info 贴着 ok（ok 压底）；info 是中性的提示，不是告警
+        self.assertIn("['error', 'warn', 'unknown', 'info', 'ok']", src)
+        # info 的展示语义：中性（neutral）+ 不计入需要注意
+        self.assertIn("info: { label: '提示', tone: 'neutral'", src)
+        self.assertIn("hasDoctorProblems", src)
 
     def test_component_renders_detail_evidence_why_docs_fix(self):
         src = self._read("web", "src", "components", "Hy2Doctor.tsx")

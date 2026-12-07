@@ -10,7 +10,7 @@
 | 方法 | 路径 | 作用 | 写？ |
 |---|---|---|---|
 | GET | `/api/client/hysteria2/node/export?node=&format=&host=&reveal=1` | 四类客户端片段 + 分享链接 | 只读 |
-| POST | `/api/client/hysteria2/node/export` | 生成/复用**单节点订阅链接**（每种内核一份） | 写分享服务 |
+| POST | `/api/client/hysteria2/node/export` | 生成/复用**订阅链接**（`scope=single` 单节点 / `scope=all` 全节点） | 写分享服务 |
 | GET | `/api/client/hysteria2/relay/server` | 中继服务端（`relay-server.conf`）现状 | 只读 |
 | POST | `/api/client/hysteria2/relay/server` | 写 `relay-server.conf`（`kctl server relay server set`） | 写文件 |
 
@@ -68,6 +68,24 @@ PCC **不生成任何片段**：`formats[].config` 是内核原样输出，PCC �
   hysteria 原生只认配置文件/链接）——**不给假链接**；
 * 分享服务不可用（没装 / health 非 200）→ `available:false` + 每个格式一条 reason。
 
+### 4.1 范围：单节点 / 全节点
+
+`POST` 的 body 带 `scope`：
+
+| scope | 内容 | 支持格式 |
+|---|---|---|
+| `single`（默认） | 这一个节点的片段，`scope:"single-node"` | mihomo / sing-box（xray/hysteria 如实不给） |
+| `all` | **本机全部节点**聚合，`scope:"all-nodes"`，分享 meta 的 `node` 标记为 `all-nodes` | **只有 mihomo / sing-box** |
+
+`all` 的实现是"逐节点 `server node export` + **只拼接**"（PCC 不生成代理配置）：
+
+* mihomo：每份导出丢掉 `proxies:` 头行、保留缩进条目，最后只写**一个**顶层 `proxies:`
+  （两个顶层 `proxies:` 会让 YAML 非法/后者覆盖前者）；
+* sing-box：把各节点的 `outbounds[]` 合并进一个数组；**tag 必须唯一**，撞车直接
+  `supported:false + reason`（不给"看起来像"的假配置）；
+* hysteria / xray：`supported:false + reason`（一个没有订阅机制，一个是整份客户端配置，拼起来没意义）；
+* 幂等：全节点同格式已发布 → 复用（`created:false`）；**节点增删后要撤销再重新生成**（内容不会自动更新）。
+
 **不要把两种订阅混用**：PCC 的四合一 `/sub/<token>/<内核>` 里，
 xray 通道显式丢弃 `hysteria2://`、mihomo/sing-box 通道只读各自项目的产物，
 所以**不含** hysteria2-core 建的 HY2 节点。单节点分享必须走本页的分享服务链接。
@@ -91,6 +109,11 @@ xray 通道显式丢弃 `hysteria2://`、mihomo/sing-box 通道只读各自项�
 ## 6. 测试
 
 `tests/test_hy2_share.py`（31 项）：argv 契约、脱敏/`--reveal`、四格式与 xray 拒绝、ECH 每客户端支持、
-订阅创建/复用/汇总 reason、`scope` 不冒充 all-nodes、中继服务端 show 不回显口令、
-`--auth` 在 argv 回显里打码、参数校验零 kctl 调用、能力缺失 409、前端源码契约（两段式开关 +
-"请勿公开发布"警示 + 只调内核端点）。
+订阅创建/复用/汇总 reason、中继服务端 show 不回显口令、`--auth` 在 argv 回显里打码、
+参数校验零 kctl 调用、能力缺失 409、前端源码契约（只调内核端点 + "请勿公开发布"警示）。
+
+`tests/test_hy2_share_two_step.py`（18 项，2026-12 分享抽屉简化）：两步流程（`第 1 步 / 2` /
+`第 2 步 / 2` + `← 改选择`）、第一步只问「分享给谁 + 范围」、其余进「高级选项」折叠区（默认
+`24h / 10 次 / 脱敏 / host 自动`）、一行"这串包含凭据，别外发"、ECH 徽标与 xray 版本提示保留；
+后端 `scope=all`：逐节点导出、mihomo 单顶层 `proxies:`、sing-box outbounds 合并 + tag 唯一、
+hysteria/xray 如实不给、幂等复用、坏 scope → 400 且零 kctl 调用。

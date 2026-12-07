@@ -149,7 +149,7 @@ function FixBlock({ check, onDone }: { check: DoctorCheck; onDone: () => void })
               {fix.dispatch?.restarts
                 ? <div className="mt-1 text-warn">会重启服务：这个节点上的在线连接会短暂断开。</div> : null}
               {fix.dispatch?.path.includes('/firewall/')
-                ? <div className="mt-1 text-warn">只改本机防火墙；云安全组在主机之外，PCC 改不到，要你自己放行。</div>
+                ? <div className="mt-1 text-muted">只改**本机**防火墙（改前备份规则集；撤销只删 PCC 自己加的规则）。</div>
                 : null}
             </div>
           </div>
@@ -232,7 +232,7 @@ export function Hy2Doctor() {
     if (announce) push('info', '已重新体检')
   }, [focus, push])
 
-  const summary = view?.summary || { ok: 0, warn: 0, error: 0, unknown: 0 }
+  const summary = view?.summary || { ok: 0, warn: 0, error: 0, unknown: 0, info: 0 }
   const total = view?.total || 0
   const sorted = useMemo(() => sortDoctorChecks(view?.checks || []), [view])
   const tone = doctorSummaryTone(summary, total)
@@ -338,7 +338,7 @@ export function Hy2Doctor() {
         {view?.available && view.all_ok ? (
           <div className="rounded-lg border border-ok/25 bg-ok-soft px-2.5 py-2 text-[12px] text-ok">
             <div className="flex flex-wrap items-center gap-2">
-              <CheckCircle2 size={13} /> 未发现问题（{view.total} 项全部正常）
+              <CheckCircle2 size={13} /> 未发现问题（{view.total} 项检查通过）
               <button className="btn-ghost btn-sm ml-auto" onClick={() => toggleDoctorShowOk()}>
                 {showOk ? '收起明细' : '查看明细'}
               </button>
@@ -386,7 +386,7 @@ export function Hy2DoctorChip() {
       </div>
     )
   }
-  const summary = view.summary || { ok: 0, warn: 0, error: 0, unknown: 0 }
+  const summary = view.summary || { ok: 0, warn: 0, error: 0, unknown: 0, info: 0 }
   const total = view.total || 0
   const tone = doctorSummaryTone(summary, total)
   return (
@@ -431,7 +431,7 @@ export function DoctorNodeLamp({ name }: { name: string }) {
 export function DoctorLevelsLegend() {
   const { view } = useDoctor()
   const levels = view?.levels || {}
-  const order: DoctorLevel[] = ['error', 'warn', 'unknown', 'ok']
+  const order: DoctorLevel[] = ['error', 'warn', 'unknown', 'ok']   // info 只在明细里出现（中性）
   return (
     <div className="flex flex-wrap gap-2 text-[10.5px] text-muted">
       {order.map((l) => {

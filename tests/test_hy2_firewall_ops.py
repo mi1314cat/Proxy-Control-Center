@@ -427,15 +427,22 @@ class OverviewFirewallTest(_Base):
         self.assertTrue(ops["ops"]["deny"]["supported"])
         self.assertFalse(ops["ops"]["allow"]["restarts_service"])
 
-    def test_cloud_security_group_warning_never_missing(self):
+    def test_cloud_security_group_stays_in_json_but_not_on_the_page(self):
+        """产品决定（2026-12）：云厂商侧的策略**界面不展示**，但 JSON 里仍要能查。
+
+        所以：`firewall.cloud_security_group` 保留（诊断 / API 消费）；
+        顶层 `notes` 与 `firewall.notes` 里**不再**出现它（那两处是直接画到界面上的）。
+        """
         from pcc import hy2
         view = hy2.collect(role="server")
         sg = view["firewall"]["cloud_security_group"]
         self.assertTrue(sg["required"])
         self.assertIn("云安全组", sg["text"])
         self.assertIn("云控制台", sg["text"])
-        # 顶层 notes 里也要有（用户一进 Tab 就能看见）
-        self.assertTrue(any("云安全组" in n for n in view["notes"]), view["notes"])
+        # 界面两处（notes / firewall.notes）都不许再带"主机之外"的提醒
+        self.assertFalse(any("云安全组" in n for n in view["notes"]), view["notes"])
+        self.assertFalse(any("整段" in n for n in view["firewall"]["notes"]),
+                         view["firewall"]["notes"])
 
     def test_impact_templates_are_available_for_preview(self):
         from pcc import hy2
@@ -736,11 +743,17 @@ class FrontendWiringTest(unittest.TestCase):
         self.assertIn("impact_templates", self.src)          # 规则文本来自后端模板，不是前端另编
         self.assertIn("wont_touch", self.src)
 
-    def test_cloud_security_group_warning_is_prominent(self):
-        self.assertIn("云安全组在主机之外", self.src)
-        self.assertIn("这一步 PCC 改不到", self.src)
-        # 表格下方也要有一条常驻提醒（不是只在弹窗里）
-        self.assertIn("cloud_security_group.text", self.src)
+    def test_cloud_security_group_is_not_shown_in_the_ui(self):
+        """产品决定（2026-12）：云厂商侧策略**界面完全不显示**（不警告、不提示、不徽标）。
+
+        防回归：整份 UI 源码里不许再出现"云安全组 / 安全组 / 整段放行 / 未整段"这些
+        "主机之外"的可见文案；那条红条与 `cloud_security_group.text` 的渲染也一起删掉。
+        """
+        hits = [w for w in ("云安全组", "安全组", "整段放行", "未整段") if w in self.src]
+        self.assertEqual(hits, [], f"UI 里还残留主机之外策略的文案：{hits}")
+        self.assertNotIn("cloud_security_group.text", self.src)
+        # 本机这一层仍然要讲清楚（只是不再是"改不到"的口吻）
+        self.assertIn("这一步只改", self.src)
 
     def test_three_state_outcome_is_rendered(self):
         self.assertIn("部分后端成功", self.src)

@@ -1,17 +1,19 @@
-/** 单节点「分享」抽屉：一份 HY2 节点配置 → M（mihomo）/ SB（sing-box）/ X（xray）能吃的片段，
- *  外加分享链接与订阅拉取链接。
+/** 节点「分享」抽屉（两步，2026-12 简化）：
+ *  一份 HY2 节点配置 → hysteria / mihomo / sing-box / xray 能吃的东西 + 订阅拉取链接。
  *
- *  用户原话要点（决定了这里的产品形状）：
- *    * "能给同一份节点配置生成不同客户端的配置/拉取链接" →
- *      每张客户端卡片里**两段式切换**（`节点配置` / `订阅链接`）+ **一个主按钮**，
- *      不是一个卡片堆四个按钮；
+ *  用户原话（决定了这里的产品形状）：
+ *    * "这里面有两套密码和认证，客户端这边怎么配置？" + 原来那版让他填 host/reveal/ttl/
+ *      max_uses 一堆"不知道是什么"的东西 → **只问两件事**：
+ *        ① 分享给谁（四家客户端，可多选） ② 范围（单节点 / 全节点）；
+ *      其余（host / reveal / 有效期 / 次数）**全部给合理默认**并收进「高级选项」（默认隐藏）。
+ *    * "结果直接给：订阅链接 + 配置片段 + 一行'这串包含凭据，别外发'"。
  *    * "开了 ECH 只能用它自己的客户端连" → 实测**不成立**（不带 ECH 也连得上，只是 SNI 明文；
- *      hysteria/mihomo/sing-box/xray 四家都能真的用上 ECH）。所以这里按**每个客户端能不能携带
- *      tls.ech** 给徽标，只有真的用不了的格式才置灰并写明原因（当前四家都可用）；
- *    * "分享链接含凭据，请勿公开发布" → 顶部/底部各一处警示，撕不掉的。
+ *      hysteria/mihomo/sing-box/xray 四家都能真的用上 ECH）。所以按**每个客户端能不能携带
+ *      tls.ech** 给徽标，只有真的用不了的格式才置灰并写明原因（当前四家都可用）。
  *
  *  数据来源只有一条：`GET/POST /api/client/hysteria2/node/export`（PCC 只透传 kctl，
- *  四类片段全部由内核 `kctl server node export` 生成）。
+ *  片段全部由内核 `kctl server node export` 生成；全节点范围也只做拼接，见后端
+ *  `_merge_node_configs`）。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
@@ -97,9 +99,15 @@ export interface SubFormat {
   max_uses?: number
   used_count?: number
   revoke_hint?: string
+  /** scope=all-nodes 时：聚合了多少个节点 / 哪些节点没导出成功 */
+  nodes?: number
+  skipped_nodes?: string[]
 }
 export interface SubResult {
   node: string
+  /** single-node / all-nodes（全节点聚合订阅的 scope） */
+  scope?: string
+  nodes?: string[]
   available: boolean
   reason: string
   share_service: ExportShareService
@@ -121,7 +129,6 @@ const CARD_META: Record<CardId, { short: string; sub: string; kernel: string }> 
   'sing-box': { short: 'sing-box', sub: 'SagerNet', kernel: 'outbounds 片段 / 订阅' },
   xray: { short: 'xray', sub: 'Xray-core', kernel: 'xray ≥26.x（协议名 hysteria）' },
 }
-type Mode = 'config' | 'subscription'
 
 /** 订阅发布的预设：**没有"永久 / 无限次"**（`/share/<token>` 无认证，永久链接 = 永久泄露）。
  *  与后端 `hy2.SUBSCRIPTION_TTL_PRESETS` / `SUBSCRIPTION_MAX_USES_PRESETS` 同一组值；
@@ -143,17 +150,6 @@ export function nodeAddrText(v: ExportView | null): string {
 }
 
 /* ------------------------------------------------------------------ 小组件 */
-function KV({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boolean }) {
-  return (
-    <div className="min-w-0">
-      <div className="text-[10px] uppercase tracking-wide text-faint">{k}</div>
-      <div className={clsx('truncate text-[11.5px]', mono && 'font-mono')} title={typeof v === 'string' ? v : undefined}>
-        {v}
-      </div>
-    </div>
-  )
-}
-
 /** 代码块：等宽 + 可滚动；长内容不撑破卡片。 */
 function CodeBlock({ text, tone }: { text: string; tone?: 'muted' }) {
   return (
@@ -162,30 +158,6 @@ function CodeBlock({ text, tone }: { text: string; tone?: 'muted' }) {
       'whitespace-pre text-[11px] leading-[1.55] font-mono',
       tone === 'muted' ? 'text-faint' : 'text-ink',
     )}>{text || '（空）'}</pre>
-  )
-}
-
-function Segmented({ value, onChange, options }: {
-  value: Mode
-  onChange: (m: Mode) => void
-  options: { id: Mode; label: string; badge?: string; disabled?: boolean }[]
-}) {
-  return (
-    <div className="inline-flex rounded-lg border border-line bg-elevated p-0.5">
-      {options.map(o => (
-        <button key={o.id} type="button"
-          disabled={o.disabled}
-          title={o.disabled ? `${o.label}（不可用）` : o.label}
-          onClick={() => onChange(o.id)}
-          className={clsx(
-            'rounded-md px-2 py-0.5 text-[11px] transition-colors',
-            value === o.id ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink',
-            o.disabled && 'cursor-not-allowed opacity-40',
-          )}>
-          {o.label}{o.badge ? <span className="ml-1 text-[9.5px] text-faint">{o.badge}</span> : null}
-        </button>
-      ))}
-    </div>
   )
 }
 
@@ -235,6 +207,22 @@ function DownloadBtn({ text, name, disabled }: { text: string; name: string; dis
 }
 
 /* ------------------------------------------------------------------ 抽屉主体 */
+type Step = 1 | 2
+type Scope = 'single' | 'all'
+
+/** 范围（第一步的第二个问题）：单节点 / 全节点订阅。 */
+const SCOPES: { id: Scope; label: string; hint: string }[] = [
+  { id: 'single', label: '单节点', hint: '订阅内容只含当前这一个节点（mihomo/sing-box）' },
+  { id: 'all', label: '全节点', hint: '把本机全部节点聚合进一份订阅（只支持 mihomo/sing-box）' },
+]
+
+/** 高级选项里的口径说明（默认值就写在这里，不让人猜）。 */
+const ADVANCED_DEFAULTS = {
+  ttl: '24h',
+  uses: '10',
+  reveal: false,
+}
+
 export function Hy2ShareDrawer({ node, open, onClose }: {
   node: string
   open: boolean
@@ -247,13 +235,20 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   //    （reveal=1 是管理员操作 + 写审计；非管理员会拿到 403）。
   const [reveal, setReveal] = useState(false)
   const [revealErr, setRevealErr] = useState('')
-  const [mode, setMode] = useState<Record<string, Mode>>({})
+  // 第一步的两个问题：分享给谁（可多选）+ 范围
+  const [picked, setPicked] = useState<Record<CardId, boolean>>({
+    hysteria: true, mihomo: true, 'sing-box': true, xray: true,
+  })
+  const [scope, setScope] = useState<Scope>('single')
+  const [step, setStep] = useState<Step>(1)
+  // 高级选项（默认折叠）：host / reveal / 有效期 / 次数 —— 都有合理默认值
+  const [host, setHost] = useState('')
+  const [ttlPreset, setTtlPreset] = useState(ADVANCED_DEFAULTS.ttl)
+  const [usesPreset, setUsesPreset] = useState(ADVANCED_DEFAULTS.uses)
+  // 结果
   const [subs, setSubs] = useState<SubResult | null>(null)
   const [subBusy, setSubBusy] = useState(false)
   const [subErr, setSubErr] = useState('')
-  // 订阅发布必须**显式选**有效期与次数上限（后端对 0 直接 400：不允许永久/无限）
-  const [ttlPreset, setTtlPreset] = useState('24h')
-  const [usesPreset, setUsesPreset] = useState('10')
   const { push } = useToast()
 
   const load = useCallback(async (withReveal: boolean) => {
@@ -262,6 +257,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
     setRevealErr('')
     try {
       const q = new URLSearchParams({ node, format: 'all' })
+      if (host.trim()) q.set('host', host.trim())
       if (withReveal) q.set('reveal', '1')
       const v = await api.get<ExportView>(`/api/client/hysteria2/node/export?${q.toString()}`)
       setView(v)
@@ -271,20 +267,23 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
       const ae = e instanceof ApiError ? e : null
       const msg = ae?.message ?? (e instanceof Error ? e.message : String(e))
       // 要完整凭据但没权限（403）→ 只把原因摆在开关旁边，**不影响**当前脱敏视图。
-      // 失败时也不清空 view：上一次成功的内容仍然有效（首帧本来就没有内容）。
       if (withReveal) setRevealErr(msg || '没有权限显示完整凭据（需要管理员）')
       else setErr(msg)
     } finally {
       setLoading(false)
     }
-  }, [node])
+  }, [node, host])
 
   useEffect(() => {
     if (!open || !node) return
-    setSubs(null); setSubErr(''); setMode({}); setRevealErr('')
+    setSubs(null); setSubErr(''); setRevealErr(''); setStep(1); setHost('')
+    setPicked({ hysteria: true, mihomo: true, 'sing-box': true, xray: true })
+    setScope('single')
+    setTtlPreset(ADVANCED_DEFAULTS.ttl); setUsesPreset(ADVANCED_DEFAULTS.uses)
     // 首帧**不带** reveal：打开抽屉看到的一定是脱敏值
     void load(false)
-  }, [open, node, load])  // eslint-disable-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, node])
 
   const formats = useMemo(() => {
     const by = new Map<string, ExportFormat>()
@@ -299,16 +298,28 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
   const ttl = TTL_PRESETS.find(p => p.id === ttlPreset) || TTL_PRESETS[1]
   const uses = USES_PRESETS.find(p => p.id === usesPreset) || USES_PRESETS[0]
 
-  const generateSubs = useCallback(async () => {
+  const chosen = CARD_IDS.filter(id => picked[id])
+  // 订阅只对 mihomo / sing-box 有意义（hysteria 原生只认配置文件、xray 核心没有订阅机制）
+  const subCapable = chosen.filter(id => id === 'mihomo' || id === 'sing-box')
+
+  /** 第一步 → 第二步：真的要订阅链接时才打 POST（其余格式只展示片段）。 */
+  const generate = useCallback(async () => {
+    setStep(2)
+    setSubErr(''); setSubs(null)
     if (!node) return
-    setSubBusy(true); setSubErr('')
+    if (!subCapable.length) {
+      push('info', '这次没选 mihomo / sing-box：它们之外的格式没有订阅机制，下面只给配置片段')
+      return
+    }
+    setSubBusy(true)
     try {
       const r = await api.post<SubResult>('/api/client/hysteria2/node/export',
-        { node, ttl_hours: ttl.ttl_hours, max_uses: uses.max_uses,
-          formats: ['mihomo', 'sing-box', 'xray', 'hysteria'] })
+        { node, scope, ttl_hours: ttl.ttl_hours, max_uses: uses.max_uses,
+          formats: subCapable,
+          ...(host.trim() ? { host: host.trim() } : {}) })
       setSubs(r)
       if (r.available) push('ok', r.created
-        ? `已生成 ${r.created} 条订阅链接（${ttl.label} · 最多 ${uses.label}）`
+        ? `已生成 ${r.created} 条订阅链接（${scope === 'all' ? '全节点' : '单节点'} · ${ttl.label} · 最多 ${uses.label}）`
         : '复用已有订阅链接')
       else push('info', r.reason || '分享服务不可用，暂时生成不了订阅链接')
     } catch (e) {
@@ -317,14 +328,10 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
     } finally {
       setSubBusy(false)
     }
-  }, [node, push, ttl, uses])
+  }, [node, scope, subCapable, host, push, ttl, uses])
 
   const echClients = view?.tls.ech.clients || {}
   const echEnabled = !!view?.tls.ech.enabled
-
-  // 每张卡默认落在"节点配置"；订阅链接只对 mihomo/sing-box 有（xray 核心没有订阅机制、
-  // hysteria 原生只认配置文件 —— 后端对这两个会明确拒绝，前端就不给按钮）
-  const modeOf = (id: string): Mode => mode[id] || 'config'
 
   return (
     <Modal open={open} onClose={onClose} width="xl"
@@ -333,10 +340,13 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
         {echEnabled
           ? <Badge tone="accent" dot title="节点已启用 ECH（Encrypted Client Hello）">ECH 已开启</Badge>
           : <Badge tone="neutral">未开 ECH</Badge>}
+        <span className="ml-1 text-[10.5px] font-normal text-faint">
+          {step === 1 ? '第 1 步 / 2 · 只问两件事' : '第 2 步 / 2 · 结果'}
+        </span>
       </span>}>
       {loading && !view && (
         <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
-          <Spinner /> 正在让内核导出这个节点的四类配置…
+          <Spinner /> 正在让内核导出这个节点的配置…
         </div>
       )}
       {err && !view && (
@@ -357,73 +367,255 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
         </div>
       )}
 
-      {view && (
+      {/* ============================== 第 1 步：只问两件事 */}
+      {view && step === 1 && (
         <div className="space-y-3">
-          {/* ---------- 顶部：节点事实 ---------- */}
           <div className="rounded-xl border border-line bg-elevated/40 p-3">
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <KV k="节点" v={<span className="font-medium">{view.node}</span>} />
-              <KV k="地址" v={nodeAddrText(view)} mono />
-              <KV k="端口跳跃" v={view.hop.enabled
-                ? `${view.hop.range}（${view.hop.range_length} 个）`
-                : '未开启（单端口）'} mono />
-              <KV k="证书模式" v={<span className="flex items-center gap-1">
-                <span className="tag">{view.tls.cert_mode || '—'}</span>
-                {view.tls.insecure
-                  ? <Badge tone="warn" title="不是公共 CA 签发：客户端必须 insecure=true（已附 pinSHA256）">自签/未知</Badge>
-                  : <Badge tone="ok" title="公共 CA 签发，客户端可正常校验证书">公共 CA</Badge>}
-              </span>} />
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[12px] font-semibold">① 分享给谁</span>
+              <span className="text-[10.5px] text-faint">可多选；只给选中的客户端生成内容</span>
             </div>
             <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <KV k="SNI" v={view.tls.sni || '—'} mono />
-              <KV k="认证" v={view.auth.password_set
-                ? (view.auth.revealed
-                  ? '已显示完整凭据'
-                  : `已脱敏 ${view.auth.password_masked}（配置与分享链接里的口令都已脱敏）`)
-                : '未设置'} />
-              <KV k="obfs" v={view.obfs.enabled
-                ? `salamander${view.obfs.password_set ? '（口令已设）' : ''}` : '未开启'} />
-              <KV k="ECH" v={echEnabled
-                ? `开（外层幌子 ${view.tls.ech.public_name || '—'}）` : '关'} />
+              {CARD_IDS.map((id) => {
+                const f = formats.get(id)
+                const supported = !!f?.supported
+                const on = picked[id]
+                return (
+                  <button key={id} type="button" disabled={!supported}
+                    title={supported ? `包含 ${CARD_META[id].short} 的配置片段`
+                      : (f?.reason || '内核没有给出这个格式')}
+                    onClick={() => setPicked(prev => ({ ...prev, [id]: !prev[id] }))}
+                    className={clsx('flex items-start gap-2 rounded-xl border p-2.5 text-left transition-colors',
+                      on && supported ? 'border-accent bg-accent-soft/40'
+                        : supported ? 'border-line bg-surface hover:border-line-strong'
+                          : 'cursor-not-allowed border-line/70 bg-elevated/30 opacity-60')}>
+                    <span className={clsx('mt-[3px] flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border',
+                      on && supported ? 'border-accent bg-accent text-white' : 'border-line-strong')}>
+                      {on && supported ? <Check size={9} /> : null}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-[12px] font-medium">{CARD_META[id].short}</span>
+                      <span className="block truncate text-[10.5px] text-faint">{CARD_META[id].kernel}</span>
+                      {!supported ? <span className="block text-[10px] text-warn">不可用</span> : null}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <span className="text-[12px] font-semibold">② 范围</span>
+              {SCOPES.map(s => (
+                <button key={s.id} type="button" title={s.hint}
+                  onClick={() => setScope(s.id)}
+                  className={clsx('rounded-lg border px-2.5 py-1 text-[11.5px]',
+                    scope === s.id ? 'border-accent bg-accent-soft text-accent-ink'
+                      : 'border-line bg-surface text-muted hover:text-ink')}>
+                  {s.label}
+                </button>
+              ))}
+              <span className="text-[10.5px] text-faint">
+                {SCOPES.find(s => s.id === scope)?.hint}
+              </span>
+            </div>
+
+            {/* ---------- 高级选项：默认折叠，全部有合理默认值 ---------- */}
+            <details className="mt-3 rounded-lg border border-line bg-surface px-2.5 py-2">
+              <summary className="cursor-pointer text-[11.5px] font-medium">
+                高级选项（默认隐藏 · 不填也能用）
+                <span className="ml-1 font-normal text-faint">
+                  默认：地址自动 / 脱敏 / {ttl.label} / 最多 {uses.label}
+                </span>
+              </summary>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="block">
+                  <span className="text-[10.5px] text-faint">对外地址（host）</span>
+                  <input className="input mt-0.5 h-8 w-full font-mono text-[11.5px]" value={host}
+                    placeholder="自动（内核挑：节点地址 → 出口源地址 → hostname -I）"
+                    onChange={(e) => setHost(e.target.value)}
+                    onBlur={() => { if (view) void load(reveal) }} />
+                </label>
+                <div>
+                  <span className="text-[10.5px] text-faint">有效期</span>
+                  <div className="mt-0.5 flex flex-wrap gap-1">
+                    {TTL_PRESETS.map(p => (
+                      <button key={p.id} type="button"
+                        className={clsx('rounded-md border px-2 py-0.5 text-[11px]',
+                          ttlPreset === p.id ? 'border-accent bg-accent-soft text-accent-ink'
+                            : 'border-line bg-surface text-muted')}
+                        onClick={() => setTtlPreset(p.id)}>{p.label}</button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-[10.5px] text-faint">最多领取</span>
+                  <div className="mt-0.5 flex flex-wrap gap-1">
+                    {USES_PRESETS.map(p => (
+                      <button key={p.id} type="button"
+                        className={clsx('rounded-md border px-2 py-0.5 text-[11px]',
+                          usesPreset === p.id ? 'border-accent bg-accent-soft text-accent-ink'
+                            : 'border-line bg-surface text-muted')}
+                        onClick={() => setUsesPreset(p.id)}>{p.label}</button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-[10.5px] text-faint">凭据</span>
+                  <label className="mt-1 flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
+                    <input type="checkbox" checked={reveal}
+                      onChange={(e) => { setRevealErr(''); void load(e.target.checked) }} />
+                    显示完整凭据
+                    <span className="text-warn">（会记录审计）</span>
+                  </label>
+                </div>
+              </div>
+              <div className="mt-1.5 text-[10.5px] leading-relaxed text-faint">
+                默认脱敏：四份配置与 <code className="font-mono">hysteria2://</code> 链接里的口令都只显示前缀。
+                要明文必须管理员操作（非管理员点这里会收到 403，脱敏视图保持不变）。
+                PCC 不提供「不过期 / 无限次」：<code className="font-mono">/share/&lt;token&gt;</code> 无认证，
+                所以有效期与次数只能是上面的预设值。
+              </div>
+              {revealErr && (
+                <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">
+                  没能显示完整凭据：{revealErr}（当前显示的仍是脱敏值）
+                </div>
+              )}
+            </details>
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button className="btn-primary btn-sm" disabled={subBusy}
+                onClick={() => void generate()}>
+                {subBusy ? <Spinner /> : <Link2 size={12} />}
+                生成分享内容（{chosen.length} 种客户端 · {scope === 'all' ? '全节点' : '单节点'}）
+              </button>
+              <span className="text-[10.5px] text-faint">
+                其余选项都用了默认值；要改就展开「高级选项」。
+              </span>
             </div>
           </div>
 
-          {/* ---------- ECH 说明（实测口径，不编） ---------- */}
-          {echEnabled && (
-            <div className="rounded-lg border border-accent/25 bg-accent-soft px-2.5 py-2 text-[11.5px] leading-relaxed">
-              <div className="flex items-center gap-1.5 font-medium">
-                <ShieldCheck size={13} /> 这个节点开了 ECH：能带 <code className="font-mono">tls.ech</code> 的客户端已经
-                把 ECH 材料写进配置了
-              </div>
-              <div className="mt-1 text-muted">
-                实测（内核 v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7 / xray 26.3.27）四家都<b>真的</b>
-                用上了 ECH；<b>不带 ECH 的客户端也照样能连上</b>，只是 SNI 变成明文 ——
-                所以 ECH 是"隐私开关"，不是"访问控制"，这里不拿它当白名单（证据见内核
-                <code className="font-mono"> docs/ECH-GATE.md</code>）。
-                xray 的字段是 <code className="font-mono">tlsSettings.echConfigList</code>（base64）。
-              </div>
+          <div className="rounded-lg border border-bad/30 bg-bad-soft px-3 py-2">
+            <div className="flex items-center gap-1.5 text-[12px] font-medium text-bad">
+              <Lock size={13} /> 分享链接与订阅链接含凭据，请勿公开发布
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================== 第 2 步：结果（订阅链接 + 配置片段） */}
+      {view && step === 2 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button className="btn-outline btn-sm"
+              onClick={() => { setStep(1); setSubs(null); setSubErr('') }}>
+              ← 改选择
+            </button>
+            <Badge tone="neutral">{scope === 'all' ? '全节点' : '单节点'}</Badge>
+            {chosen.map(id => <Badge key={id} tone={formats.get(id)?.supported ? 'ok' : 'neutral'}>
+              {CARD_META[id].short}
+            </Badge>)}
+            <span className="text-[11px] font-medium text-warn">
+              这串包含凭据，别外发。
+            </span>
+            <div className="ml-auto">
+              <button className="btn-ghost btn-sm" onClick={() => void load(reveal)} disabled={loading}>
+                {loading ? <Spinner /> : <RefreshCw size={12} />} 重新导出
+              </button>
+            </div>
+          </div>
+
+          {scope === 'all' && (
+            <div className="rounded-lg border border-line bg-elevated/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+              全节点范围只影响<b>订阅链接</b>（把本机全部节点聚合进一份 mihomo / sing-box 订阅）；
+              下面的配置片段仍然是<b>当前这个节点</b>的（一份片段里塞多个节点不是合法配置）。
             </div>
           )}
 
-          {/* ---------- 四张卡 ---------- */}
+          {/* 订阅只有 mihomo / sing-box 有；先在顶部给"链接区" */}
+          <div className="rounded-xl border border-line bg-elevated/30 p-2.5">
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11.5px] font-semibold">订阅链接</span>
+              <span className="text-[10.5px] text-faint">
+                客户端拉取用；内容来自你的分享服务（PCC 不托管 /share/）
+              </span>
+            </div>
+            {subBusy && <div className="flex items-center gap-1.5 text-[11px] text-muted">
+              <Spinner /> 正在发布到分享服务…
+            </div>}
+            {subErr && (
+              <div className="rounded-lg border border-bad/25 bg-bad-soft px-2.5 py-2 text-[11.5px] text-bad">
+                订阅链接生成失败：{subErr}
+              </div>
+            )}
+            {!subBusy && !subs && !subErr && (
+              <div className="text-[11px] leading-relaxed text-muted">
+                还没生成：{subCapable.length
+                  ? '点上面的「生成分享内容」'
+                  : '这次没选 mihomo / sing-box —— hysteria 原生没有订阅机制、xray 核心也没有，'
+                    + '它们只给下面的配置片段'}。
+              </div>
+            )}
+            {subs && (
+              <div className="space-y-1.5">
+                {subs.available === false && (
+                  <div className="text-[11px] text-warn">{subs.reason || '分享服务不可用'}</div>
+                )}
+                {Object.entries(subs.formats).map(([id, sub]) => (
+                  <div key={id} className="rounded-lg border border-line bg-surface px-2 py-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11.5px] font-medium">{CARD_META[id as CardId]?.short || id}</span>
+                      {sub.supported
+                        ? <Badge tone="ok" dot>{sub.created ? '新建' : '复用已有'}</Badge>
+                        : <Badge tone="neutral" dot>没有订阅</Badge>}
+                      {sub.scope === 'all-nodes' ? <Badge tone="info">全节点</Badge>
+                        : sub.scope ? <Badge tone="info">只含这一个节点</Badge> : null}
+                      {typeof sub.nodes === 'number'
+                        ? <span className="text-[10px] text-faint">{sub.nodes} 个节点</span> : null}
+                      {typeof sub.content_bytes === 'number'
+                        ? <span className="text-[10px] text-faint">{sub.content_bytes} B</span> : null}
+                      {sub.expires_at
+                        ? <span className="text-[10px] text-faint">
+                            到期 {new Date(sub.expires_at * 1000).toLocaleString()}</span> : null}
+                    </div>
+                    {sub.supported && sub.url ? (
+                      <>
+                        <div className="mt-1 break-all rounded border border-line bg-ink/[0.03] p-1.5 font-mono text-[10.5px]">
+                          {absoluteShareUrl(sub.url, subs)}
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <CopyBtn text={absoluteShareUrl(sub.url, subs)} label="复制订阅链接"
+                            title="复制订阅链接（含凭据，别外发）" />
+                          <button className="btn-outline btn-sm"
+                            title="在新标签打开：这就是客户端的拉取地址"
+                            onClick={() => window.open(absoluteShareUrl(sub.url, subs), '_blank', 'noopener')}>
+                            <ExternalLink size={12} /> 打开
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                        {sub.reason || '这个格式没有订阅链接'}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 配置片段（每个选中的客户端一张卡） */}
           <div className="grid gap-2.5 lg:grid-cols-2">
-            {CARD_IDS.map((id) => {
+            {chosen.map((id) => {
               const f = formats.get(id)
               const meta = CARD_META[id]
               const supported = !!f?.supported
               const echSupported = echClients[id]?.supported
-              const m = modeOf(id)
-              const sub = subs?.formats?.[id]
-              const subSupported = id === 'mihomo' || id === 'sing-box'
               const configText = f?.config || ''
-              const copyText = m === 'config' ? configText : (sub?.url ? absoluteShareUrl(sub.url, subs) : '')
-              const subDisabled = !supported || !subSupported
               return (
                 <div key={id} className={clsx(
                   'flex flex-col rounded-xl border p-2.5',
                   supported ? 'border-line bg-surface' : 'border-line/70 bg-elevated/30',
                 )}>
-                  {/* 卡片头：名字 + 可用性 + ECH 徽标 */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
@@ -448,7 +640,6 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                     </div>
                   </div>
 
-                  {/* 不可用 → 只给原因，不给假配置 */}
                   {!supported && (
                     <div className="mt-2 rounded-lg border border-line bg-elevated/50 p-2 text-[11px] leading-relaxed text-muted">
                       {f?.reason || '内核没有给出这个格式'}
@@ -457,161 +648,68 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
 
                   {supported && (
                     <>
-                      {/* 一个开关 + 一个主按钮 */}
-                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                        <Segmented value={m} onChange={(v) => setMode(prev => ({ ...prev, [id]: v }))}
-                          options={[
-                            { id: 'config', label: '节点配置' },
-                            {
-                              id: 'subscription', label: '订阅链接',
-                              disabled: subDisabled,
-                              badge: subDisabled ? '×' : undefined,
-                            },
-                          ]} />
+                      <div className="mt-2 flex items-center justify-between gap-1.5">
+                        <span className="text-[10.5px] font-medium text-muted">节点配置</span>
                         <div className="flex items-center gap-1.5">
-                          {m === 'config' && (
-                            <DownloadBtn text={configText} name={f?.download_name || `${view.node}.${f?.lang || 'txt'}`} />
-                          )}
-                          {m === 'subscription' && sub?.url && (
-                            <button className="btn-outline btn-sm"
-                              title="在新标签打开：这就是客户端的拉取地址"
-                              onClick={() => window.open(absoluteShareUrl(sub.url, subs), '_blank', 'noopener')}>
-                              <ExternalLink size={12} /> 打开
-                            </button>
-                          )}
-                          <CopyBtn text={copyText} label="复制"
-                            title={m === 'subscription'
-                              ? (sub?.url ? '复制订阅链接（含凭据）' : '还没生成订阅链接')
-                              : '复制配置片段'} />
+                          <DownloadBtn text={configText} name={f?.download_name || `${view.node}.${f?.lang || 'txt'}`} />
+                          <CopyBtn text={configText} label="复制配置" title="复制配置片段" />
                         </div>
                       </div>
-
-                      {m === 'config' ? (
-                        <div className="mt-2">
-                          <CodeBlock text={configText} />
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-faint">
-                            {f?.credentials_masked
-                              ? <span className="text-warn">凭据已脱敏（只显示前缀）；要能直接用请勾选底部「显示完整凭据」（管理员，会记录审计）</span>
-                              : <span>含完整凭据，可直接粘贴使用</span>}
-                            {f?.ech?.field && echEnabled
-                              ? <span className="ml-1 font-mono">ECH 字段：{f.ech.field}</span> : null}
-                          </div>
-                          {f?.note ? (
-                            <div className="mt-1 rounded-lg border border-line bg-elevated/40 p-2 text-[10.5px] leading-relaxed text-muted">
-                              {f.note}
-                            </div>
-                          ) : null}
-                          {id === 'hysteria' && shareUrl && (
-                            <div className="mt-2 rounded-lg border border-line bg-elevated/40 p-2">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="text-[11px] font-medium">分享链接（<code className="font-mono">hysteria2://</code>）</div>
-                                <div className="flex gap-1.5">
-                                  <button className="btn-outline btn-sm"
-                                    title={shareUrlMasked
-                                      ? '复制分享链接（口令已脱敏，复制后需替换真实凭据）'
-                                      : '复制分享链接（含完整凭据）'}
-                                    onClick={async () => {
-                                      const ok = await copyToClipboard(shareUrl)
-                                      push(ok ? 'ok' : 'info', copyHint(ok))
-                                    }}>
-                                    <Copy size={12} /> 复制链接
-                                  </button>
-                                </div>
-                              </div>
-                              <div className="mt-1 break-all rounded border border-line bg-ink/[0.03] p-1.5 font-mono text-[10.5px]">
-                                {shareUrl}
-                              </div>
-                              <div className="mt-1 text-[10.5px] text-warn">
-                                {shareUrlMasked
-                                  ? <>脱敏模式：这条 URL 里的授权密码与 obfs 口令也已换成前缀（
-                                    <b>复制后需替换真实凭据</b>）；要能直接用的完整链接请点
-                                    「显示完整凭据」（管理员，会记录审计）。</>
-                                  : <>这条链接里含完整授权密码与 obfs 口令，发给别人等于把节点给出去了。</>}
-                              </div>
-                            </div>
-                          )}
+                      <div className="mt-1">
+                        <CodeBlock text={configText} />
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-faint">
+                          {f?.credentials_masked
+                            ? <span className="text-warn">凭据已脱敏（只显示前缀）；要能直接用请勾选「显示完整凭据」（管理员，会记录审计）</span>
+                            : <span>含完整凭据，可直接粘贴使用</span>}
+                          {f?.ech?.field && echEnabled
+                            ? <span className="ml-1 font-mono">ECH 字段：{f.ech.field}</span> : null}
                         </div>
-                      ) : (
-                        <div className="mt-2">
-                          {!sub && (
-                            <div className="rounded-lg border border-line bg-elevated/40 p-2 text-[11px] leading-relaxed text-muted">
-                              订阅链接由你的分享服务（proxy-share-service）托管，内容就是<b>这一个节点</b>的
-                              {meta.short} 配置（scope=single-node）。
-                              <div className="mt-1.5 rounded border border-warn/25 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">
-                                发布出去的是<b>含口令的公开链接</b>（<code className="font-mono">/share/&lt;token&gt;</code>
-                                无认证）。PCC 不提供「不过期 / 无限次」，有效期与领取次数必须选：
-                              </div>
-                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10.5px] text-faint">有效期</span>
-                                {TTL_PRESETS.map(p => (
-                                  <button key={p.id} type="button"
-                                    className={clsx('btn-sm rounded-md border px-2 py-0.5 text-[11px]',
-                                      ttlPreset === p.id
-                                        ? 'border-accent bg-accent-soft text-accent-ink'
-                                        : 'border-line bg-surface text-muted')}
-                                    onClick={() => setTtlPreset(p.id)}>
-                                    {p.label}
-                                  </button>
-                                ))}
-                                <span className="ml-2 text-[10.5px] text-faint">最多领取</span>
-                                {USES_PRESETS.map(p => (
-                                  <button key={p.id} type="button"
-                                    className={clsx('btn-sm rounded-md border px-2 py-0.5 text-[11px]',
-                                      usesPreset === p.id
-                                        ? 'border-accent bg-accent-soft text-accent-ink'
-                                        : 'border-line bg-surface text-muted')}
-                                    onClick={() => setUsesPreset(p.id)}>
-                                    {p.label}
-                                  </button>
-                                ))}
-                              </div>
-                              <button className="btn-primary btn-sm mt-2" disabled={subBusy}
-                                onClick={() => void generateSubs()}>
-                                {subBusy ? <Spinner /> : <Link2 size={12} />}
-                                生成订阅链接（{ttl.label} · 最多 {uses.label}）
+                        {f?.note ? (
+                          <div className="mt-1 rounded-lg border border-line bg-elevated/40 p-2 text-[10.5px] leading-relaxed text-muted">
+                            {f.note}
+                          </div>
+                        ) : null}
+                        {id === 'hysteria' && shareUrl && (
+                          <div className="mt-2 rounded-lg border border-line bg-elevated/40 p-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-[11px] font-medium">分享链接（<code className="font-mono">hysteria2://</code>）</div>
+                              <button className="btn-outline btn-sm"
+                                title={shareUrlMasked
+                                  ? '复制分享链接（口令已脱敏，复制后需替换真实凭据）'
+                                  : '复制分享链接（含完整凭据）'}
+                                onClick={async () => {
+                                  const ok = await copyToClipboard(shareUrl)
+                                  push(ok ? 'ok' : 'info', copyHint(ok))
+                                }}>
+                                <Copy size={12} /> 复制链接
                               </button>
                             </div>
-                          )}
-                          {sub && !sub.supported && (
-                            <div className="rounded-lg border border-line bg-elevated/50 p-2 text-[11px] leading-relaxed text-muted">
-                              {sub.reason || '这个格式没有订阅链接'}
+                            <div className="mt-1 break-all rounded border border-line bg-ink/[0.03] p-1.5 font-mono text-[10.5px]">
+                              {shareUrl}
                             </div>
-                          )}
-                          {sub && sub.supported && (
-                            <div className="rounded-lg border border-line bg-elevated/40 p-2">
-                              <div className="break-all rounded border border-line bg-ink/[0.03] p-1.5 font-mono text-[10.5px]">
-                                {absoluteShareUrl(sub.url, subs)}
-                              </div>
-                              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-faint">
-                                <Badge tone="info">{sub.scope === 'single-node' ? '只含这一个节点' : sub.scope}</Badge>
-                                {sub.created ? <Badge tone="ok">新建</Badge> : <Badge tone="neutral">复用已有</Badge>}
-                                {typeof sub.content_bytes === 'number'
-                                  ? <span>{sub.content_bytes} B</span> : null}
-                                {sub.expires_at
-                                  ? <span>到期 {new Date(sub.expires_at * 1000).toLocaleString()}</span>
-                                  : <span className="text-warn">有效期待确认（分享服务没回 expires_at）</span>}
-                                {sub.max_uses ? <span>最多 {sub.max_uses} 次</span>
-                                  : <span className="text-warn">次数上限待确认</span>}
-                              </div>
-                              <div className="mt-1 text-[10.5px] text-warn">
-                                订阅链接里含凭据（等价密码），单独泄露就单独去分享服务里撤销（revoke）这一条。
-                              </div>
+                            <div className="mt-1 text-[10.5px] text-warn">
+                              {shareUrlMasked
+                                ? <>脱敏模式：这条 URL 里的授权密码与 obfs 口令也已换成前缀（
+                                  <b>复制后需替换真实凭据</b>）；要能直接用的完整链接请勾选
+                                  「显示完整凭据」（管理员，会记录审计）。</>
+                                : <>这条链接里含完整授权密码与 obfs 口令，发给别人等于把节点给出去了。</>}
                             </div>
-                          )}
-                          {id === 'hysteria' && (
-                            <div className="mt-1 text-[10.5px] text-faint">
-                              hysteria 原生客户端没有订阅机制（只认配置文件/链接），所以这张卡只有「节点配置」。
-                            </div>
-                          )}
-                          {id === 'xray' && (
-                            <div className="mt-1 text-[10.5px] text-faint">
-                              xray 核心本身没有订阅/URL 拉取机制（那是 v2rayN / v2rayA 这类客户端的事），
-                              所以这张卡只有「节点配置」——配置是<b>整份</b>的，存成 json 直接
-                              <code className="mx-0.5 font-mono">xray run -c</code> 就能跑。
-                            </div>
-                          )}
-                        </div>
-                      )}
+                          </div>
+                        )}
+                        {id === 'xray' && (
+                          <div className="mt-1 text-[10.5px] text-faint">
+                            xray 核心本身没有订阅/URL 拉取机制（那是 v2rayN / v2rayA 这类客户端的事），
+                            所以这张卡只有「节点配置」——配置是<b>整份</b>的，存成 json 直接
+                            <code className="mx-0.5 font-mono">xray run -c</code> 就能跑。
+                            xray 只吃 ≥26.x（协议名 hysteria）。
+                          </div>
+                        )}
+                        {id === 'hysteria' && (
+                          <div className="mt-1 text-[10.5px] text-faint">
+                            hysteria 原生客户端没有订阅机制（只认配置文件/链接），所以只有「节点配置」。
+                          </div>
+                        )}
+                      </div>
                     </>
                   )}
                 </div>
@@ -619,11 +717,22 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             })}
           </div>
 
-          {subErr && (
-            <div className="rounded-lg border border-bad/25 bg-bad-soft px-2.5 py-2 text-[11.5px] text-bad">
-              订阅链接生成失败：{subErr}
+          {echEnabled && (
+            <div className="rounded-lg border border-accent/25 bg-accent-soft px-2.5 py-2 text-[11.5px] leading-relaxed">
+              <div className="flex items-center gap-1.5 font-medium">
+                <ShieldCheck size={13} /> 这个节点开了 ECH：能带 <code className="font-mono">tls.ech</code> 的客户端已经
+                把 ECH 材料写进配置了
+              </div>
+              <div className="mt-1 text-muted">
+                实测（内核 v2.12.3 / mihomo 1.19.32 / sing-box 1.14.7 / xray 26.3.27）四家都<b>真的</b>
+                用上了 ECH；<b>不带 ECH 的客户端也照样能连上</b>，只是 SNI 变成明文 ——
+                所以 ECH 是"隐私开关"，不是"访问控制"，这里不拿它当白名单（证据见内核
+                <code className="font-mono"> docs/ECH-GATE.md</code>）。
+                xray 的字段是 <code className="font-mono">tlsSettings.echConfigList</code>（base64）。
+              </div>
             </div>
           )}
+
           {subs?.notes?.length ? (
             <ul className="list-disc space-y-1 pl-4 text-[10.5px] leading-relaxed text-faint">
               {subs.notes.map((n, i) => <li key={i}>{n}</li>)}
@@ -635,14 +744,13 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             </ul>
           ) : null}
 
-          {/* ---------- 底部：凭据警示（撕不掉） ---------- */}
           <div className="rounded-lg border border-bad/30 bg-bad-soft px-3 py-2">
             <div className="flex items-center gap-1.5 text-[12px] font-medium text-bad">
               <Lock size={13} /> 分享链接与订阅链接含凭据，请勿公开发布
             </div>
             <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
-              这些 URL 里带的是节点的完整授权密码（等价于把这个节点给出去）。
-              只发给你信任的人；发错了就去分享服务里单独撤销那一条，再重新生成一条新的。
+              这串包含凭据，别外发。这些 URL 里带的是节点的完整授权密码（等价于把这个节点给出去）；
+              只发给你信任的人，发错了就去分享服务里单独撤销那一条，再重新生成一条新的。
             </div>
           </div>
         </div>
@@ -651,15 +759,10 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
       {view && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
           <div className="min-w-0">
-            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted">
-              <input type="checkbox" checked={reveal}
-                onChange={(e) => { setRevealErr(''); void load(e.target.checked) }} />
-              显示完整凭据
-              <span className="text-warn">（会记录审计：谁在什么时候看了这个节点的凭据）</span>
-            </label>
-            <div className="mt-0.5 text-[10.5px] leading-relaxed text-faint">
-              默认脱敏：四份配置与 <code className="font-mono">hysteria2://</code> 链接里的口令都只显示前缀。
-              要明文必须管理员操作；非管理员点这里会收到 403，脱敏视图保持不变。
+            <div className="text-[10.5px] leading-relaxed text-faint">
+              节点：<span className="font-mono">{view.node}</span> · 地址
+              <span className="ml-1 font-mono">{nodeAddrText(view)}</span>
+              {view.tls.cert_mode ? <> · 证书 <span className="tag">{view.tls.cert_mode}</span></> : null}
             </div>
             {revealErr && (
               <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">

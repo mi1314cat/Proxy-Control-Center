@@ -12,7 +12,7 @@
 import { useSyncExternalStore } from 'react'
 import { api } from './api'
 
-export type DoctorLevel = 'ok' | 'warn' | 'error' | 'unknown'
+export type DoctorLevel = 'ok' | 'warn' | 'error' | 'unknown' | 'info'
 
 export type DoctorTone = 'ok' | 'warn' | 'bad' | 'neutral'
 
@@ -23,15 +23,24 @@ export interface DoctorLevelMeta {
   what: string
 }
 
-/** 后端没给 levels 时的兜底（正常情况下用后端下发的同一份文案）。 */
+/** 后端没给 levels 时的兜底（正常情况下用后端下发的同一份文案）。
+ *  `info` 是**中性提示**（后端把"主机之外"的项从 warn 降级而来）：不计入「需要注意」、
+ *  不产生黄色、默认折叠 —— 它讲的是云厂商侧/公网可达性，不是本机可用性问题。 */
 export const DOCTOR_LEVELS: Record<DoctorLevel, DoctorLevelMeta> = {
   error: { label: '异常', tone: 'bad', order: 0, what: '这一项坏了，会直接影响连接（先修这个）' },
   warn: { label: '需要注意', tone: 'warn', order: 1, what: '还能用，但有隐患或更省事的做法（黄标不是坏）' },
   unknown: { label: '无法检查', tone: 'neutral', order: 2, what: '读不到状态，不等于正常；原因写在每一项里' },
-  ok: { label: '正常', tone: 'ok', order: 3, what: '这一项没问题' },
+  info: { label: '提示', tone: 'neutral', order: 3, what: '只是提示，不影响本机可用性（不计入需要注意）' },
+  ok: { label: '正常', tone: 'ok', order: 4, what: '这一项没问题' },
 }
 
-export const DOCTOR_LEVEL_ORDER: DoctorLevel[] = ['error', 'warn', 'unknown', 'ok']
+export const DOCTOR_LEVEL_ORDER: DoctorLevel[] = ['error', 'warn', 'unknown', 'info', 'ok']
+
+/** 有没有**真问题**（error / warn / unknown）。info 不算问题：它不影响本机可用性。 */
+export function hasDoctorProblems(summary: DoctorSummary, total: number): boolean {
+  if (!total) return false
+  return (summary.error || 0) > 0 || (summary.warn || 0) > 0 || (summary.unknown || 0) > 0
+}
 
 /** 14 项体检 id → 中文短标题（内核给了 title 就用内核的；这里只是兜底/文档化的对照表）。
  *  与 `kctl server doctor` 的 14 个 id 一一对应，顺序同内核（FEATURES.zh.md §3.28 的表）。 */
@@ -39,7 +48,8 @@ export const DOCTOR_CHECK_LABELS: Record<string, string> = {
   'service.running': '服务在运行',
   'port.listening': '监听端口',
   'firewall.first_port': '首端口已放行',
-  'firewall.range_hint': '跳跃区间整段放行',
+  // 只说"宿主侧"：区间是否整段属于主机之外的网络策略，界面不展示（后端把这项降级成 info）
+  'firewall.range_hint': '跳跃区间（宿主侧只看首端口）',
   'cert.mode': '证书模式与副本新鲜度',
   'cert.readable': '服务用户能读证书/私钥',
   'ech.config': 'ECH 配置',
@@ -120,6 +130,8 @@ export interface DoctorSummary {
   warn: number
   error: number
   unknown: number
+  /** 中性提示（后端降级的"主机之外"项）：不计入「需要注意」，不影响摘要颜色 */
+  info?: number
 }
 
 export interface DoctorView {
@@ -175,7 +187,7 @@ export function sortDoctorChecks(checks: DoctorCheck[]): DoctorCheck[] {
  *  全部正常时只回一句"未发现问题"（不铺一排绿条）。 */
 export function doctorSummaryText(summary: DoctorSummary, total: number): string {
   if (!total) return '没有可体检的项'
-  if (summary.ok === total) return '未发现问题'
+  if (isDoctorAllHealthy(summary, total)) return '未发现问题'
   const parts: string[] = []
   if (summary.ok) parts.push(`${summary.ok} 项正常`)
   if (summary.warn) parts.push(`${summary.warn} 项需要注意`)
@@ -187,7 +199,7 @@ export function doctorSummaryText(summary: DoctorSummary, total: number): string
 /** 其它 Tab 顶部的短徽标（只显示"要你管"的那几项）。 */
 export function doctorBadgeText(summary: DoctorSummary, total: number): string {
   if (!total) return '无法体检'
-  if (summary.ok === total) return '未发现问题'
+  if (isDoctorAllHealthy(summary, total)) return '未发现问题'
   const parts: string[] = []
   if (summary.error) parts.push(`${summary.error} 异常`)
   if (summary.warn) parts.push(`${summary.warn} 注意`)
@@ -201,6 +213,13 @@ export function doctorSummaryTone(summary: DoctorSummary, total: number): Doctor
   if (summary.error) return 'bad'
   if (summary.warn || summary.unknown) return 'warn'
   return 'ok'
+}
+
+/** 除 info 之外全部通过：ok + info === total（info 不算问题，也不让摘要变黄）。 */
+export function isDoctorAllHealthy(summary: DoctorSummary, total: number): boolean {
+  if (!total) return false
+  if ((summary.error || 0) || (summary.warn || 0) || (summary.unknown || 0)) return false
+  return (summary.ok || 0) + (summary.info || 0) === total
 }
 
 /** 这个节点在体检结果里的健康灯（与面板顶部同一份 level）。 */

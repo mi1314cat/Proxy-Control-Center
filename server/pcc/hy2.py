@@ -1912,6 +1912,22 @@ CLOUD_SECURITY_GROUP_NOTE = (
     "云控制台（安全组 / 防火墙策略）必须你自己放行 —— 端口跳跃要放行**整段 UDP**，"
     "宿主侧只需首端口（内核 PREROUTING 就把其它端口 REDIRECT 到首端口）")
 
+#: 内核 `server firewall` 的 notes 里属于「云厂商侧策略 / 公网可达性」的那几条。
+#: 界面**不展示**（2026-12 产品决定：那是服务器服务商的控制台策略，不属于本机可用性；
+#: 反复提醒只会让人觉得"有一个黄色的，看起来不舒服"）。原文保留在
+#: `firewall.diagnostic_notes` 里，诊断/JSON 照旧可查。
+_EXTERNAL_FIREWALL_NOTE_KEYS = ("云安全组", "NAT 网关", "整段")
+
+
+def _is_external_firewall_note(text: str) -> bool:
+    """这条 note 是不是「主机之外」的提醒（云厂商策略 / 公网可达性）。"""
+    return any(k in (text or "") for k in _EXTERNAL_FIREWALL_NOTE_KEYS)
+
+
+def _clean_firewall_note(text: str) -> str:
+    """过滤掉主机之外的提醒 → 返回 ""（界面不画），否则原样返回。"""
+    return "" if _is_external_firewall_note(text) else (text or "")
+
 #: 三个后端一句话区别（写进 Help；也用于预览里的"会调哪个后端"）
 FIREWALL_BACKEND_ONELINERS = {
     "ufw": "ufw：给人类看的 iptables 前端，规则落在 iptables 上；`ufw allow <端口>/<协议> comment ...` 一行搞定，重启后仍然有效。",
@@ -3661,7 +3677,14 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
             "backend": _str(fw.get("backend")),
             "backends_active": [str(x) for x in (fw.get("backends_active") or [])],
             "active": fw.get("active"),
-            "notes": [str(x) for x in (fw.get("notes") or [])][:10],
+            # 内核的 notes 里有两条是**云厂商侧**的提醒（"云安全组要整段放行" /
+            # "NAT 网关在主机之外"）。那是服务器服务商的控制台策略，不属于本机可用性：
+            # 产品决定界面不展示（用户原话"这个可以不显示，不然看起来不简洁"）。
+            # 原文挪进 diagnostic_notes —— JSON 里仍可查，界面不画。
+            "notes": [n for n in (_clean_firewall_note(str(x))
+                                  for x in (fw.get("notes") or [])) if n][:10],
+            "diagnostic_notes": [str(x) for x in (fw.get("notes") or [])
+                                 if _is_external_firewall_note(str(x))][:10],
             "ports_open_count": _int(fw.get("ports_open_count")),
             # pcc-auto 标记的规则（allow 加的；deny 只删这些）+ 独立表是否在
             "auto_rules": auto_rules,
@@ -3724,8 +3747,8 @@ def collect(role: str | None = None, node: str | None = None) -> dict:
                      "分流只在服务端存在。")
     if view["partial"]:
         notes.append("有字段没读到（见 partial_fields），PCC 不做推断，缺的显示为 —。")
-    # 「放行端口」只能改本机防火墙：云安全组在主机之外，这条每次都要说（用户最容易踩的坑）
-    notes.append(CLOUD_SECURITY_GROUP_NOTE)
+    # 「云安全组 / NAT 网关」这类**主机之外**的策略不再进顶层 notes（界面不展示）：
+    # 它仍然保留在 view["firewall"]["cloud_security_group"] 里供诊断/API 消费。
     return view
 
 
@@ -3781,6 +3804,71 @@ _SUB_CONTENT_TYPES = {
 }
 #: 分享服务里用来认领"这条分享是不是这个节点的这一种格式"的 meta 标记
 SHARE_SOURCE = "kctl-node-export"
+#: 订阅范围：single（就这一个节点）/ all（全部节点）。**内容都来自内核逐节点导出**，
+#: PCC 在 all 里只做「拼接」（写一个顶层 proxies: / 合并 outbounds），不重新生成配置。
+SUBSCRIPTION_SCOPES = ("single", "all")
+#: all 范围下**能聚合**的格式：mihomo 的 proxies 列表与 sing-box 的 outbounds 都是天然可拼的；
+#: hysteria 原生没有订阅机制、xray 是整份客户端配置（拼起来没有意义）→ 如实不给。
+ALL_NODE_SUBSCRIPTION_FORMATS = ("mihomo", "sing-box")
+#: all 范围在分享服务 meta 里的"节点"标记（single 时就是节点名）
+ALL_NODES_SHARE_NODE = "all-nodes"
+#: all 范围下不能聚合的格式的说明
+ALL_NODES_UNSUPPORTED = {
+    "hysteria": ("全节点订阅只有 mihomo / sing-box 能聚合：hysteria 原生客户端没有订阅机制，"
+                 "它只认单个配置文件或 hysteria2:// 链接"),
+    "xray": ("全节点订阅只有 mihomo / sing-box 能聚合：xray 的导出是**整份**客户端配置，"
+             "把多份配置拼在一起没有意义（订阅是 v2rayN/v2rayA 那类客户端的活）"),
+}
+
+
+def _merge_node_configs(fmt: str, parts: list[tuple[str, str]]) -> tuple[str, str]:
+    """把多个节点、同一种格式的内核导出**拼接**成一份；返回 (content, 错误原因)。
+
+    只在 all 范围用，且**只做拼接**（PCC 不生成任何代理配置）：
+      * mihomo：每份都是 `proxies:` 开头 + 缩进条目 → 丢头行、保留条目，最后只写一个顶层
+        `proxies:`（两个顶层 `proxies:` 会让 YAML 变成非法/后者覆盖前者）；
+      * sing-box：每份是 `{"outbounds": [...]}` → 合并数组（tag 必须唯一，否则客户端会歧义）。
+    任何一份形状不对 → 报错（宁可 400/unsupported，也不输出一份"看起来像"的假配置）。
+    """
+    import json  # 局部导入：single 范围不需要它（这个模块其它地方也没用到 json）
+    if not parts:
+        return "", "没有任何节点的导出可用"
+    if fmt == "mihomo":
+        entries: list[str] = []
+        for name, cfg in parts:
+            lines = (cfg or "").splitlines()
+            if not lines or not lines[0].strip().startswith("proxies:"):
+                return "", (f"节点 {name} 的 mihomo 片段不是以 `proxies:` 开头"
+                            "（内核输出形状变了？PCC 不自己拼配置）")
+            body = "\n".join(lines[1:]).rstrip()
+            if body.strip():
+                entries.append(body)
+        if not entries:
+            return "", "所有节点的 mihomo 片段都是空的"
+        return "proxies:\n" + "\n".join(entries) + "\n", ""
+    if fmt == "sing-box":
+        merged: list = []
+        tags: set[str] = set()
+        for name, cfg in parts:
+            try:
+                doc = json.loads(cfg or "")
+            except Exception:                    # noqa: BLE001 - 内核给的不是 JSON
+                return "", f"节点 {name} 的 sing-box 片段不是合法 JSON"
+            obs = doc.get("outbounds") if isinstance(doc, dict) else None
+            if not isinstance(obs, list):
+                return "", f"节点 {name} 的 sing-box 片段里没有 outbounds 数组"
+            for ob in obs:
+                tag = _str((ob or {}).get("tag")) if isinstance(ob, dict) else ""
+                if tag and tag in tags:
+                    return "", (f"两个节点的 sing-box outbound tag 都是 {tag}："
+                                "tag 必须唯一，否则客户端无法区分（请先给节点改名）")
+                if tag:
+                    tags.add(tag)
+                merged.append(ob)
+        if not merged:
+            return "", "所有节点的 sing-box 片段都是空的"
+        return json.dumps({"outbounds": merged}, ensure_ascii=False, indent=2) + "\n", ""
+    return "", f"{fmt} 不支持全节点聚合"
 
 
 def export_capability() -> str:
@@ -3949,7 +4037,10 @@ def validate_subscription(body: dict) -> tuple[dict, list[str]]:
             "请选 10 / 100 次之一）")
     elif uses > SUBSCRIPTION_MAX_USES_LIMIT:
         errors.append(f"max_uses 不能超过 {SUBSCRIPTION_MAX_USES_LIMIT}")
-    return {"node": node, "ttl_hours": ttl, "max_uses": uses}, errors
+    scope = _str(body.get("scope")) or "single"
+    if scope not in SUBSCRIPTION_SCOPES:
+        errors.append(f"scope 只支持 {'/'.join(SUBSCRIPTION_SCOPES)}（收到 {scope}）")
+    return {"node": node, "ttl_hours": ttl, "max_uses": uses, "scope": scope}, errors
 
 
 def node_export(values: dict, *, caps: dict | None = None) -> dict:
@@ -4168,17 +4259,25 @@ def _share_list_hysteria2() -> tuple[list[dict], str]:
     return (shares if isinstance(shares, list) else []), ""
 
 
-def _share_find(shares: list[dict], node: str, fmt: str) -> dict | None:
+def _share_find(shares: list[dict], node: str, fmt: str,
+                scope: str = "single-node") -> dict | None:
+    """在同 provider 的分享里找"同节点 + 同格式 + 同范围"的那一条（幂等复用）。
+
+    `scope` 也参与匹配：全节点订阅的 meta node 是 `all-nodes`，而节点名**也允许**
+    叫 `all-nodes` —— 只按 node 匹配会把两者认成同一条，复用出错误的内容。
+    """
     for s in shares:
         meta = s.get("meta") if isinstance(s.get("meta"), dict) else {}
         if (_str(meta.get("node")) == node and _str(meta.get("format")) == fmt
-                and _str(meta.get("source")) == SHARE_SOURCE and s.get("enabled", True)):
+                and _str(meta.get("source")) == SHARE_SOURCE
+                and (_str(meta.get("scope")) or "single-node") == scope
+                and s.get("enabled", True)):
             return s
     return None
 
 
 def _share_create(node: str, fmt: str, content: str, *, ttl_hours: int,
-                  max_uses: int) -> tuple[dict | None, str]:
+                  max_uses: int, scope: str = "single-node") -> tuple[dict | None, str]:
     # 最后一道闸：0/0 = 永久 + 无限次公开链接，PCC 任何路径都不发这种请求
     if int(ttl_hours or 0) <= 0 or int(max_uses or 0) <= 0:
         return None, ("拒绝创建「永久 + 无限次」的分享（ttl 与 max_uses 必须 > 0）："
@@ -4193,7 +4292,8 @@ def _share_create(node: str, fmt: str, content: str, *, ttl_hours: int,
         "content": content,
         "content_encoding": "utf-8",
         "content_type": _SUB_CONTENT_TYPES.get(fmt, "text/plain; charset=utf-8"),
-        "meta": {"kernel": KERNEL, "node": node, "format": fmt, "source": SHARE_SOURCE},
+        "meta": {"kernel": KERNEL, "node": node, "format": fmt, "source": SHARE_SOURCE,
+                 "scope": scope},
         "ttl": int(ttl_hours) * 3600,
         "max_uses": int(max_uses),
     }
@@ -4206,11 +4306,127 @@ def _share_create(node: str, fmt: str, content: str, *, ttl_hours: int,
     return (payload if isinstance(payload, dict) else {}), ""
 
 
+def _all_nodes_subscriptions(*, node: str, formats: list[str], ttl_hours: int,
+                             max_uses: int, state: dict, caps: dict | None,
+                             host: str = "") -> dict:
+    """**全节点**订阅：逐节点 `server node export` → 只拼接 → 发布到分享服务。
+
+    为什么这里是"拼接"而不是"生成"：mihomo 的导出是 `proxies:` + 条目、sing-box 的导出是
+    `{"outbounds":[...]}` —— 拼起来用的仍然是**内核给的片段**（PCC 只负责让顶层只有一个
+    `proxies:` / 合并 outbounds 数组）。hysteria / xray 如实不给（见 ALL_NODES_UNSUPPORTED）。
+    """
+    out_formats: dict[str, dict] = {}
+    notes: list[str] = []
+    created = 0
+    try:
+        data = kernelcli.data(KERNEL, "server", "nodes", timeout=30)
+    except kernelcli.CliError as e:
+        reason = _clearly(e, "节点列表")
+        for fmt in formats:
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "all-nodes",
+                                "reason": reason}
+        return {"node": node, "scope": "all-nodes", "available": False, "reason": reason,
+                "share_service": state, "formats": out_formats, "notes": notes,
+                "ttl_hours": ttl_hours, "max_uses": max_uses, "contains_credentials": True}
+    names = [_str(n.get("name")) for n in (data.get("nodes") or [])
+             if isinstance(n, dict) and _str(n.get("name"))]
+    if not names:
+        reason = "这台机器上还没有节点，全节点订阅没有内容可发布"
+        for fmt in formats:
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "all-nodes",
+                                "reason": reason}
+        return {"node": node, "scope": "all-nodes", "available": False, "reason": reason,
+                "share_service": state, "formats": out_formats, "notes": notes,
+                "ttl_hours": ttl_hours, "max_uses": max_uses, "contains_credentials": True}
+
+    shares, list_err = _share_list_hysteria2()
+    if list_err:
+        notes.append(list_err)
+    for fmt in formats:
+        if fmt not in ALL_NODE_SUBSCRIPTION_FORMATS:
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "all-nodes",
+                                "reason": ALL_NODES_UNSUPPORTED.get(
+                                    fmt, f"{fmt} 不支持全节点聚合")}
+            continue
+        parts: list[tuple[str, str]] = []
+        skipped: list[str] = []
+        for name in names:
+            try:
+                exp = node_export({"node": name, "format": fmt, "reveal": True,
+                                   **({"host": host} if host else {})}, caps=caps)
+            except kernelcli.CliError as e:
+                skipped.append(f"{name}（{e.code}）")
+                continue
+            item = next((f for f in (exp.get("formats") or []) if f.get("id") == fmt), {})
+            if not item.get("supported") or not item.get("config"):
+                skipped.append(name)
+                continue
+            parts.append((name, item["config"]))
+        content, err = _merge_node_configs(fmt, parts)
+        if err:
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "all-nodes",
+                                "reason": err}
+            continue
+        existing = _share_find(shares, ALL_NODES_SHARE_NODE, fmt, scope="all-nodes")
+        if existing:
+            token = _str(existing.get("token"))
+            out_formats[fmt] = {
+                "supported": bool(token), "url": f"/share/{token}" if token else "",
+                "token": token, "scope": "all-nodes", "created": False,
+                "content_bytes": _int(existing.get("content_bytes")),
+                "expires_at": existing.get("expires_at"),
+                "max_uses": existing.get("max_uses"),
+                "used_count": existing.get("used_count"),
+                "nodes": len(parts), "skipped_nodes": skipped,
+                "reason": "" if token else "分享服务返回的 token 为空",
+                "revoke_hint": "用分享服务既有的撤销接口单独撤销这一条",
+            }
+            continue
+        payload, create_err = _share_create(ALL_NODES_SHARE_NODE, fmt, content,
+                                            ttl_hours=ttl_hours, max_uses=max_uses,
+                                            scope="all-nodes")
+        if create_err or not payload:
+            out_formats[fmt] = {"supported": False, "url": "", "scope": "all-nodes",
+                                "reason": create_err or "分享服务没有返回 token"}
+            continue
+        token = _str(payload.get("token"))
+        created += 1
+        out_formats[fmt] = {
+            "supported": bool(token), "url": f"/share/{token}" if token else "",
+            "token": token, "scope": "all-nodes", "created": True,
+            "expires_at": payload.get("expires_at"),
+            "max_uses": _int(payload.get("max_uses")) or max_uses, "used_count": 0,
+            "nodes": len(parts), "skipped_nodes": skipped,
+            "reason": "" if token else "分享服务没有返回 token",
+            "revoke_hint": "用分享服务既有的撤销接口单独撤销这一条",
+        }
+
+    notes.append("全节点订阅只聚合 **mihomo / sing-box**：内容来自内核逐节点的 "
+                 "`server node export`，PCC 只做拼接（顶层只有一个 `proxies:` / 合并 "
+                 "`outbounds` 数组），不生成任何代理配置。")
+    bad = [f for f in out_formats.values() if not f.get("supported") and f.get("reason")]
+    if bad:
+        notes.append("有格式没生成：" + "；".join(sorted({_str(x.get("reason")) for x in bad}))[:400])
+    notes.append("节点增删后，全节点订阅的内容**不会自动更新**：撤销那一条再重新生成一次。")
+    notes.append("分享服务地址：PCC 不托管 /share/，链接要拼在你分享服务的地址上"
+                 f"（端口 {state.get('port') or '9443'}）。")
+    notes.append(f"这条链接的有效期 {ttl_hours} 小时、最多领取 {max_uses} 次"
+                 "（PCC 不提供「不过期 + 无限次」）。")
+    return {"node": node, "scope": "all-nodes",
+            "nodes": names, "available": any(v.get("supported") for v in out_formats.values()),
+            "reason": "", "share_service": state, "formats": out_formats,
+            "created": created, "notes": notes,
+            "ttl_hours": ttl_hours, "max_uses": max_uses, "contains_credentials": True}
+
+
 def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
-    """给单个节点生成**订阅/拉取链接**（每种内核一份，内容 = 该节点，scope=single-node）。
+    """给节点生成**订阅/拉取链接**（每种内核一份）。
+
+    * `scope=single`（默认）：内容 = 该节点，`scope=single-node`；
+    * `scope=all`：内容 = 全部节点（只聚合 mihomo / sing-box），`scope=all-nodes`。
 
     复用用户自己的分享服务：能单独 revoke（用既有 `share.manage` / `/api/shares/live/action`）。
-    幂等：同节点同格式已经发布过 → 直接返回原链接（不重复创建）。
+    幂等：同节点/全节点同格式已经发布过 → 直接返回原链接（不重复创建）。
 
     **不允许"永久 + 无限次"**：`ttl_hours` / `max_uses` 必须 > 0（`/share/<token>` 无认证，
     0/0 等于发布一条永不过期、无限次可取的口令副本）。缺省/为 0 → ValueError（API 层转 400）。
@@ -4227,6 +4443,7 @@ def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
         formats = list(SUBSCRIPTION_FORMATS)
     ttl_hours = sub["ttl_hours"]
     max_uses = sub["max_uses"]
+    scope = sub.get("scope") or "single"
 
     ops = export_availability(caps)
     state = share_service_state()
@@ -4237,12 +4454,20 @@ def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
     if not state["ok"]:
         for fmt in formats:
             out_formats[fmt] = {"supported": False, "url": "", "reason": state["reason"],
-                                "scope": "single-node"}
-        return {"node": node, "available": False, "reason": state["reason"],
+                                "scope": "single-node" if scope == "single" else "all-nodes"}
+        return {"node": node, "scope": "single" if scope == "single" else "all-nodes",
+                "available": False, "reason": state["reason"],
                 "share_service": state, "formats": out_formats, "notes": notes}
 
+    if scope == "all":
+        return _all_nodes_subscriptions(
+            node=node, formats=formats, ttl_hours=ttl_hours, max_uses=max_uses,
+            state=state, caps=caps, host=_str(values.get("host")))
+
     # 先导出一次（内容源；只调一次内核，四种格式都从这里取）
-    exp = node_export({"node": node, "format": "all", "reveal": True}, caps=caps)
+    exp = node_export({"node": node, "format": "all", "reveal": True,
+                       **({"host": _str(values.get("host"))}
+                          if _str(values.get("host")) else {})}, caps=caps)
     by_id = {f["id"]: f for f in exp.get("formats") or []}
     shares, list_err = _share_list_hysteria2()
     if list_err:
@@ -4300,7 +4525,8 @@ def node_subscriptions(values: dict, *, caps: dict | None = None) -> dict:
     notes.append(f"这条链接的有效期 {ttl_hours} 小时、最多领取 {max_uses} 次"
                  "（PCC 不提供「不过期 + 无限次」：`/share/<token>` 无认证，"
                  "永久链接等于永久泄露节点口令）。")
-    return {"node": node, "available": any(v.get("supported") for v in out_formats.values()),
+    return {"node": node, "scope": "single-node",
+            "available": any(v.get("supported") for v in out_formats.values()),
             "reason": "", "share_service": state, "formats": out_formats,
             "created": created, "notes": notes,
             "ttl_hours": ttl_hours, "max_uses": max_uses,
@@ -4510,7 +4736,10 @@ def _redact_args(args: list[str]) -> list[str]:
 #   * **绝不自动修**：fix 只是"可以怎么修"；真正的执行由用户在确认弹窗里点，走既有写端点。
 # ============================================================================
 
-#: 体检的四个 level → 展示语义（前端只认这四个；文案集中在这里，避免两处口径不一致）。
+#: 体检的 level → 展示语义（前端只认这几个；文案集中在这里，避免两处口径不一致）。
+#: `info` 是 **PCC 的展示级别**（内核不会给）：产品决定「主机之外」的提示（云厂商侧策略、
+#: 公网可达性）降级成中性提示 —— 不计入「需要注意」、不计入黄标、默认折叠。
+#: 内核原始 level 仍保留在每项的 `kernel_level` 里（JSON 可查）。
 DOCTOR_LEVELS: dict[str, dict] = {
     "ok": {"label": "正常", "tone": "ok", "order": 3,
            "what": "这一项没问题"},
@@ -4520,7 +4749,53 @@ DOCTOR_LEVELS: dict[str, dict] = {
               "what": "这一项坏了，会直接影响连接（先修这个）"},
     "unknown": {"label": "无法检查", "tone": "neutral", "order": 2,
                 "what": "读不到状态，**不等于正常**；原因写在每一项里"},
+    "info": {"label": "提示", "tone": "neutral", "order": 4,
+             "what": "只是提示，不影响本机可用性（不计入「需要注意」）"},
 }
+
+#: 被 PCC 降级成 `info` 的检查项。为什么是它们：内核的 level 讲的是"整条公网链路是否
+#: 万无一失"，而这些项里唯一的问题源是**服务器服务商侧的策略**（云安全组/NAT 网关），
+#: 既不是 PCC 能改的，也不是本机可用性问题 —— 界面上反复提醒只会制造"黄色告警"。
+#: 结论不重算：`kernel_level` 原样保留，只是**展示级别**变成 info（中性、默认折叠）。
+DOCTOR_INFO_DOWNGRADED = {"firewall.range_hint"}
+
+#: 「宿主侧只看首端口」的一句解释（内核原话里的"云安全组要整段"不进界面）。
+DOCTOR_HOST_ONLY_WHY = (
+    "端口跳跃的 REDIRECT 由内核在 nat/PREROUTING 里做：nat 先于 filter/INPUT，"
+    "所以宿主防火墙只需放行区间首端口；其余端口是否放行属于主机之外的网络策略，"
+    "不影响本机可用性，PCC 不作判断")
+
+
+def _doctor_info_copy(check: dict) -> dict:
+    """把被降级项的文案改成「宿主侧只看首端口」口径（只改展示，不改结论）。
+
+    为什么必须改文案：内核原话围绕"云安全组必须整段放行"展开 —— 那是主机之外的策略，
+    产品决定界面不展示（用户原话"这个可以不显示，不然看起来不简洁"）。
+    原文保留在 `kernel_detail` / `kernel_why` 里，JSON 仍可诊断。
+    """
+    ev = check.get("evidence") or {}
+    hop = bool(ev.get("hop_enabled"))
+    if not hop:
+        detail = f"单端口节点（{_str(ev.get('first_port')) or '—'}），不涉及区间"
+    elif ev.get("first_port_open") is None:
+        detail = "首端口放行还没读到（见「首端口放行」），区间判定没有意义"
+    elif ev.get("hop_range_open") is None:
+        detail = "宿主侧只需首端口；区间放行情况不影响本机可用性，PCC 不作判定"
+    elif ev.get("hop_range_open"):
+        detail = f"区间已放行（后端 {_str(ev.get('backend')) or '—'}）；宿主侧本来只需首端口"
+    else:
+        detail = "宿主侧只需首端口（内核对其它端口做 REDIRECT），不影响本机可用性"
+    out = dict(check)
+    out["title"] = "跳跃区间（宿主侧只看首端口）"
+    out["detail"] = detail
+    out["why"] = DOCTOR_HOST_ONLY_WHY
+    # evidence 里的"为什么宿主只需首端口"也是内核围绕云安全组写的那句 → 换成宿主口径
+    if isinstance(ev, dict):
+        ev2 = dict(ev)
+        if "why_host_needs_first_only" in ev2:
+            ev2["why_host_needs_first_only"] = DOCTOR_HOST_ONLY_WHY
+        out["evidence"] = ev2
+    return out
 
 #: 后端「修复入口」的派发表：内核给的 action → PCC 既有的写端点。
 #: 故意只收**已经存在**的动作（节点启停 / 防火墙放行 / 中继应用），
@@ -4575,6 +4850,7 @@ def _doctor_fix(raw, level: str, node: str = "", can_fix: bool = True) -> dict:
     """归一化 fix：action|command|none + 派发目标（dispatch）。
 
     * level=unknown 时**强制** kind=none（防呆：状态都没读到，不许给修复按钮）；
+    * level=info（被降级的提示项）同样强制 none：它不影响本机可用性，不该出现"修复"按钮；
     * action 必须在 `DOCTOR_FIX_DISPATCH` 里登记过才给 dispatch，否则只保留命令文本；
     * 所有字段补齐（前端不用再判断 undefined）。
     """
@@ -4594,10 +4870,14 @@ def _doctor_fix(raw, level: str, node: str = "", can_fix: bool = True) -> dict:
         "dispatch": None,
         "why_no_dispatch": "",
     }
-    if level == "unknown":
-        # 第二道闸：unknown 不给修复入口，只给"先去这里看"
+    if level in ("unknown", "info"):
+        # 第二道闸：unknown 不给修复入口，只给"先去这里看"；info（降级提示）同理 ——
+        # 它不影响本机可用性，给"修复"按钮只会把人引到主机之外的策略上去。
         if out["kind"] != "none":
-            out["hint"] = out["hint"] or "状态读不到，先别动；按上面 detail 里的原因把状态读出来"
+            out["hint"] = out["hint"] or (
+                "状态读不到，先别动；按上面 detail 里的原因把状态读出来"
+                if level == "unknown" else
+                "这一项只是提示（不影响本机可用性），不需要修复")
             out["kind"] = "none"
         out["action"] = ""
         out["command"] = ""
@@ -4681,6 +4961,10 @@ def doctor_view(data: dict, *, availability: dict | None = None,
     auto_scope = scope_mode in ("auto", "default") or scope_node_raw == "default"
     checks: list[dict] = []
     ignored: list[str] = []
+    #: 内核原始 level 的计数（降级前的口径）。为什么要单独记：内核的 summary 是按**它自己**
+    #: 的 level 统计的；PCC 把个别项降级成 info 之后，若拿降级后的计数去比，每次都会误报
+    #: "内核 summary 与 checks 不一致"。
+    kernel_levels = {k: 0 for k in ("ok", "warn", "error", "unknown")}
     if isinstance(raw_checks, list):
         for raw in raw_checks:
             if not isinstance(raw, dict):
@@ -4692,30 +4976,48 @@ def doctor_view(data: dict, *, availability: dict | None = None,
             level = _doctor_level(raw.get("level"))
             if _str(raw.get("level")).strip().lower() not in DOCTOR_LEVELS:
                 ignored.append(f"{cid}: 内核给了未知 level {raw.get('level')!r} → 按 unknown 显示")
-            scope_node = _str(raw.get("node")) or scope_node_raw
+            if level in kernel_levels:
+                kernel_levels[level] += 1
             checks.append({
                 "id": cid,
                 "level": level,
+                "kernel_level": level,
                 "level_label": DOCTOR_LEVELS[level]["label"],
                 "tone": DOCTOR_LEVELS[level]["tone"],
                 "title": _str(raw.get("title")) or cid,
                 "detail": _str(raw.get("detail")) or "（内核没有给出说明）",
+                "kernel_detail": _str(raw.get("detail")),
                 "evidence": raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {},
                 "why": _str(raw.get("why")),
+                "kernel_why": _str(raw.get("why")),
                 "docs": _str(raw.get("docs")) or "FEATURES.zh.md §3.28",
-                "fix": _doctor_scope_guard(
-                    _doctor_fix(raw.get("fix"), level, scope_node, can_fix), auto_scope),
-                "node": scope_node,
+                "fix": _doctor_fix(raw.get("fix"), level, _str(raw.get("node")) or scope_node_raw,
+                                   can_fix),
+                "node": _str(raw.get("node")) or scope_node_raw,
             })
+            # 文案改写：**只要**是这几项就改成宿主口径（内核原话围绕"云厂商安全组要整段"
+            # 展开，界面不展示那层策略）。ok 的情况也要改标题 —— 否则面板里仍会出现
+            # "跳跃区间整段放行"这个标题（grep 防回归只扫 web/src，扫不到内核文案）。
+            if cid in DOCTOR_INFO_DOWNGRADED:
+                checks[-1] = _doctor_info_copy(checks[-1])
+            # 展示级别降级（**结论不重算**：kernel_level 原样保留）。
+            if cid in DOCTOR_INFO_DOWNGRADED and level == "warn":
+                checks[-1]["level"] = "info"
+                checks[-1]["level_label"] = DOCTOR_LEVELS["info"]["label"]
+                checks[-1]["tone"] = DOCTOR_LEVELS["info"]["tone"]
+                # info 项一律不给修复入口（强制 none，不走派发表）
+                checks[-1]["fix"] = _doctor_fix({}, "info")
+            # 整机口径闸门：只拦"节点级动作"，与 info 无关
+            checks[-1]["fix"] = _doctor_scope_guard(checks[-1]["fix"], auto_scope)
 
     # 计数：**以 checks 的真实 level 为准**（内核的 summary 若与 checks 不一致，以 checks 为准，
-    # 并把差异记进 notes —— 两处口径不一致时不能装作没看见）。
-    summary = {k: 0 for k in ("ok", "warn", "error", "unknown")}
+    # 并把差异记进 notes —— 两处口径不一致时不能装作没看见）。info 单独一档，不计入 warn。
+    summary = {k: 0 for k in ("ok", "warn", "error", "unknown", "info")}
     for c in checks:
         summary[c["level"]] = summary.get(c["level"], 0) + 1
     kernel_summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     summary_mismatch = bool(kernel_summary) and any(
-        _int(kernel_summary.get(k)) != summary[k] for k in summary)
+        _int(kernel_summary.get(k)) != kernel_levels[k] for k in kernel_levels)
 
     nodes: list[dict] = []
     for raw in (data.get("nodes") or []):
@@ -4752,6 +5054,10 @@ def doctor_view(data: dict, *, availability: dict | None = None,
             "要针对某个节点体检，先在「节点」Tab 选中它。")
     if summary_mismatch:
         notes.append("内核 summary 与 checks 的计数不一致：页面按 checks 重新统计（如实呈现每项 level）")
+    if summary["info"]:
+        notes.append("有 %d 项被标成「提示」（中性、不计入「需要注意」）：它们讲的是主机之外的"
+                     "网络策略或公网可达性，不影响本机可用性；内核原始 level 仍保留在每项的 "
+                     "kernel_level 里" % summary["info"])
     if ignored:
         notes.append("有检查项没被采纳：" + "；".join(ignored[:5]))
     if avail.get("reason") and not avail.get("available"):
@@ -4781,8 +5087,9 @@ def doctor_view(data: dict, *, availability: dict | None = None,
         },
         "summary": summary,
         "total": len(checks),
-        # 全部正常 → 前端只显示一句"未发现问题"（不弹一堆绿条）；这里给出结论供前端直接用
-        "all_ok": bool(checks) and summary["ok"] == len(checks),
+        # 全部正常 → 前端只显示一句"未发现问题"（不弹一堆绿条）；这里给出结论供前端直接用。
+        # info 不计入"需要注意"，但也不该让健康机器显示成"有问题" → 与 ok 一起算通过。
+        "all_ok": bool(checks) and (summary["ok"] + summary["info"]) == len(checks),
         "can_fix": bool(can_fix),
         "fix_blocked_reason": ("" if can_fix else
                                "当前是 client 角色：体检只读，修复按钮不可用（命令仍可复制）"),

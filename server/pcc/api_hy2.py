@@ -1089,9 +1089,13 @@ def _register_share(router, ctx: Ctx) -> None:
 
     @router.post("/api/client/hysteria2/node/export", auth="admin")
     def hysteria2_node_subscriptions(req: Request):
-        """写：给单节点生成**订阅/拉取链接**（每种内核一份，内容只含这一个节点）。
+        """写：生成**订阅/拉取链接**（每种内核一份）。
 
-        幂等：同节点同格式已发布过 → 返回原链接（`created:false`）。
+        * `scope=single`（默认）：内容只含这一个节点（`scope:"single-node"`）；
+        * `scope=all`：内容 = 本机全部节点，**只聚合 mihomo / sing-box**（`scope:"all-nodes"`，
+          后端逐节点 `server node export` 后只做拼接：一个顶层 `proxies:` / 合并 outbounds）。
+
+        幂等：同节点（或全节点）同格式已发布过 → 返回原链接（`created:false`）。
         内容 = 上面 GET 导出的该格式片段，发布到用户自己的分享服务（可单独 revoke）。
         xray / hysteria 原生给 `supported:false + reason`（xray 核心没有订阅/URL 拉取机制，
         后者只认配置文件/链接），**不给假链接**。

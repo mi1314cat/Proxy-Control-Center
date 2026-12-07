@@ -19,11 +19,15 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertTriangle, ArrowRight, ArrowRightLeft, Check, Info, Plus, RefreshCw,
+  AlertTriangle, ArrowRight, ArrowRightLeft, Check, Info, Lightbulb, Plus, RefreshCw,
   Trash2, Wand2, Zap,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api, ApiError } from '../lib/api'
+import {
+  RELAY_REACH_OPTIONS, planRelayScenario, scenarioSummary,
+  type RelayReach, type RelayScenarioPlan, type RelayTargetAuth,
+} from '../lib/hy2RelayScenario'
 import { Badge, Card, CardHeader, EmptyState, Field, Help, Modal, Spinner } from './ui'
 
 /* ------------------------------------------------------------------ 后端契约的类型 */
@@ -324,6 +328,14 @@ export function Hy2RelayWizard({ view, onChanged }: {
   const [local, setLocal] = useState('')
   const [remote, setRemote] = useState('')
   const [proto, setProto] = useState<'tcp' | 'udp'>('tcp')
+  // 第 2 步：「用我的场景生成配置」——三个问题（够不到网段 / 什么协议 / 目标要不要认证）
+  //   → 直接给"CC 上该填的本地端口 + 远端地址"。判定逻辑在 lib/hy2RelayScenario.ts（纯函数）。
+  const [scReach, setScReach] = useState<RelayReach>('server-local')
+  const [scProto, setScProto] = useState<'tcp' | 'udp'>('tcp')
+  const [scAuth, setScAuth] = useState<RelayTargetAuth>('none')
+  const [scPort, setScPort] = useState('')
+  const [scHost, setScHost] = useState('')
+  const [scOpen, setScOpen] = useState(true)
   const [formErr, setFormErr] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState('')
@@ -397,6 +409,12 @@ export function Hy2RelayWizard({ view, onChanged }: {
     if (firstView.current) { firstView.current = false; return }
     void load()
   }, [view.relay, load])
+
+  const scPlan: RelayScenarioPlan = useMemo(() => planRelayScenario({
+    reach: scReach, proto: scProto, auth: scAuth, targetPort: scPort,
+    lanHost: scReach === 'server-lan' ? scHost : '',
+    publicHost: scReach === 'public' ? scHost : '',
+  }), [scReach, scProto, scAuth, scPort, scHost])
 
   const ops = data.ops
   const wizard = data.wizard
@@ -590,6 +608,28 @@ export function Hy2RelayWizard({ view, onChanged }: {
             这里说的"服务端"就是上面那个 HY2 服务端，<b>不是</b>你眼前这台电脑。
           </span>
         </div>
+
+        {/* 「这是什么」——默认折叠：不占版面，但用户一问"两套密码怎么填"就能在这里看到答案 */}
+        <details className="mt-2 rounded-lg border border-line bg-surface px-2.5 py-2">
+          <summary className="cursor-pointer text-[11.5px] font-medium">
+            这是什么？（默认折叠：两套认证，但客户端只在最外层填一次）
+          </summary>
+          <div className="mt-1 space-y-1 text-[11px] leading-relaxed text-muted">
+            <div>
+              <b className="text-ink">第一套：隧道认证</b> = CC 连 RN 时那个 HY2 节点自己的
+              auth / obfs / ECH —— 就是<b>第 1 步</b>配的那一份，客户端只填这一次。
+            </div>
+            <div>
+              <b className="text-ink">第二套：目标自己的认证</b>（目标端口本身也是个 HY2/socks 时才有）——
+              <b>不填在这里</b>：中继只把 TCP/UDP 字节流搬到目标端口，<b>不解析、也不使用</b>它的认证；
+              等你用这个本地端口时，由你的应用自己填终点的账号密码。
+            </div>
+            <div>
+              所以中继配置里永远只有<b>一个</b> auth。UDP 目标另说：走 udpForwarding，
+              需要目标侧配合，成功率取决于链路（详见 <span className="font-mono">docs/14-relay-explained.md</span>）。
+            </div>
+          </div>
+        </details>
         {!writable && ops?.reason && (
           <div className="mt-2 rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-warn">
             写操作已置灰：{ops.reason}
@@ -852,6 +892,110 @@ export function Hy2RelayWizard({ view, onChanged }: {
               {relayHelp('localhost')}{relayHelp('remote')}{relayHelp('proto')}{relayHelp('enabled')}
             </div>} />
           <div className="space-y-2.5 p-3">
+            {/* ---------- 用我的场景生成配置：3 个问题 → 「CC 上填什么」 ----------
+                真实场景：CC ──HY2 隧道──> RN ──> 目标:端口（它本身也可能是 HY2 节点）。
+                两套认证彼此独立；这里只决定**外层的本地端口 + 服务端视角的远端地址**。 */}
+            <div className="rounded-xl border border-accent/30 bg-accent-soft/25 p-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Lightbulb size={12} className="text-accent" />
+                <span className="text-[11.5px] font-semibold">用我的场景生成配置</span>
+                <span className="text-[10.5px] text-faint">
+                  回答 3 个问题，直接得到「CC 上该填的本地端口 + 远端地址」
+                </span>
+                <button className="btn-ghost btn-sm ml-auto" onClick={() => setScOpen((v) => !v)}>
+                  {scOpen ? '收起' : '展开'}
+                </button>
+              </div>
+              {scOpen && (
+                <div className="mt-2 space-y-2">
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                    <Field label="① 目标在哪个网段可达？"
+                      hint="'服务端本机'= 目标只监听 127.0.0.1；'服务端内网'= 服务端能直连的另一台机器">
+                      <select className="input h-8 w-full text-[11.5px]" value={scReach}
+                        onChange={(e) => setScReach(e.target.value as RelayReach)}>
+                        {RELAY_REACH_OPTIONS.map(o => (
+                          <option key={o.id} value={o.id}>{o.label}</option>
+                        ))}
+                      </select>
+                    </Field>
+                    {scReach !== 'server-local' && (
+                      <Field label={scReach === 'server-lan' ? '目标的（内网）地址' : '目标的公网地址'}
+                        hint={scReach === 'server-lan'
+                          ? '必须是**服务端**能直连的内网 IP（不是 CC 的内网）'
+                          : '必须是**服务端**能解析/连到的公网地址（不是 CC 的地址）'}>
+                        <input className="input h-8 w-full font-mono text-[11.5px]" value={scHost}
+                          placeholder={scReach === 'server-lan' ? '10.0.0.6' : 'node2.example.com'}
+                          onChange={(e) => setScHost(e.target.value)} />
+                      </Field>
+                    )}
+                    <Field label="② 目标端口是什么协议？"
+                      hint="HY2 自己走 UDP，但被中继的**目标**可以是 TCP（网页/面板/SSH/数据库）">
+                      <select className="input h-8 w-full text-[11.5px]" value={scProto}
+                        onChange={(e) => setScProto(e.target.value as 'tcp' | 'udp')}>
+                        <option value="tcp">tcp（网页/面板/SSH/数据库）</option>
+                        <option value="udp">udp（DNS/NTP/游戏/QUIC）</option>
+                      </select>
+                    </Field>
+                    <Field label="目标端口" hint="目标服务真正监听的那个端口（不是本地端口）">
+                      <input className="input h-8 w-full font-mono text-[11.5px]" value={scPort}
+                        placeholder="443" inputMode="numeric"
+                        onChange={(e) => setScPort(e.target.value.replace(/[^0-9]/g, ''))} />
+                    </Field>
+                    <Field label="③ 目标本身要不要认证？"
+                      hint="选完会告诉你：目标那套账号密码**不填在这里**（中继不解析它）">
+                      <select className="input h-8 w-full text-[11.5px]" value={scAuth}
+                        onChange={(e) => setScAuth(e.target.value as RelayTargetAuth)}>
+                        <option value="none">不需要认证（普通服务/面板）</option>
+                        <option value="own">要认证（它本身也是个 HY2/socks 代理）</option>
+                      </select>
+                    </Field>
+                  </div>
+
+                  <div className={clsx('rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed',
+                    scPlan.ok ? 'border-ok/30 bg-ok-soft/40' : 'border-line bg-surface')}>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={scPlan.ok ? 'ok' : 'neutral'} dot>
+                        {scPlan.ok ? '照这个填' : '还差输入'}
+                      </Badge>
+                      <span className="font-mono text-[11px]">{scenarioSummary(scPlan)}</span>
+                    </div>
+                    {!scPlan.ok && (
+                      <ul className="mt-1 space-y-0.5 text-muted">
+                        {scPlan.missing.map((x, i) => <li key={i}>· 缺：{x}</li>)}
+                      </ul>
+                    )}
+                    {scPlan.ok && (
+                      <div className="mt-1 space-y-1 text-muted">
+                        {scPlan.steps.map((x, i) => <div key={i}>{i + 1}. {x}</div>)}
+                        {scPlan.warnings.map((x, i) => (
+                          <div key={`w${i}`} className="text-warn">· {x}</div>
+                        ))}
+                        <div className="rounded border border-line bg-surface px-2 py-1">
+                          <b className="text-ink">目标自己的账号密码：不用填在这里。</b>
+                          <span className="ml-1">{scPlan.authNote}</span>
+                        </div>
+                        <div className="text-faint">{scPlan.protoNote}</div>
+                        <button className="btn-primary btn-sm mt-1"
+                          disabled={!canAdd || !!busy || proto === scPlan.proto
+                            && local === String(scPlan.localPort) && remote === scPlan.remoteAddr}
+                          title={canAdd ? '把建议值填进下面的「添加一行」表单（不自动写入）'
+                            : (ops?.reason || '当前不可写')}
+                          onClick={() => {
+                            setLocal(String(scPlan.localPort))
+                            setRemote(scPlan.remoteAddr)
+                            setProto(scPlan.proto)
+                            setNotice(`已填入表单：${scPlan.proto} ${scPlan.localAddr} → ${scPlan.remoteAddr}`
+                              + '（核对后再点「添加这一行」，本步不写任何文件）')
+                          }}>
+                          <Wand2 size={12} /> 填入下面的表单
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {mappings.length === 0 ? (
               <EmptyState compact icon={<ArrowRightLeft size={16} />}
                 title="还没有映射"
