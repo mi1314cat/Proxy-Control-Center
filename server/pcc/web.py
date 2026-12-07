@@ -116,7 +116,12 @@ class Response:
         handler.send_header("Referrer-Policy", "same-origin")
         handler.send_header("X-Frame-Options", "SAMEORIGIN")
         for k, v in self.headers:
-            handler.send_header(k, v)
+            safe = sanitize_header(k, v)
+            if safe is None:
+                # 键不合法：整条头丢弃，绝不"修一修再发"（那才是注入面）
+                sys.stderr.write(f"[pcc] dropped unsafe response header: {k!r}\n")
+                continue
+            handler.send_header(*safe)
         if self.stream is None:
             handler.send_header("Content-Length", str(len(payload)))
             handler.end_headers()
@@ -135,6 +140,39 @@ class Response:
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+
+
+#: RFC 9110 field-name 的合法字符（token）。响应头的第一道闸：键不合法就丢头。
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def sanitize_header(name, value) -> tuple[str, str] | None:
+    """响应头键/值的 CRLF 校验（F5 / 情报报告 D6）。
+
+    * **键**不是合法 token（含空格、冒号、CR/LF…）→ 返回 ``None``，整条头丢弃；
+    * **值**里的 ``\r`` / ``\n`` 一律剥离（裸 LF、CRLF、折叠续行都算），
+      所以 ``X: a\r\nSet-Cookie: evil=1`` 只会变成一个头，而不是两个 ——
+      这正是响应拆分攻击要的东西。
+
+    返回 ``(name, value)``；``None`` 表示"这条头不能发"。
+    """
+    if not isinstance(name, str):
+        name = str(name)
+    if not _HEADER_NAME_RE.match(name or ""):
+        return None
+    if value is None:
+        value = ""
+    elif not isinstance(value, str):
+        value = str(value)
+    if "\r" in value or "\n" in value:
+        value = value.replace("\r", "").replace("\n", "")
+    return name, value
+
+
+def header_is_safe(name, value) -> bool:
+    """键合法且值不含 CR/LF（断言/诊断用；不改变内容）。"""
+    got = sanitize_header(name, value)
+    return got is not None and got == (name, value)
 
 def json_response(data, status: int = 200, headers=None) -> Response:
     return Response(status=status, body=data, _is_json=True, headers=headers or [])
@@ -429,7 +467,20 @@ class _Handler(BaseHTTPRequestHandler):
             sys.stderr.write(f"[pcc] {method} {req.path} -> {resp.status} {dur:.0f}ms\n")
 
     def _try_ws(self, app: "App") -> bool:
-        """匹配 ws 路由 → 认证 → 交给 handler 接管 socket。返回是否已接管。"""
+        """匹配 ws 路由 → Origin 校验 → 认证 → 交给 handler 接管 socket。
+
+        **Origin 在框架层统一校验**（F2 / 情报报告 D3）：以前只有 PTY 路由自己
+        查，`web.py::_try_ws` 与 `ws.py::handshake` 都只看 cookie —— 任何**新**
+        WS 路由都会默认裸奔（CSWSH）。现在的位置是「路由命中之后、认证与
+        handler 之前」：
+
+          * 覆盖**全部** ws 路由（不是某一条的自查）；
+          * 跨站请求在 handler 消费一次性 ticket **之前**就被拒绝，
+            恶意 Origin 烧不掉合法 ticket。
+
+        实现只有一份：``pcc.ws.check_origin()``。没有 Origin 的非浏览器客户端
+        （curl／本机测试）仍放行 —— 有意的可用性取舍（见 docs/25 §T4）。
+        """
         parsed = urllib.parse.urlsplit(self.path)
         headers = {k.lower(): v for k, v in self.headers.items()}
         req = Request()
@@ -451,6 +502,14 @@ class _Handler(BaseHTTPRequestHandler):
             m = rx.match(path)
             if not m:
                 continue
+            from . import ws as wsmod
+            ok, why = wsmod.check_origin(self.headers)
+            if not ok:
+                sys.stderr.write(f"[pcc] ws upgrade rejected: {why}\n")
+                error_response(403, "bad_origin",
+                               "websocket origin not allowed (same-origin required)"
+                               ).send(self)
+                return True
             req.params = m.groupdict()
             cookie_hdr = self.headers.get("cookie") or ""
             for part in cookie_hdr.split(";"):
@@ -501,6 +560,132 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+# --------------------------------------------------------------------------- limits
+#: 503 响应体：给出机器可读的 code 与人类可读的 message（不要回一个空 body）。
+BUSY_BODY = b'{"error": {"code": "busy", "message": "server is at capacity, retry shortly"}}'
+
+
+class ConcurrencyLimiter:
+    """全局并发上限 + 每 IP 连接上限（F3 / 情报报告 D1：Slowloris 族）。
+
+    为什么两层：
+      * 全局上限（``BoundedSemaphore``）防"慢连接把工作线程吃干"；
+      * 每 IP 上限防"单个来源开几百条连接占满全局额度"（一个人拖垮所有人）。
+
+    只做计数、不做任何 I/O，超限方由调用方回 503 + ``Retry-After``。
+    每 IP 计数用 **TCP 对端地址**，不采信 ``X-Forwarded-For`` ——
+    限流阈值不能被一个可伪造的请求头绕过去。
+    """
+
+    def __init__(self, max_total: int = 64, max_per_ip: int = 16,
+                 retry_after: int = 1):
+        self.max_total = max(0, int(max_total))
+        self.max_per_ip = max(0, int(max_per_ip))
+        self.retry_after = max(1, int(retry_after))
+        self._lock = threading.Lock()
+        self._sem = (threading.BoundedSemaphore(self.max_total)
+                     if self.max_total > 0 else None)
+        self._per_ip: dict[str, int] = {}
+        self._total = 0
+        self.rejected_total = 0
+        self.rejected_per_ip = 0
+
+    def admit(self, ip: str) -> bool:
+        """占一个名额；返回 False 表示超限（调用方应回 503）。"""
+        ip = (ip or "").strip() or "-"
+        with self._lock:
+            if self.max_per_ip > 0 and self._per_ip.get(ip, 0) >= self.max_per_ip:
+                self.rejected_per_ip += 1
+                return False
+            if self._sem is not None and not self._sem.acquire(blocking=False):
+                self.rejected_total += 1
+                return False
+            self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
+            self._total += 1
+            return True
+
+    def release(self, ip: str) -> None:
+        """归还名额；未 admit 就 release 是无害 no-op（绝不把信号量补多）。"""
+        ip = (ip or "").strip() or "-"
+        with self._lock:
+            n = self._per_ip.get(ip, 0)
+            if n <= 0:
+                return
+            if n == 1:
+                self._per_ip.pop(ip, None)      # 归零就删键：字典不能无界增长
+            else:
+                self._per_ip[ip] = n - 1
+            self._total -= 1
+            if self._sem is not None:
+                self._sem.release()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"in_flight": self._total, "max_total": self.max_total,
+                    "max_per_ip": self.max_per_ip, "ips": len(self._per_ip),
+                    "rejected_total": self.rejected_total,
+                    "rejected_per_ip": self.rejected_per_ip}
+
+
+_LIMITER: "ConcurrencyLimiter | None" = None
+_LIMITER_LOCK = threading.Lock()
+
+
+def limiter() -> "ConcurrencyLimiter":
+    """进程级限流器（按 ``PCC_MAX_CONCURRENCY`` / ``PCC_MAX_CONN_PER_IP`` 构造）。"""
+    global _LIMITER
+    if _LIMITER is None:
+        with _LIMITER_LOCK:
+            if _LIMITER is None:
+                try:
+                    from .config import CONFIG
+                    total = getattr(CONFIG, "max_concurrency", 64)
+                    per_ip = getattr(CONFIG, "max_conn_per_ip", 16)
+                    retry = getattr(CONFIG, "busy_retry_after", 1)
+                except Exception:  # noqa: BLE001
+                    total, per_ip, retry = 64, 16, 1
+                _LIMITER = ConcurrencyLimiter(total, per_ip, retry)
+    return _LIMITER
+
+
+def use_limiter(new_limiter: "ConcurrencyLimiter | None") -> "ConcurrencyLimiter | None":
+    """替换进程级限流器（配置变化/测试隔离用）；返回旧的。"""
+    global _LIMITER
+    with _LIMITER_LOCK:
+        old, _LIMITER = _LIMITER, new_limiter
+    return old
+
+
+def reset_limiter() -> None:
+    """回到"下一次调用时按当前 CONFIG 重建"的状态。"""
+    use_limiter(None)
+
+
+def busy_response(retry_after: int = 1) -> Response:
+    """超限响应（503 + Retry-After）。不含任何请求相关信息。"""
+    return json_response(
+        {"error": {"code": "busy",
+                   "message": "server is at capacity, retry shortly"}},
+        status=503,
+        headers=[("Retry-After", str(max(1, int(retry_after))))])
+
+
+def send_busy(sock, retry_after: int = 1) -> None:
+    """在裸 socket 上直接写 503（此刻连请求行都还没读，没有 handler 可用）。
+
+    刻意手写字节而不是走 ``Response.send``：拒绝路径必须**零依赖、零解析**，
+    否则 Slowloris 只要发半行请求就能让拒绝路径自己也阻塞。
+    """
+    head = ("HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Retry-After: {max(1, int(retry_after))}\r\n"
+            "Connection: close\r\n"
+            f"Content-Length: {len(BUSY_BODY)}\r\n\r\n")
+    try:
+        sock.sendall(head.encode("ascii") + BUSY_BODY)
+    except OSError:
+        pass
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -523,12 +708,41 @@ class _Server(ThreadingHTTPServer):
         super().__init__(addr, _Handler)
 
     def process_request_thread(self, request, client_address):
-        """在**工作线程**里完成 TLS 握手。
+        """在**工作线程**里完成 TLS 握手，并受全局/每 IP 并发上限约束（F3）。
 
         历史问题：把监听 socket 直接 wrap 成 TLS 后，握手发生在 accept 循环中，
         只要有一个客户端连上不握手（或握手到一半断开），整个服务就会停止响应。
         改为每连接在工作线程里握手：坏连接只影响它自己那个线程。
+
+        并发上限（F3 / 情报报告 D1）：超限时**直接**回 503 + Retry-After 并关
+        连接 —— 不读请求、不做 TLS 握手、不进入认证。这条路径上没有任何
+        scrypt，攻击者花一条 TCP 连接换不到一点 CPU。TLS 监听时无法在未握手
+        的 socket 上说 HTTP，只能直接关闭（换成"挂住"更糟）。
+
+        每 IP 计数用 TCP 对端地址；``X-Forwarded-For`` 是攻击者可写的，
+        不能用来决定限流阈值。
         """
+        ip = client_address[0] if client_address else ""
+        lim = limiter()
+        if not lim.admit(ip):
+            try:
+                request.settimeout(1.0)
+            except OSError:
+                pass
+            if self.tls_ctx is None:
+                send_busy(request, lim.retry_after)
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            self._serve_connection(request, client_address)
+        finally:
+            lim.release(ip)
+
+    def _serve_connection(self, request, client_address):
+        """真正的连接处理（TLS 握手 + 交给 handler）。"""
         if self.tls_ctx is not None:
             try:
                 request.settimeout(self.handshake_timeout)

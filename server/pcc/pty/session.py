@@ -1,12 +1,39 @@
 """PTY 会话：forkpty + 控制终端 + winsize + 精确退出状态。
 
-这一层只做「真终端」，不判断动作是否允许（那是 manager 的事），但保留两道
+设计意图（先说清楚，免得白名单被当成"沙箱"）：PTY 是用来**跑内核自带的
+菜单脚本**的 —— ``bash /var/lib/proxy-control-center/projects/<内核>/xxx-panel.sh``。
+它**不是**"给登录用户一个受限 shell"，也**不是**"能拦住内核脚本开后门"的沙箱：
+如果内核菜单脚本自己 ``exec bash`` 或调用 ``source <(curl …)``，那是内核脚本的
+能力，不是白名单失效。白名单只负责一件事：**不能从上层 API 直接塞一个
+``rm -rf /`` 进来**。
+
+这一层只做「真终端」，不判断动作是否允许（那是 manager 的事），但保留三道
 兜底护栏：
 
-  * 程序白名单（``program_allow``）：网页终端里的 argv 只能是以 bash/sh/ssh
-    这类解释器开头的命令，或 ``*.sh`` / ``*.bash`` 脚本。即使上层 API 出
-    bug，也不能把 ``rm`` / ``systemctl`` 直接塞进 PTY。
+  * 程序白名单（``program_allow``）：默认**只允许**两类启动方式：
+      1. 直接执行脚本（``argv[0]`` 以 ``.sh``/``.bash`` 结尾）；
+      2. 解释器（``bash``/``sh``/``dash``/``zsh``/``ksh``）执行一个**存在的
+         绝对路径脚本**，且该脚本位于 ``pty_script_roots()`` 白名单目录下。
+    「用一个参数就能跑任意命令」的包装器（``env`` / ``python`` / ``xargs`` /
+    ``timeout`` / ``sudo`` …）**一律拒绝**，即使调用方把它们写进
+    ``program_allow`` 也一样 —— 老实现只比 ``argv[0]`` 的 basename，于是
+    ``["env", "rm", "-rf", "/"]`` 与 ``["bash", "-c", "..."]`` 都算"合法"，
+    白名单形同虚设（情报报告 D2 的"声明与实现偏差"）。
+  * ``ssh`` **不在默认白名单里**：它是远端 PTY 的传输包装，只由
+    ``transport.build_pty_launch()`` 生成（固定 ``-tt`` + 一条远端命令），
+    由 manager 显式放行（``PTY_TRANSPORT_ALLOW``）。
   * ``guard`` 回调：上层（manager）可以注入额外校验，在 fork 之前调用。
+  * 显式 ``program_allow=False`` 关闭白名单：只给**测试/特权限定场景**用，
+    生产路径永远不要传它。
+
+**子进程保持 root**（``forkpty`` 之后直接 ``execvpe``，没有 setuid/setgid）：
+内核操作（写 ``/etc``、调 systemd、改 ``/etc/hysteria``）要求 root，降权会让
+产品的核心功能失效。代价是「PTY 层任何一处越权 = root」，所以
+  * 每一处 ``forkpty`` 都写 ``pty.spawn`` 审计，且**显式记录以 root 运行**
+    （``uid``/``euid``/``is_root`` 字段）；
+  * 启动方式被上面两道白名单收窄；
+  * 文档落点见 ``docs/26-security-hardening.md``（§PTY 以 root 运行）与
+    ``docs/05-known-issues.md`` §2.3「执行器需要 root」。
 
 几条容易踩的终端语义，这里逐条落实：
 
@@ -39,11 +66,77 @@ import time
 # 避免浏览器每像素一次 resize 打出 TIOCSWINSZ/SIGWINCH 风暴。
 RESIZE_MIN_INTERVAL = 0.05
 
-# PTY 里允许启动的程序（basename）。脚本以 .sh/.bash 结尾时也放行。
-DEFAULT_PROGRAM_ALLOW = frozenset({
-    "bash", "sh", "dash", "zsh", "ksh", "ssh", "python", "python3", "env",
+#: 允许的解释器（``argv[0]`` 的 basename）。它们必须配一个白名单目录下的
+#: 真实脚本路径（``argv[1]``），不能配 ``-c``/``-s``/``--version`` 这类开关。
+INTERPRETERS = frozenset({"bash", "sh", "dash", "zsh", "ksh"})
+
+#: 「一个参数就能执行任意命令」的包装器：**永远拒绝**，即使调用方显式
+#: 把它们写进 program_allow。老白名单里有 env/python，等于开了一扇任意
+#: 命令的门（``["env", "rm", "-rf", "/"]`` 只比 argv[0] 也能过）。
+WRAPPER_DENY = frozenset({
+    "env", "python", "python2", "python3", "perl", "ruby", "node", "nodejs",
+    "php", "lua", "xargs", "nice", "ionice", "stdbuf", "timeout", "nohup",
+    "setsid", "sudo", "su", "doas", "busybox", "flock", "chroot", "unshare",
+    "nsenter", "systemd-run", "script", "expect", "sshpass", "watch", "parallel",
 })
+
+#: 远端 PTY 的传输包装：只由 transport.build_pty_launch 生成，manager 显式放行。
+PTY_TRANSPORT_ALLOW = frozenset({"ssh"})
+
+#: 默认白名单 = 解释器。``ssh`` 不在默认集合里（见上）。
+DEFAULT_PROGRAM_ALLOW = INTERPRETERS
+
 SCRIPT_SUFFIXES = (".sh", ".bash")
+
+#: 解释器可执行脚本的默认根目录（``PCC_PTY_SCRIPT_ROOTS`` 可覆盖/追加）。
+DEFAULT_SCRIPT_ROOTS = (
+    "/root/catmi",
+    "/opt/proxy-control-center",
+    "/var/lib/proxy-control-center/projects",
+)
+
+
+def script_roots() -> tuple[str, ...]:
+    """解释器允许执行的脚本根目录（去重、绝对路径优先）。
+
+    除配置里的 ``PCC_PTY_SCRIPT_ROOTS`` 外，**总是**包含
+    ``PCC_LOCAL_SCRIPTS_BASE``（原项目源码目录）与 ``PCC_ROOT``，否则
+    运维用非默认目录装内核时，合法菜单会被自己的白名单挡住。
+    """
+    raw = ""
+    extra: list[str] = []
+    try:
+        from ..config import CONFIG
+        raw = getattr(CONFIG, "pty_script_roots", "") or ""
+        for attr in ("local_scripts_base", "install_root"):
+            value = (getattr(CONFIG, attr, "") or "").strip()
+            if value:
+                extra.append(value)
+    except Exception:  # noqa: BLE001 —— 配置不可读时只用默认值，宁可少放行
+        raw = ""
+    roots: list[str] = []
+    for part in str(raw).replace(",", ":").split(":"):
+        part = part.strip()
+        if part:
+            roots.append(part)
+    roots.extend(extra)
+    roots.extend(DEFAULT_SCRIPT_ROOTS)
+    out: list[str] = []
+    for r in roots:
+        r = os.path.abspath(os.path.expanduser(r)).rstrip("/") or "/"
+        if r not in out:
+            out.append(r)
+    return tuple(out)
+
+
+def _within(path: str, roots: tuple[str, ...]) -> bool:
+    """``path`` 是否落在某个根目录内（按路径分量比较，不做字符串前缀）。"""
+    real = os.path.realpath(path)
+    for root in roots:
+        base = os.path.realpath(root).rstrip("/") or "/"
+        if real == base or real.startswith(base + "/"):
+            return True
+    return False
 
 
 class PtyError(Exception):
@@ -74,12 +167,26 @@ def _child_reset_signals() -> None:
         pass
 
 
-def _default_guard(argv: list[str], program_allow) -> None:
-    """fork 之前的最小护栏：NUL/换行 + 程序白名单。
+def check_program(argv: list[str], program_allow=None,
+                  script_roots_: tuple[str, ...] | None = None) -> None:
+    """fork 之前的最小护栏：控制字符 + 程序白名单（可单测，不 fork）。
 
-    ``program_allow=False`` 表示显式关闭（测试/特权限定场景用），
-    其余情况必须是白名单集合；argv[0] 的 basename 命中白名单，或以
-    ``.sh`` / ``.bash`` 结尾（原项目脚本就是这样直接 exec 的）。
+    ``program_allow``：
+      * ``None`` → 默认白名单（``INTERPRETERS``）；
+      * ``False`` → 显式关闭白名单（**仅测试/特权限定场景**）；
+      * 集合 → 额外允许的程序名（例如 manager 给远端 PTY 传
+        ``PTY_TRANSPORT_ALLOW``）；``WRAPPER_DENY`` 里的名字即使在这里也不会生效。
+
+    规则（任一不满足就 ``PtyError``）：
+      1. ``argv[0]`` 的 basename 在 ``WRAPPER_DENY`` → 拒绝（无例外）；
+      2. 以 ``.sh``/``.bash`` 结尾 → 放行（内核脚本就是这样直接 exec 的）；
+      3. 在 ``INTERPRETERS`` 且在白名单内 → ``argv[1]`` 必须是**存在的绝对
+         路径文件**且位于 ``script_roots()`` 内；``-c``/``-s``/``--rcfile``
+         这类开关一律不合格（这正是 ``["bash","-c","…"]`` 被拒的原因）；
+      4. 在 ``PTY_TRANSPORT_ALLOW`` 且在白名单内 → 必须是
+         ``ssh -tt <host> <一条远端命令>`` 的形态（``-tt`` 是远端正
+         终端的硬要求，也说明这条 argv 是 transport 造的，不是用户输入）；
+      5. 其余 → 拒绝。
     """
     if not argv:
         raise PtyError("empty argv")
@@ -90,16 +197,48 @@ def _default_guard(argv: list[str], program_allow) -> None:
             raise PtyError("argv item contains a control character")
     if program_allow is False:
         return
-    allow = DEFAULT_PROGRAM_ALLOW if program_allow is None else set(program_allow)
-    if not allow:
-        return
+    allow = set(DEFAULT_PROGRAM_ALLOW if program_allow is None else program_allow)
     program = argv[0]
     base = os.path.basename(program)
-    if base in allow or base.endswith(SCRIPT_SUFFIXES):
+    if base in WRAPPER_DENY:
+        raise PtyError(
+            f"{base!r} is a command wrapper (it can execute arbitrary commands); "
+            f"a pty session only starts kernel scripts")
+    if base.endswith(SCRIPT_SUFFIXES):
+        return
+    if base in INTERPRETERS and base in allow:
+        if len(argv) < 2:
+            raise PtyError(
+                f"{base!r} must be given a script path under "
+                f"{', '.join(script_roots() or DEFAULT_SCRIPT_ROOTS)}; "
+                f"an interactive/arbitrary-command interpreter is not allowed")
+        script = argv[1]
+        if not os.path.isabs(script):
+            raise PtyError(
+                f"{base!r} must run an absolute script path, got {script!r} "
+                f"('-c'/'-s'/options are not allowed in a pty session)")
+        if not os.path.isfile(script):
+            raise PtyError(f"script not found: {script!r}")
+        roots = script_roots_ if script_roots_ is not None else script_roots()
+        if not _within(script, roots):
+            raise PtyError(
+                f"script {script!r} is outside the allowed script roots "
+                f"({', '.join(roots)})")
+        return
+    if base in PTY_TRANSPORT_ALLOW and base in allow:
+        if "-tt" not in argv:
+            raise PtyError(
+                f"{base!r} is only allowed as the pty transport wrapper "
+                f"(ssh -tt …); direct {base!r} usage is rejected")
         return
     raise PtyError(
         f"program not allowed in a pty session: {base!r} "
-        f"(allowed interpreters: {', '.join(sorted(allow))}, or *.sh/*.bash)")
+        f"(allowed: {', '.join(sorted(allow))}, or *.sh/*.bash)")
+
+
+def _default_guard(argv: list[str], program_allow,
+                   script_roots_: tuple[str, ...] | None = None) -> None:
+    check_program(argv, program_allow, script_roots_)
 
 
 class PtySession:
@@ -114,7 +253,7 @@ class PtySession:
                  max_seconds=600.0, idle_seconds=120.0, on_audit=None,
                  program_allow=None, guard=None):
         self.argv = list(argv)
-        _default_guard(self.argv, program_allow)   # 白名单：在 fork 之前拒绝
+        check_program(self.argv, program_allow)   # 白名单：在 fork 之前拒绝
         if guard is not None:
             guard(self.argv)
         self.cols, self.rows = max(2, int(cols)), max(1, int(rows))
@@ -122,6 +261,12 @@ class PtySession:
         self.idle_seconds = float(idle_seconds)
         self.on_audit = on_audit or (lambda event, **kw: None)
         self.program_allow = program_allow
+        # forkpty 之后**不降权**：子进程继承服务进程的 uid（生产上 = root）。
+        # 这里在父进程里先取一份，用于 pty.spawn 审计（子进程里不能再安全地
+        # 做 getuid 之外的分配，所以提前算好）。
+        self.child_uid = os.getuid()
+        self.child_euid = os.geteuid()
+        self.child_is_root = self.child_euid == 0
         self.started_at = time.time()
         self.last_activity = self.started_at
         self.pid = 0
@@ -177,8 +322,13 @@ class PtySession:
                          opost=bool(attrs[1] & termios.OPOST))
         except OSError as e:
             flags = f"ERR:{e}"
+        # 子进程**保持 root**：内核操作要写 /etc、调 systemd，降权会让产品失效。
+        # 这个事实必须进审计（谁在什么时候以什么身份跑了什么脚本），
+        # 而不是只写在文档里 —— 出事时审计行是唯一能复盘的东西。
         self._audit("pty.spawn", pid=pid, argv=self.argv, cols=self.cols,
-                    rows=self.rows, cwd=cwd, term=flags)
+                    rows=self.rows, cwd=cwd, term=flags,
+                    uid=self.child_uid, euid=self.child_euid,
+                    is_root=self.child_is_root)
 
     def _audit(self, event: str, **kw) -> None:
         """审计回调绝不能让业务代码崩（db 满/关闭时静默丢弃）。"""

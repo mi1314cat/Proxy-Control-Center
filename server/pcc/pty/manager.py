@@ -25,7 +25,7 @@ import time
 
 from .. import util
 from ..exec.base import ExecError, check_argv, interpolate
-from .session import PtyError, PtySession
+from .session import PTY_TRANSPORT_ALLOW, PtyError, PtySession
 
 SESSION_PREFIX = "pty_"
 DEFAULT_TICKET_TTL = 120.0
@@ -293,12 +293,19 @@ class PtyManager:
     def create(self, *, actor: str, host: str, project_id: str, action_id: str,
                argv: list[str], env: dict, cwd: str | None = None,
                cols: int = 100, rows: int = 30,
-               host_row: dict | None = None, exec_desc: dict | None = None) -> str:
+               host_row: dict | None = None, exec_desc: dict | None = None,
+               program_allow=None) -> str:
         """开一个真终端会话，返回 session id。
 
         ``exec_desc`` 给出时（manifest 的 exec 字典）会先做路由校验：
         非交互动作一律拒绝，避免 api_pty 误把 argv/script 动作接进终端。
+
+        ``program_allow`` 透传给 ``PtySession`` 的程序白名单。默认 ``None``
+        = session 层的严格白名单（解释器只跑白名单目录下的脚本）。远端主机
+        的启动命令是 ``ssh -tt …``，由本方法自动放行传输包装 —— 放行点写在
+        这里而不是每个调用方，避免"哪天真远端 PTY 打不开"时去改白名单。
         """
+
         if exec_desc is not None:
             ensure_pty_action(exec_desc, where=f"{project_id}/{action_id}")
         if not actor:
@@ -337,11 +344,17 @@ class PtyManager:
             # 先占位再 fork：否则两个并发 create 会同时看到 live=cap-1 而越限
             self._sessions[sid] = entry
 
+        launch_allow = program_allow
+        if (launch_allow is None and launch_argv
+                and os.path.basename(launch_argv[0]) in PTY_TRANSPORT_ALLOW):
+            # 远端 PTY = 本地 forkpty 包一层 ssh -tt（由 transport 构造，不是用户输入）
+            launch_allow = PTY_TRANSPORT_ALLOW
         try:
             sess = PtySession(launch_argv, env=launch_env, cwd=launch_cwd,
                               cols=cols, rows=rows,
                               max_seconds=self.max_seconds,
                               idle_seconds=self.idle_seconds,
+                              program_allow=launch_allow,
                               on_audit=lambda ev, **kw: self._audit(
                                   actor, sid, ev, **kw))
         except (OSError, PtyError, ValueError) as e:

@@ -9,13 +9,17 @@ sys.path.insert(0, os.path.join(ROOT, "server"))
 
 from pcc.pty.manager import PtyManager  # noqa: E402
 
+#: 本文件的用例只需要一个"能跑一会儿"的进程，与程序白名单无关；
+#: F4 之后生产白名单不再允许 ``bash -c``，测试用显式旁路。
+_ALLOW = {"program_allow": False}
+
 
 class AbandonedSessionTests(unittest.TestCase):
     def test_unconsumed_ticket_session_is_reaped(self):
         mgr = PtyManager(ticket_ttl=0.05)
         sid = mgr.create(actor="qa", host="local", project_id="demo",
                          action_id="node.create",
-                         argv=["bash", "-c", "sleep 30"], env={})
+                         argv=["bash", "-c", "sleep 30"], env={}, **_ALLOW)
         mgr.issue_ticket(sid, "qa")
         entry = mgr.get(sid, "qa")
         self.assertFalse(entry.get("ticket_consumed"))
@@ -31,7 +35,7 @@ class AbandonedSessionTests(unittest.TestCase):
         mgr = PtyManager(ticket_ttl=0.05)
         sid = mgr.create(actor="qa", host="local", project_id="demo",
                          action_id="node.create",
-                         argv=["bash", "-c", "sleep 30"], env={})
+                         argv=["bash", "-c", "sleep 30"], env={}, **_ALLOW)
         ticket = mgr.issue_ticket(sid, "qa")
         mgr.consume_ticket(sid, ticket, "qa")
         time.sleep(0.15)

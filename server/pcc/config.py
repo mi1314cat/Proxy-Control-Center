@@ -102,6 +102,19 @@ class Config:
     # 感觉"用到一半突然中断"，这里默认放宽到 1 小时空闲 / 8 小时上限。
     pty_idle_seconds: int = env_int("PCC_PTY_IDLE", 3600)
     pty_max_seconds: int = env_int("PCC_PTY_MAX", 8 * 3600)
+    # PTY 白名单目录：解释器（bash/sh/…）只允许执行这些根目录下的脚本。
+    # 冒号分隔；原项目源码目录（PCC_LOCAL_SCRIPTS_BASE）总会自动追加。
+    pty_script_roots: str = env(
+        "PCC_PTY_SCRIPT_ROOTS",
+        "/root/catmi:/opt/proxy-control-center:/var/lib/proxy-control-center/projects")
+
+    # HTTP 并发上限（未认证 DoS 的第一道闸；超限直接 503 + Retry-After）
+    max_concurrency: int = env_int("PCC_MAX_CONCURRENCY", 64)
+    max_conn_per_ip: int = env_int("PCC_MAX_CONN_PER_IP", 16)
+    busy_retry_after: int = env_int("PCC_BUSY_RETRY_AFTER", 1)
+
+    # WebSocket Origin 白名单（同源之外的额外允许来源，逗号分隔）
+    allowed_origins: str = env("PCC_ALLOWED_ORIGINS", "")
 
     # metrics retention (days)
     metrics_retention_days: int = env_int("PCC_METRICS_RETENTION_DAYS", 30)

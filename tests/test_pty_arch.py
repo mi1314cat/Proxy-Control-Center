@@ -9,9 +9,12 @@
 与配额/票据/清扫、ws.py 的帧校验与 101 握手。
 """
 import os
+import re
+import shutil
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -28,6 +31,18 @@ from pcc.pty.manager import (PtyCapExceeded, PtyDenied, PtyKindDenied,  # noqa: 
                              audit_routes, ensure_pty_action, ensure_runner_action,
                              is_interactive_kind, route_for)
 from pcc.pty.session import PtyError, PtySession, _default_guard  # noqa: E402
+
+
+def _pty(argv, **kwargs):
+    """测试专用：显式关闭 PTY 程序白名单（``program_allow=False``）。
+
+    这些用例验证的是**终端语义**（winsize / ^C / 退出码 / EIO / 信号处置），
+    需要跑任意 shell 片段；生产路径永远不传 ``program_allow=False``。
+    白名单规则本身由 ``tests/test_pty_whitelist.py`` 钉住。
+    """
+    kwargs.setdefault("program_allow", False)
+    return PtySession(argv, **kwargs)
+
 
 MANIFEST_DIR = os.path.join(ROOT, "manifests")
 
@@ -189,41 +204,65 @@ class RouteClassificationTests(unittest.TestCase):
         self.assertIn(("demo", "mystery"), hard)           # 未知 kind
 
     def test_every_pty_action_builds_a_launchable_argv(self):
-        """13 个 pty 动作的 argv 都要过 PTY 白名单，且远端必须 ssh -tt。"""
+        """pty 动作的 argv 都要过 PTY 白名单，且远端必须 ssh -tt。
+
+        F4 之后白名单要求「解释器 + 白名单目录下**存在**的绝对脚本路径」，
+        所以这里在临时目录里按 argv 实际指向的路径造出同名脚本，再把
+        ``PCC_PTY_SCRIPT_ROOTS`` / ctx 指过去 —— 测的是"真实动作能被放行"，
+        不是"白名单可以放宽"。
+        """
+        from pcc.config import CONFIG
         from pcc.transport import build_pty_launch
         reg = actions.Registry(MANIFEST_DIR)
         mgr = PtyManager()
-        ctx = {"_scripts": "/opt/pcc/projects/x", "_install_dir": "/opt/x"}
-        for proj in reg.projects():
-            for act in proj.actions():
-                if route_for(act.exec) != "pty":
-                    continue
-                clean = {k: (v.get("default") if isinstance(v, dict) else "")
-                         for k, v in act.params.items()}
-                try:
-                    argv, _env = mgr.build_argv(act, clean, ctx=ctx)
-                except PtyDenied:
-                    # 需要必填参数的动作（node.create 的 name 等）跳过 argv 构造，
-                    # 但路由与 exec 形态已经在上一条测试里覆盖
-                    self.assertTrue(act.params)
-                    continue
-                _default_guard(argv, None)          # 白名单必须放行
-                local_argv, _, _ = build_pty_launch(
-                    {"id": "h", "name": "l"}, argv, {}, None)
-                self.assertEqual(local_argv[0], argv[0])
-                remote_argv, remote_env, _ = build_pty_launch(
-                    {"id": "h", "name": "rn", "address": "127.0.0.1",
-                     "transport": "ssh", "ssh_user": "root"}, argv, {}, None)
-                self.assertEqual(remote_argv[0], "ssh")
-                self.assertIn("-tt", remote_argv)
-                self.assertNotIn("-T", remote_argv)
-                self.assertEqual(remote_env, {})
+        tmp = tempfile.mkdtemp(prefix="pcc-ptyroots-")
+        scripts_base = os.path.join(tmp, "projects", "x")
+        install_dir = os.path.join(tmp, "install")
+        ctx = {"_scripts": scripts_base, "_install_dir": install_dir}
+        old_roots = CONFIG.pty_script_roots
+        CONFIG.pty_script_roots = tmp
+        try:
+            checked = 0
+            for proj in reg.projects():
+                for act in proj.actions():
+                    if route_for(act.exec) != "pty":
+                        continue
+                    clean = {k: (v.get("default") if isinstance(v, dict) else "")
+                             for k, v in act.params.items()}
+                    try:
+                        argv, _env = mgr.build_argv(act, clean, ctx=ctx)
+                    except PtyDenied:
+                        # 需要必填参数的动作（node.create 的 name 等）跳过 argv
+                        # 构造，但路由与 exec 形态已经在上一条测试里覆盖
+                        self.assertTrue(act.params)
+                        continue
+                    for item in argv:
+                        if os.path.isabs(item) and item.startswith(tmp):
+                            os.makedirs(os.path.dirname(item), exist_ok=True)
+                            with open(item, "w", encoding="utf-8") as fh:
+                                fh.write("#!/bin/bash\nexit 0\n")
+                    _default_guard(argv, None)          # 白名单必须放行
+                    checked += 1
+                    local_argv, _, _ = build_pty_launch(
+                        {"id": "h", "name": "l"}, argv, {}, None)
+                    self.assertEqual(local_argv[0], argv[0])
+                    remote_argv, remote_env, _ = build_pty_launch(
+                        {"id": "h", "name": "rn", "address": "127.0.0.1",
+                         "transport": "ssh", "ssh_user": "root"}, argv, {}, None)
+                    self.assertEqual(remote_argv[0], "ssh")
+                    self.assertIn("-tt", remote_argv)
+                    self.assertNotIn("-T", remote_argv)
+                    self.assertEqual(remote_env, {})
+            self.assertGreater(checked, 0, "没有一条 pty 动作被真正校验")
+        finally:
+            CONFIG.pty_script_roots = old_roots
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 # =========================================================================== 真 PTY
 class PtySessionArchTests(unittest.TestCase):
     def test_prompt_input_and_exit_code(self):
-        sess = PtySession(["/bin/bash", "-c",
+        sess = _pty(["/bin/bash", "-c",
                            'read -p "n? " x; echo got=$x; exit 7'])
         try:
             buf, done, _ = _pump(sess)
@@ -238,7 +277,7 @@ class PtySessionArchTests(unittest.TestCase):
             sess.close()
 
     def test_ansi_passthrough_not_stripped(self):
-        sess = PtySession(["/bin/bash", "-c",
+        sess = _pty(["/bin/bash", "-c",
                            r'printf "\033[32mGREEN\033[0m\n"; stty -a | head -1'])
         try:
             buf, done, _ = _read_all(sess)
@@ -251,7 +290,7 @@ class PtySessionArchTests(unittest.TestCase):
         """方向键/退格必须由终端行编辑处理，而不是原样写进脚本输入。"""
         script = 'read -e x; printf "GOT[%s]\\n" "$x"'
         # 退格：abX + DEL 应该变成 ab
-        sess = PtySession(["/bin/bash", "-c", script])
+        sess = _pty(["/bin/bash", "-c", script])
         try:
             buf, done, _ = _pump(sess)
             self.assertTrue(_wait(lambda: not sess.running or b"" in buf))
@@ -264,7 +303,7 @@ class PtySessionArchTests(unittest.TestCase):
         finally:
             sess.close()
         # 方向键：ac + ← + b 应该变成 abc
-        sess = PtySession(["/bin/bash", "-c", script])
+        sess = _pty(["/bin/bash", "-c", script])
         try:
             buf, done, _ = _pump(sess)
             time.sleep(0.3)
@@ -275,7 +314,7 @@ class PtySessionArchTests(unittest.TestCase):
             sess.close()
 
     def test_ctrl_c_becomes_sigint(self):
-        sess = PtySession(["/bin/bash", "-c",
+        sess = _pty(["/bin/bash", "-c",
                            'trap \'echo GOT_INT; exit 130\' INT; '
                            'echo ready; while :; do sleep 0.1; done'])
         try:
@@ -290,7 +329,7 @@ class PtySessionArchTests(unittest.TestCase):
             sess.close()
 
     def test_terminating_signal_is_captured(self):
-        sess = PtySession(["/bin/bash", "-c", "echo up; exec sleep 30"])
+        sess = _pty(["/bin/bash", "-c", "echo up; exec sleep 30"])
         try:
             buf, done, _ = _pump(sess)
             self.assertTrue(_wait(lambda: b"up" in buf))
@@ -303,7 +342,7 @@ class PtySessionArchTests(unittest.TestCase):
             sess.close()
 
     def test_resize_is_reported_by_stty_size(self):
-        sess = PtySession(["/bin/bash", "-c",
+        sess = _pty(["/bin/bash", "-c",
                            'for i in 1 2 3 4 5 6 7 8 9 10; do stty size; sleep 0.2; done'],
                           cols=100, rows=30)
         try:
@@ -319,7 +358,7 @@ class PtySessionArchTests(unittest.TestCase):
 
     def test_resize_storm_is_coalesced(self):
         """浏览器每像素一次 resize 不能变成 TIOCSWINSZ/SIGWINCH 风暴。"""
-        sess = PtySession(["/bin/bash", "-c", "sleep 2"])
+        sess = _pty(["/bin/bash", "-c", "sleep 2"])
         try:
             for i in range(200):
                 sess.resize(60 + (i % 40), 20 + (i % 10))
@@ -335,7 +374,7 @@ class PtySessionArchTests(unittest.TestCase):
             sess.close()
 
     def test_idle_limit_kills_and_records_reason(self):
-        sess = PtySession(["/bin/bash", "-c", "sleep 30"],
+        sess = _pty(["/bin/bash", "-c", "sleep 30"],
                           idle_seconds=0.3, max_seconds=60)
         try:
             buf, done, _ = _pump(sess)
@@ -348,7 +387,7 @@ class PtySessionArchTests(unittest.TestCase):
             sess.close()
 
     def test_close_is_idempotent_and_leaves_no_zombie(self):
-        sess = PtySession(["/bin/bash", "-c", "sleep 30"])
+        sess = _pty(["/bin/bash", "-c", "sleep 30"])
         pid = sess.pid
         sess.close()
         master = sess.master
@@ -368,14 +407,19 @@ class PtySessionArchTests(unittest.TestCase):
                      ["/usr/bin/curl", "http://x"]):
             with self.assertRaises(PtyError, msg=argv):
                 PtySession(argv)
-        # 白名单放行解释器与脚本
-        _default_guard(["/bin/bash", "-c", "true"], None)
+        # F4：解释器**不能**再直接执行任意命令（-c 是任意命令开关）
+        with self.assertRaises(PtyError):
+            _default_guard(["/bin/bash", "-c", "true"], None)
+        # 直接执行脚本仍然放行（内核菜单就是这么起的）
         _default_guard(["/opt/proj/uninstall.sh"], None)
-        _default_guard(["ssh", "-tt", "root@h", "bash"], None)
+        # 裸 ssh 不在默认白名单里：只有 transport（-tt）显式放行才允许
+        with self.assertRaises(PtyError):
+            _default_guard(["ssh", "-tt", "root@h", "bash"], None)
+        _default_guard(["ssh", "-tt", "root@h", "bash"], {"ssh"})
 
     def test_exit_status_survives_alternate_pump_caller(self):
         """pump 结束后 exit_code 已就绪；wait_for_exit 幂等可再次确认。"""
-        sess = PtySession(["/bin/bash", "-c", "exit 5"])
+        sess = _pty(["/bin/bash", "-c", "exit 5"])
         try:
             buf, done, _ = _pump(sess)
             self.assertTrue(done.wait(5))
@@ -410,10 +454,22 @@ class PtyManagerArchTests(unittest.TestCase):
                               on_event=lambda ev, data: self.events.append((ev, data)))
 
     def _create(self, argv=None, **kw):
+        """开一个测试会话。
+
+        解释器 + ``-c`` 的用例显式传 ``program_allow=False``（测试专用旁路：
+        生产白名单不允许 ``bash -c``）；其余 argv（例如 ``/bin/rm``）保持
+        **默认白名单**，这样"白名单在前 fork 之前就拒绝"仍然会被这条路径测到
+        （``test_spawn_failure_rolls_back_slot`` 依赖它变成 PtySpawnError）。
+        """
+        argv = argv or ["/bin/bash", "-c", "sleep 5"]
+        if "program_allow" not in kw:
+            base = os.path.basename(str(argv[0]))
+            kw["program_allow"] = False if base in (
+                "bash", "sh", "dash", "zsh", "ksh") else None
         return self.mgr.create(
             actor=kw.pop("actor", "admin"), host="local",
             project_id="demo", action_id="node.create",
-            argv=argv or ["/bin/bash", "-c", "sleep 5"], env={}, **kw)
+            argv=argv, env={}, **kw)
 
     def test_cap_has_specific_error_type(self):
         ids = []
@@ -440,7 +496,7 @@ class PtyManagerArchTests(unittest.TestCase):
                 ok.append(mgr.create(
                     actor="admin", host="local", project_id="demo",
                     action_id="node.create",
-                    argv=["/bin/bash", "-c", "sleep 3"], env={}))
+                    argv=["/bin/bash", "-c", "sleep 3"], env={}, program_allow=False))
             except PtyCapExceeded:
                 denied.append(i)
             except Exception as e:  # noqa: BLE001
@@ -482,13 +538,14 @@ class PtyManagerArchTests(unittest.TestCase):
         with self.assertRaises(PtyKindDenied):
             self.mgr.create(actor="admin", host="local", project_id="xray",
                             action_id="service.start",
-                            argv=["/bin/bash", "-c", "true"], env={},
+                            argv=["/bin/bash", "-c", "true"], env={}, program_allow=False,
                             exec_desc={"kind": "builtin", "name": "service_start"})
         # 被拒绝的会话不能占配额
         self.assertEqual(self.mgr.list_for("admin"), [])
         sid = self.mgr.create(actor="admin", host="local", project_id="xray",
                               action_id="node.delete",
                               argv=["/bin/bash", "-c", "true"], env={},
+                              program_allow=False,
                               exec_desc={"kind": "pty", "steps": ["delete"]})
         self.mgr.close(sid, "admin")
 
@@ -550,7 +607,7 @@ class PtyManagerArchTests(unittest.TestCase):
     def test_sweep_of_dead_session_and_history(self):
         sid = self.mgr.create(actor="admin", host="local", project_id="demo",
                               action_id="node.create",
-                              argv=["/bin/bash", "-c", "exit 3"], env={})
+                              argv=["/bin/bash", "-c", "exit 3"], env={}, program_allow=False)
         sess = self.mgr.get(sid, "admin")["session"]
         buf, done, _ = _pump(sess)
         self.assertTrue(done.wait(5))
