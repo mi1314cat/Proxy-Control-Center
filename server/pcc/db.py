@@ -351,7 +351,9 @@ CREATE INDEX IF NOT EXISTS idx_tickets_exp ON subscription_tickets(expires_at);
 -- ===== 登录失败限速（v8）================================================
 -- 按 **来源 IP** 计数，与 users.fail_count（按用户）并行：只锁用户的话，
 -- 撞库者换个用户名就能继续试；只锁 IP 的话，NAT 后面的正常用户会被同僚连累，
--- 所以两者都留、阈值不同（IP 阈值更高）。成功登录会清空该 IP 的计数。
+-- 所以两者都留、阈值不同（**IP 阈值必须低于账号阈值**：单个 IP 先锁自己，
+-- 陌生 IP 才不会把管理员账号锁死；见 docs/24 §B 与 config.login_ip_max_failures）。
+-- 成功登录会清空该 IP 的计数。
 CREATE TABLE IF NOT EXISTS login_failures (
   ip           TEXT PRIMARY KEY,
   fails        INTEGER NOT NULL DEFAULT 0,

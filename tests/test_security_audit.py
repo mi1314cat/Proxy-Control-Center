@@ -432,13 +432,42 @@ class TerminalLifecycleTest(AuditBase):
 
 # --------------------------------------------------------------------------- F
 class LoginThrottleTest(AuditBase):
+    """登录限速：**单个 IP 先锁自己，管理员账号不被陌生 IP 锁死**。
+
+    这是「限速被反向利用」这条高风险的回归门禁（docs/24 §B）：攻击者对着
+    ``admin`` 连错若干次，如果先触发的是**账号**锁，真管理员就被一个陌生 IP
+    关在门外 15 分钟。所以 IP 阈值必须**低于**账号阈值。
+
+    历史：sec-audit 分支原本是进程内 LoginThrottle（阈值 6），合并进主线后
+    改为 DB 版（``login_failures`` 表 + ``PCC_LOGIN_IP_*``）。这里**从 CONFIG
+    取阈值**而不是硬编码 6，原因有二：
+      1. 阈值是运维可配的（env），硬编码会让改过配置的环境误红；
+      2. 硬编码 6 无法阻止「把 PCC_LOGIN_IP_MAX_FAILURES 改回 10」这种
+         静默退化 —— 断言 IP<账号 才是真正的不变量。
+    """
+
     def test_ip_lock_protects_admin_account(self):
+        from pcc.config import CONFIG
+        ip_max = int(CONFIG.login_ip_max_failures)
+        acc_max = int(CONFIG.login_max_failures)
+        # 不变量：IP 阈值必须低于账号阈值，否则单 IP 能在账号锁之前先把账号锁死。
+        self.assertLess(
+            ip_max, acc_max,
+            "PCC_LOGIN_IP_MAX_FAILURES 必须 < PCC_LOGIN_MAX_FAILURES，"
+            "否则陌生 IP 能把管理员账号锁死（docs/24 §B）")
         self.make_user()
-        # 单个 IP 连续失败：触发 IP 锁（阈值 6 < 账号锁 8）
-        for _ in range(6):
-            st, _ = self.login_raw("admin", "wrong-password", ip="192.0.2.9")
+        ip = "192.0.2.9"
+        for _ in range(ip_max):
+            st, _ = self.login_raw("admin", "wrong-password", ip=ip)
             self.assertEqual(st, 401)
-        st, out = self.login_raw("admin", PW, ip="192.0.2.9")
+        # 账号本身没被锁：失败次数还没到账号阈值，locked_until 为空。
+        row = self.db.q1(
+            "SELECT fail_count, locked_until FROM users WHERE username='admin'")
+        self.assertFalse(row["locked_until"],
+                         "账号不应被单个 IP 的失败锁死，锁应该落在 IP 上")
+        self.assertLess(int(row["fail_count"] or 0), acc_max)
+        # 同一个 IP 即使拿正确密码也被限速（锁的是来源地址）
+        st, out = self.login_raw("admin", PW, ip=ip)
         self.assertEqual(st, 429, f"该 IP 应被限速，实际 {st} {out}")
         self.assertEqual(out["error"]["code"], "ip_locked")
         # 管理员换一个 IP 仍然能登录（账号没有被锁死）
@@ -448,6 +477,10 @@ class LoginThrottleTest(AuditBase):
         n = self.db.scalar(
             "SELECT COUNT(*) FROM audit WHERE action='auth.login.ip_locked'", (), 0)
         self.assertGreaterEqual(int(n or 0), 1)
+        # 锁状态落在 DB（login_failures）而不是进程内存：重启不清零。
+        row = self.db.q1("SELECT locked_until, fails FROM login_failures WHERE ip=?", (ip,))
+        self.assertIsNotNone(row, "IP 锁必须写进 login_failures 表（DB 版限速）")
+        self.assertGreater(float(row["locked_until"] or 0), 0)
 
 
 class SshFieldInjectionTest(AuditBase):
