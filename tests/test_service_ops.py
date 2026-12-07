@@ -426,6 +426,11 @@ class RecordAuditAndSnapshotTest(unittest.TestCase):
 class KernelServiceEndpointTest(_FakeKctlBase):
     def setUp(self):
         super().setUp()
+        # 端点现在会按**部署角色**校验能力（安全审计 B6）：这里显式声明本实例
+        # 是 server，否则 role.current() 会因 PCC_ROLE 为空而拒绝服务。
+        from pcc.config import CONFIG
+        self._old_role = CONFIG.role
+        CONFIG.role = "server"
         self.db = _DbStub(core_row={"service_name": "sing-box.service",
                                     "project_id": "sing-box", "role": "server"})
         from pcc import kernelcli
@@ -438,6 +443,8 @@ class KernelServiceEndpointTest(_FakeKctlBase):
 
     def tearDown(self):
         from pcc import kernelcli
+        from pcc.config import CONFIG
+        CONFIG.role = self._old_role
         for k, v in self._env_keys.items():
             if v is None:
                 os.environ.pop(k, None)

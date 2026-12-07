@@ -337,7 +337,10 @@ class AuditTests(Base):
         db = self._db()
         out = ku.start("hysteria2", to="latest", actor="alice", ip="127.0.0.1", db=db)
         self.wait_job("hysteria2", out["job_id"])
-        rows = [dict(r) for r in db.q("SELECT actor, action, target, result FROM audit ORDER BY ts")]
+        # 加 id 兜底：start 与终态两条审计可能落在同一微秒，只按 ts 排序在
+        # SQLite 里不稳定（全量跑时偶发把 start 当成"终态"断言失败）。
+        rows = [dict(r) for r in db.q(
+            "SELECT actor, action, target, result FROM audit ORDER BY ts, id")]
         actions = [r["action"] for r in rows]
         self.assertIn("kernel.upgrade.start", actions)
         self.assertTrue(any(a.startswith("kernel.upgrade.rolled_back") for a in actions), actions)

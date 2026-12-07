@@ -123,6 +123,12 @@ class ClientCannotDoServerWorkTest(unittest.TestCase):
                 req.ctx["user"] = {"id": 1, "username": "tester", "role": "admin"}
                 return req.ctx["user"]
 
+            def require_admin(self, req):
+                user = req.ctx.get("user") or {}
+                if user.get("role") != "admin":
+                    from pcc.util import ApiError
+                    raise ApiError(403, "forbidden", "admin required")
+
             def check_csrf(self, req):
                 return None
 
