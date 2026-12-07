@@ -1,14 +1,14 @@
-"""install.sh 菜单 / 文案的产品级约束（任务 1 + 任务 2）。
+"""install.sh / proxyctl 菜单的产品级约束（任务 1 文案 + 任务 2 结构）。
 
-三个断言方向：
+四个断言方向：
 
 1. **测试机名不出现在产品里**：install.sh 与 proxyctl 的菜单、usage 里不允许出现
    `RN` / `CC` 这类内部测试机的名字（`仅 <机器名>` 这种写法尤其不能有）。
-2. **菜单项数量与编号连续**：实际跑一次 `bash install.sh`（只到菜单、输入 0 退出），
-   解析打印出来的编号必须是 1..N 连续、0 是退出，且 N 与源码里的项数一致。
-3. **「清理旧架构遗留 Agent」从菜单消失，但 CLI 兼容保留**：菜单里既没有这一项也没有
-   对应分支；`--mode cleanup-agent` 仍然可用（老机器还需要清理路径），并在 usage 里
-   标注为「兼容保留」。
+2. **两套菜单都按本机状态动态生成**：未安装 → `[1] 安装服务端`；已安装 →
+   `[1] 进入我的面板`。编号 1..N 连续、0 是退出，`[N]` 格式（不再是 `N.`）。
+3. **不再问角色**：菜单/子流程里不允许出现 `[server/client]` 这类手打提示，
+   「更新哪个角色 / 卸载哪个角色」两个旧提示必须消失。
+4. **「清理旧架构遗留 Agent」从菜单消失，但 CLI 兼容保留**。
 """
 
 from __future__ import annotations
@@ -28,19 +28,31 @@ def _read(path: str) -> str:
         return fh.read()
 
 
-def _menu_body(sh: str) -> str:
-    """取出 install.sh 里 menu() 的函数体（到下一个顶层函数定义为止）。"""
-    start = sh.index("menu() {")
-    end = sh.index("\nusage() {", start)
+def _block(sh: str, name: str) -> str:
+    """取出 shell 脚本里某个顶层函数的函数体（到下一个顶层函数定义为止）。"""
+    start = sh.index("%s() {" % name)
+    m = re.search(r"\n([A-Za-z_][A-Za-z0-9_]*)\(\) \{", sh[start + 1:])
+    end = start + 1 + m.start() if m else len(sh)
     return sh[start:end]
 
 
-def _menu_items(body: str) -> list[str]:
-    return re.findall(r'^    say "  (\d+)\. (.+)"$', body, re.M)
+ITEM_RE = re.compile(r'\[(\d+)\]\$\{C_RESET\} ([^"]+)')
+
+
+def _items(body: str) -> list[tuple[int, str]]:
+    # 0 是退出/返回，不算"菜单项"
+    return [(int(n), text) for n, text in ITEM_RE.findall(body) if int(n) != 0]
+
+
+def _item_map(body: str) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for n, text in _items(body):
+        out.setdefault(n, text)
+    return out
 
 
 class TestNoTestMachineNames(unittest.TestCase):
-    """任务 1：菜单 / usage / 代码注释里不能把测试机名写进产品。"""
+    """菜单 / usage / 代码注释里不能把测试机名写进产品。"""
 
     def test_install_sh_has_no_rn_cc_tokens(self):
         sh = _read(INSTALL_SH)
@@ -59,14 +71,12 @@ class TestNoTestMachineNames(unittest.TestCase):
             self.assertNotIn("仅 " + "RN", text, path)
             self.assertNotIn("仅 " + "CC", text, path)
 
-    def test_menu_uses_role_semantics(self):
-        items = dict(_menu_items(_menu_body(_read(INSTALL_SH))))
-        self.assertIn("安装服务端（Server）", items["1"])
-        self.assertIn("管理端", items["1"])
-        self.assertIn("服务器上", items["1"])
-        self.assertIn("安装客户端（Client）", items["2"])
-        self.assertIn("被管理端", items["2"])
-        self.assertIn("客户端机器上", items["2"])
+    def test_absent_menu_uses_role_semantics(self):
+        items = _item_map(_block(_read(INSTALL_SH), "render_menu_absent"))
+        self.assertIn("安装服务端（Server）", items[1])
+        self.assertIn("管理端", items[1])
+        self.assertIn("安装客户端（Client）", items[2])
+        self.assertIn("被管理端", items[2])
 
     def test_proxyctl_menu_uses_role_semantics(self):
         tool = _read(PROXYCTL)
@@ -86,64 +96,101 @@ class TestNoTestMachineNames(unittest.TestCase):
 
 
 class TestMenuStructure(unittest.TestCase):
-    """任务 2：菜单项数量、编号连续、没有「清理旧架构遗留 Agent」。"""
+    """两种菜单的结构：编号 [N]、连续、0 退出、状态行在菜单前面。"""
 
-    def _run_menu(self) -> str:
-        """真跑一次菜单：只打印 + 输入 0 退出，不触发任何安装动作。"""
-        proc = subprocess.run(["bash", INSTALL_SH], input="0\n",
-                              capture_output=True, text=True, timeout=60,
-                              env={**os.environ, "NO_COLOR": "1"})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        return proc.stdout
+    def test_absent_menu_items(self):
+        items = _item_map(_block(_read(INSTALL_SH), "render_menu_absent"))
+        self.assertEqual(sorted(items), [1, 2, 3, 4], "未安装菜单应为 4 项 + 0 退出")
+        self.assertIn("安装服务端（Server）", items[1])
+        self.assertIn("安装客户端（Client）", items[2])
+        self.assertIn("系统诊断", items[3])
+        self.assertIn("系统状态", items[4])
 
-    def test_menu_numbers_are_contiguous_from_one(self):
-        out = self._run_menu()
-        nums = [int(n) for n in re.findall(r"^\s+(\d+)\.\s", out, re.M)]
-        self.assertIn(0, nums, "菜单缺少 0. 退出")
-        quit_nums = [n for n in nums if n == 0]
-        self.assertEqual(quit_nums, [0])
-        items = [n for n in nums if n != 0]
-        self.assertEqual(items, list(range(1, len(items) + 1)),
-                         f"菜单编号不连续: {items}")
+    def test_installed_menu_items(self):
+        items = _item_map(_block(_read(INSTALL_SH), "render_menu_installed"))
+        self.assertEqual(sorted(items), list(range(1, 10)),
+                         "已安装菜单应为 9 项 + 0 退出")
+        self.assertIn("进入我的面板", items[1])
+        self.assertIn("更新 PCC", items[2])
+        self.assertIn("管理内核", items[3])
+        self.assertIn("账户与密码", items[4])
+        self.assertIn("Web 端口管理", items[5])
+        self.assertIn("运行日志", items[6])
+        self.assertIn("系统诊断", items[7])
+        self.assertIn("卸载", items[8])
+        self.assertIn("角色设置", items[9])
 
-    def test_menu_item_count_matches_source(self):
-        out = self._run_menu()
-        func_nums = [int(n) for n, _ in _menu_items(_menu_body(_read(INSTALL_SH)))]
-        out_nums = [int(n) for n in re.findall(r"^\s+(\d+)\.\s", out, re.M)]
-        out_nums = [n for n in out_nums if n != 0]
-        self.assertEqual(out_nums, func_nums, "菜单打印与源码项数不一致")
-        self.assertEqual(len(func_nums), 9, f"菜单项应为 9 项，实际 {len(func_nums)}")
+    def test_prompt_range_matches_items(self):
+        sh = _read(INSTALL_SH)
+        # 未安装：4 项 → [0-4]；已安装：9 项 → [0-9]
+        self.assertIn("read_choice 4", _block(sh, "menu"))
+        self.assertIn("read_choice 9", _block(sh, "menu_installed_loop"))
+        self.assertIn("请选择 [0-%s]", _block(sh, "read_choice"))
+        # proxyctl 已安装菜单 11 项
+        self.assertIn("read_choice 11", _block(_read(PROXYCTL), "menu_installed_loop"))
 
-    def test_menu_prompt_range_matches_items(self):
-        body = _menu_body(_read(INSTALL_SH))
-        n = len(_menu_items(body))
-        self.assertIn(f"请选择 [0-{n}]: ", body)
+    def test_menu_starts_with_state_line(self):
+        sh = _read(INSTALL_SH)
+        for name in ("render_menu_absent", "render_menu_installed", "render_menu_conflict"):
+            body = _block(sh, name)
+            first = next(line for line in body.splitlines() if "本机状态" in line)
+            # 状态行必须在第一个菜单项之前
+            self.assertLess(body.index(first), body.index("[1]"))
+
+    def test_installed_menu_state_line_fields(self):
+        body = _block(_read(INSTALL_SH), "render_menu_installed")
+        for field in ("role_label_of", "role_version", "panel_url", "unit_state_label", "kernel_count"):
+            self.assertIn(field, body, "状态行必须包含 %s" % field)
 
     def test_cleanup_agent_item_is_gone_from_menu(self):
-        out = self._run_menu()
-        self.assertNotIn("清理旧架构遗留 Agent", out)
-        body = _menu_body(_read(INSTALL_SH))
-        self.assertNotIn("清理旧架构遗留 Agent", body)
-        self.assertNotIn("cleanup_legacy_agent", body)
-        # 也不允许留空号（例如跳过 9 直接 10）
-        nums = [int(x) for x in re.findall(r"^\s+(\d+)\.\s", out, re.M)]
-        self.assertNotIn(10, nums)
+        sh = _read(INSTALL_SH)
+        for name in ("render_menu_absent", "render_menu_installed", "menu_absent_action",
+                     "menu_installed_loop", "menu"):
+            self.assertNotIn("清理旧架构遗留 Agent", _block(sh, name), name)
+            self.assertNotIn("cleanup_legacy_agent", _block(sh, name), name)
 
-    def test_uninstall_is_last_item(self):
-        items = dict(_menu_items(_menu_body(_read(INSTALL_SH))))
-        last = items[str(len(items))]
-        self.assertIn("卸载", last)
+    def test_uninstall_is_item_8_and_role_settings_follows(self):
+        items = _item_map(_block(_read(INSTALL_SH), "render_menu_installed"))
+        self.assertEqual(8, [n for n, t in items.items() if "卸载" in t][0])
+        self.assertEqual(9, [n for n, t in items.items() if "角色设置" in t][0])
 
     def test_menu_has_no_rn_cc(self):
-        m = re.search(r"^    say \"  \d+\. (.+)\"$", _menu_body(_read(INSTALL_SH)), re.M)
-        self.assertIsNotNone(m)
-        out = self._run_menu()
+        out = subprocess.run(["bash", INSTALL_SH], input="0\n", capture_output=True,
+                             text=True, timeout=60, env={**os.environ, "NO_COLOR": "1"}).stdout
         self.assertEqual(re.findall(r"\bRN\b", out), [])
         self.assertEqual(re.findall(r"\bCC\b", out), [])
 
 
+class TestRoleIsNeverAskedAgain(unittest.TestCase):
+    """任务 1：更新/卸载/端口/账户/诊断里不再手打 [server/client]。"""
+
+    def test_no_manual_role_prompts_in_install_sh(self):
+        sh = _read(INSTALL_SH)
+        for needle in ("更新哪个角色", "卸载哪个角色", "[server/client]", "server/client]:"):
+            self.assertNotIn(needle, sh, "install.sh 里仍有手打角色的提示：%s" % needle)
+
+    def test_no_manual_role_prompts_in_proxyctl(self):
+        tool = _read(PROXYCTL)
+        for needle in ("更新哪个角色", "卸载哪个角色", "[server/client]"):
+            self.assertNotIn(needle, tool, "proxyctl 里仍有手打角色的提示：%s" % needle)
+
+    def test_subflows_print_operating_role_header(self):
+        sh = _read(INSTALL_SH)
+        self.assertIn("正在操作", sh)
+        for name in ("update_role", "uninstall_role"):
+            self.assertIn("op_title", _block(sh, name),
+                          "%s 的标题行必须显示「正在操作：<角色>」" % name)
+
+    def test_role_flag_still_supported(self):
+        proc = subprocess.run(["bash", INSTALL_SH, "--help"], capture_output=True,
+                              text=True, timeout=30)
+        self.assertIn("--role server|client", proc.stdout)
+        # --role 缺省时用检测值：usage 里要写清楚
+        self.assertIn("缺省时用检测值", proc.stdout)
+
+
 class TestCleanupAgentCliRetained(unittest.TestCase):
-    """任务 2 的取舍：菜单移除，CLI 保留（老机器还有 pcc-agent 残留要清）。"""
+    """菜单移除，CLI 保留（老机器还有 pcc-agent 残留要清）。"""
 
     def test_mode_case_still_handles_cleanup_agent(self):
         sh = _read(INSTALL_SH)

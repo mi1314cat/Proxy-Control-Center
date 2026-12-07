@@ -69,9 +69,17 @@
 | 3 | 一次性 | ✅ | 第二次请求 410 `already_used`；并发时只有一个请求能成功（原子 ready→used） |
 | 4 | TLS 指纹 | ✅ | `pcc-pull --pin <sha256>`：指纹不符直接拒绝 |
 
-## 6. 单测覆盖（136 个）
+## 6. 单测覆盖（1799 个）
 
 `python3 -m unittest discover -s tests` → **OK**
+
+本轮（菜单状态感知 + 角色记忆）新增/重写：
+
+| 文件 | 项数 | 覆盖 |
+|---|---|---|
+| `tests/test_role_detect.py` | 33 | 角色检测四来源、来源冲突、`--role`/`PCC_CTL_ROLE` 覆盖、`--mode update` 缺省角色、检测不写元数据 |
+| `tests/test_menu_state.py` | 32 | 已装/未装两种菜单全文、数字选择校验、状态行（版本/地址/运行态/内核数）、仅回环/局域网/公网三套访问文案、「更新不再问角色」 |
+| `tests/test_install_menu.py` | 26 | 菜单编号 `[N]` 连续、0 退出、无 `[server/client]` 手打提示、测试机名不外泄、CLI 兼容保留 |
 
 重点用例：manifest 契约、参数校验（含 `dry_run` 布尔真值回归）、执行器 argv/白名单/超时、
 `host_reachable` 的 dict/`sqlite3.Row` 双形态、PTY 会话字节与退出码、客户端适配器失败隔离、

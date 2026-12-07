@@ -7,6 +7,10 @@
 # 不安装、不修改、不卸载四个代理内核 —— 那些由 Web UI 通过原生脚本按需调用。
 #
 # 两个角色互斥：一台机器只允许装其中一个（除非显式 --force-role-switch）。
+#
+# 角色不再"每次问一遍"：已安装角色从安装本身留下的事实推断（systemd 单元 /
+# BUILD_INFO 的 role= / server.env|client.env 的 PCC_ROLE=），多来源冲突才让
+# 用户用数字选一次；菜单按本机状态动态生成（装过 → 第一项就是"进入我的面板"）。
 set -uo pipefail
 
 PCC_VERSION="0.2.0"
@@ -16,6 +20,8 @@ REPO_URL="https://github.com/${REPO_SLUG}"
 
 # ---------------------------------------------------------------- defaults
 ROLE="${PCC_ROLE:-}"
+ROLE_OVERRIDE=""               # --role / 菜单「角色设置」显式指定的角色（不落盘）
+ROLE_SOURCE="detect"           # detect | flag | menu（仅用于提示，不是元数据）
 # 监听地址：默认**不预设**，由 resolve_bind 决定（交互式询问 / 非交互式默认回环）。
 # 两个来源，后者供非交互安装覆盖默认值：
 #   --bind ADDR      显式地址（BIND_SOURCE=flag）
@@ -81,11 +87,18 @@ EOF
 need_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "请用 root 运行（sudo bash install.sh）"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# 确认框也用数字：1=是，2=否（默认否）。旧脚本喂 "y" 仍然认，但不再宣传。
 confirm() {
   [[ "$ASSUME_YES" == 1 ]] && return 0
   local prompt="${1:-继续？}" ans
-  read -r -p "  $prompt [y/N]: " ans || return 1
-  [[ "$ans" == y || "$ans" == Y || "$ans" == yes ]]
+  say "  $prompt"
+  say "   ${C_ACC}[1]${C_RESET} 是    ${C_ACC}[2]${C_RESET} 否（默认）"
+  printf '  请选择 [1/2]: '
+  read -r ans || return 1
+  case "$ans" in
+    1|y|Y|yes) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # ---------------------------------------------------------------- 监听地址（暴露面）
@@ -306,6 +319,356 @@ role_paths() {
   esac
   OTHER_UNIT="pcc-client.service"; OTHER_ROLE="client"
   [[ "$ROLE" == "client" ]] && { OTHER_UNIT="pcc-server.service"; OTHER_ROLE="server"; }
+}
+
+# ---------------------------------------------------------------- 角色检测（从安装事实推断）
+# 设计取舍：**不新增一份角色元数据**。已安装角色只从安装本身留下的三类事实推断：
+#
+#   1) systemd 单元  /etc/systemd/system/pcc-server.service | pcc-client.service
+#   2) 安装根        /opt/proxy-control-center{,-client}/BUILD_INFO 的 role=
+#   3) 环境文件      /etc/proxy-control-center{,-client}/{server,client}.env 的 PCC_ROLE=
+#
+# 多个来源**互相印证**时直接用；来源之间给出**不同角色** = 冲突，交给用户用数字
+# 选一次（绝不按优先级猜，猜错的代价是"更新/卸载到错角色"）。
+#
+# PCC_DETECT_ROOT 只给测试/演练用：把上面三类路径整体挪到临时树里（默认空 = 真实系统）。
+# 真实安装/更新/卸载写哪、装到哪，仍然只由 role_paths() 决定，不受它影响。
+DETECT_ROOT="${PCC_DETECT_ROOT:-}"
+DETECT_STATE=""                # installed | stale | conflict | absent
+DETECT_ROLE=""
+DETECT_ROLES=""
+DETECT_EVIDENCE=""
+
+role_label_of() {
+  case "$1" in
+    server) printf '服务端（Server）' ;;
+    client) printf '客户端（Client）' ;;
+    *)      printf '%s' "${1:-未知}" ;;
+  esac
+}
+
+pcc_unit_path() { printf '%s/etc/systemd/system/pcc-%s.service' "$DETECT_ROOT" "$1"; }
+pcc_root_path() {
+  case "$1" in
+    server) printf '%s/opt/proxy-control-center' "$DETECT_ROOT" ;;
+    client) printf '%s/opt/proxy-control-center-client' "$DETECT_ROOT" ;;
+  esac
+}
+pcc_etc_path() {
+  case "$1" in
+    server) printf '%s/etc/proxy-control-center' "$DETECT_ROOT" ;;
+    client) printf '%s/etc/proxy-control-center-client' "$DETECT_ROOT" ;;
+  esac
+}
+pcc_env_path() { # $1=role -> 该角色的环境文件（server.env / client.env）
+  case "$1" in
+    server) printf '%s/server.env' "$(pcc_etc_path server)" ;;
+    client) printf '%s/client.env' "$(pcc_etc_path client)" ;;
+  esac
+}
+
+env_val() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1; }
+
+# 逐条列出角色证据，一行一条：来源<TAB>角色<TAB>路径
+# 来源取值：unit（systemd 单元）/ build_info（BUILD_INFO 的 role=）/ env（*env 的 PCC_ROLE）
+pcc_role_evidence() {
+  local r f v
+  for r in server client; do
+    f="$(pcc_unit_path "$r")"
+    [[ -f "$f" ]] && printf 'unit\t%s\t%s\n' "$r" "$f"
+  done
+  for r in server client; do
+    f="$(pcc_root_path "$r")/BUILD_INFO"
+    [[ -f "$f" ]] || continue
+    v="$(env_val "$f" role)"
+    [[ -n "$v" ]] && printf 'build_info\t%s\t%s\n' "$v" "$f"
+  done
+  for f in "$(pcc_etc_path server)/server.env" "$(pcc_etc_path client)/client.env" \
+           "$(pcc_etc_path server)/client.env" "$(pcc_etc_path client)/server.env"; do
+    [[ -f "$f" ]] || continue
+    v="$(env_val "$f" PCC_ROLE)"
+    [[ -n "$v" ]] && printf 'env\t%s\t%s\n' "$v" "$f"
+  done
+}
+
+pcc_evidence_label() {
+  case "$1" in
+    unit)       printf 'systemd 单元' ;;
+    build_info) printf 'BUILD_INFO  ' ;;
+    env)        printf '环境文件    ' ;;
+    *)          printf '%s' "$1" ;;
+  esac
+}
+
+# 检测结果放在 DETECT_*：
+#   absent    没有任何证据（没装过，或彻底清干净了）
+#   installed 检测到唯一角色，且它的单元文件存在
+#   stale     检测到唯一角色，但单元文件不在（卸载保留数据后的残留）
+#   conflict  来源之间角色不一致 → 需要用户选
+pcc_detect_role() {
+  local src role path
+  DETECT_EVIDENCE="$(pcc_role_evidence)"
+  DETECT_ROLES=""
+  DETECT_ROLE=""
+  DETECT_STATE=""
+  while IFS=$'\t' read -r src role path; do
+    [[ -z "$role" ]] && continue
+    case " $DETECT_ROLES " in *" $role "*) ;; *) DETECT_ROLES="${DETECT_ROLES:+$DETECT_ROLES }$role" ;; esac
+  done <<< "$DETECT_EVIDENCE"
+  if [[ -z "$DETECT_EVIDENCE" ]]; then DETECT_STATE=absent; return 0; fi
+  case "$DETECT_ROLES" in
+    "")  DETECT_STATE=conflict; return 0 ;;                # 有证据但角色值不可识别
+    *" "*) DETECT_STATE=conflict; return 0 ;;              # 两个来源各说各的
+    *)   DETECT_ROLE="$DETECT_ROLES" ;;
+  esac
+  if [[ -f "$(pcc_unit_path "$DETECT_ROLE")" ]]; then DETECT_STATE=installed
+  else DETECT_STATE=stale
+  fi
+  return 0
+}
+
+pcc_print_evidence() {
+  local src role path
+  while IFS=$'\t' read -r src role path; do
+    [[ -z "$role" ]] && continue
+    printf '     %s  %s  %s\n' "$(pcc_evidence_label "$src")" "$(role_label_of "$role")" "$path"
+  done <<< "$DETECT_EVIDENCE"
+}
+
+# 冲突时用数字选角色：1=服务端 2=客户端。最多问 3 次，避免死循环。
+pick_role_number() { # $1=动作名（标题用）
+  local op="${1:-操作}" tries=0 ans
+  say "  ${C_WARN}检测到角色冲突：多个来源给出的角色不一致，需要你选一次。${C_RESET}"
+  say "  证据："
+  pcc_print_evidence
+  while (( tries < 3 )); do
+    tries=$((tries + 1))
+    say "   ${C_ACC}[1]${C_RESET} 服务端（Server）    ${C_ACC}[2]${C_RESET} 客户端（Client）"
+    printf '  为「%s」选择角色 [1/2]: ' "$op"
+    read -r ans || return 1
+    case "$ans" in
+      1) ROLE=server; return 0 ;;
+      2) ROLE=client; return 0 ;;
+      *) warn "无效选择：${ans:-空} —— 请输入 1 或 2" ;;
+    esac
+  done
+  return 1
+}
+
+# 需要角色的操作入口：**不再手打角色**（检测值直接用，冲突才数字选）。
+# 优先级：显式 --role / 菜单角色设置 > 唯一检测值 > 冲突时数字选一次 > 报错。
+resolve_role() { # $1=动作名
+  local op="${1:-操作}"
+  if [[ -n "$ROLE_OVERRIDE" ]]; then
+    ROLE="$ROLE_OVERRIDE"; role_paths; return 0
+  fi
+  pcc_detect_role
+  case "$DETECT_STATE" in
+    installed|stale)
+      ROLE="$DETECT_ROLE"
+      ;;
+    conflict)
+      pick_role_number "$op" || die "未选择角色，「$op」已取消"
+      ;;
+    *)
+      die "没有检测到已安装的 PCC 角色（「$op」）。先安装，或用 --role server|client 显式指定。"
+      ;;
+  esac
+  role_paths
+}
+
+set_role_override() { # $1=server|client
+  ROLE_OVERRIDE="$1"; ROLE="$1"; ROLE_SOURCE="menu"
+  ok "本次会话按 $(role_label_of "$1") 操作（不写标记文件，退出即失效）"
+}
+
+clear_role_override() { ROLE_OVERRIDE=""; ROLE_SOURCE="detect"; ok "已恢复自动检测"; }
+
+role_override_label() {
+  if [[ -n "$ROLE_OVERRIDE" ]]; then printf '手动指定 → %s' "$(role_label_of "$ROLE_OVERRIDE")"
+  else printf '自动检测 → %s' "$(role_label_of "${DETECT_ROLE:-未检测到}")"; fi
+}
+
+# 标题行：所有子流程都显示"正在操作：<角色>"，替代以前手打角色的追问
+op_title() { # $1=动作 $2=role
+  printf '  %s正在操作：%s%s   %s（%s；角色来自本机检测，不再询问）%s\n' \
+    "$C_BOLD" "$(role_label_of "$2")" "$C_RESET" "$C_DIM" "${1:-操作}" "$C_RESET"
+}
+
+# 运行态：真实问 systemd（tests 里可以把 systemctl 定义成函数来打桩）
+unit_state() { # $1=role -> active|inactive|failed|activating|unknown
+  local st
+  st="$(systemctl is-active "pcc-$1.service" 2>/dev/null || true)"
+  st="${st%%$'\n'*}"
+  printf '%s' "${st:-unknown}"
+}
+
+unit_state_label() {
+  case "$(unit_state "$1")" in
+    active)       printf '运行中' ;;
+    activating)   printf '启动中' ;;
+    deactivating) printf '停止中' ;;
+    inactive)     printf '未运行' ;;
+    failed)       printf '失败' ;;
+    *)            printf '未知' ;;
+  esac
+}
+
+role_version() { # $1=role -> BUILD_INFO / install-info 里的 version
+  local f v
+  f="$(pcc_root_path "$1")/BUILD_INFO"
+  if [[ -f "$f" ]]; then
+    v="$(env_val "$f" version)"
+    [[ -n "$v" ]] && { printf '%s' "$v"; return 0; }
+  fi
+  f="$(pcc_etc_path "$1")/install-info"
+  if [[ -f "$f" ]]; then
+    v="$(env_val "$f" version)"
+    [[ -n "$v" ]] && { printf '%s' "$v"; return 0; }
+  fi
+  printf '?'
+}
+
+# 内核清单：只认 manifest 登记的 + 安装目录**真实存在**（与 kctl 下发同一判据）。
+# 输出每行三列：id<TAB>名称<TAB>安装目录<TAB>1|0（0 = 该角色登记了但本机没装）
+kernel_scan() { # $1=manifests 根 $2=role
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$1" "$2" <<'PY'
+import glob, json, os, sys
+mdir, role = sys.argv[1], sys.argv[2]
+for f in sorted(glob.glob(os.path.join(mdir, "projects", "*.json"))):
+    try:
+        d = json.load(open(f, encoding="utf-8"))
+    except Exception:
+        continue
+    p = d.get("project") or {}
+    r = (p.get("roles") or {}).get(role) or {}
+    if not r.get("supported"):
+        continue
+    idir = (r.get("install_dir") or "").strip()
+    name = (p.get("name") or p.get("id") or "").strip()
+    print("\t".join([str(p.get("id", "")), name, idir, "1" if idir and os.path.exists(idir) else "0"]))
+PY
+}
+
+# manifests 根：安装根优先（真实部署），其次源码目录（从仓库里跑 install.sh 时）
+manifests_root() { # $1=role
+  local d here
+  here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+  for d in "$(pcc_root_path "$1")/manifests" "${SRC_DIR:-}/manifests" "$here/manifests"; do
+    [[ -n "$d" && -d "$d" ]] && { printf '%s' "$d"; return 0; }
+  done
+  printf ''
+}
+
+kernel_count() { # $1=role -> 已装内核个数
+  local role="$1" root out c=0 id name dir exists
+  root="$(manifests_root "$role")"
+  [[ -z "$root" ]] && { printf '0'; return 0; }
+  out="$(kernel_scan "$root" "$role" 2>/dev/null || true)"
+  while IFS=$'\t' read -r id name dir exists; do
+    [[ "$exists" == 1 ]] && c=$((c + 1))
+  done <<< "$out"
+  printf '%s' "$c"
+}
+
+# ---------------------------------------------------------------- 面板访问方式（真实可用）
+# 「进入我的面板」必须给出**当前真实可用**的访问方式，而不是一个猜测的地址。
+# 数据源：server.env / client.env 的 PCC_BIND / PCC_PORT / PCC_BIND_SCOPE（+ PCC_TLS_CERT
+# 决定 scheme）；运行态来自 systemctl is-active。三种绑定三套文案：
+#   仅回环 → 本机地址 + 一行 SSH 隧道命令
+#   局域网 → 内网 IP 直连
+#   公网   → 公网地址 + TLS/反代提醒
+primary_lan_addr() {
+  local line addr
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    addr="${line##* }"
+    is_private_addr "$addr" && { printf '%s' "$addr"; return 0; }
+  done < <(detect_lan_addrs)
+  # 没有私有地址就用第一个非回环地址（公网 IP 也行）
+  detect_lan_addrs | head -1 | awk '{print $NF}'
+}
+
+access_host() { # $1=bind $2=scope -> 展示/命令里用的主机名
+  local bind="${1:-}" scope="${2:-}" ip
+  if [[ -n "${PCC_ACCESS_HOST:-}" ]]; then printf '%s' "$PCC_ACCESS_HOST"; return 0; fi
+  case "$bind" in
+    127.*|"::1"|"[::1]"|localhost|"") 
+      if [[ "$scope" == "lan" ]]; then
+        ip="$(primary_lan_addr)"
+        [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+      fi
+      if [[ "$scope" == "public" ]]; then printf '<公网IP或域名>'
+      else printf '<服务器IP或域名>'; fi
+      ;;
+    0.0.0.0|"::")
+      if [[ "$scope" == "lan" ]]; then
+        ip="$(primary_lan_addr)"
+        [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+      fi
+      printf '<公网IP或域名>'
+      ;;
+    *) printf '%s' "$bind" ;;
+  esac
+}
+
+panel_scheme_of() { local c; c="$(env_val "$1" PCC_TLS_CERT)"; [[ -n "$c" ]] && printf https || printf http; }
+
+panel_url() { # $1=envfile -> 入口 URL（通配绑定显示主机名，与安装时打印一致）
+  local envf="$1" bind port base host
+  bind="$(env_val "$envf" PCC_BIND)"; port="$(env_val "$envf" PCC_PORT)"; base="$(env_val "$envf" PCC_BASE_PATH)"
+  case "$bind" in
+    0.0.0.0|"::"|"") host="$(hostname -f 2>/dev/null || hostname)" ;;
+    *) host="$bind" ;;
+  esac
+  printf '%s://%s:%s%s' "$(panel_scheme_of "$envf")" "$host" "${port:-?}" "$base"
+}
+
+panel_access_report() { # $1=role：打印可用的访问方式（三种绑定三套文案）
+  local role="${1:-$DETECT_ROLE}" envf bind port base scope scheme host unit
+  envf="$(pcc_env_path "$role")"
+  if [[ ! -f "$envf" ]]; then
+    warn "找不到 $envf —— 配置缺失，无法给出可用的访问方式。"
+    return 1
+  fi
+  bind="$(env_val "$envf" PCC_BIND)"; port="$(env_val "$envf" PCC_PORT)"; base="$(env_val "$envf" PCC_BASE_PATH)"
+  port="${port:-?}"
+  scheme="$(panel_scheme_of "$envf")"
+  scope="$(env_val "$envf" PCC_BIND_SCOPE)"
+  [[ -z "$scope" ]] && scope="$(bind_scope_of "$bind")"
+  host="$(access_host "$bind" "$scope")"
+  unit="pcc-$role.service"
+
+  say ""
+  say "  ${C_BOLD}$(role_label_of "$role") 面板${C_RESET}"
+  say "  运行状态 : $(unit_state_label "$role")   ${C_DIM}(systemctl is-active $unit)${C_RESET}"
+  say "  监听地址 : $bind:$port   ${C_DIM}$(bind_scope_label "$scope")${C_RESET}"
+  case "$scope" in
+    loopback)
+      say "  本机地址 : ${C_ACC}$scheme://127.0.0.1:$port$base${C_RESET}"
+      say "  远程访问 : 在你自己的电脑上开一条 SSH 隧道，然后浏览器打开上面的地址"
+      say "    ${C_ACC}ssh -N -L $port:127.0.0.1:$port root@$host${C_RESET}"
+      say "    ${C_DIM}把 $host 换成你 SSH 登录用的地址；隧道保持前台运行，Ctrl-C 结束${C_RESET}"
+      ;;
+    lan)
+      say "  局域网地址 : ${C_ACC}$scheme://$host:$port$base${C_RESET}"
+      say "    ${C_DIM}同一局域网内的手机/电脑直接打开；跨网访问请用 SSH 隧道或反代 + TLS${C_RESET}"
+      ;;
+    public)
+      say "  公网地址 : ${C_ACC}$scheme://$host:$port$base${C_RESET}"
+      printf '%s' "$C_WARN"
+      say "    ⚠ 这是对外暴露的地址：请务必配置 TLS（或前置 Nginx/Caddy 反代终止 TLS"
+      say "      到 127.0.0.1:$port），否则密码与会话 Cookie 在链路上明文传输。"
+      printf '%s' "$C_RESET"
+      ;;
+    *)
+      say "  入口 : $scheme://$host:$port$base"
+      ;;
+  esac
+  if [[ -f "$(pcc_etc_path "$role")/initial-admin" ]]; then
+    say "  ${C_WARN}初始密码尚未修改：proxyctl admin show-initial${C_RESET}"
+  fi
 }
 
 # ---------------------------------------------------------------- port helpers
@@ -781,6 +1144,7 @@ EOF
 update_role() {
   need_root; role_paths
   [[ -f "/etc/systemd/system/$UNIT" ]] || die "$ROLE_LABEL 未安装（找不到 $UNIT）"
+  op_title "更新" "$ROLE"
   resolve_src
   step "更新 $ROLE_LABEL"
   local bdir="/root/pcc-update-backup-$(date +%Y%m%d-%H%M%S)"
@@ -822,6 +1186,7 @@ update_role() {
 uninstall_role() {
   need_root; role_paths
   [[ -f "/etc/systemd/system/$UNIT" ]] || { warn "$UNIT 不存在"; return 0; }
+  op_title "卸载" "$ROLE"
   if [[ "$PURGE" != 1 ]]; then
     say "将停止并移除 $UNIT，但保留数据库与配置（$DATA / $ETC）。"
   else
@@ -1034,46 +1399,315 @@ diag_all() {
   done
 }
 
-# ---------------------------------------------------------------- menu
+# ---------------------------------------------------------------- menu（按本机状态动态生成）
+# 状态先行：装过 → 第一项就是"进入我的面板"；没装 → 第一项才是安装。
+# 所有选择都是数字（1/2/…，0 = 退出/返回）；只有端口、密码、路径这类**必须填
+# 具体值**的场景才手输。
+# 角色不再问：用检测值，标题行写明"正在操作：<角色>"。
+read_choice() { # $1=最大编号；结果写入 CHOICE；无效输入最多重问 3 次
+  local max="$1" tries=0 ans
+  CHOICE=""
+  while (( tries < 3 )); do
+    tries=$((tries + 1))
+    printf '  请选择 [0-%s]: ' "$max"
+    read -r ans || return 1
+    if [[ "$ans" =~ ^[0-9]+$ ]] && (( ans <= max )); then CHOICE="$ans"; return 0; fi
+    warn "无效选择：${ans:-空} —— 请输入 0-$max 之间的数字"
+  done
+  return 1
+}
+
+pause_return() {
+  say ""
+  printf '  按回车返回菜单…'
+  read -r _ 2>/dev/null || return 1
+}
+
+proxyctl_bin() {
+  if have proxyctl; then printf 'proxyctl'; return 0; fi
+  local here; here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+  [[ -f "$here/proxyctl" ]] && { printf '%s' "$here/proxyctl"; return 0; }
+  printf ''
+}
+
+run_ctl() { # 优先已安装的 proxyctl（与菜单保持同一套实现），没有就用仓库里那一份
+  local b; b="$(proxyctl_bin)"
+  if [[ -z "$b" ]]; then
+    warn "找不到 proxyctl（用 Web 面板或重装 PCC 后再试）"
+    return 1
+  fi
+  if [[ "$b" == "proxyctl" ]]; then proxyctl "$@"; else bash "$b" "$@"; fi
+}
+
+render_menu_absent() {
+  local stale=""
+  if [[ -n "$DETECT_EVIDENCE" ]]; then
+    stale="（检测到残留配置：$(role_label_of "$DETECT_ROLE")，服务未安装）"
+  fi
+  say ""
+  say "  ${C_BOLD}本机状态：未安装 PCC${C_RESET}${C_DIM}${stale}${C_RESET}"
+  say "   ${C_ACC}[1]${C_RESET} 安装服务端（Server）—— 管理端"
+  say "   ${C_ACC}[2]${C_RESET} 安装客户端（Client）—— 被管理端"
+  say "   ${C_ACC}[3]${C_RESET} 系统诊断"
+  say "   ${C_ACC}[4]${C_RESET} 系统状态"
+  say ""
+  say "   ${C_ACC}[0]${C_RESET} 退出"
+}
+
+render_menu_installed() {
+  local role="${1:-$DETECT_ROLE}" envf k
+  envf="$(pcc_env_path "$role")"
+  k="$(kernel_count "$role")"
+  say ""
+  say "  ${C_BOLD}本机状态：$(role_label_of "$role")· v$(role_version "$role") · $(panel_url "$envf") · $(unit_state_label "$role") · 内核 $k 个${C_RESET}"
+  say "   ${C_ACC}[1]${C_RESET} 进入我的面板"
+  say "   ${C_ACC}[2]${C_RESET} 更新 PCC"
+  if (( k > 0 )); then
+    say "   ${C_ACC}[3]${C_RESET} 管理内核（$k 个已装）"
+  else
+    say "   ${C_ACC}[3]${C_RESET} 管理内核（0 个已装 —— 去 Web 部署）"
+  fi
+  say "   ${C_ACC}[4]${C_RESET} 账户与密码"
+  say "   ${C_ACC}[5]${C_RESET} Web 端口管理"
+  say "   ${C_ACC}[6]${C_RESET} 运行日志"
+  say "   ${C_ACC}[7]${C_RESET} 系统诊断"
+  say "   ${C_ACC}[8]${C_RESET} 卸载"
+  say "   ${C_ACC}[9]${C_RESET} 角色设置（$(role_override_label)）"
+  say ""
+  say "   ${C_ACC}[0]${C_RESET} 退出"
+}
+
+render_menu_conflict() {
+  say ""
+  say "  ${C_BOLD}本机状态：检测到角色冲突${C_RESET}"
+  say "  ${C_DIM}多个来源给出的角色不一致 —— 不猜，请你选一次${C_RESET}"
+  say "  证据："
+  pcc_print_evidence
+  say ""
+  say "   ${C_ACC}[1]${C_RESET} 按服务端（Server）继续"
+  say "   ${C_ACC}[2]${C_RESET} 按客户端（Client）继续"
+  say ""
+  say "   ${C_ACC}[0]${C_RESET} 退出（先手工清理掉多余的来源）"
+}
+
+# ---- 子流程：全部直接用检测到的角色，不再追问角色
+menu_update() { # $1=role
+  local role="${1:-$DETECT_ROLE}"
+  ROLE="$role"; role_paths
+  update_role
+}
+
+menu_diag() {
+  local role="${1:-}"
+  if [[ -n "$role" ]]; then ROLE="$role"; role_paths; op_title "系统诊断" "$role"; fi
+  diag_all
+}
+
+menu_logs() {
+  local role="${1:-$DETECT_ROLE}" n=150
+  ROLE="$role"; role_paths
+  op_title "运行日志" "$role"
+  run_ctl logs "$n" || journalctl -u "$UNIT" -n "$n" --no-pager 2>/dev/null || warn "读不到 $UNIT 日志"
+}
+
+menu_admin() {
+  local role="${1:-$DETECT_ROLE}"
+  ROLE="$role"; role_paths
+  while true; do
+    say ""
+    op_title "账户与密码" "$role"
+    say "   ${C_ACC}[1]${C_RESET} 账户状态（是否需要改密）"
+    say "   ${C_ACC}[2]${C_RESET} 查看初始用户名与密码"
+    say "   ${C_ACC}[3]${C_RESET} 重置密码（撤销全部会话）"
+    say "   ${C_ACC}[4]${C_RESET} 撤销全部会话"
+    say ""
+    say "   ${C_ACC}[0]${C_RESET} 返回"
+    read_choice 4 || return 0
+    case "$CHOICE" in
+      1) run_ctl admin status ;;
+      2) run_ctl admin show-initial ;;
+      3) run_ctl admin reset-password; pause_return || return 0 ;;
+      4) run_ctl admin kick-all ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
+menu_port() {
+  local role="${1:-$DETECT_ROLE}" np start
+  ROLE="$role"; role_paths
+  while true; do
+    say ""
+    op_title "Web 端口管理" "$role"
+    say "   ${C_ACC}[1]${C_RESET} 查看当前端口与入口地址"
+    say "   ${C_ACC}[2]${C_RESET} 修改端口（手输新端口）"
+    say "   ${C_ACC}[3]${C_RESET} 自动选一个可用端口"
+    say ""
+    say "   ${C_ACC}[0]${C_RESET} 返回"
+    read_choice 3 || return 0
+    case "$CHOICE" in
+      1) run_ctl port show; pause_return || return 0 ;;
+      2)
+        printf '  请输入新端口（1-65535）: '
+        read -r np || return 0
+        if [[ ! "$np" =~ ^[0-9]+$ ]] || (( np < 1 || np > 65535 )); then
+          warn "端口必须是 1-65535 的数字：${np:-空}"
+          continue
+        fi
+        run_ctl port set "$np"; pause_return || return 0
+        ;;
+      3)
+        start="$(env_val "$ENVFILE" PCC_PORT)"; start="${start:-8788}"
+        run_ctl port pick "$start"; pause_return || return 0
+        ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
+menu_kernels() {
+  local role="${1:-$DETECT_ROLE}" root out k
+  ROLE="$role"; role_paths
+  while true; do
+    root="$(manifests_root "$role")"
+    out=""
+    [[ -n "$root" ]] && out="$(kernel_scan "$root" "$role" 2>/dev/null || true)"
+    k=0
+    while IFS=$'\t' read -r _id _name _dir exists; do [[ "$exists" == 1 ]] && k=$((k + 1)); done <<< "$out"
+    say ""
+    op_title "管理内核" "$role"
+    say "  已装内核：$k 个"
+    if [[ -z "$out" ]]; then
+      say "   ${C_DIM}（找不到 manifests/projects，无法列出内核登记表）${C_RESET}"
+    else
+      local id name dir exists mark
+      while IFS=$'\t' read -r id name dir exists; do
+        [[ -z "$id" ]] && continue
+        if [[ "$exists" == 1 ]]; then mark="${C_OK}已装${C_RESET}"; else mark="${C_DIM}未装${C_RESET}"; fi
+        say "   - ${C_BOLD}${name}${C_RESET}  $mark  ${C_DIM}${dir}${C_RESET}"
+      done <<< "$out"
+    fi
+    if (( k == 0 )); then
+      say "   ${C_WARN}本机还没有装内核。内核部署在 Web 面板里做：${C_RESET}"
+      say "     $(panel_url "$ENVFILE")  →  内核管理 → 一键部署"
+    else
+      say "   管理入口：$(panel_url "$ENVFILE")  →  内核管理"
+    fi
+    say ""
+    say "   ${C_ACC}[1]${C_RESET} 刷新内核清单"
+    say "   ${C_ACC}[2]${C_RESET} kctl 适配层分发状态（只读）"
+    say "   ${C_ACC}[3]${C_RESET} 打印 Web 入口与访问方式"
+    say ""
+    say "   ${C_ACC}[0]${C_RESET} 返回"
+    read_choice 3 || return 0
+    case "$CHOICE" in
+      1) continue ;;
+      2) run_ctl kctl status; pause_return || return 0 ;;
+      3) panel_access_report "$role"; pause_return || return 0 ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
+menu_uninstall() {
+  local role="${1:-$DETECT_ROLE}"
+  ROLE="$role"; role_paths
+  uninstall_role || true
+  ROLE_OVERRIDE=""      # 卸完回到"未安装"分流
+  return 0
+}
+
+menu_role_override() {
+  while true; do
+    say ""
+    say "  ${C_BOLD}角色设置${C_RESET}"
+    say "  当前：$(role_override_label)"
+    say "  ${C_DIM}检测只读三类安装事实（systemd 单元 / BUILD_INFO / 环境文件），不写任何标记文件。${C_RESET}"
+    say "   ${C_ACC}[1]${C_RESET} 手动指定为服务端（Server）"
+    say "   ${C_ACC}[2]${C_RESET} 手动指定为客户端（Client）"
+    say "   ${C_ACC}[3]${C_RESET} 恢复自动检测"
+    say ""
+    say "   ${C_ACC}[0]${C_RESET} 返回"
+    read_choice 3 || return 0
+    case "$CHOICE" in
+      1) set_role_override server; return 0 ;;
+      2) set_role_override client; return 0 ;;
+      3) clear_role_override; return 0 ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
+menu_absent_action() { # $1=编号（1-4）
+  case "$1" in
+    1) ROLE=server; role_paths; install_role ;;
+    2) ROLE=client; role_paths; install_role ;;
+    3) menu_diag ;;
+    4) status_all ;;
+  esac
+  pause_return || return 0
+  return 0
+}
+
+# 返回码：0 = 退出整个菜单；1 = 回到外层重新检测/重绘（卸载、角色设置之后）
+menu_installed_loop() {
+  local role
+  while true; do
+    if [[ -n "$ROLE_OVERRIDE" ]]; then
+      role="$ROLE_OVERRIDE"; DETECT_ROLE="$role"; DETECT_STATE=installed
+    else
+      role="$DETECT_ROLE"
+    fi
+    [[ -z "$role" ]] && return 1
+    render_menu_installed "$role"
+    read_choice 9 || return 0
+    case "$CHOICE" in
+      1) panel_access_report "$role"; pause_return || return 0 ;;
+      2) menu_update "$role"; pause_return || return 0 ;;
+      3) menu_kernels "$role" ;;
+      4) menu_admin "$role" ;;
+      5) menu_port "$role" ;;
+      6) menu_logs "$role"; pause_return || return 0 ;;
+      7) menu_diag "$role"; pause_return || return 0 ;;
+      8) menu_uninstall "$role"; return 1 ;;
+      9) menu_role_override; return 1 ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
 menu() {
+  local rc=0
   while true; do
     banner
-    say ""
-    say "  ${C_BOLD}Proxy Control Center 2.0 管理${C_RESET}"
-    say ""
-    say "  1. 安装服务端（Server）—— 管理端，通常装在你的服务器上"
-    say "  2. 安装客户端（Client）—— 被管理端，通常装在你的客户端机器上"
-    say "  3. 查看系统状态"
-    say "  4. 更新 PCC"
-    say "  5. 管理账户与密码"
-    say "  6. Web 端口管理"
-    say "  7. 查看运行日志"
-    say "  8. 系统诊断"
-    say "  9. 卸载"
-    say ""
-    say "   0. 退出"
-    say ""
-    local choice
-    read -r -p "  请选择 [0-9]: " choice || exit 0
-    case "$choice" in
-      1) ROLE=server; role_paths; install_role ;;
-      2) ROLE=client; role_paths; install_role ;;
-      3) status_all ;;
-      4)
-        read -r -p "  更新哪个角色？[server/client]: " r
-        ROLE="${r:-server}"; role_paths; update_role ;;
-      5) proxyctl admin status || true ;;
-      6) proxyctl port || true ;;
-      7) proxyctl logs || true ;;
-      8) diag_all ;;
-      9)
-        read -r -p "  卸载哪个角色？[server/client]: " r
-        ROLE="${r:-server}"; role_paths; uninstall_role ;;
-      0|q|Q) exit 0 ;;
-      *) warn "无效选项"; sleep 0.6 ;;
+    if [[ -n "$ROLE_OVERRIDE" ]]; then
+      DETECT_STATE=installed; DETECT_ROLE="$ROLE_OVERRIDE"
+    else
+      pcc_detect_role
+    fi
+    case "$DETECT_STATE" in
+      conflict)
+        render_menu_conflict
+        read_choice 2 || return 0
+        case "$CHOICE" in
+          0) return 0 ;;
+          1) set_role_override server ;;
+          2) set_role_override client ;;
+        esac
+        menu_installed_loop; rc=$?
+        (( rc == 0 )) && return 0
+        ;;
+      installed)
+        menu_installed_loop; rc=$?
+        (( rc == 0 )) && return 0
+        ;;
+      *)
+        render_menu_absent
+        read_choice 4 || return 0
+        [[ "$CHOICE" == 0 ]] && return 0
+        menu_absent_action "$CHOICE"
+        ;;
     esac
-    say ""
-    read -r -p "  按回车返回菜单…" _ || true
   done
 }
 
@@ -1082,10 +1716,12 @@ usage() {
 Proxy Control Center 安装管理器 v$PCC_VERSION（双角色）
 
 用法:
-  bash install.sh                      交互式菜单（推荐）
+  bash install.sh                      交互式菜单（按本机状态动态生成，推荐）
   bash install.sh --mode server        安装服务端（Server，管理端）
   bash install.sh --mode client        安装客户端（Client，被管理端）
-  bash install.sh --mode update        更新已安装的角色
+  bash install.sh --mode update        更新**已安装的角色**（角色自动检测，不再询问）
+  bash install.sh --mode update --role server
+                                       显式指定角色（脚本/文档兼容用，可省略）
   bash install.sh --mode uninstall [--purge] [--with-kernels]
                         --purge         连 PCC 的数据/配置一起删
                         --with-kernels  同时停止并删除本项目清单里登记的内核
@@ -1096,8 +1732,13 @@ Proxy Control Center 安装管理器 v$PCC_VERSION（双角色）
                         清理旧架构遗留的 pcc-agent.service 与目录；老版本装过
                         Agent 的机器仍可用这条命令清理，新装机器不需要它。
 
-角色选项:
-  --role server|client   角色（--mode 会覆盖它）
+角色（默认自动检测，不需要再手选）:
+  已安装角色从安装本身留下的事实推断，不新增元数据文件：
+    1) systemd 单元  /etc/systemd/system/pcc-server.service | pcc-client.service
+    2) 安装根        /opt/proxy-control-center{,-client}/BUILD_INFO 的 role=
+    3) 环境文件      /etc/proxy-control-center{,-client}/{server,client}.env 的 PCC_ROLE=
+  来源互相印证 → 直接用；来源之间**冲突** → 菜单里用数字选一次（1=服务端 2=客户端）。
+  --role server|client   显式覆盖检测结果（脚本/自动化；缺省时用检测值）
 
 网络（暴露面）:
   --bind ADDR            监听地址。交互式安装会明确询问；非交互安装默认 127.0.0.1。
@@ -1136,7 +1777,11 @@ parse_args() {   # 用 "$@" 解析，便于 tests/ 单独调用
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --mode) MODE="$2"; shift 2 ;;
-      --role) ROLE="$2"; shift 2 ;;
+      --role)
+        case "${2:-}" in
+          server|client) ROLE="$2"; ROLE_OVERRIDE="$2"; ROLE_SOURCE="flag"; shift 2 ;;
+          *) die "--role 只接受 server 或 client（收到: ${2:-空}）" ;;
+        esac ;;
       --bind) BIND="$2"; BIND_SOURCE="flag"; shift 2 ;;
       --allow-public) ALLOW_PUBLIC=1; shift ;;
       --no-interactive|--non-interactive) INTERACTIVE=0; shift ;;
@@ -1167,6 +1812,39 @@ parse_args() {   # 用 "$@" 解析，便于 tests/ 单独调用
   done
 }
 
+# 非交互入口。抽成函数是为了让 tests/ 能 source 后单测分发逻辑（不真的安装）。
+# ★ 兼容：`--mode update --role server` 仍可用；--role 缺省时用**检测值**，
+#   不再要求用户选角色（用户反馈："我已经安装了服务端，它应该知道"）。
+dispatch_main() {
+  case "$MODE" in
+    "") menu ;;
+    server) ROLE=server; ROLE_OVERRIDE=""; role_paths; install_role ;;
+    client) ROLE=client; ROLE_OVERRIDE=""; role_paths; install_role ;;
+    update|update-server|update-client)
+      case "$MODE" in
+        update-server) ROLE_OVERRIDE=server ;;
+        update-client) ROLE_OVERRIDE=client ;;
+      esac
+      resolve_role "更新"
+      update_role ;;
+    uninstall|uninstall-server|uninstall-client)
+      case "$MODE" in
+        uninstall-server) ROLE_OVERRIDE=server ;;
+        uninstall-client) ROLE_OVERRIDE=client ;;
+      esac
+      resolve_role "卸载"
+      uninstall_role ;;
+    # 兼容保留（菜单已移除）：老版本装过 Agent 的机器仍需要一条清理路径
+    cleanup-agent) cleanup_legacy_agent ;;
+    status) status_all ;;
+    diag) diag_all ;;
+    agent|both|ssh-host|pull|pull-client)
+      die "旧架构模式 '$MODE' 已取消。请使用 --mode server 或 --mode client。" ;;
+    *) die "未知模式: $MODE（--help 查看用法）" ;;
+  esac
+}
+
+
 # 被 source 时只提供函数定义（tests/ 用来源码做脚本级断言），不执行主流程
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
@@ -1180,21 +1858,4 @@ if [[ -n "$BASE_PATH" ]]; then
   BASE_PATH="${BASE_PATH%/}"
 fi
 
-case "$MODE" in
-  "") menu ;;
-  server) ROLE=server; role_paths; install_role ;;
-  client) ROLE=client; role_paths; install_role ;;
-  update|update-server|update-client)
-    [[ -z "$ROLE" ]] && die "--mode update 需要 --role server|client"
-    role_paths; update_role ;;
-  uninstall|uninstall-server|uninstall-client)
-    [[ -z "$ROLE" ]] && die "--mode uninstall 需要 --role server|client"
-    role_paths; uninstall_role ;;
-  # 兼容保留（菜单已移除）：老版本装过 Agent 的机器仍需要一条清理路径
-  cleanup-agent) cleanup_legacy_agent ;;
-  status) status_all ;;
-  diag) diag_all ;;
-  agent|both|ssh-host|pull|pull-client)
-    die "旧架构模式 '$MODE' 已取消。请使用 --mode server 或 --mode client。" ;;
-  *) die "未知模式: $MODE（--help 查看用法）" ;;
-esac
+dispatch_main

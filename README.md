@@ -42,9 +42,17 @@ Web UI  →  Adapter  →  执行器（本机 argv / SSH / PTY）  →  原项�
 bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)
 ```
 
-菜单里选 **1（安装服务端）**。被管理的其它服务器**什么都不用装**：
-在 Web UI 里加主机、执行方式选 SSH 即可（目标机只需要能免密登录）。
-内网客户端机要装客户端 Web，选 **2（安装客户端）**。
+菜单**按本机状态动态生成**：第一次进来选 **1（安装服务端）**；已经装过的话，
+第一项直接是 **1（进入我的面板）**，更新/卸载/端口/账户都在后面，全部数字选择。
+被管理的其它服务器**什么都不用装**：在 Web UI 里加主机、执行方式选 SSH 即可
+（目标机只需要能免密登录）。内网客户端机要装客户端 Web，选 **2（安装客户端）**。
+
+- **不再问角色**：安装/更新/卸载/端口/账户/诊断都用同一套「已安装角色」推断 ——
+  systemd 单元 / `BUILD_INFO` 的 `role=` / `server.env`|`client.env` 的 `PCC_ROLE=`，
+  多来源冲突才用数字选一次（1=服务端 2=客户端）。`--role` 仍可用，但不必填。
+- **「进入我的面板」给你现在真能打开的地址**：仅回环给 `http://127.0.0.1:8788` +
+  `ssh -N -L 8788:127.0.0.1:8788 root@<服务器>` 一行隧道命令；局域网给内网 IP 直连；
+  公网给公网地址 + TLS/反代提醒。
 
 安装完成后：
 
@@ -77,12 +85,16 @@ PCC_BIND=0.0.0.0 bash install.sh --mode server --yes --allow-public
 # 客户端角色
 bash install.sh --mode client --yes
 
-# 运维
-bash install.sh --mode update --role server
+# 运维（角色自动检测；--role 只在需要显式覆盖时给）
+bash install.sh --mode update
 bash install.sh --mode status
 bash install.sh --mode diag
-bash install.sh --mode uninstall --role server            # 保留数据库
-bash install.sh --mode uninstall --role server --purge    # 连数据库一起删
+bash install.sh --mode uninstall                           # 保留数据库
+bash install.sh --mode uninstall --purge                   # 连数据库一起删
+
+# 显式覆盖（脚本/自动化；与菜单里的「角色设置」等价）
+bash install.sh --mode update --role server
+proxyctl --role client admin status
 ```
 
 ---

@@ -8,31 +8,61 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)
 ```
 
+菜单**按本机当前状态动态生成**（状态先行 + 全数字选择）：
+
+没装过 PCC（第一次进来）：
+
 ```
-   ____   ____ ____
-  |  _ \ / ___/ ___|   Proxy Control Center
-  | |_) | |  | |      统一代理基础设施管理平台
-  |  __/| |__| |___
-  |_|    \____\____|
-  v0.2.0 (atlas-2)
+ 本机状态：未安装 PCC
+   [1] 安装服务端（Server）—— 管理端
+   [2] 安装客户端（Client）—— 被管理端
+   [3] 系统诊断
+   [4] 系统状态
 
-  Proxy Control Center 2.0 管理
+   [0] 退出
+```
 
-  1. 安装服务端（Server）—— 管理端，通常装在你的服务器上
-  2. 安装客户端（Client）—— 被管理端，通常装在你的客户端机器上
-  3. 查看系统状态
-  4. 更新 PCC
-  5. 管理账户与密码
-  6. Web 端口管理
-  7. 查看运行日志
-  8. 系统诊断
-  9. 卸载
+已经装了（再进来就是运维，第一项直接是面板）：
 
-   0. 退出
+```
+ 本机状态：服务端（Server）· v0.2.0 · http://127.0.0.1:8788 · 运行中 · 内核 0 个
+   [1] 进入我的面板
+   [2] 更新 PCC
+   [3] 管理内核（0 个已装 —— 去 Web 部署）
+   [4] 账户与密码
+   [5] Web 端口管理
+   [6] 运行日志
+   [7] 系统诊断
+   [8] 卸载
+   [9] 角色设置（自动检测 → 服务端（Server））
+
+   [0] 退出
 ```
 
 这个菜单**只管管理中心自己**。四个代理内核的安装/卸载在 Web UI 的「内核管理」里，
 两者互不隐含。
+
+**角色记忆**：更新 / 卸载 / 端口 / 账户 / 诊断 / 日志**都不再问**「server 还是 client」。
+已安装角色从安装本身留下的事实推断（不新增元数据文件）：
+
+| 来源 | 路径 |
+|---|---|
+| systemd 单元 | `/etc/systemd/system/pcc-server.service`、`pcc-client.service` |
+| 安装根 | `/opt/proxy-control-center{,-client}/BUILD_INFO` 的 `role=` |
+| 环境文件 | `/etc/proxy-control-center{,-client}/{server,client}.env` 的 `PCC_ROLE=` |
+
+多个来源互相印证 → 直接用；来源之间**冲突** → 菜单提示冲突并让你用数字选一次
+（1=服务端 2=客户端），绝不按优先级猜。需要长期覆盖时用 `--role server|client`
+（或 `PCC_CTL_ROLE=… proxyctl …`），菜单里的「角色设置」也能只在本会话内改。
+
+**「进入我的面板」给的是当前真实可用的访问方式**（来自 `PCC_BIND`/`PCC_PORT`/
+`PCC_BIND_SCOPE` + `systemctl is-active`）：
+
+| 绑定 | 输出 |
+|---|---|
+| 仅回环 | `http://127.0.0.1:8788` + 一行 `ssh -N -L 8788:127.0.0.1:8788 root@<服务器>` |
+| 局域网 | `http://<内网IP>:<端口>`，可同网直连 |
+| 公网 | `http://<公网IP>:<端口>` + TLS/反代提醒 |
 
 选 1/2 之后，安装器紧接着会问**访问方式**（见 §1.4）：不会默认回环，也不会默认
 暴露，必须明确选一次。安装完成后按实际绑定打印入口，例如「仅本机」「局域网可访问」
@@ -44,8 +74,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 |---|---|---|
 | 服务端 | `--mode server` | `pcc-server.service` + 数据库 + Web |
 | 客户端 | `--mode client` | `pcc-client.service` + 客户端 Web |
-| 更新 | `--mode update --role server\|client` | 覆盖程序文件，保留数据与配置 |
-| 卸载 | `--mode uninstall --role server\|client [--purge]` | 移除单元；`--purge` 连数据一起删 |
+| 更新 | `--mode update`（`--role` 可省略，缺省用检测值） | 覆盖程序文件，保留数据与配置 |
+| 卸载 | `--mode uninstall [--purge]`（`--role` 可省略） | 移除单元；`--purge` 连数据一起删 |
 | 只读 | `--mode status` / `--mode diag` | 不改任何文件 |
 | 兼容 | `--mode cleanup-agent` | 清理旧架构遗留的 `pcc-agent.service` 与目录（菜单已移除，仅保留 CLI） |
 
@@ -231,19 +261,23 @@ UI 明确提示旧链接会失效。
 ## 4. 更新与卸载
 
 ```bash
-proxyctl update server     # 只换代码，数据库与配置不动
-proxyctl update agent      # 保留注册凭据
+proxyctl update                  # 只换代码，数据库与配置不动（角色自动检测）
+bash install.sh --mode update    # 同一条路径；--role 可省略
 
 # 卸载（保留数据）
-bash install.sh --mode uninstall-server
-bash install.sh --mode uninstall-agent
+proxyctl uninstall
+bash install.sh --mode uninstall
 
 # 卸载（连数据一起）
-bash install.sh --mode uninstall-server --purge
+proxyctl uninstall --purge
+bash install.sh --mode uninstall --purge
 ```
 
-卸载服务端**不会**触碰：Agent、四个代理内核、分享服务、证书。
-卸载 Agent **不会**触碰该机器上的任何代理内核。
+同一条命令在任何入口都**不会再问角色**：`--role server|client` 只在需要显式覆盖
+检测结果时才用（脚本/自动化）。
+
+卸载 PCC **不会**触碰：四个代理内核、分享服务、证书。
+代理内核的卸载在 Web UI 的「内核管理」里，或 `--mode uninstall --with-kernels`。
 
 ## 5. 备份与恢复
 
