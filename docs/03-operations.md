@@ -9,66 +9,108 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 ```
 
 ```
-╔══════════════════════════════════════════╗
-║          Proxy Control Center            ║
-║       Unified Proxy Management           ║
-╚══════════════════════════════════════════╝
+   ____   ____ ____
+  |  _ \ / ___/ ___|   Proxy Control Center
+  | |_) | |  | |      统一代理基础设施管理平台
+  |  __/| |__| |___
+  |_|    \____\____|
+  v0.2.0 (atlas-2)
 
-管理中心安装与管理
+  Proxy Control Center 2.0 管理
 
-1. 安装管理中心服务端（Web UI + API）
-2. 安装管理中心客户端（Agent）
-3. 同时安装服务端 + 客户端
-4. 更新管理中心服务端
-5. 更新管理中心客户端
-6. 卸载管理中心服务端
-7. 卸载管理中心客户端
-8. 查看管理中心状态
-9. 系统诊断
-0. 退出
+  1. 安装服务端（Server）—— 管理端，通常装在你的服务器上
+  2. 安装客户端（Client）—— 被管理端，通常装在你的客户端机器上
+  3. 查看系统状态
+  4. 更新 PCC
+  5. 管理账户与密码
+  6. Web 端口管理
+  7. 查看运行日志
+  8. 系统诊断
+  9. 卸载
+
+   0. 退出
 ```
 
 这个菜单**只管管理中心自己**。四个代理内核的安装/卸载在 Web UI 的「内核管理」里，
 两者互不隐含。
 
+选 1/2 之后，安装器紧接着会问**访问方式**（见 §1.4）：不会默认回环，也不会默认
+暴露，必须明确选一次。安装完成后按实际绑定打印入口，例如「仅本机」「局域网可访问」
+「公网可达 —— 请务必配置 TLS/反代」。
+
 ### 1.2 模式
 
 | 模式 | 命令 | 结果 |
 |---|---|---|
-| A 仅服务端 | `--mode server` | `pcc-server.service` + 数据库 + Web |
-| B 仅 Agent | `--mode agent --server URL --token T` | `pcc-agent.service`，无 Web |
-| C 同机 | `--mode both` | 服务端 + 本机 Agent（仍走正常注册流程） |
+| 服务端 | `--mode server` | `pcc-server.service` + 数据库 + Web |
+| 客户端 | `--mode client` | `pcc-client.service` + 客户端 Web |
+| 更新 | `--mode update --role server\|client` | 覆盖程序文件，保留数据与配置 |
+| 卸载 | `--mode uninstall --role server\|client [--purge]` | 移除单元；`--purge` 连数据一起删 |
+| 只读 | `--mode status` / `--mode diag` | 不改任何文件 |
+| 兼容 | `--mode cleanup-agent` | 清理旧架构遗留的 `pcc-agent.service` 与目录（菜单已移除，仅保留 CLI） |
 
-模式 C 的本机 Agent 与远程 Agent 完全同构，所以以后拆分不需要改架构。
+早期设计里的常驻 Agent 已整体取消（执行走本机/SSH），新装机器不需要 `cleanup-agent`；
+只有老版本装过 Agent 的机器还需要它，所以保留 CLI、从菜单里去掉。
 
 ### 1.3 服务端参数
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--bind` | `127.0.0.1` | 监听地址 |
+| `--bind` | 交互式询问；非交互 `127.0.0.1` | 监听地址；`0.0.0.0`/`::`/公网 IP 必须配 `--allow-public` |
+| `--allow-public` | 关 | 显式允许对外监听（公网）；不带它而给对外地址会被**拒绝安装** |
+| `PCC_BIND`（环境变量） | 空 | 等价于 `--bind`，供非交互/自动化安装覆盖默认回环 |
 | `--port` | `8788` | 监听端口 |
-| `--public-url` | 自动 | 写进 Agent 注册命令的对外地址 |
+| `--public-url` | 自动 | 对外访问地址（用于展示与订阅链接） |
 | `--admin-user` | `admin` | 管理员 |
 | `--admin-pass` | 随机生成并显示一次 | 建议显式设置 |
-| `--no-tls` | — | 不生成自签证书（配合反向代理） |
+| `--self-signed` | — | 显式生成自签证书（默认不生成任何证书） |
 | `--tag NAME` | — | 部署标记，写入 `/etc/proxy-control-center/DEPLOY-TAGS` |
 | `--src DIR` | 自动 | 使用本地源码离线安装 |
 
-### 1.4 访问控制
+### 1.4 访问控制（安装时必须选一次）
 
-默认只监听回环，这是刻意的：
+安装器**不会静默回环**：交互式安装会问这个 Web 面板要如何被访问。
+
+| 选择 | 监听地址 | 提示 |
+|---|---|---|
+| 1（默认） | `127.0.0.1` | 仅本机；远程请用 SSH 隧道或 Nginx 反代 |
+| 2 | 本机某块内网网卡（列表里选，也可手输） | 局域网内其它设备可访问 |
+| 3 | `0.0.0.0` | 红色危险提示 + 输入 `PUBLIC` 二次确认 |
+
+选 3 时提示的四条：必须配置 TLS（或反代终止 TLS）、必须用强密码、暴露面风险
+（扫描器几分钟内就会开始撞库）、建议先看本节与
+[docs/02-architecture.md](02-architecture.md) 第 7 节「安全模型」。
+
+非交互安装（`--yes` 或 stdin 不是 TTY）：
+
+```bash
+# 默认：只监听回环
+bash install.sh --mode server --yes
+
+# 显式地址：允许（内网网卡）
+PCC_BIND=192.0.2.10 bash install.sh --mode server --yes
+
+# 对外地址（通配或公网 IP）：必须显式放行，否则安装器在写任何文件之前就拒绝
+PCC_BIND=0.0.0.0 bash install.sh --mode server --yes --allow-public
+```
+
+拒绝时的提示会说明：非交互安装默认回环、加 `--allow-public` 或改用
+`--bind <内网IP>`、以及安全章节的位置。
+
+远程访问的两种正路：
 
 ```bash
 # 方式一：SSH 隧道（最简单）
 ssh -N -L 8788:127.0.0.1:8788 root@<server>
-# 然后浏览器打开 https://127.0.0.1:8788
+# 然后浏览器打开 http://127.0.0.1:8788
 
 # 方式二：反向代理（长期方案）
 #   nginx/caddy 终止 TLS → proxy_pass 到 127.0.0.1:8788
 #   并在 server.env 中把 PCC_PUBLIC_BASE_URL 设为对外地址
 ```
 
-`proxyctl w` 会打印当前入口与隧道命令。
+`proxyctl w` 会打印当前入口与隧道命令；`proxyctl`（无参数）的状态行也会标出
+当前监听地址属于「仅本机 / 局域网可访问 / 公网可达」。
 
 ### 1.5 反向代理（长期方案，推荐）
 

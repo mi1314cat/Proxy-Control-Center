@@ -44,37 +44,45 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 
 菜单里选 **1（安装服务端）**。被管理的其它服务器**什么都不用装**：
 在 Web UI 里加主机、执行方式选 SSH 即可（目标机只需要能免密登录）。
-内网客户端机如果要用一次性密钥拉配置，选 **2（安装一次性拉取客户端）**。
+内网客户端机要装客户端 Web，选 **2（安装客户端）**。
 
 安装完成后：
 
-- Web 入口：默认 `https://<host>:8788`（首次安装自动生成自签证书）
+- Web 入口：按**实际选择的访问方式**显示 —— 仅本机 `http://127.0.0.1:8788`、
+  局域网 `http://192.168.x.x:8788`、公网 `http://0.0.0.0:8788`（后者会打红色警告）
 - 命令行入口：`proxyctl` / `pcc-pull`
 - 服务端单元：`pcc-server.service`
 - 被管理机器上：**没有任何常驻组件**
 
-> 默认监听 `127.0.0.1`。要远程访问，请用 SSH 隧道或反向代理，**不要把管理 API 直接暴露到公网**。
-> 安装器在 `--bind 0.0.0.0` 时会提示这一点。
+> 安装器**不会静默**把你锁在回环，也不会默认暴露出去：交互式安装会明确问
+> 「仅本机 / 局域网 / 公网」，选公网会先给红色危险提示、再要求输入 `PUBLIC` 二次确认。
+> 非交互安装默认只监听 `127.0.0.1`（最安全）；要远程访问请用 Nginx 反代或 SSH 隧道，
+> 详见 [docs/03-operations.md](docs/03-operations.md) 1.4「访问控制」。
+> **不要把管理 API 直接暴露到公网。**
 
 ### 非交互安装
 
 ```bash
-# 只装服务端
-bash install.sh --mode server --bind 127.0.0.1 --port 8788 \
+# 只装服务端（非交互默认仅监听回环，最安全）
+bash install.sh --mode server --yes --port 8788 \
   --admin-user admin --admin-pass '你的强密码'
 
-# 内网客户端机：一次性拉取客户端（单个脚本，无守护进程）
-bash install.sh --mode pull-client --server https://cc.example:8788 --pin <证书SHA256>
+# 绑定某块内网网卡（显式地址，不需要额外开关）
+PCC_BIND=192.0.2.10 bash install.sh --mode server --yes
 
-# 把一台服务器纳入管理：只需在控制中心这台机器上配好免密 SSH
-bash install.sh --mode ssh-host        # 打印步骤
+# 公网监听：对外地址（0.0.0.0 / :: / 公网 IP）必须显式 --allow-public，
+# 否则安装器在写任何文件之前就拒绝
+PCC_BIND=0.0.0.0 bash install.sh --mode server --yes --allow-public
+
+# 客户端角色
+bash install.sh --mode client --yes
 
 # 运维
-bash install.sh --mode update-server
+bash install.sh --mode update --role server
 bash install.sh --mode status
 bash install.sh --mode diag
-bash install.sh --mode uninstall-server      # 保留数据库
-bash install.sh --mode uninstall-server --purge   # 连数据库一起删
+bash install.sh --mode uninstall --role server            # 保留数据库
+bash install.sh --mode uninstall --role server --purge    # 连数据库一起删
 ```
 
 ---

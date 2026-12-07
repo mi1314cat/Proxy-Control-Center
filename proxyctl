@@ -287,8 +287,8 @@ EOF
     [[ -n "$r" ]] && { role_paths "$r"; say "  ${D}当前角色: $r  入口: $(web_url)${R}"; }
     say ""
     say "   ${B}管理${R}"
-    say "  1. 安装服务端 Web（Server，仅 RN）"
-    say "  2. 安装客户端 Web（Client，仅 CC）"
+    say "  1. 安装服务端（Server）—— 管理端，通常装在你的服务器上"
+    say "  2. 安装客户端（Client）—— 被管理端，通常装在你的客户端机器上"
     say "  3. 查看状态"
     say "  4. 显示 Web 地址 / 隧道命令"
     say "  5. 查看初始用户名与密码"

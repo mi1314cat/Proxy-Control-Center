@@ -16,7 +16,16 @@ REPO_URL="https://github.com/${REPO_SLUG}"
 
 # ---------------------------------------------------------------- defaults
 ROLE="${PCC_ROLE:-}"
-BIND="127.0.0.1"
+# 监听地址：默认**不预设**，由 resolve_bind 决定（交互式询问 / 非交互式默认回环）。
+# 两个来源，后者供非交互安装覆盖默认值：
+#   --bind ADDR      显式地址（BIND_SOURCE=flag）
+#   PCC_BIND=ADDR    环境变量，等价于 --bind（BIND_SOURCE=env）
+BIND="${PCC_BIND:-}"
+BIND_SOURCE=""
+[[ -n "$BIND" ]] && BIND_SOURCE="env"
+BIND_SCOPE=""                 # loopback | lan | public（resolve_bind 填）
+ALLOW_PUBLIC="${PCC_ALLOW_PUBLIC:-0}"   # 1 = 显式允许对外监听（--allow-public）
+INTERACTIVE="${PCC_INTERACTIVE:-}"      # "" = 自动判定；1/0 = 强制
 PORT=""                       # 空 = 用角色默认
 PORT_RANGE=""
 PUBLIC_URL=""
@@ -77,6 +86,199 @@ confirm() {
   local prompt="${1:-继续？}" ans
   read -r -p "  $prompt [y/N]: " ans || return 1
   [[ "$ans" == y || "$ans" == Y || "$ans" == yes ]]
+}
+
+# ---------------------------------------------------------------- 监听地址（暴露面）
+# 设计原则：**绝不静默回环**。
+#   - 交互式安装：必须明确选「仅本机 / 局域网 / 公网」，不选就用最安全的默认值；
+#   - 非交互安装：默认回环，PCC_BIND 可覆盖；对外地址（0.0.0.0 / :: / 公网 IP）
+#     必须由 --allow-public 显式放行，否则**拒绝安装**并说明；
+#   - 公网选项：红色危险提示 + 输入 PUBLIC 二次确认。
+is_wildcard() { [[ "$1" == "0.0.0.0" || "$1" == "::" || "$1" == "[::]" || "$1" == "*" ]]; }
+is_loopback() { [[ "$1" == 127.* || "$1" == "::1" || "$1" == "[::1]" || "$1" == localhost ]]; }
+
+# 私有/内网地址（10/8、172.16/12、192.168/16、169.254/16、fc00::/7、fe80::/10）
+is_private_addr() {
+  [[ "$1" =~ ^10\. ]] && return 0
+  [[ "$1" =~ ^192\.168\. ]] && return 0
+  [[ "$1" =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] && return 0
+  [[ "$1" =~ ^169\.254\. ]] && return 0
+  [[ "$1" =~ ^(fc|fd)[0-9a-fA-F]{2}: ]] && return 0
+  [[ "$1" =~ ^fe80: ]] && return 0
+  return 1
+}
+
+bind_scope_of() { # $1=地址 -> loopback|lan|public|unknown
+  [[ -z "$1" ]] && { printf 'unknown'; return 0; }
+  if is_wildcard "$1"; then printf 'public'
+  elif is_loopback "$1"; then printf 'loopback'
+  elif is_private_addr "$1"; then printf 'lan'
+  # 绑公网 IP（或无法判断的主机名）等于对外暴露：按 public 处理，安全侧从严
+  else printf 'public'
+  fi
+}
+
+bind_scope_label() { # 供输出用的人类可读标签
+  case "${1:-${BIND_SCOPE:-}}" in
+    loopback) printf '仅本机' ;;
+    lan)      printf '局域网可访问' ;;
+    public)   printf '公网可达' ;;
+    *)        printf '未确定' ;;
+  esac
+}
+
+# 检测本机可用的非回环 IPv4：每行 "网卡名 地址"。检测不到就输出空。
+detect_lan_addrs() {
+  local out=""
+  if have ip; then
+    out="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2" "$4}' | cut -d/ -f1)"
+  fi
+  if [[ -z "$out" ]] && have hostname; then
+    out="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^127\.' | grep -v '^$' | awk '{print "? "$1}')"
+  fi
+  printf '%s\n' "$out" | grep -v '^[[:space:]]*$' || true
+}
+
+detect_interactive() {
+  case "${INTERACTIVE:-}" in
+    1|yes|true)  INTERACTIVE=1; return 0 ;;
+    0|no|false)  INTERACTIVE=0; return 0 ;;
+  esac
+  if [[ "${ASSUME_YES:-0}" == 1 || ! -t 0 ]]; then INTERACTIVE=0; else INTERACTIVE=1; fi
+}
+
+warn_public_exposure() { # $1=地址
+  local addr="${1:-$BIND}"
+  printf '%s' "$C_ERR"
+  say ""
+  say "  ⚠  你选择了「公网」监听（$addr）：管理面板的登录页将对整个互联网可见。"
+  if is_wildcard "$addr"; then
+    say "     0.0.0.0 表示**所有网卡**（含公网网卡）；只想给内网用请改成内网 IP。"
+  fi
+  say "     继续之前请确认这四条："
+  say "     1) 必须配置 TLS（或前置 Nginx/Caddy 反代并由反代终止 TLS）；"
+  say "        纯 http 直连会让密码、会话 Cookie 在链路上明文传输。"
+  say "     2) 必须使用强密码（≥16 位随机串；本安装器生成的初始密码就是随机串），"
+  say "        并在首次登录后立即改掉。"
+  say "     3) 暴露面风险：公网上的新端口通常几分钟内就会被扫描器发现并开始撞库，"
+  say "        日志会被刷、账号会被锁，面板本身也可能被打挂。"
+  say "     4) 建议先看安全章节再决定：docs/03-operations.md 1.4「访问控制」、"
+  say "        docs/02-architecture.md 7「安全模型」。"
+  printf '%s' "$C_RESET"
+  say "     更稳的做法：只监听回环，用 Nginx/Caddy 反代到 443，或临时用 SSH 隧道。"
+}
+
+public_refusal_text() { # $1=flag|env
+  local shown="PCC_BIND"
+  [[ "${1:-}" == "flag" ]] && shown="--bind"
+  local kind="对外监听地址（$BIND）"
+  is_wildcard "$BIND" && kind="通配监听地址（$BIND = 所有网卡）"
+  cat <<EOF
+拒绝安装：$shown 指定了$kind—— 这会把管理面板暴露到回环之外，
+但没有任何显式确认。非交互安装默认只监听 127.0.0.1。
+
+确实要对外监听，请二选一：
+  1) 加 --allow-public 明确表示你已知晓风险（并自行确保 TLS/反代 + 强密码）：
+       PCC_BIND=0.0.0.0 bash install.sh --mode server --yes --allow-public
+  2) 用 --bind <本机内网IP> 只绑定某一块网卡（例如 --bind 192.0.2.10）。
+
+安全章节：docs/03-operations.md 1.4「访问控制」、docs/02-architecture.md 7「安全模型」。
+EOF
+}
+
+# 统一出口：确定 BIND、算出暴露面，并对「对外地址」做确认/拒绝。
+finalize_bind() { # $1=地址
+  BIND="${1:-127.0.0.1}"
+  BIND_SCOPE="$(bind_scope_of "$BIND")"
+  case "$BIND_SCOPE" in
+    public)
+      [[ "${ALLOW_PUBLIC:-0}" == 1 ]] && return 0
+      if [[ "${INTERACTIVE:-0}" != 1 ]]; then
+        die "$(public_refusal_text "${BIND_SOURCE:-env}")"
+      fi
+      warn_public_exposure "$BIND"
+      say "  确认要公网监听？请输入 PUBLIC 继续（其它任意输入 = 取消）："
+      local ans=""
+      read -r -p "  > " ans || ans=""
+      if [[ "$ans" != "PUBLIC" ]]; then
+        info "已取消公网监听 —— 改用最安全的默认值：仅监听本机 127.0.0.1"
+        BIND="127.0.0.1"; BIND_SCOPE="loopback"
+        return 0
+      fi
+      ALLOW_PUBLIC=1
+      ;;
+    lan)
+      warn "局域网内其它设备（手机／另一台电脑）都能访问这个面板；只在可信网络里这么做，并请配置 TLS/反代。"
+      ;;
+  esac
+  return 0
+}
+
+ask_bind_lan() { # 列出本机网卡地址让用户选
+  local -a addrs=()
+  local line
+  while IFS= read -r line; do [[ -n "$line" ]] && addrs+=("$line"); done < <(detect_lan_addrs)
+  local n="${#addrs[@]}" i ans=""
+  say ""
+  say "  检测到本机这些网卡地址（内网 / 公网都在里面）："
+  if (( n > 0 )); then
+    for ((i = 0; i < n; i++)); do
+      say "    $((i + 1))) ${addrs[$i]%% *}  ${addrs[$i]##* }"
+    done
+    say "    0) 手动输入其它地址"
+    read -r -p "  绑定到哪一个 [1]: " ans || ans=""
+    [[ -z "$ans" ]] && ans=1
+    if [[ "$ans" == 0 ]]; then
+      read -r -p "  请输入要绑定的内网 IP: " ans || ans=""
+      finalize_bind "${ans:-127.0.0.1}"
+    elif [[ "$ans" =~ ^[0-9]+$ ]] && (( ans >= 1 && ans <= n )); then
+      finalize_bind "${addrs[$((ans - 1))]##* }"
+    else
+      warn "无效选择：$ans —— 使用第一个检测到的地址"
+      finalize_bind "${addrs[0]##* }"
+    fi
+  else
+    warn "没有检测到内网地址（本机可能只有回环）。请手动输入要绑定的 IP。"
+    read -r -p "  请输入要绑定的内网 IP（留空 = 仅本机）: " ans || ans=""
+    finalize_bind "${ans:-127.0.0.1}"
+  fi
+}
+
+ask_bind_public() {
+  finalize_bind "0.0.0.0"
+}
+
+ask_bind_interactive() {
+  say ""
+  say "  ${C_BOLD}这个 Web 面板要如何被访问？${C_RESET}"
+  say "    1) 仅本机（127.0.0.1，最安全，需 SSH 隧道或 Nginx 反代）  ← 默认"
+  say "    2) 局域网（绑定本机内网 IP，例如 192.168.x.x）"
+  say "    3) 公网（0.0.0.0，任何人可访问）"
+  local ans=""
+  read -r -p "  请选择 [1]: " ans || ans=""
+  case "$ans" in
+    ""|1) finalize_bind "127.0.0.1" ;;
+    2) ask_bind_lan ;;
+    3) ask_bind_public ;;
+    *) warn "无效选择：$ans —— 使用最安全的默认值，仅监听本机"; finalize_bind "127.0.0.1" ;;
+  esac
+}
+
+resolve_bind() {
+  detect_interactive
+  # 1) 显式地址（--bind / PCC_BIND）：非交互且通配 → finalize_bind 里直接拒绝
+  if [[ -n "${BIND:-}" ]]; then
+    finalize_bind "$BIND"
+    return 0
+  fi
+  # 2) 非交互安装：默认回环（安全），但要明确告知可以怎么改
+  if [[ "${INTERACTIVE:-0}" != 1 ]]; then
+    info "非交互安装：默认只监听回环 127.0.0.1（改地址用 --bind 或 PCC_BIND，公网需 --allow-public）"
+    finalize_bind "127.0.0.1"
+    return 0
+  fi
+  # 3) 交互式：明确询问
+  ask_bind_interactive
 }
 
 # ---------------------------------------------------------------- role layout
@@ -248,6 +450,7 @@ write_env() {
     echo "# Proxy Control Center ${ROLE} configuration (managed by install.sh)"
     echo "PCC_ROLE=${ROLE}"
     echo "PCC_BIND=${BIND}"
+    echo "PCC_BIND_SCOPE=${BIND_SCOPE:-$(bind_scope_of "$BIND")}"
     echo "PCC_PORT=${PORT}"
     echo "PCC_BASE_PATH=${BASE_PATH}"
     echo "PCC_DATA_DIR=${DATA}"
@@ -268,7 +471,7 @@ write_env() {
 # ---------------------------------------------------------------- kctl 分发
 # 四内核的 kctl.sh 是 PCC 的 Core CLI 适配层，必须**留在内核安装根**上让
 # kernelcli 按路径找到。但内核自己的安装器不保证下发（hysteria2 完全不下发），
-# 实测 RN 只有 2/4、CC 0/4 —— 界面看着支持，实际全走回退路径。
+# 实测两台测试机只有 2/4 与 0/4 —— 界面看着支持，实际全走回退路径。
 #
 # 所以 PCC 自己带一份发布产物（vendor/kctl/，来自内核仓库原样复制，
 # 见 vendor/kctl/README.md 与 sources.json），安装/更新时补到内核安装目录里。
@@ -335,6 +538,11 @@ install_role() {
     die "本机已安装 $OTHER_ROLE 角色（/etc/systemd/system/$OTHER_UNIT）。
   双角色不允许装在同一台机器上。确认要切换请加 --force-role-switch。"
   fi
+
+  # 监听地址：必须在任何写盘动作之前定下来（交互询问 / 非交互默认回环 / 通配拒绝）
+  step "选择访问方式"
+  resolve_bind
+  info "监听地址 $BIND（$(bind_scope_label)），端口待检测"
 
   resolve_src
   mkdir -p "$ROOT" "$DATA" "$ETC" "$DATA/state"
@@ -424,6 +632,7 @@ role=$ROLE
 installed_at=$(date -u +%FT%TZ)
 source=$SRC_DIR
 bind=$BIND
+bind_scope=${BIND_SCOPE:-$(bind_scope_of "$BIND")}
 port=$PORT
 base_path=$BASE_PATH
 tls=${WANT_TLS}
@@ -479,12 +688,21 @@ EOF
 print_summary() {
   local proto="http"
   [[ "$WANT_TLS" != "off" && -n "$TLS_CERT" ]] && proto="https"
+  local scope="${BIND_SCOPE:-}"
+  [[ -z "$scope" ]] && scope="$(bind_scope_of "$BIND")"
+  # 入口地址按**实际绑定**显示：回环 / 局域网 / 公网三种文案必须可区分
   local shown="$BIND"
-  [[ "$BIND" == "0.0.0.0" || "$BIND" == "::" ]] && shown="$(hostname -f 2>/dev/null || hostname)"
+  local entry_note=""
+  case "$scope" in
+    loopback) entry_note="（仅本机）" ;;
+    lan)      entry_note="（局域网可访问）" ;;
+    public)   entry_note="（公网可达 —— 请务必配置 TLS/反代）" ;;
+  esac
   say ""
   say "──────────────────────────────────────────────"
   say "${C_BOLD}$ROLE_LABEL 已就绪${C_RESET}"
-  say "  Web 入口 : ${C_ACC}$proto://${shown}:${PORT}${BASE_PATH}${C_RESET}"
+  say "  Web 入口 : ${C_ACC}$proto://${shown}:${PORT}${BASE_PATH}${C_RESET}${entry_note}"
+  say "  监听地址 : $BIND   ${C_DIM}$(bind_scope_label "$scope")${C_RESET}"
   say "  管理员   : ${C_BOLD}$ADMIN_USER${C_RESET}"
   if [[ -n "${GENERATED_PASS:-}" ]]; then
     say "  初始密码 : ${C_WARN}$GENERATED_PASS${C_RESET}   ${C_DIM}(首次登录必须修改)${C_RESET}"
@@ -493,10 +711,27 @@ print_summary() {
   say "  数据目录 : $DATA"
   say "  服务单元 : $UNIT"
   say "  环境文件 : $ENVFILE"
-  if [[ "$BIND" == "127.0.0.1" ]]; then
-    say "${C_WARN}  仅监听回环。远程访问请用 Nginx 反代或 SSH 隧道：${C_RESET}"
-    say "    ssh -N -L $PORT:127.0.0.1:$PORT root@<本机>"
-  fi
+  case "$scope" in
+    loopback)
+      say "${C_WARN}  仅本机可访问。远程访问请用 Nginx 反代或 SSH 隧道：${C_RESET}"
+      say "    ssh -N -L $PORT:127.0.0.1:$PORT root@<本机>"
+      say "    反代示例：docs/03-operations.md 1.5「反向代理」"
+      ;;
+    lan)
+      say "${C_WARN}  局域网内其它设备可直接访问（http://$BIND:$PORT$BASE_PATH）。${C_RESET}"
+      say "    请只在可信网络里这么做；跨网访问仍建议 Nginx 反代 + TLS。"
+      say "    改为仅本机：编辑 $ENVFILE 的 PCC_BIND=127.0.0.1 后重启 $UNIT。"
+      ;;
+    public)
+      printf '%s' "$C_ERR"
+      say "  ⚠  公网可达警告：$BIND:$PORT 对整个互联网开放。"
+      say "     - 必须配置 TLS（或反代到 443 终止 TLS），否则密码/会话明文传输；"
+      say "     - 必须使用强密码，并尽快修改初始密码；"
+      say "     - 面板会被扫描器探测，请关注登录失败日志。"
+      printf '%s' "$C_RESET"
+      say "     安全章节：docs/03-operations.md 1.4「访问控制」、docs/02-architecture.md 7「安全模型」"
+      ;;
+  esac
   say "──────────────────────────────────────────────"
 }
 
@@ -766,7 +1001,7 @@ status_all() {
       role_v="$(sed -n 's/^PCC_ROLE=//p' "$ENVFILE" 2>/dev/null)"
       say ""
       say "  ${C_BOLD}$r${C_RESET}  unit=$UNIT  state=$st"
-      say "    listen=$bind:${port:-?}  role=${role_v:-?}"
+      say "    listen=$bind:${port:-?}（$(bind_scope_label "$(bind_scope_of "$bind")")）  role=${role_v:-?}"
       say "    data=$DATA  etc=$ETC"
       if [[ -f "$ETC/initial-admin" ]]; then
         say "    ${C_WARN}初始密码尚未修改${C_RESET}（proxyctl admin show-initial）"
@@ -806,21 +1041,20 @@ menu() {
     say ""
     say "  ${C_BOLD}Proxy Control Center 2.0 管理${C_RESET}"
     say ""
-    say "  1. 安装服务端 Web（Server，仅 RN）"
-    say "  2. 安装客户端 Web（Client，仅 CC）"
+    say "  1. 安装服务端（Server）—— 管理端，通常装在你的服务器上"
+    say "  2. 安装客户端（Client）—— 被管理端，通常装在你的客户端机器上"
     say "  3. 查看系统状态"
     say "  4. 更新 PCC"
     say "  5. 管理账户与密码"
     say "  6. Web 端口管理"
     say "  7. 查看运行日志"
     say "  8. 系统诊断"
-    say "  9. 清理旧架构遗留 Agent"
-    say " 10. 卸载"
+    say "  9. 卸载"
     say ""
     say "   0. 退出"
     say ""
     local choice
-    read -r -p "  请选择 [0-10]: " choice || exit 0
+    read -r -p "  请选择 [0-9]: " choice || exit 0
     case "$choice" in
       1) ROLE=server; role_paths; install_role ;;
       2) ROLE=client; role_paths; install_role ;;
@@ -832,8 +1066,7 @@ menu() {
       6) proxyctl port || true ;;
       7) proxyctl logs || true ;;
       8) diag_all ;;
-      9) PURGE="${PURGE:-0}"; cleanup_legacy_agent ;;
-      10)
+      9)
         read -r -p "  卸载哪个角色？[server/client]: " r
         ROLE="${r:-server}"; role_paths; uninstall_role ;;
       0|q|Q) exit 0 ;;
@@ -849,21 +1082,31 @@ usage() {
 Proxy Control Center 安装管理器 v$PCC_VERSION（双角色）
 
 用法:
-  bash install.sh --mode server      安装服务端 Web（RN）
-  bash install.sh --mode client      安装客户端 Web（CC）
-  bash install.sh --mode update      更新已安装的角色
+  bash install.sh                      交互式菜单（推荐）
+  bash install.sh --mode server        安装服务端（Server，管理端）
+  bash install.sh --mode client        安装客户端（Client，被管理端）
+  bash install.sh --mode update        更新已安装的角色
   bash install.sh --mode uninstall [--purge] [--with-kernels]
                         --purge         连 PCC 的数据/配置一起删
                         --with-kernels  同时停止并删除本项目清单里登记的内核
                                         （会逐条列出并要求输入 DELETE-KERNELS 确认）
   bash install.sh --mode status | diag
-  bash install.sh --mode cleanup-agent
+
+  兼容保留（已从菜单移除）：--mode cleanup-agent
+                        清理旧架构遗留的 pcc-agent.service 与目录；老版本装过
+                        Agent 的机器仍可用这条命令清理，新装机器不需要它。
 
 角色选项:
   --role server|client   角色（--mode 会覆盖它）
 
-网络:
-  --bind ADDR            监听地址（默认 127.0.0.1，仅回环最安全）
+网络（暴露面）:
+  --bind ADDR            监听地址。交互式安装会明确询问；非交互安装默认 127.0.0.1。
+                         0.0.0.0 / :: 与公网 IP 都属于对外暴露，必须同时给
+                         --allow-public，否则安装器在写任何文件之前就拒绝。
+  --allow-public         明确允许对外监听（公网）。请自行配置 TLS/反代与强密码。
+  环境变量 PCC_BIND=ADDR 等价于 --bind，供非交互/自动化安装覆盖默认回环；
+                         PCC_BIND=0.0.0.0（或公网 IP）却没有 --allow-public 时会被拒绝。
+  环境变量 PCC_INTERACTIVE=0|1  强制交互/非交互判定（默认看 stdin 是否 TTY）
   --port PORT            首选端口（默认 server=8788 client=8789）
   --port-range A-B       端口自动避让的搜索范围
   --base-path /pcc       经 Nginx 反代到子路径时设置
@@ -879,45 +1122,57 @@ TLS（默认不生成任何证书）:
   --self-signed                      显式生成自签（仅内网自测）
 
 其它:
+  --no-interactive       强制非交互（不问访问方式，默认回环）
   --purge                卸载时连数据一起删
   --force-role-switch    允许在同一台机器切换角色（默认禁止）
   --tag NAME             部署标记，便于测试后清理
   --src DIR              使用本地源码
-  -y, --yes              跳过确认
+  -y, --yes              跳过确认（非交互）
 EOF
 }
 
 # ---------------------------------------------------------------- args
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --mode) MODE="$2"; shift 2 ;;
-    --role) ROLE="$2"; shift 2 ;;
-    --bind) BIND="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
-    --port-range) PORT_RANGE="$2"; shift 2 ;;
-    --base-path) BASE_PATH="$2"; shift 2 ;;
-    --public-url) PUBLIC_URL="$2"; shift 2 ;;
-    --admin-user) ADMIN_USER="$2"; shift 2 ;;
-    --admin-pass) ADMIN_PASS="$2"; shift 2 ;;
-    --admin-pass-stdin) ADMIN_PASS_STDIN=1; shift ;;
-    --reset-admin-password) RESET_ADMIN_PASSWORD=1; shift ;;
-    --tls-existing) WANT_TLS="existing"; shift ;;
-    --cert) TLS_CERT="$2"; shift 2 ;;
-    --key) TLS_KEY="$2"; shift 2 ;;
-    --self-signed) WANT_TLS="self-signed"; shift ;;
-    --no-tls|--tls-off) WANT_TLS="off"; shift ;;
-    --tag) DEPLOY_TAG="$2"; shift 2 ;;
-    --src) PCC_SRC="$2"; shift 2 ;;
-    --purge) PURGE=1; shift ;;
-    --with-kernels) WITH_KERNELS=1; shift ;;
-    --kernels-only) WITH_KERNELS=1; PURGE=1; shift ;;   # = --purge --with-kernels
-    --force-role-switch) FORCE_ROLE_SWITCH=1; shift ;;
-    -y|--yes) ASSUME_YES=1; shift ;;
-    -h|--help) usage; exit 0 ;;
-    -V|--version) echo "install.sh $PCC_VERSION"; exit 0 ;;
-    *) die "未知参数: $1（--help 查看用法）" ;;
-  esac
-done
+parse_args() {   # 用 "$@" 解析，便于 tests/ 单独调用
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mode) MODE="$2"; shift 2 ;;
+      --role) ROLE="$2"; shift 2 ;;
+      --bind) BIND="$2"; BIND_SOURCE="flag"; shift 2 ;;
+      --allow-public) ALLOW_PUBLIC=1; shift ;;
+      --no-interactive|--non-interactive) INTERACTIVE=0; shift ;;
+      --port) PORT="$2"; shift 2 ;;
+      --port-range) PORT_RANGE="$2"; shift 2 ;;
+      --base-path) BASE_PATH="$2"; shift 2 ;;
+      --public-url) PUBLIC_URL="$2"; shift 2 ;;
+      --admin-user) ADMIN_USER="$2"; shift 2 ;;
+      --admin-pass) ADMIN_PASS="$2"; shift 2 ;;
+      --admin-pass-stdin) ADMIN_PASS_STDIN=1; shift ;;
+      --reset-admin-password) RESET_ADMIN_PASSWORD=1; shift ;;
+      --tls-existing) WANT_TLS="existing"; shift ;;
+      --cert) TLS_CERT="$2"; shift 2 ;;
+      --key) TLS_KEY="$2"; shift 2 ;;
+      --self-signed) WANT_TLS="self-signed"; shift ;;
+      --no-tls|--tls-off) WANT_TLS="off"; shift ;;
+      --tag) DEPLOY_TAG="$2"; shift 2 ;;
+      --src) PCC_SRC="$2"; shift 2 ;;
+      --purge) PURGE=1; shift ;;
+      --with-kernels) WITH_KERNELS=1; shift ;;
+      --kernels-only) WITH_KERNELS=1; PURGE=1; shift ;;   # = --purge --with-kernels
+      --force-role-switch) FORCE_ROLE_SWITCH=1; shift ;;
+      -y|--yes) ASSUME_YES=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -V|--version) echo "install.sh $PCC_VERSION"; exit 0 ;;
+      *) die "未知参数: $1（--help 查看用法）" ;;
+    esac
+  done
+}
+
+# 被 source 时只提供函数定义（tests/ 用来源码做脚本级断言），不执行主流程
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
+parse_args "$@"
 
 # 规范化 --base-path
 if [[ -n "$BASE_PATH" ]]; then
@@ -935,6 +1190,7 @@ case "$MODE" in
   uninstall|uninstall-server|uninstall-client)
     [[ -z "$ROLE" ]] && die "--mode uninstall 需要 --role server|client"
     role_paths; uninstall_role ;;
+  # 兼容保留（菜单已移除）：老版本装过 Agent 的机器仍需要一条清理路径
   cleanup-agent) cleanup_legacy_agent ;;
   status) status_all ;;
   diag) diag_all ;;

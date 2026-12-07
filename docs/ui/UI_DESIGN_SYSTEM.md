@@ -1,7 +1,7 @@
 # PCC 2.0 UI 设计系统（UI_DESIGN_SYSTEM.md）
 
 > 版本：v2.0 · 浅色优先 · Hiddify-inspired
-> 适用：Server Web（RN）与 Client Web（CC）共用同一套设计语言
+> 适用：Server Web（服务端角色）与 Client Web（客户端角色）共用同一套设计语言
 > 实现位置：`web/src/index.css`（Token + 组件类）、`web/tailwind.config.js`（主题映射）、`web/src/components/ui.tsx`（组件）
 
 ---
