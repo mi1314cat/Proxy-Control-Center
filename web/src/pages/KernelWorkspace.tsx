@@ -2211,7 +2211,9 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
   const [tail, setTail] = useState<KlogTail | null>(null)
   const [loading, setLoading] = useState(false)
   const [clearing, setClearing] = useState<KlogSource | null>(null)
-  const [confirmText, setConfirmText] = useState('')
+  // 危险操作确认：勾选框 + 主按钮即可（后端仍要求 confirm=来源 id，前端自动填，
+  // 用户只点一次；不再让人手打 CLEAR / 来源 id）
+  const [ackClear, setAckClear] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const sources = inv?.kernels?.[projectId]?.sources ?? []
@@ -2259,11 +2261,11 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
     try {
       const r = await api.post<{ ok: boolean; note?: string; physical?: boolean }>(
         `/api/kernels/logs/${encodeURIComponent(projectId)}/clear`,
-        { source: clearing.id, confirm: confirmText.trim(), dry_run: dryRun, backup: true })
+        { source: clearing.id, confirm: clearing.id, dry_run: dryRun, backup: true })
       push('ok', r.note || (dryRun ? '预览完成' : '已处理'))
       if (!dryRun) {
         setClearing(null)
-        setConfirmText('')
+        setAckClear(false)
         await loadInv()
         await loadTail()
       }
@@ -2274,8 +2276,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
     }
   }
 
-  const confirmOk = !!clearing
-    && (confirmText.trim() === clearing.id || confirmText.trim() === 'CLEAR')
+  const confirmOk = !!clearing && ackClear
 
   return (
     <div className="space-y-3">
@@ -2310,7 +2311,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
               const src = sources.find((s) => s.id === sourceId) || sources[0]
               if (!src) { push('err', '这个内核没有可清空的日志来源'); return }
               setClearing(src)
-              setConfirmText('')
+              setAckClear(false)
             }}>
             <Trash2 size={13} /> 清空
           </button>
@@ -2411,7 +2412,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
         </Card>
       )}
 
-      <Modal open={!!clearing} onClose={() => setClearing(null)}
+      <Modal open={!!clearing} onClose={() => { setClearing(null); setAckClear(false) }}
         title={<span className="inline-flex items-center gap-1.5 text-danger">
           <AlertTriangle size={14} /> 清空日志（危险操作）</span>}
         footer={<>
@@ -2445,10 +2446,16 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
                 <li>这个动作要 admin 权限，且会写审计日志</li>
               </ul>
             </div>
-            <Field label="输入确认" hint={`输入来源 id（${clearing.id}）或 CLEAR 才能提交`}>
-              <input className="input" value={confirmText}
-                onChange={(e) => setConfirmText(e.target.value)} placeholder="CLEAR" />
-            </Field>
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line px-2.5 py-2">
+              <input type="checkbox" className="mt-0.5" checked={ackClear}
+                onChange={(e) => setAckClear(e.target.checked)} />
+              <span>
+                我已了解：清空后上面的历史日志不可恢复
+                {clearing.kind === 'journal'
+                  ? '（journald 只做视图级清空，旧日志仍在磁盘上）'
+                  : '（PCC 会先在同目录备份成 *.pcc-bak-时间戳）'}
+              </span>
+            </label>
             <button className="btn-outline btn-sm" onClick={download}>
               <Download size={13} /> 先下载再清空
             </button>

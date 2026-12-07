@@ -282,13 +282,25 @@ class WorkspaceLogsParityTest(unittest.TestCase):
         self.assertIn("清空", self.body)
 
     def test_clear_keeps_the_danger_semantics(self):
-        # admin 门控在后端 require_admin；前端必须有"输入来源 id 或 CLEAR"的二次确认
-        self.assertIn("confirmText.trim() === clearing.id", self.body)
-        self.assertIn("CLEAR", self.body)
+        """清空日志仍然是危险动作，但确认方式改成"勾选框 + 主按钮"。
+
+        用户反馈："要确认的就一个 Y/N 就好了，不要让我输特别多。" 所以前端不再
+        让人手打来源 id / CLEAR：一个勾选框 + 「确认清空」按钮，后端要求的
+        `confirm` 字段由前端自动填（护栏还在后端，用户只点一次）。
+        """
+        # 护栏：后端仍要求 confirm=来源 id；前端自动填，不需要用户输入
+        self.assertIn("confirm: clearing.id", self.body)
+        self.assertIn("ackClear", self.body, "必须有勾选框状态")
+        self.assertIn("type=\"checkbox\"", self.body, "确认方式是勾选框，不是输入框")
+        self.assertNotIn("confirmText", self.body, "不再让人手打确认字样")
         self.assertIn("dry_run", self.body, "必须先能预览")
         self.assertIn("backup: true", self.body, "文件日志先备份再 truncate")
         self.assertIn("physical:false", self.body, "journal 只做视图级清空，必须如实标注")
         self.assertIn("审计", self.body)
+
+    def test_clear_button_is_gated_by_the_checkbox(self):
+        self.assertIn("const confirmOk = !!clearing && ackClear", self.body)
+        self.assertIn("disabled={busy || !confirmOk}", self.body)
 
     def test_logs_tab_uses_the_shared_component(self):
         self.assertIn("<WorkspaceLogsTab projectId={projectId}", self.src)

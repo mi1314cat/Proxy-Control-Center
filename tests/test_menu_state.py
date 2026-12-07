@@ -102,7 +102,10 @@ class Base(unittest.TestCase):
             json.dump(data, fh)
 
     def env(self, **extra):
+        # PCC_NO_NET_PROBE=1：不联网探测公网 IP（测试不出网、输出可重复；
+        # 需要"探测到公网 IP"的场景在用例里显式给 PCC_PUBLIC_IP）
         e = {**os.environ, "NO_COLOR": "1", "PCC_DETECT_ROOT": self.root,
+             "PCC_NO_NET_PROBE": "1",
              "PATH": self.bin + os.pathsep + os.environ.get("PATH", "")}
         e.pop("PCC_CTL_ROLE", None)
         e.pop("PCC_ACCESS_HOST", None)
@@ -197,7 +200,7 @@ class TestInstalledMenu(Base):
         p = self.run_menu(stdin="99\n1\n\n0\n")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("无效选择：99", p.stdout)
-        self.assertIn("服务器IP或域名", p.stdout)
+        self.assertIn("Web 入口 : http://127.0.0.1:8788", p.stdout)
 
 
 class TestNoRoleQuestionInSubflows(Base):
@@ -337,11 +340,23 @@ class TestAccessReport(Base):
         self.assertNotIn("ssh -N -L", out)
 
     def test_public_gives_public_hint_and_tls_reminder(self):
+        """通配绑定：入口必须是具体地址（0.0.0.0 只出现在"监听地址"行）。"""
         out = self._report(bind="0.0.0.0", scope="public")
-        self.assertIn("http://<公网IP或域名>:8788", out)
+        self.assertIn("监听地址 : 0.0.0.0:8788（所有网卡）", out)
+        self.assertNotIn("http://0.0.0.0:8788", out)
+        self.assertIn("（公网可达）", out)
+        # 测试里关掉了联网探测 → 必须明说"未能确定公网地址"
+        self.assertIn("未能确定公网地址", out)
         self.assertIn("公网", out)
         self.assertIn("TLS", out)
         self.assertIn("反代", out)
+
+    def test_public_entry_uses_detected_ip(self):
+        self.installed("server", bind="0.0.0.0", scope="public")
+        p = self.run_fn(ACCESS_RESULT + "\n", script=INSTALL_SH,
+                        env={"PCC_PUBLIC_IP": "203.0.113.9"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Web 入口 : http://203.0.113.9:8788", p.stdout)
 
     def test_scope_from_env_wins(self):
         out = self._report(bind="192.0.2.10", scope="public")

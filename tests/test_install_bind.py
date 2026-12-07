@@ -28,7 +28,8 @@ def run_bash(snippet: str, stdin: str = "", env: dict | None = None,
                           capture_output=True, text=True, env=e, timeout=timeout)
 
 
-RESULT = r'''printf 'RESULT bind=%s scope=%s allow=%s\n' "$BIND" "$BIND_SCOPE" "$ALLOW_PUBLIC"'''
+#: 开头补一个换行：交互提示（printf，不带换行）和这行结果常常连在同一行
+RESULT = r'''printf '\nRESULT bind=%s scope=%s allow=%s\n' "$BIND" "$BIND_SCOPE" "$ALLOW_PUBLIC"'''
 
 
 def _read_install() -> str:
@@ -132,7 +133,7 @@ class TestNonInteractiveGate(unittest.TestCase):
 
     def test_non_tty_without_yes_is_still_non_interactive(self):
         """stdin 不是 TTY（且没 --yes）→ 不问，直接回环。"""
-        p = run_bash('parse_args --mode server\nresolve_bind\n' + RESULT, stdin="3\n")
+        p = run_bash('parse_args --mode server\nresolve_bind\n' + RESULT, "3\n")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(_result(p)["scope"], "loopback")
         self.assertNotIn("这个 Web 面板要如何被访问？", p.stdout)
@@ -140,7 +141,7 @@ class TestNonInteractiveGate(unittest.TestCase):
     def test_yes_makes_it_non_interactive(self):
         """--yes（且没有强制交互）→ 不询问；即使 stdin 里塞了 3 也不选公网。"""
         p = run_bash('parse_args --mode server --yes\nresolve_bind\n' + RESULT,
-                     stdin="3\nPUBLIC\n")
+                     stdin="3\ny\n")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(_result(p)["scope"], "loopback")
         self.assertNotIn("这个 Web 面板要如何被访问？", p.stdout)
@@ -215,8 +216,9 @@ class TestInteractiveChoices(unittest.TestCase):
         self.assertEqual(r["scope"], "lan")
         self.assertIn("没有检测到内网地址", p.stdout)
 
-    def test_choice_3_needs_public_word(self):
-        p = run_bash("resolve_bind\n" + RESULT, stdin="3\nPUBLIC\n", env=self.INTERACTIVE)
+    def test_choice_3_needs_a_yes(self):
+        """公网要二次确认：只要一个 y（不再要求输入 PUBLIC）。"""
+        p = run_bash("resolve_bind\n" + RESULT, stdin="3\ny\n", env=self.INTERACTIVE)
         self.assertEqual(p.returncode, 0, p.stderr)
         r = _result(p)
         self.assertEqual(r["bind"], "0.0.0.0")
@@ -230,10 +232,12 @@ class TestInteractiveChoices(unittest.TestCase):
         self.assertIn("暴露面风险", p.stdout)
         self.assertIn("docs/03-operations.md", p.stdout)
         self.assertIn("docs/02-architecture.md", p.stdout)
-        self.assertIn("PUBLIC", p.stdout)
+        # 二次确认文案：一句 Y/N，不再是长字符串
+        self.assertIn("确认继续？[y/N]:", p.stdout)
+        self.assertNotIn("请输入 PUBLIC", p.stdout)
 
     def test_choice_3_cancel_falls_back_loopback(self):
-        p = run_bash("resolve_bind\n" + RESULT, stdin="3\ny\n", env=self.INTERACTIVE)
+        p = run_bash("resolve_bind\n" + RESULT, stdin="3\nn\n", env=self.INTERACTIVE)
         self.assertEqual(p.returncode, 0, p.stderr)
         r = _result(p)
         self.assertEqual(r["bind"], "127.0.0.1")
@@ -241,9 +245,13 @@ class TestInteractiveChoices(unittest.TestCase):
         self.assertEqual(r["allow"], "0")
         self.assertIn("已取消公网监听", p.stdout)
 
-    def test_choice_3_lowercase_is_not_accepted(self):
-        p = run_bash("resolve_bind\n" + RESULT, stdin="3\npublic\n", env=self.INTERACTIVE)
-        self.assertEqual(_result(p)["scope"], "loopback")
+    def test_choice_3_other_input_is_not_accepted(self):
+        """其它任意输入（含历史魔法词 PUBLIC）= 否。"""
+        for token in ("public", "PUBLIC", "x", "1"):
+            with self.subTest(token=token):
+                p = run_bash("resolve_bind\n" + RESULT, stdin=f"3\n{token}\n",
+                             env=self.INTERACTIVE)
+                self.assertEqual(_result(p)["scope"], "loopback")
 
     def test_choice_3_empty_input_cancels(self):
         p = run_bash("resolve_bind\n" + RESULT, stdin="3\n\n", env=self.INTERACTIVE)
@@ -252,11 +260,11 @@ class TestInteractiveChoices(unittest.TestCase):
     def test_explicit_bind_flag_public_asks_then_accepts(self):
         """交互式 + --bind 0.0.0.0：仍然要二次确认（不是静默放行）。"""
         p = run_bash("parse_args --bind 0.0.0.0\nresolve_bind\n" + RESULT,
-                     stdin="PUBLIC\n", env=self.INTERACTIVE)
+                     stdin="y\n", env=self.INTERACTIVE)
         self.assertEqual(p.returncode, 0, p.stderr)
         r = _result(p)
         self.assertEqual(r["scope"], "public")
-        self.assertIn("确认要公网监听", p.stdout)
+        self.assertIn("确认继续？[y/N]:", p.stdout)
 
     def test_explicit_bind_flag_public_cancel_keeps_loopback(self):
         p = run_bash("parse_args --bind 0.0.0.0\nresolve_bind\n" + RESULT,
@@ -264,9 +272,9 @@ class TestInteractiveChoices(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(_result(p)["scope"], "loopback")
 
-    def test_explicit_lan_ip_does_not_ask_public_word(self):
+    def test_explicit_lan_ip_does_not_ask_for_confirmation(self):
         p = run_bash("parse_args --bind 192.0.2.20\nresolve_bind\n" + RESULT,
-                     stdin="PUBLIC\n", env=self.INTERACTIVE)
+                     stdin="y\n", env=self.INTERACTIVE)
         self.assertEqual(p.returncode, 0, p.stderr)
         r = _result(p)
         self.assertEqual(r["bind"], "192.0.2.20")
@@ -287,7 +295,8 @@ ROLE_LABEL="服务端 Web（Server）"; WANT_TLS=off; TLS_CERT=""
     def _summary(self, bind: str, allow_public: int = 0) -> str:
         snippet = (self.SETUP + f"ALLOW_PUBLIC={allow_public}\n"
                    f"finalize_bind {shlex.quote(bind)}\nprint_summary\n")
-        p = run_bash(snippet)
+        # 关掉联网探测：摘要测试不依赖这台机器有没有公网 IP
+        p = run_bash(snippet, env={"PCC_NO_NET_PROBE": "1"})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("\x1b[", p.stdout)   # NO_COLOR=1，纯文本便于断言
         return p.stdout
@@ -306,7 +315,10 @@ ROLE_LABEL="服务端 Web（Server）"; WANT_TLS=off; TLS_CERT=""
 
     def test_public_entry_warns_loudly(self):
         out = self._summary("0.0.0.0", allow_public=1)
-        self.assertIn("http://0.0.0.0:8788（公网可达 —— 请务必配置 TLS/反代）", out)
+        # 入口给人的是具体地址；0.0.0.0 只出现在"监听地址"那一行
+        self.assertIn("监听地址 : 0.0.0.0:8788（所有网卡）", out)
+        self.assertNotIn("http://0.0.0.0:8788", out)
+        self.assertIn("（公网可达）", out)
         self.assertIn("公网可达警告", out)
         self.assertIn("TLS", out)
         self.assertIn("强密码", out)
@@ -314,7 +326,9 @@ ROLE_LABEL="服务端 Web（Server）"; WANT_TLS=off; TLS_CERT=""
 
     def test_specific_public_ip_entry_warns(self):
         out = self._summary("203.0.113.7", allow_public=1)
-        self.assertIn("http://203.0.113.7:8788（公网可达 —— 请务必配置 TLS/反代）", out)
+        # 绑具体 IP 时入口就是它；监听地址同样是它
+        self.assertIn("Web 入口 : http://203.0.113.7:8788（公网可达）", out)
+        self.assertIn("监听地址 : 203.0.113.7:8788（公网可达）", out)
         self.assertIn("公网可达警告", out)
 
     def test_entry_line_depends_on_bind(self):
@@ -323,6 +337,9 @@ ROLE_LABEL="服务端 Web（Server）"; WANT_TLS=off; TLS_CERT=""
         pub = self._summary("0.0.0.0", allow_public=1)
         self.assertNotEqual(loop.splitlines(), lan.splitlines())
         self.assertNotEqual(lan.splitlines(), pub.splitlines())
+        self.assertIn("（仅本机）", loop)
+        self.assertIn("（局域网可访问）", lan)
+        self.assertIn("（公网可达）", pub)
 
 
 class TestBindHelpers(unittest.TestCase):

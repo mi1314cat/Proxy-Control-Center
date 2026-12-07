@@ -254,10 +254,16 @@ def cmd_admin(args) -> int:
                   f"must_change={bool(r['must_change_password'])}, logged_in={first_login})")
         print(f"sessions        : {ctx.auth.session_count()}")
         path = CONFIG.initial_admin_path
+        # 「我现在到底该用哪个密码」—— 用户反馈：重装后没人告诉他密码是哪个，
+        # 只能自己翻文件。这里必须直接回答，而不是只报文件在不在。
         if os.path.isfile(path):
             print(f"initial cred    : present at {path} (0600) — password not yet changed")
+            print("password to use : 初始密码就是下面的那条（还没改过）")
+            print("                  sudo proxyctl admin show-initial   # 查看")
         else:
             print("initial cred    : destroyed (initial password already replaced)")
+            print("password to use : 你最后一次设置的密码（初始密码已被修改，PCC 无法找回）")
+            print("  if forgotten  : sudo proxyctl admin reset-password  # 立即吊销所有会话")
         return 0
 
     if action == "show-initial":
@@ -266,16 +272,20 @@ def cmd_admin(args) -> int:
             return 1
         path = CONFIG.initial_admin_path
         if not os.path.isfile(path):
-            print("[pcc] 初始凭据已不存在（密码已被修改并销毁文件）。")
-            print("[pcc] 如需重置密码：proxyctl admin reset-password")
+            print("[pcc] 初始密码已不可查（initial-admin 已销毁：初始密码已被修改，"
+                  "或安装时密码由你指定）。")
+            print("[pcc] 现在该用的是：你最后一次设置的密码。")
+            print("[pcc] 如需重置：sudo proxyctl admin reset-password（会立即吊销所有会话）")
             return 1
         with open(path, "r", encoding="utf-8") as fh:
             data = dict(line.split("=", 1) for line in fh.read().splitlines() if "=" in line)
-        print("── 初始管理员凭据（首次登录必须修改）──")
+        print("── 初始管理员凭据（首次登录强制修改）──")
         print(f"  用户名 : {data.get('username', '')}")
         print(f"  初始密码: {data.get('password', '')}")
         print(f"  Web 地址: {data.get('url', '')}")
         print(f"  创建时间: {data.get('created_at', '')}")
+        print("  说明   : 这个文件只对「尚未改密的初始管理员」有效；改密后自动销毁。")
+        print("  重置   : sudo proxyctl admin reset-password")
         return 0
 
     if action in ("reset-password", "change-password"):
