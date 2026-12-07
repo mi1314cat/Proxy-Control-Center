@@ -47,7 +47,7 @@ def _public(item: dict) -> dict:
 
 def register(router, ctx: Ctx) -> None:
 
-    @router.get("/api/shares/live")
+    @router.get("/api/shares/live", auth="admin")
     def live(req: Request):
         _require_server(req)
         provider = (req.q("provider") or "").strip() or None
@@ -62,7 +62,7 @@ def register(router, ctx: Ctx) -> None:
             "providers": sorted({str(i.get("provider") or "") for i in _live(None)}),
         }
 
-    @router.post("/api/shares/live/action")
+    @router.post("/api/shares/live/action", auth="admin")
     def act(req: Request):
         # 写操作先落到能力表（share.manage），再核对角色：
         # 此前只有 `role.is_server()` 的相等判断，没有走 role 的能力矩阵，

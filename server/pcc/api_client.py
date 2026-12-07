@@ -27,7 +27,7 @@ def register(router, ctx: Ctx) -> None:
         return {"subscription": cfg.to_dict(), "kernels": list(KERNELS),
                 "proxy": ({"host": proxy[0], "port": proxy[1]} if proxy else None)}
 
-    @router.post("/api/client/subscription")
+    @router.post("/api/client/subscription", auth="admin")
     def save_sub(req: Request):
         _require_client(req)
         body = req.json()
@@ -64,7 +64,7 @@ def register(router, ctx: Ctx) -> None:
             probe = {"ok": False, "code": "error", "message": str(e)}
         return {"ok": True, "subscription": cfg.to_dict(), "probe": probe}
 
-    @router.post("/api/client/subscription/probe-cert")
+    @router.post("/api/client/subscription/probe-cert", auth="admin")
     def probe_cert(req: Request):
         """只探测证书指纹，不改变信任状态。"""
         _require_client(req)
@@ -80,7 +80,7 @@ def register(router, ctx: Ctx) -> None:
         except client_sub.NetworkError as e:
             raise ApiError(502, "network_error", str(e))
 
-    @router.post("/api/client/subscription/accept-cert")
+    @router.post("/api/client/subscription/accept-cert", auth="admin")
     def accept_cert(req: Request):
         """保存证书指纹（TOFU）：之后只认这个指纹。"""
         _require_client(req)
@@ -106,7 +106,7 @@ def register(router, ctx: Ctx) -> None:
                      ip=req.client_ip, detail={"fingerprint": fp})
         return {"ok": True, "subscription": cfg.to_dict()}
 
-    @router.delete("/api/client/subscription")
+    @router.delete("/api/client/subscription", auth="admin")
     def del_sub(req: Request):
         _require_client(req)
         client_sub.save(ctx.db, client_sub.SubConfig())
@@ -134,7 +134,7 @@ def register(router, ctx: Ctx) -> None:
                                for k in client_sub.NATIVE_CLI_KERNELS},
                 "kernel_sources": kernel_sources.collect(ctx.db)}
 
-    @router.post("/api/client/subscriptions")
+    @router.post("/api/client/subscriptions", auth="admin")
     def add_source(req: Request):
         _require_client(req)
         body = req.json()
@@ -171,7 +171,7 @@ def register(router, ctx: Ctx) -> None:
             probe = {"ok": False, "code": "error", "message": str(e)}
         return {"ok": True, "source": src.to_dict(), "probe": probe}
 
-    @router.patch("/api/client/subscriptions/{source_id}")
+    @router.patch("/api/client/subscriptions/{source_id}", auth="admin")
     def patch_source(req: Request, source_id: str):
         _require_client(req)
         body = req.json()
@@ -189,7 +189,7 @@ def register(router, ctx: Ctx) -> None:
         client_sub.upsert_source(ctx.db, src)
         return {"ok": True, "source": src.to_dict()}
 
-    @router.delete("/api/client/subscriptions/{source_id}")
+    @router.delete("/api/client/subscriptions/{source_id}", auth="admin")
     def delete_source(req: Request, source_id: str):
         _require_client(req)
         if not client_sub.remove_source(ctx.db, source_id):
@@ -198,7 +198,7 @@ def register(router, ctx: Ctx) -> None:
                      target=source_id, ip=req.client_ip)
         return {"ok": True}
 
-    @router.post("/api/client/subscriptions/{source_id}/accept-cert")
+    @router.post("/api/client/subscriptions/{source_id}/accept-cert", auth="admin")
     def accept_cert_for(req: Request, source_id: str):
         _require_client(req)
         body = req.json()
@@ -216,7 +216,7 @@ def register(router, ctx: Ctx) -> None:
         client_sub.upsert_source(ctx.db, src)
         return {"ok": True, "source": src.to_dict()}
 
-    @router.post("/api/client/subscription/sync")
+    @router.post("/api/client/subscription/sync", auth="admin")
     def sync_sub(req: Request):
         _require_client(req)
         body = req.json()
@@ -272,7 +272,7 @@ def register(router, ctx: Ctx) -> None:
         st = egress.load_state(ctx.db)
         return _egress_payload(st)
 
-    @router.post("/api/client/egress")
+    @router.post("/api/client/egress", auth="admin")
     def set_egress(req: Request):
         """切换出口。整机作用域必须带 ``consent: true``（页面上的安全开关）。
 
@@ -318,7 +318,7 @@ def register(router, ctx: Ctx) -> None:
         })
         return payload
 
-    @router.post("/api/client/egress/off")
+    @router.post("/api/client/egress/off", auth="admin")
     def force_direct(req: Request):
         """救命按钮：一键恢复直连（清文件 + 撤 systemd 环境 + 回 PCC 直连）。"""
         _require_client(req)
@@ -327,7 +327,7 @@ def register(router, ctx: Ctx) -> None:
                      ip=req.client_ip, detail={"detail": st.detail[:200]})
         return _egress_payload(st)
 
-    @router.post("/api/client/egress/test")
+    @router.post("/api/client/egress/test", auth="admin")
     def test_egress(req: Request):
         """真连测试：通过该端口请求 GitHub（返回逐目标明细 + 卡在哪一步）。"""
         _require_client(req)
@@ -342,7 +342,7 @@ def register(router, ctx: Ctx) -> None:
         return egress.verify(Candidate(kernel=body.get("kernel") or "manual",
                                        host=host, port=port, scheme=scheme))
 
-    @router.post("/api/client/egress/test-all")
+    @router.post("/api/client/egress/test-all", auth="admin")
     def test_all_egress(req: Request):
         """proxy-panel 式"逐个真连"：对所有候选并发测一遍。"""
         _require_client(req)
@@ -368,7 +368,7 @@ def register(router, ctx: Ctx) -> None:
                 "ok_count": sum(1 for r in out if (r.get("test") or {}).get("ok")),
                 "total": len(out)}
 
-    @router.post("/api/client/egress/doctor")
+    @router.post("/api/client/egress/doctor", auth="admin")
     def egress_doctor(req: Request):
         """体检。``online=true`` 时才打网络（直连 github + 当前系统代理）。"""
         _require_client(req)
@@ -382,7 +382,7 @@ def register(router, ctx: Ctx) -> None:
         _require_client(req)
         return lan.view()
 
-    @router.post("/api/client/lan/open")
+    @router.post("/api/client/lan/open", auth="admin")
     def open_lan(req: Request):
         """「开放到局域网」：只调内核能力；内核没 capability 就如实说要补什么。"""
         _require_client(req)
@@ -423,7 +423,7 @@ def register(router, ctx: Ctx) -> None:
         return {"state": st.to_dict(), "system": egress.system_status(),
                 **egress.status()}
 
-    @router.post("/api/client/egress")
+    @router.post("/api/client/egress", auth="admin")
     def set_egress(req: Request):
         _require_client(req)
         body = req.json()
@@ -449,7 +449,7 @@ def register(router, ctx: Ctx) -> None:
         return {"state": st.to_dict(), "system": egress.system_status(),
                 **egress.status()}
 
-    @router.post("/api/client/egress/test")
+    @router.post("/api/client/egress/test", auth="admin")
     def test_egress(req: Request):
         _require_client(req)
         body = req.json()

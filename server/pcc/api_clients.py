@@ -180,7 +180,7 @@ def register(router, ctx: Ctx) -> None:
         out["client_ids"] = list(CLIENT_IDS)
         return out
 
-    @router.post("/api/hosts/{host_id}/clients/refresh")
+    @router.post("/api/hosts/{host_id}/clients/refresh", auth="admin")
     def refresh_clients(req: Request, host_id: str):
         host = _host_or_404(ctx, host_id)
         body = req.json()
@@ -200,7 +200,7 @@ def register(router, ctx: Ctx) -> None:
                              "summary": out["summary"]})
         return out
 
-    @router.post("/api/hosts/{host_id}/clients/{client_id}/refresh")
+    @router.post("/api/hosts/{host_id}/clients/{client_id}/refresh", auth="admin")
     def refresh_single_client(req: Request, host_id: str, client_id: str):
         """单客户端刷新：只读这一个客户端，失败只影响它自己。"""
         host = _host_or_404(ctx, host_id)

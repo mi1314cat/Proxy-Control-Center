@@ -165,7 +165,7 @@ def register(router, ctx: Ctx) -> None:
                 "public_base": resolve_public_base(
                     ctx, req.ctx.get("mount", CONFIG.mount_path))}
 
-    @router.post("/api/subscriptions")
+    @router.post("/api/subscriptions", auth="admin")
     def create_sub(req: Request):
         _require_server()
         body = req.json()
@@ -205,7 +205,7 @@ def register(router, ctx: Ctx) -> None:
         return {"ok": True, "id": sub_id, "token": token, "url": url,
                 "subscription": {k: v for k, v in res.items() if k != "token"}}
 
-    @router.post("/api/subscriptions/{sub_id}/action")
+    @router.post("/api/subscriptions/{sub_id}/action", auth="admin")
     def act(req: Request, sub_id: str):
         _require_server()
         body = req.json()

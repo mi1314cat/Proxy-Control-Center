@@ -257,7 +257,7 @@ def register(router, ctx: Ctx) -> None:
         return {"ok": True, "note": "Display metadata only; the real node configuration "
                                     "still belongs to the source project."}
 
-    @router.post("/api/nodes/{node_id}/delete")
+    @router.post("/api/nodes/{node_id}/delete", auth="admin")
     def delete_node(req: Request, node_id: str):
         _require_capability("nodes.manage")
         row = ctx.db.q1("SELECT * FROM nodes WHERE id=?", (node_id,))
@@ -266,7 +266,7 @@ def register(router, ctx: Ctx) -> None:
         body = req.json()
         return _dispatch_node_delete(ctx, req, [to_dict(row)], body.get("confirm"))
 
-    @router.post("/api/nodes/bulk-delete")
+    @router.post("/api/nodes/bulk-delete", auth="admin")
     def bulk_delete_nodes(req: Request):
         _require_capability("nodes.manage")
         body = req.json()
@@ -315,7 +315,7 @@ def register(router, ctx: Ctx) -> None:
         }
         return {"shares": [to_dict(r) for r in rows], "stats": stats}
 
-    @router.post("/api/shares/{share_id}/action")
+    @router.post("/api/shares/{share_id}/action", auth="admin")
     def share_action(req: Request, share_id: str):
         """Share mutations are delegated to the Share-Service adapter, never local DB edits."""
         _require_capability("share.manage")
@@ -340,7 +340,7 @@ def register(router, ctx: Ctx) -> None:
         return {"ok": True, "task_id": tid}
 
     # ================================================================== backups
-    @router.get("/api/backups")
+    @router.get("/api/backups", auth="admin")
     def list_backups(req: Request):
         where, args = [], []
         if req.q("host_id"):
@@ -389,7 +389,6 @@ def register(router, ctx: Ctx) -> None:
         from . import serviceops
         from .util import bad_request
 
-        ctx.project_or_404(project_id)
         body = req.json({}) or {}
         if not isinstance(body, dict):
             raise bad_request("body must be a JSON object")
@@ -399,6 +398,14 @@ def register(router, ctx: Ctx) -> None:
         role = str(body.get("role") or "").strip() or "server"
         if role not in ("server", "client"):
             raise bad_request("role 必须是 server|client")
+        # 部署角色边界（安全审计 B6）：此前这里只校验「登录用户是 admin」，
+        # 不看本实例是 server 还是 client。实测 client 实例可以用 role="server"
+        # 让 PCC 直接 `systemctl start xrayls.service`（返回 500 service_failed，
+        # 说明命令确实已经下发）。启停服务必须按**本实例角色**落到能力表，
+        # 且闸门要在查库之前生效（不泄露 project 是否存在）。
+        role_mod.require_capability(
+            "cores.client.control" if role == "client" else "cores.server.control")
+        ctx.project_or_404(project_id)
         node = str(body.get("node") or "").strip()
 
         row = ctx.db.q1(
@@ -490,7 +497,7 @@ def register(router, ctx: Ctx) -> None:
         payload["role"] = role_mod.current()
         return payload
 
-    @router.get("/api/oplog/export")
+    @router.get("/api/oplog/export", auth="admin")
     def oplog_export(req: Request):
         """导出近 N 条（CSV / JSON）。内容与页面同源，已脱敏。"""
         fmt = (req.q("format") or "csv").strip().lower()

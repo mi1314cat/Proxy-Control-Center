@@ -31,7 +31,7 @@ KERNEL_LABEL = {"xray": "Xray", "mihomo": "Mihomo",
 def register(router, ctx: Ctx) -> None:
 
     # ------------------------------------------------------------------ 生成
-    @router.post("/api/pull-keys")
+    @router.post("/api/pull-keys", auth="admin")
     def create_key(req: Request):
         # 签发/撤销一次性拉取密钥 = 服务端内核控制面的写操作：它会驱动
         # `bundle.build` 去读服务端内核产物，并在 pull_keys 台账里写记录。
@@ -100,7 +100,7 @@ def register(router, ctx: Ctx) -> None:
             out.append(d)
         return {"keys": out, "kernels": KERNELS}
 
-    @router.delete("/api/pull-keys/{key_id}")
+    @router.delete("/api/pull-keys/{key_id}", auth="admin")
     def revoke_key(req: Request, key_id: str):
         role_mod.require_capability("cores.server.control")
         row = ctx.db.q1("SELECT * FROM pull_keys WHERE id=?", (key_id,))

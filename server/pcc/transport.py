@@ -59,12 +59,25 @@ def host_to_target(host: dict) -> SSHTarget | None:
     addr = (host.get("address") or host.get("ipv4") or "").strip()
     if not addr:
         raise ExecError(f"host {host.get('name')!r} 是 ssh 类型但缺少地址")
+    user = (host.get("ssh_user") or "root").strip() or "root"
+    # 纵深防御（安全审计）：ssh 的 argv 是 `ssh … <user>@<host> <cmd>`，
+    # 以 '-' 开头的 user / host 会被 ssh 当成**选项**（-oProxyCommand=… 可在
+    # 本机执行命令），空白或 '@' 会破坏目标串。API 层已拒绝这些值，这里再兜一次，
+    # 防止历史数据库行或直接构造 host dict 的调用绕过。
+    import re as _re
+    if not _re.match(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$", user):
+        raise ExecError(f"host {host.get('name')!r} 的 SSH 用户名不合法: {user[:40]!r}")
+    if addr.startswith("-") or any(ch in addr for ch in " \t\r\n@"):
+        raise ExecError(f"host {host.get('name')!r} 的 SSH 地址不合法: {addr[:60]!r}")
+    key = os.path.expanduser((host.get("ssh_key") or "").strip())
+    if key and not key.startswith("/"):
+        raise ExecError(f"host {host.get('name')!r} 的 SSH 私钥必须是绝对路径")
     return SSHTarget(
         name=host.get("name") or host["id"],
         host=addr,
-        user=(host.get("ssh_user") or "root").strip(),
+        user=user,
         port=int(host.get("ssh_port") or 22),
-        key=os.path.expanduser((host.get("ssh_key") or "").strip()),
+        key=key,
     )
 
 

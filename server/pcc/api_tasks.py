@@ -16,7 +16,7 @@ from .web import Response, Request, json_response, sse_event
 def register(router, ctx: Ctx) -> None:
 
     # ------------------------------------------------------------------ dispatch
-    @router.post("/api/actions")
+    @router.post("/api/actions", auth="admin")
     def dispatch(req: Request):
         """The only way a new task is created from the UI/API."""
         body = req.json()
@@ -202,7 +202,7 @@ def register(router, ctx: Ctx) -> None:
         return {"task_id": task_id,
                 "entries": ctx.hub.logs_since(task_id, after, limit)}
 
-    @router.post("/api/tasks/{task_id}/cancel")
+    @router.post("/api/tasks/{task_id}/cancel", auth="admin")
     def cancel_task(req: Request, task_id: str):
         out = ctx.hub.cancel_task(task_id, req.ctx["user"]["username"])
         return {"ok": True, "task": out}

@@ -245,7 +245,7 @@ def scan_host(ctx: Ctx, host: dict, timeout: int = 180) -> dict:
 
 def register(router, ctx: Ctx) -> None:
 
-    @router.post("/api/hosts/{host_id}/scan")
+    @router.post("/api/hosts/{host_id}/scan", auth="admin")
     def scan(req: Request, host_id: str):
         host = to_dict(ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,)))
         if not host:

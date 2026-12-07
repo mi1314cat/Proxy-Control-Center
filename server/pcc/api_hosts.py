@@ -11,6 +11,42 @@ from .db import to_dict
 from .util import ApiError, bad_request, conflict, not_found
 from .web import Request
 
+#: SSH 用户名只允许常规账号形态。**必须拒绝以 '-' 开头的值**：它会被直接
+#: 拼进 ssh 的 argv（`ssh <user>@<host>`），`-oProxyCommand=...` 这类值会被
+#: ssh 当成选项解析 —— 等于让「填一个 SSH 用户」变成在本机执行命令。
+_SSH_USER_RE = __import__("re").compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$")
+#: 主机地址：域名 / IPv4 / IPv6。不允许空白、@、以 '-' 开头（同样是 argv 注入面）。
+_SSH_ADDR_RE = __import__("re").compile(r"^[A-Za-z0-9_]([A-Za-z0-9._:\[\]-]{0,252})$")
+
+
+def check_ssh_user(value: str) -> str:
+    """校验 SSH 用户名；空值按 root。"""
+    v = (value or "").strip() or "root"
+    if not _SSH_USER_RE.match(v):
+        raise bad_request("ssh_user 只允许字母/数字/._-，且不能以 '-' 开头")
+    return v
+
+
+def check_host_address(value: str) -> str:
+    """校验主机地址（可为空 = 本机）。"""
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if not _SSH_ADDR_RE.match(v):
+        raise bad_request("address 形态不合法（只允许域名 / IP / 带方括号的 IPv6）")
+    return v
+
+
+def check_ssh_key(value: str) -> str:
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if not v.startswith("/"):
+        raise bad_request("ssh_key must be an absolute path")
+    if any(ch in v for ch in "\x00\r\n"):
+        raise bad_request("ssh_key 含控制字符")
+    return v[:500]
+
 
 def register(router, ctx: Ctx) -> None:
 
@@ -43,7 +79,7 @@ def register(router, ctx: Ctx) -> None:
         rows = ctx.db.q("SELECT * FROM hosts ORDER BY name COLLATE NOCASE")
         return {"hosts": [host_public(r) for r in rows]}
 
-    @router.post("/api/hosts")
+    @router.post("/api/hosts", auth="admin")
     def create_host(req: Request):
         # 主机增删改是服务端管理动作（role.py 的 hosts.manage）：
         # client 实例不得写主机台账（审核发现 B4：此前无闸门）。
@@ -57,7 +93,7 @@ def register(router, ctx: Ctx) -> None:
         hid = util.new_id("host", 10)
         now = util.now()
         kind = "local" if body.get("kind") == "local" else "remote"
-        address = (body.get("address") or "").strip()
+        address = check_host_address(body.get("address"))
         # 关键：不能把远程主机默认成 local —— 那会让动作静默跑在 PCC 自己身上。
         # 本机 → local；远程 → 默认 ssh（用户可以随后在详情里改，但不会默默跑错机器）。
         transport = (body.get("transport") or "").strip().lower()
@@ -69,7 +105,8 @@ def register(router, ctx: Ctx) -> None:
             "address": address,
             "kind": kind,
             "transport": transport,
-            "ssh_user": (body.get("ssh_user") or ("root" if transport == "ssh" else None)),
+            "ssh_user": (check_ssh_user(body.get("ssh_user"))
+                         if transport == "ssh" else None),
             "ssh_port": body.get("ssh_port") or (22 if transport == "ssh" else None),
             "ssh_key": (body.get("ssh_key") or "").strip() or None,
             "notes": (body.get("notes") or "")[:2000],
@@ -91,7 +128,7 @@ def register(router, ctx: Ctx) -> None:
             "WHERE host_id=? ORDER BY created_at DESC LIMIT 20", (host_id,))]
         return h
 
-    @router.patch("/api/hosts/{host_id}")
+    @router.patch("/api/hosts/{host_id}", auth="admin")
     def update_host(req: Request, host_id: str):
         role_mod.require_capability("hosts.manage")
         ctx.host_or_404(host_id)
@@ -107,7 +144,10 @@ def register(router, ctx: Ctx) -> None:
             upd["name"] = name
         for field in ("address", "notes"):
             if field in body:
-                upd[field] = str(body[field] or "")[:2000]
+                if field == "address":
+                    upd[field] = check_host_address(str(body[field] or ""))
+                else:
+                    upd[field] = str(body[field] or "")[:2000]
         # 执行方式：local（PCC 本机）或 ssh（远端零安装）
         if "transport" in body:
             tr = str(body["transport"] or "local").strip().lower()
@@ -115,7 +155,7 @@ def register(router, ctx: Ctx) -> None:
                 raise bad_request("transport must be local or ssh")
             upd["transport"] = tr
         if "ssh_user" in body:
-            upd["ssh_user"] = str(body["ssh_user"] or "root")[:64]
+            upd["ssh_user"] = check_ssh_user(str(body["ssh_user"] or "root"))
         if "ssh_port" in body:
             try:
                 port = int(body["ssh_port"] or 22)
@@ -125,10 +165,7 @@ def register(router, ctx: Ctx) -> None:
                 raise bad_request("ssh_port out of range")
             upd["ssh_port"] = port
         if "ssh_key" in body:
-            key = str(body["ssh_key"] or "")
-            if key and not key.startswith("/"):
-                raise bad_request("ssh_key must be an absolute path")
-            upd["ssh_key"] = key[:500]
+            upd["ssh_key"] = check_ssh_key(str(body["ssh_key"] or ""))
         if "enabled" in body:
             upd["enabled"] = 1 if body["enabled"] else 0
         upd["updated_at"] = util.now()
@@ -137,7 +174,7 @@ def register(router, ctx: Ctx) -> None:
                      ip=req.client_ip, detail=upd)
         return host_public(ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,)))
 
-    @router.delete("/api/hosts/{host_id}")
+    @router.delete("/api/hosts/{host_id}", auth="admin")
     def delete_host(req: Request, host_id: str):
         role_mod.require_capability("hosts.manage")
         row = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
@@ -189,7 +226,7 @@ def register(router, ctx: Ctx) -> None:
                 "latest": dict(rows[-1]) if rows else None}
 
     # ------------------------------------------------------------------ reachability
-    @router.post("/api/hosts/{host_id}/check")
+    @router.post("/api/hosts/{host_id}/check", auth="admin")
     def check_host(req: Request, host_id: str):
         """Queue a host-level diagnostic round-trip through the executor."""
         host = ctx.host_or_404(host_id)

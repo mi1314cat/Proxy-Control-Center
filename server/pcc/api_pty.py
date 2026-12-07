@@ -100,6 +100,31 @@ def register(router, ctx: Ctx) -> None:
         except PtyDenied as e:
             raise ApiError(getattr(e, "status", 403), "pty_denied", str(e))
 
+        # 部署角色边界（与 POST /api/actions 同一口径，安全审计 B6）：
+        # 网页终端此前只校验「登录用户是不是 admin」，完全不看动作声明的 role，
+        # 于是 **client 实例可以打开 server 专属的交互菜单**（实测：客户端部署上
+        # 用 hysteria2/panel.open 开出了服务端面板，子进程 uid=0）。
+        # 两道判定缺一不可：
+        #   * 动作声明了 role 且与当前部署角色不符 → 403 role_mismatch
+        #     （覆盖 panel.open 这类"动作族不需要能力"的菜单）
+        #   * 动作族映射到能力表 → require_capability（覆盖 core.install.* 等）
+        from . import role as role_mod
+        side = (act.role or "any").strip().lower()
+        if side in role_mod.VALID and side != role_mod.current():
+            ctx.db.audit(req.ctx["user"]["username"], "pty.denied",
+                         target=f"{host_id}/{project_id}/{action_id}",
+                         ip=req.client_ip, result="denied",
+                         detail={"reason": f"action role {side} != deployment role "
+                                           f"{role_mod.current()}"})
+            raise ApiError(403, "role_mismatch",
+                           f"动作「{act.title}」属于 {side} 角色，本实例是 "
+                           f"{role_mod.current()}；网页终端不允许跨角色打开",
+                           {"action_role": side, "deployment": role_mod.current()})
+        cap = role_mod.capability_for_action(act.id,
+                                             side if side in role_mod.VALID else None)
+        if cap:
+            role_mod.require_capability(cap)
+
         # 高风险动作必须显式确认（与 /api/actions 同一语义，不能从终端绕过）
         confirm = body.get("confirm")
         if act.requires_confirm and confirm != act.id:
@@ -230,10 +255,12 @@ def register(router, ctx: Ctx) -> None:
     @router.delete("/api/actions/unfinished/{run_id}")
     def dismiss_unfinished(req: Request, run_id: str):
         """把一条未完成提示标记为已处理（用户点了「查看当前状态」或清理完）。"""
+        # 归属校验：旧的 UPDATE 只按 id，任何一个登录用户都能把别人的
+        # 「未完成动作」标记成已处理（安全审计 IDOR）。actor 必须一起进 WHERE。
         n = ctx.db.execute(
             "UPDATE action_runs SET state='done', reason=?, ended_at=? "
-            "WHERE id=? AND state IN ('interrupted','failed','in_progress')",
-            ("用户已确认处理", time.time(), run_id))
+            "WHERE id=? AND actor=? AND state IN ('interrupted','failed','in_progress')",
+            ("用户已确认处理", time.time(), run_id, req.ctx["user"]["username"]))
         if not n:
             raise ApiError(404, "not_found", f"unknown unfinished action {run_id}")
         ctx.db.audit(req.ctx["user"]["username"], "action.unfinished.dismiss",
