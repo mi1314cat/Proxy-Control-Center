@@ -109,6 +109,14 @@ class CoreCardsTruthTest(unittest.TestCase):
               m.shortVersion('Xray 26.3.27 (Xray, Penetrates Everything.) d2758a0 (go1.26.1 linux/arm64)'),
               m.shortVersion('v2.12.3'), m.shortVersion('1.19.34'), m.shortVersion(''), m.shortVersion(null),
             ],
+            shouldAutoScan: [
+              m.shouldAutoScan(null, null, 1_000_000),                       // 没扫过 -> 扫
+              m.shouldAutoScan(1000, 1_005_000, 1_000_000),                  // 本会话刚扫过 -> 不扫
+              m.shouldAutoScan(null, 1_005_000, 1_000_000),                  // marker 新 -> 不扫
+              m.shouldAutoScan(1, 500_000, 1_000_000),                       // marker 旧 + 快照旧 -> 扫
+              m.shouldAutoScan(990, null, 1_000_000),                        // 快照很新但本会话没扫 -> 扫
+              m.shouldAutoScan(990, 500_000, 1_000_000),                     // marker 旧 + 快照新 -> 不扫
+            ],
             needsScan: [
               m.needsScan(null),
               m.needsScan(0),
@@ -171,6 +179,12 @@ class CoreCardsTruthTest(unittest.TestCase):
         self.assertIn("缺少 1 个内核", self.out["summaryClient"])
         self.assertIn("Hysteria2", self.out["summaryClient"])
         self.assertFalse(self.out["allInstalled"])
+
+    def test_auto_scan_is_session_throttled_not_age_only(self):
+        # 关键行为：本会话没扫过就一定要扫（否则"进页面自动清点"看不出效果），
+        # 本会话刚扫过 120s 内不重复打探测。
+        self.assertEqual(self.out["shouldAutoScan"], [True, False, False, True, True, False])
+        # 第 1 条和第 5 条是"能看见"的保证：本会话第一次进页面一定清点一次。
 
     def test_empty_summary_is_never_blank(self):
         self.assertTrue(self.out["summaryEmpty"].strip(), "摘要不能是空串")
@@ -289,7 +303,8 @@ class CoresPageSourceTest(unittest.TestCase):
         旧页面只 `load()` 快照、从不触发清点，于是"探测修好了但页面还是旧值" ——
         真机上就是这一条让用户永远看到 `hysteria2 installed=False`（审阅实测复现）。
         """
-        self.assertIn("needsScan", self.cores, "进入页面要按快照年龄判断是否清点")
+        self.assertIn("shouldAutoScan", self.cores, "进入页面要判断是否清点（快照年龄 + 会话节流）")
+        self.assertIn("sessionStorage", self.cores, "节流标记放会话里，刷新页面也记得")
         self.assertIn("/scan`", self.cores, "自动清点必须调 POST /api/hosts/{id}/scan")
         self.assertIn("autoScanRef", self.cores, "自动清点只能触发一次（避免反复挂载打爆探测）")
         self.assertIn("上次清点", self.cores, "页头必须显示上次清点时间（否则用户不知道数据多旧）")

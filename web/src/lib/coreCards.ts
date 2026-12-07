@@ -114,6 +114,29 @@ export function needsScan(lastScanAt: number | null | undefined,
   return ageSec > maxAgeSec || ageSec < 0
 }
 
+/** 页面加载时要不要真的去清点一次？
+ *
+ *  `needsScan()` 只看快照年龄，会带来一个可观察性问题：如果快照恰好很新（比如
+ *  别处刚扫过），用户"进入页面"时它就不扫了 —— 看起来就像"自动清点"没生效。
+ *  所以再叠一层**会话节流**：本浏览器会话 N 秒内自己扫过一次就跳过，否则照扫。
+ *  结果：同一会话里第一次进页面一定扫一次；来回切页面不会反复打探。
+ *
+ *  @param lastScanAt  主机快照时间（`hosts.last_scan_at`，秒）
+ *  @param lastAutoMs  本次会话上次自动清点的时间（毫秒，来自 sessionStorage）
+ */
+export function shouldAutoScan(lastScanAt: number | null | undefined,
+                               lastAutoMs: number | null | undefined,
+                               nowMs: number = Date.now(),
+                               maxAgeSec = 120): boolean {
+  const marked = Number.isFinite(lastAutoMs) && Number(lastAutoMs) > 0
+  // 本会话刚扫过 → 不打第二轮探测
+  if (marked && nowMs - Number(lastAutoMs) < maxAgeSec * 1000) return false
+  // 本会话还没扫过 → **一定扫一次**（"进页面自动清点"必须能被用户看见）
+  if (!marked) return true
+  // 本会话扫过但已经超过 maxAge → 按快照年龄决定
+  return needsScan(lastScanAt, nowMs, maxAgeSec)
+}
+
 /** **四个内核永远都在**：没有探测行的内核按"未安装"渲染，而不是被过滤掉。 */
 export function buildCoreCards(
   cores: CoreState[] | null | undefined,

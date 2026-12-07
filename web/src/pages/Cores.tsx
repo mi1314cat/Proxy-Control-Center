@@ -7,7 +7,7 @@ import {
 import { api, fmtTime, KERNEL_LABEL, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  buildCoreCards, installSummary, missingCores, needsScan, parseHy2ClientListen,
+  buildCoreCards, installSummary, missingCores, parseHy2ClientListen, shouldAutoScan,
 } from '../lib/coreCards'
 import {
   Badge, Card, CardHeader, EmptyState, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
@@ -32,7 +32,11 @@ export default function Cores() {
   const [scanning, setScanning] = useState(false)
   const [err, setErr] = useState('')
 
-  const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
+  /** 本会话上次自动清点的时间戳（毫秒）。放在 sessionStorage 而不是内存：
+ *  刷新页面后仍然记得"刚扫过"，不至于每刷新一次就打一轮探测。 */
+const AUTO_SCAN_KEY = 'pcc.cores.lastAutoScan'
+
+const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   const localHost = useMemo(() => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
 
   const load = useCallback(async () => {
@@ -82,12 +86,21 @@ export default function Cores() {
     }
   }, [localHost, load, push])
 
-  /** 首次进入（或快照过旧）**自动清点一次**：否则页面只会复述旧快照。 */
+  /** 首次进入**自动清点一次**：否则页面只会复述旧快照。
+   *
+   *  只看"快照年龄"不够（快照刚好很新时就不扫了，看起来像没生效），
+   *  所以再加一层会话节流：本会话没扫过（或快照过旧）就扫，扫过 120s 内不重复。 */
   const autoScanRef = React.useRef(false)
   useEffect(() => {
     if (autoScanRef.current || !localHost) return
     autoScanRef.current = true
-    if (needsScan(localHost.last_scan_at)) void scan({ auto: true })
+    let lastAuto = 0
+    try {
+      lastAuto = Number(window.sessionStorage.getItem(AUTO_SCAN_KEY) || 0)
+    } catch { lastAuto = 0 }
+    if (!shouldAutoScan(localHost.last_scan_at, lastAuto)) return
+    try { window.sessionStorage.setItem(AUTO_SCAN_KEY, String(Date.now())) } catch { /* 隐私模式 */ }
+    void scan({ auto: true })
   }, [localHost, scan])
 
   if (loading) {
