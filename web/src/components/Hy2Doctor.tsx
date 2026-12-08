@@ -273,7 +273,7 @@ export function Hy2Doctor() {
     <div id="hy2-doctor" className="rounded-xl border border-line bg-surface">
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
         <Stethoscope size={14} className="text-muted" />
-        <span className="text-[12.5px] font-semibold">HY2 体检</span>
+        <span className="text-[12.5px] font-semibold">Hysteria2 体检</span>
         {/* 体检范围单独一行、字号够大：这是"结论到底是针对谁的"的前提 */}
         <span className="rounded border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[11px] text-accent-ink"
           title="范围 = 你在「节点」Tab 选中的节点；没选时后端取首个运行中的节点">

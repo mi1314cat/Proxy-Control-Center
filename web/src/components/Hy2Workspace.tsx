@@ -66,10 +66,10 @@ export const HY2_FEATURES: Hy2Feature[] = [
     key: 'obfs',
     name: 'obfs / salamander 混淆',
     section: '§3.3',
-    oneLine: '给流量再套一层"乱码"，让包看起来不像 HY2',
-    what: '在 QUIC 之外再包一层"乱码化"（salamander 模式），让流量特征不像标准 HY2 握手。'
-      + '解决的是"网络能识别 HY2 特征并限速／阻断"的问题。注意它只混淆、不加密，安全性仍靠 TLS。',
-    when: '所在网络能识别 HY2 特征时用。别用在本来就很通畅的线路：多一层封装会掉一点性能，'
+    oneLine: '给流量再套一层"乱码"，让包看起来不像 Hysteria2',
+    what: '在 QUIC 之外再包一层"乱码化"（salamander 模式），让流量特征不像标准 Hysteria2 握手。'
+      + '解决的是"网络能识别 Hysteria2 特征并限速／阻断"的问题。注意它只混淆、不加密，安全性仍靠 TLS。',
+    when: '所在网络能识别 Hysteria2 特征时用。别用在本来就很通畅的线路：多一层封装会掉一点性能，'
       + '而且"全随机流量"在某些环境里反而更显眼。',
     risk: '这是单向绑定——服务端改了混淆密码，所有已经分发出去的客户端立刻全部连不上。',
   },
@@ -131,7 +131,7 @@ export const HY2_FEATURES: Hy2Feature[] = [
       + '认证与 SNI）、client-relay.yaml（真正喂给客户端的配置）、hysteria-relayclient.service（独立单元）。'
       + '看懂这四件产物的状态，就知道"我到底配了几条映射、服务端信息齐不齐、单元在不在"。',
     when: '别指望"改完映射就生效"：加/删只改 relay.conf，必须再点「应用」（或 `kctl server relay apply`）'
-      + '才会重启中继客户端。中继服务端（relay-server.conf：连哪台 HY2 + 认证）现在能在外面的'
+      + '才会重启中继客户端。中继服务端（relay-server.conf：连哪台 Hysteria2 + 认证）现在能在外面的'
       + '三步向导第 1 步直接改并保存（内核备份+原子写+幂等），改完同样要点「应用」才生效。',
     risk: '应用会重启中继客户端（断几秒）。端口占用、本地端口已被另一条映射占用都会在"加映射"时就被内核拒绝；'
       + 'apply 失败会自动回滚上一份配置，但第一次下发失败没有备份可回，会停掉服务并把内核 FATAL 原文给你。',
@@ -145,7 +145,7 @@ export const HY2_FEATURES: Hy2Feature[] = [
       + '匹配顺序是**自上而下命中第一条**；一条都不命中时走 outbounds 的**第一项**（所以它是默认出口，'
       + '不是"默认直连"）。想"只分流一部分、其余直连"，最后要补一条 direct(all) 之类的兜底。',
     when: '别用在：① 你只有一条线路、也不需要拦截——多一层 ACL 只是多一份配置出错的机会；'
-      + '② 想"链式套娃 HY2"——本项目没有 HY2 原生出站，要链得在下游机器跑一个 socks5 上游。',
+      + '② 想"链式套娃 Hysteria2"——本项目没有 Hysteria2 原生出站，要链得在下游机器跑一个 socks5 上游。',
     risk: '改完会自动重启该节点（断几秒），而且 PCC／面板的校验查不出 ACL 语法错——'
       + '写错可能让节点直接起不来，这是最容易把线上节点改挂的操作。',
   },
@@ -154,7 +154,7 @@ export const HY2_FEATURES: Hy2Feature[] = [
     name: 'masquerade（伪装反代）',
     section: '§3.13',
     oneLine: '别人用浏览器打开你的域名时，看到的是一个真网站',
-    what: '有人直接用浏览器访问 https://<你的域名>:<端口> 时，HY2 会把请求反向代理到另一个真网站，'
+    what: '有人直接用浏览器访问 https://<你的域名>:<端口> 时，Hysteria2 会把请求反向代理到另一个真网站，'
       + '让他看到正常网页，不像"这是一台代理服务器"。面板只生成 proxy 模式（内核还支持 file／string，面板不做）。',
     when: '别用在：你没有可用的伪装域名／反代目标；反代目标挂了只会看到 404／502（不影响代理本身可用）。',
     risk: '伪装域名一个值同时决定自签证书、反代地址、客户端 SNI——改一处必须三处一起改，'
@@ -198,18 +198,18 @@ const CREATE_HELP: Record<string, FieldHelp> = {
   port: {
     name: '监听端口（UDP）',
     section: '§3.1',
-    what: '服务端在这台机器的哪个 UDP 端口等人来连。HY2 走 QUIC，也就是 UDP——不是 TCP。'
+    what: '服务端在这台机器的哪个 UDP 端口等人来连。Hysteria2 走 QUIC，也就是 UDP——不是 TCP。'
       + 'PCC 会先用只读命令 kctl server ports free --count 1 --min 10000 帮你挑一个**当前确实空闲**的端口'
       + '（10000 以上＝五位数，避开系统保留段与已有节点占用的区间），也可以点「自动挑一个空闲端口」重挑。',
     when: '必填，范围 1-65535。填完离开输入框会当场校验：不和已有节点的监听/跳跃区间冲突、'
       + '不被本机别的程序占着；冲突时给"为什么不行 + 建议值"，一键改用建议端口。'
       + '点「随机」只是按面板 generate_port 同区间摇号（不探测占用）。',
-    risk: '换端口 = 所有客户端都要重新导入；HY2 走的是 UDP —— 本机防火墙要放行的是 UDP，只放行 TCP 等于没开。',
+    risk: '换端口 = 所有客户端都要重新导入；Hysteria2 走的是 UDP —— 本机防火墙要放行的是 UDP，只放行 TCP 等于没开。',
   },
   domain: {
     name: '伪装域名 / 自签证书的 SNI',
     section: '§3.5',
-    what: 'HY2 的客户端 SNI 必须等于服务端证书里的域名，否则 QUIC 握手直接报 CRYPTO_ERROR 0x150。'
+    what: 'Hysteria2 的客户端 SNI 必须等于服务端证书里的域名，否则 QUIC 握手直接报 CRYPTO_ERROR 0x150。'
       + '走自签证书时，这个域名同时决定：自签证书的 CN/SAN、伪装反代地址、客户端导出的 SNI。',
     when: '面板默认从 bing.com / cloudflare.com / microsoft.com / apple.com 里随机挑一个（回车=随机）；'
       + '你也可以填自己的域名。没有域名才需要填证书/私钥路径（二选一）。',
@@ -227,8 +227,8 @@ const CREATE_HELP: Record<string, FieldHelp> = {
   obfs: {
     name: 'obfs 混淆（salamander）',
     section: '§3.3',
-    what: '在 QUIC 之外再包一层"乱码"，让流量特征不像标准 HY2 握手。只混淆、不加密，安全性仍靠 TLS。',
-    when: '所在网络能识别 HY2 特征并限速/阻断时才开（面板默认**不开**）。'
+    what: '在 QUIC 之外再包一层"乱码"，让流量特征不像标准 Hysteria2 握手。只混淆、不加密，安全性仍靠 TLS。',
+    when: '所在网络能识别 Hysteria2 特征并限速/阻断时才开（面板默认**不开**）。'
       + '密码只能用 A-Z a-z 0-9 . _ ~ + / = -，1-128 位。',
     risk: '这是单向绑定：改了服务端密码，所有已经分发出去的客户端立刻全部连不上。',
   },
@@ -604,7 +604,7 @@ export function Hy2IntroBar({ role }: { role: Role }) {
           服务端在本机开 UDP 端口让别人连进来出网（一个节点＝一份
           <span className="font-mono"> /etc/hysteria/&lt;名&gt;.yaml</span> ＋一个
           <span className="font-mono"> hysteria-server@&lt;名&gt;</span> 单元）；
-          客户端连别人的 HY2，在本机开 socks5／http 端口给本机软件用。
+          客户端连别人的 Hysteria2，在本机开 socks5／http 端口给本机软件用。
         </li>
         <li>
           适合 UDP 容易被限速／封锁的线路（端口跳跃、obfs、按带宽硬发都在这条路上）；
@@ -1533,7 +1533,7 @@ export function Hy2CreateNode({ view, onCreated }:
 
       <Modal open={open} onClose={() => setOpen(false)} width="lg"
         title={<span className="flex items-center gap-2"><Plus size={13} className="text-accent" />
-          新建 HY2 节点（走 kctl，不自己写配置）</span>}
+          新建 Hysteria2 节点（走 kctl，不自己写配置）</span>}
         footer={<div className="flex w-full items-center justify-end gap-2">
           <button className="btn-outline btn-sm" onClick={() => setOpen(false)}>关闭</button>
           <button className="btn-primary btn-sm" onClick={() => void submit()} disabled={busy}>
@@ -1563,7 +1563,7 @@ export function Hy2CreateNode({ view, onCreated }:
 
           {/* ---------------- 端口（自动挑一个空闲端口 + 冲突校验） */}
           <Field label="监听端口（UDP）" required
-            hint={`范围 ${c.port_min}-${c.port_max}；HY2 走 QUIC/UDP（放行时选 UDP）`}>
+            hint={`范围 ${c.port_min}-${c.port_max}；Hysteria2 走 QUIC/UDP（放行时选 UDP）`}>
             <div className="flex flex-wrap items-center gap-1.5">
               <input className="input h-8 w-32 font-mono text-[12px]" value={form.port}
                 inputMode="numeric" placeholder={`${freeMin}-${freeMax} 自动挑`}
@@ -2774,7 +2774,7 @@ export function Hy2NodesTab() {
   if (!view) return null
   if (!view.available) {
     return <Card>
-      <EmptyState icon={<AlertTriangle size={18} />} title="这台机器上读不到 HY2 节点"
+      <EmptyState icon={<AlertTriangle size={18} />} title="这台机器上读不到 Hysteria2 节点"
         hint={view.reason || 'kctl 不可用：节点列表来自 `kctl server nodes`，PCC 不自己去解析 /etc/hysteria。'}
         action={<button className="btn-outline btn-sm" onClick={() => void load()}>
           <RefreshCw size={12} /> 再试一次</button>} />
@@ -3124,12 +3124,12 @@ export function Hy2NodesRelayTab() {
     return (
       <div className="space-y-3">
         <Card>
-          <EmptyState icon={<AlertTriangle size={18} />} title="这台机器上没法读取 HY2 的结构"
+          <EmptyState icon={<AlertTriangle size={18} />} title="这台机器上没法读取 Hysteria2 的结构"
             hint={view.reason || 'kctl 不可用。'}
             action={<button className="btn-outline btn-sm" onClick={() => void load()}>
               <RefreshCw size={12} /> 再试一次</button>} />
           <div className="border-t border-line px-4 py-3 text-[11px] leading-relaxed text-muted">
-            为什么不去直接读配置：HY2 的中继产物分散在 <span className="font-mono">relay.conf</span>、
+            为什么不去直接读配置：Hysteria2 的中继产物分散在 <span className="font-mono">relay.conf</span>、
             <span className="font-mono"> client-relay.yaml</span> 和 systemd 单元里，
             PCC 自己去解析等于制造第二套真相。所以这里只认内核自己的
             <span className="kbd mx-1">kctl.sh</span> 命令
@@ -3243,7 +3243,7 @@ const SHUNT_HELP: Record<string, FieldHelp> = {
     what: 'Hysteria2 的出站只有 socks5 与 http 两种（加上内置的 direct 直连）——'
       + '没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站。',
     when: '要 UDP 就别选 http（官方明确 http 出站不支持 UDP）。'
-      + '想"链下一跳 HY2"只能在下游机器开一个 socks5 再指过去。',
+      + '想"链下一跳 Hysteria2"只能在下游机器开一个 socks5 再指过去。',
     risk: '选错类型不会报错，但该类型的流量会走不通（尤其 http 丢 UDP），'
       + '表现为"某些网站打得开、某些一直转圈"。',
   },

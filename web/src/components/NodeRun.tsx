@@ -425,7 +425,7 @@ export function NodeRunPanel() {
           </Field>
 
           <Field label={<>协议
-            <Help name="协议" what="默认组合 = 内核原生入口一次建出来的那一组协议；只有 HY2 能选单一协议。"
+            <Help name="协议" what="默认组合 = 内核原生入口一次建出来的那一组协议；只有 Hysteria2 能选单一协议。"
               when="其它三个内核的原生入口不接受协议参数，选了也会被忽略。" /></>}>
             <select className="input" value={protocol}
               onChange={(e) => setProtocol(e.target.value)}>
@@ -476,7 +476,7 @@ export function NodeRunPanel() {
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label={<>自签域名 / CN
               <Help name="自签域名 / CN" what="自签证书里的域名。留空则由内核用它自己的默认伪装域名。"
-                when="只有 HY2 的自签接受外部域名；其它三个内核自签时用它们各自的默认值。" /></>}>
+                when="只有 Hysteria2 的自签接受外部域名；其它三个内核自签时用它们各自的默认值。" /></>}>
               <input className="input" value={certCn} maxLength={253}
                 placeholder="留空用内核默认（如 bing.com）"
                 onChange={(e) => setCertCn(e.target.value.trim())} />

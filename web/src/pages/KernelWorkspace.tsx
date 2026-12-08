@@ -1425,7 +1425,7 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
           </div>
           <div className="text-[10.5px] leading-relaxed text-faint">
             这三块互不替代：装/更新内核在 ①，kctl 落后在 ②，换 PCC 版本在 ③。
-            {projectId === 'hysteria2' && ' HY2 的客户端内核不单独安装，走 ① 的服务端那一套。'}
+            {projectId === 'hysteria2' && ' Hysteria2 的客户端内核不单独安装，走 ① 的服务端那一套。'}
           </div>
         </div>
       </Card>
@@ -2801,7 +2801,7 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
             subtitle="数据来自 kctl server nodes / server certs（只读；PCC 不解析 /etc/hysteria）" />
           <div className="space-y-2 p-3">
             {!hy2 ? (
-              <div className="text-[11.5px] text-faint">没读到 HY2 概览（kctl 不可用或还没装节点）。</div>
+              <div className="text-[11.5px] text-faint">没读到 Hysteria2 概览（kctl 不可用或还没装节点）。</div>
             ) : !hy2.nodes.length ? (
               <div className="text-[11.5px] text-faint">还没有节点。</div>
             ) : hy2.nodes.map((n) => {
