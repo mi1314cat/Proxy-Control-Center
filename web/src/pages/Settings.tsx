@@ -82,7 +82,8 @@ export default function Settings() {
 
       <Card>
         <CardHeader title="安装与部署" icon={<Terminal size={13} />}
-          subtitle="统一安装脚本：服务端 Web（Server）/ 客户端 Web（Client）" />
+          subtitle="统一安装脚本：服务端 Web（Server）/ 客户端 Web（Client）"
+          help={{ what: "命令行管理入口：proxyctl。安装管理中心与安装代理内核是两个不同的操作，互不隐含。" }} />
         <div className="space-y-3 p-4">
           <div className="code-block rounded-lg p-3">
             <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-code-ok">
@@ -92,22 +93,17 @@ export default function Settings() {
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
             <div className="rounded-lg border border-line p-3">
-              <div className="text-[12px] font-medium">Server · 服务端 Web</div>
-              <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                只装在服务端机上。管理四个服务端内核、一键部署与四合一订阅。
+              <div className="flex items-center gap-1.5 text-[12px] font-medium">Server · 服务端 Web
+                <Help what="只装在服务端机上。管理四个服务端内核、一键部署与四合一订阅。" />
               </div>
             </div>
             <div className="rounded-lg border border-line p-3">
-              <div className="text-[12px] font-medium">Client · 客户端 Web</div>
-              <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
-                只装在客户端机上。管理四个原生客户端、订阅同步与本机出口。
+              <div className="flex items-center gap-1.5 text-[12px] font-medium">Client · 客户端 Web
+                <Help what="只装在客户端机上。管理四个原生客户端、订阅同步与本机出口。" />
               </div>
             </div>
           </div>
-          <div className="text-[11px] leading-relaxed text-muted">
-            命令行管理入口：<span className="mono">proxyctl</span>。
-            「安装管理中心」与「安装代理内核」是两个不同的操作，互不隐含。
-          </div>
+
         </div>
       </Card>
 
@@ -201,9 +197,7 @@ function SiteCard() {
           <button className="btn-primary btn-sm" disabled={!isAdmin || busy} onClick={() => void save()}>
             {busy ? <Spinner /> : null} 保存
           </button>
-          <span className="text-[10.5px] leading-relaxed text-faint">
-            保存后，「控制中心」里的「对外地址（生效值）」会同步更新。
-          </span>
+          <Help what="保存后，「控制中心」里的「对外地址（生效值）」会同步更新。" />
         </div>
       </div>
     </Card>
@@ -443,7 +437,7 @@ function LogRetentionCard() {
           <div className="flex items-center gap-2">
             <Toggle checked={autoPrune} onChange={setAutoPrune}
               label="自动清理" />
-            <span className="text-[11.5px]">自动清理（关掉后只有"立即清理"会删）</span>
+            <Help what="关掉后只有「立即清理」会删。" />
           </div>
           <div className="flex flex-wrap gap-2">
             <button className="btn-primary btn-sm" disabled={!isAdmin || busy === 'save'}

@@ -112,7 +112,8 @@ class WizardWiringTest(unittest.TestCase):
     def test_what_is_this_block_is_collapsed_and_explains_two_auth(self):
         # 默认折叠：<details><summary>…（不是一块常驻大段文字）
         self.assertIn("<details", self.src)
-        self.assertIn("这是什么？（默认折叠：两套认证，但客户端只在最外层填一次）", self.src)
+        # 折叠由 <details> 表达，标题不再重复"默认折叠"；两套认证仍必须在标题里点出来
+        self.assertIn("这是什么？两套认证，但客户端只在最外层填一次", self.src)
         self.assertIn("第一套：隧道认证", self.src)
         self.assertIn("第二套：目标自己的认证", self.src)
         self.assertIn("不解析、也不使用", self.src)

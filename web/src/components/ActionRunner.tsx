@@ -5,7 +5,7 @@ import {
   api, fmtTime, type ActionDef, type Host, type ParamDef, type TaskRow,
 } from '../lib/api'
 import {
-  Badge, ConfidenceBadge, Field, Modal, Progress, RiskBadge, Spinner, StatusPill,
+  Badge, ConfidenceBadge, Field, Help, Modal, Progress, RiskBadge, Spinner, StatusPill,
   Toggle, useToast,
 } from './ui'
 
@@ -241,9 +241,7 @@ export function ActionRunner({
               这条动作标了「执行前必须先备份」。<b className="text-ink">PCC 会在派发前自动打一次配置快照</b>
               （归档本页所属项目本角色的安装目录与配置目录），快照失败就<b className="text-ink">直接拒绝执行</b>，
               不会带病往下走。归档路径会写进任务日志，恢复入口在「内核 → 配置 → 备份归档」。
-              <span className="tone-warn mt-1 block text-[11px]">
-                注：这是 PCC 自己的退路，不替代内核脚本自带的备份（多数卸载脚本还会另存到 /root 或 /tmp）。
-              </span>
+              <Help what="这是 PCC 自己的退路，不替代内核脚本自带的备份（多数卸载脚本还会另存到 /root 或 /tmp）。" />
             </div>
           </div>
         )}
@@ -309,9 +307,7 @@ export function ImpactPreview({ action }: { action: ActionDef }) {
     <div className="tone-danger tone-panel rounded-lg border">
       <div className="tone-danger flex items-center gap-1.5 border-b px-3 py-2 text-[12px] font-medium">
         <AlertTriangle size={13} className="shrink-0" /> 影响预览
-        <span className="ml-1 font-normal text-[11px] opacity-75">
-          （逐条来自内核自己的卸载入口）
-        </span>
+
       </div>
       {note && (
         <div className="border-b border-current/20 px-3 py-2 text-[11.5px] leading-relaxed text-muted">

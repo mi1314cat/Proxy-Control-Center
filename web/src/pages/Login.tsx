@@ -101,7 +101,7 @@ export default function Login() {
         </div>
 
         {needsSetup && (
-          <div className="rounded-lg border border-accent/30 bg-accent-soft/80 px-3 py-2
+          <div data-keep className="rounded-lg border border-accent/30 bg-accent-soft/80 px-3 py-2
             text-[11.5px] leading-relaxed text-accent-ink">
             数据库中还没有账户。第一个账户即管理员。
           </div>
@@ -120,7 +120,7 @@ export default function Login() {
                 font-medium transition-colors hover:bg-elevated">
               <Eraser size={11} /> 清除本地缓存并重试
             </button>
-            <div className="text-[10.5px] opacity-80">
+            <div data-keep className="text-[10.5px] opacity-80">
               如果仍然提示会话没有建立，请在浏览器设置里清除本站 Cookie（旧的 Secure Cookie
               无法被网页删除）。
             </div>
@@ -182,7 +182,7 @@ export default function Login() {
         </button>
 
         {needsSetup && (
-          <div className="text-[11px] leading-relaxed text-muted">
+          <div data-keep className="text-[11px] leading-relaxed text-muted">
             密码至少 10 位，且需包含至少两类字符（大小写、数字、符号）。
           </div>
         )}

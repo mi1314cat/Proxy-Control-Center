@@ -9,12 +9,13 @@ import { api, fmtBytes, fmtTime, timeAgo, type TaskRow } from '../lib/api'
 import { withBase } from '../lib/base'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, EmptyState, KV, Modal, PageHeader, Progress,
+  Badge, Card, CardHeader, EmptyState, Help, KV, Modal, PageHeader, Progress,
   ProjectMark, Spinner, StatusPill, Tabs, useToast,
 } from '../components/ui'
 import { TaskDrawer } from '../components/ActionRunner'
 
 const STATES = ['all', 'running', 'succeeded', 'failed', 'queued', 'cancelled']
+const STATE_LABELS: Record<string, string> = { all: '全部', running: '进行中', succeeded: '成功', failed: '失败', queued: '排队', cancelled: '取消' }
 
 type TabKey = 'tasks' | 'oplog' | 'installlogs' | 'kernellogs' | 'lan'
 
@@ -115,7 +116,7 @@ function TasksPanel() {
               <button key={s} onClick={() => setState(s)}
                 className={clsx('rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors',
                   state === s ? 'bg-accent/15 text-accent' : 'text-muted hover:text-ink')}>
-                {{ all: '全部', running: '进行中', succeeded: '成功', failed: '失败', queued: '排队', cancelled: '取消' }[s]}
+                {STATE_LABELS[s]}
               </button>
             ))}
           </div>
@@ -851,7 +852,7 @@ function KernelLogsPanel() {
             </thead>
             <tbody>
               {sources.length === 0 && (
-                <tr><td className="td text-[11px] text-muted" colSpan={6}>
+                <tr><td data-keep className="td text-[11px] text-muted" colSpan={6}>
                   本机没有找到它的日志来源（可能没安装，或它不写日志）
                 </td></tr>
               )}
@@ -881,7 +882,7 @@ function KernelLogsPanel() {
                         ? <Badge tone="ok">有</Badge>
                         : <Badge tone="warn">无（只涨不缩）</Badge>}
                   </td>
-                  <td className="td text-[10.5px]">
+                  <td data-keep className="td text-[10.5px]">
                     {s.clear === 'truncate'
                       ? <span>可以（先备份再清空文件）</span>
                       : <span>只能视图级清空</span>}
@@ -1032,15 +1033,8 @@ function LanPanel() {
       {view && !view.applicable && (
         <Card>
           <CardHeader title="这一屏对服务端角色不适用" icon={<AlertTriangle size={13} />}
-            subtitle={view.note} />
-          <div className="p-4 text-[11.5px] leading-relaxed text-muted">
-            服务端角色的内核监听的是<span className="mono">对外协议端口</span>
-            （xray/mihomo/sing-box 的 0.0.0.0:26xxx/29xxx 之类），不是给局域网里的
-            手机/电视填的代理地址。把它们列成「局域网入口」只会误导人，所以这里不显示。
-            客户端角色上这一页会列出 SOCKS/HTTP 端口，并标出端口是
-            <span className="mono"> 真实监听（ss） </span>还是
-            <span className="mono"> 配置文件兜底 </span>。
-          </div>
+            subtitle={view.note}
+            help={{ what: "服务端角色的内核监听的是对外协议端口（xray/mihomo/sing-box 的 0.0.0.0:26xxx/29xxx 之类），不是给局域网里的手机/电视填的代理地址。", when: "客户端角色上这一页会列出 SOCKS/HTTP 端口，并标出端口是真实监听（ss）还是配置文件兜底。" }} />
         </Card>
       )}
 
@@ -1077,7 +1071,7 @@ function LanPanel() {
             )}
 
             {e.inbounds.length === 0 ? (
-              <div className="text-[11px] text-muted">
+              <div data-keep className="text-[11px] text-muted">
                 {e.installed ? '当前没有任何入站端口' : '未安装，因此没有端口可显示'}
               </div>
             ) : (

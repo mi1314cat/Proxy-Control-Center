@@ -605,7 +605,7 @@ export default function NodeConsole() {
 
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
               {host && (
-                <span
+                <span data-keep
                   className="hidden max-w-[13rem] truncate text-[10.5px] text-muted xl:inline"
                   title={host.exec?.detail || (host.online ? '执行器可用' : '执行器不可达')}
                 >
@@ -704,14 +704,13 @@ export default function NodeConsole() {
                 </select>
               </Picker>
               {host && (
-                <span className="max-w-[16rem] truncate text-[10.5px] text-muted"
+                <span data-keep className="max-w-[16rem] truncate text-[10.5px] text-muted"
                   title={host.exec?.detail || (host.online ? '执行器可用' : '执行器不可达')}>
                   {host.exec?.transport === 'ssh' ? 'SSH 执行器' : '本机执行器'}
                   {host.online ? '' : ' · 离线'}
                 </span>
               )}
               {fontCtl}
-              <span className="text-[10.5px] text-faint">换成别的菜单后点「重开」生效</span>
             </div>
           </div>
         )}
@@ -774,7 +773,7 @@ export default function NodeConsole() {
                   checked={confirmed}
                   onChange={(e) => setConfirmed(e.target.checked)}
                 />
-                <span className="text-[11px] leading-relaxed">
+                <span data-keep className="text-[11px] leading-relaxed">
                   我确认这是 <b>{action.risk === 'critical' ? '极高风险' : '高风险'}</b> 操作，
                   且已核对目标主机、项目与角色。
                 </span>

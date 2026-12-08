@@ -428,9 +428,7 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
             </span>
           )
         })}
-        <span className="ml-auto hidden text-[10.5px] text-faint sm:inline">
-          这五个动词只有这一处入口；① 里的「更新内核」是同一动作（同一实现、同一确认）
-        </span>
+
       </div>
     </div>
   )
@@ -517,9 +515,7 @@ function CommandModal({ spec, onClose }:
       </span>}
       footer={<button className="btn-outline" onClick={onClose}>关闭</button>}>
       <div className="space-y-3">
-        <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
-          网页里不执行写操作（PCC 不能在运行中替换自己的文件并重启）。请在那台机器上
-          （SSH / 控制台）原样执行下面的命令。
+        <div data-keep className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">网页里不执行写操作（PCC 不能在运行中替换自己的文件并重启）。请在那台机器上（SSH / 控制台）原样执行下面的命令。
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="rounded-lg border border-warn/30 bg-warn-soft/60 p-3">
@@ -941,8 +937,7 @@ export default function KernelWorkspace() {
       {isHy2 && currentRole === 'server' && <Hy2Doctor />}
 
       {readonly && (
-        <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
-          PCC 里为只读展示。节点、配置与协议请通过 SSH 使用内核自己的菜单管理。
+        <div data-keep className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">PCC 里为只读展示。节点、配置与协议请通过 SSH 使用内核自己的菜单管理。
         </div>
       )}
 
@@ -1230,9 +1225,7 @@ function OverviewTab({ project, core, nodes, readonly, onRun, currentRole, panel
                 )}
               </div>
             ) : (
-              <div className="text-[11.5px] leading-relaxed text-muted">
-                {panel?.reason || '未检测到内核的原生 Web 面板。'}
-              </div>
+              <div data-keep className="text-[11.5px] leading-relaxed text-muted">{panel?.reason || '未检测到内核的原生 Web 面板。'}</div>
             )}
           </div>
         </Card>
@@ -1251,13 +1244,6 @@ function OverviewTab({ project, core, nodes, readonly, onRun, currentRole, panel
           <Card>
             <CardHeader title="服务与安装" icon={<Play size={13} />} dense
               subtitle="安装 / 更新 / 卸载在下面 ① 区块，日常启停请用页面顶部的「常用操作」条" />
-            <div className="space-y-1.5 p-3 text-[11.5px] leading-relaxed text-muted">
-              <div>启动 / 停止 / 重启 只在顶部操作条出现一次（任何 Tab 都在，不用回概览找）。</div>
-              <div className="text-faint">
-                它自己的安装、更新、卸载有独立区块 —— 往下滚到「① 内核本体」，
-                那里的按钮只影响这一个内核。
-              </div>
-            </div>
           </Card>
         )}
       </div>
@@ -1422,10 +1408,6 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
               <ArrowUpCircle size={12} /> 更新 PCC…
             </button>
             <Badge tone="neutral">需在机器上执行</Badge>
-          </div>
-          <div className="text-[10.5px] leading-relaxed text-faint">
-            这三块互不替代：装/更新内核在 ①，kctl 落后在 ②，换 PCC 版本在 ③。
-            {projectId === 'hysteria2' && ' Hysteria2 的客户端内核不单独安装，走 ① 的服务端那一套。'}
           </div>
         </div>
       </Card>
@@ -1597,7 +1579,7 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
           subtitle={nodeForm ? 'Web 表单' : `${creators.length} 个`} />
         <div className="space-y-1.5 p-3">
           {readonly ? (
-            <div className="text-[11.5px] text-muted">只读内核，无创建入口</div>
+            <div data-keep className="text-[11.5px] text-muted">只读内核，无创建入口</div>
           ) : nodeForm ? (
             /* HY2：建节点走 kctl 的非交互写命令，Web 里有带默认值/校验的表单，
                不需要（也不应该）再把人扔进控制台。 */
@@ -1605,19 +1587,11 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
               <button className="btn-primary btn-sm w-full" onClick={() => onCreate(primaryCreate)}>
                 <Plus size={12} /> 在 Web 里新建节点
               </button>
-              <div className="text-[11px] leading-relaxed text-muted">
-                {KERNEL_LABEL[project?.id ?? ''] ?? '本内核'} 只有一种协议：点上面的按钮会切到「节点与中继」的建节点表单，
-                由 <span className="font-mono">kctl server node create</span> 写入。
-              </div>
-              <div className="text-[10.5px] leading-relaxed text-faint">
-                端口跳跃 / ECH / 拥塞控制 kctl 不接受，这几项仍在内核原生菜单里；
-                删除节点、导出全部节点也在原生菜单。
-              </div>
             </>
           ) : creators.length ? creators.map((a) => (
             <ActionRow key={a.id} action={a} onRun={onRun} />
           )) : (
-            <div className="text-[11.5px] text-faint">
+            <div data-keep className="text-[11.5px] text-faint">
               该项目未登记节点创建动作，请使用「原生菜单 / 控制台」
             </div>
           )}
@@ -1706,7 +1680,7 @@ function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRol
           <CardHeader title="配置操作" icon={<Settings2 size={13} />} dense
             subtitle="调用原项目自己的校验 / 备份 / 恢复" />
           <div className="space-y-1.5 p-3">
-            {readonly ? <div className="text-[11.5px] text-muted">只读内核，无配置操作</div>
+            {readonly ? <div data-keep className="text-[11.5px] text-muted">只读内核，无配置操作</div>
               : actions.length ? actions.map((a) => <ActionRow key={a.id} action={a} onRun={onRun} />)
                 : <div className="text-[11.5px] text-faint">该项目没有登记配置类动作</div>}
           </div>
@@ -1717,10 +1691,7 @@ function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRol
             <KV k="配置路径" v={core?.config_path || '—'} mono />
             <KV k="安装目录" v={core?.install_dir || '—'} mono />
             <KV k="协议数量" v={String((project?.roles?.server?.protocols ?? []).length)} />
-            <div className="mt-3 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed text-muted">
-              下方「配置文件」是内核真实落盘的原文，<b>只读</b>。修改请走原生菜单或上方动作，
-              PCC 不写回任何配置。
-            </div>
+            <div data-keep className="mt-3 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed text-muted">下方「配置文件」是内核真实落盘的原文，<b>只读</b>。修改请走原生菜单或上方动作，PCC 不写回任何配置。</div>
           </div>
         </Card>
       </div>
@@ -1785,9 +1756,7 @@ function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRol
 {doc.text}
                 </pre>
                 {showSecret && (
-                  <div className="mt-2 text-[11px] text-warn">
-                    当前显示的是原始值（包含口令/密钥）。切换回来请取消勾选。
-                  </div>
+                  <div data-keep className="mt-2 text-[11px] text-warn">当前显示的是原始值（包含口令/密钥）。切换回来请取消勾选。</div>
                 )}
               </>
             )}
@@ -1804,9 +1773,7 @@ function ConfigTab({ project, actions, readonly, onRun, core, hostId, currentRol
           subtitle="PCC 自己做的一致性备份 · 可从这里恢复" />
         <div className="border-t border-line">
           {!backups.length ? (
-            <div className="p-3 text-[11.5px] text-faint">
-              {backupReason || '还没有归档。用上方「配置操作 → 备份」创建一个。'}
-            </div>
+            <div data-keep className="p-3 text-[11.5px] text-faint">{backupReason || '还没有归档。用上方「配置操作 → 备份」创建一个。'}</div>
           ) : (
             <div className="max-h-[260px] overflow-auto">
               <table className="w-full text-[11.5px]">
@@ -1862,14 +1829,8 @@ function ServiceTab({ project, core, actions, logs, readonly, onRun }:
             <StatusPill state={core?.installed ? (core?.service_status ?? '') : 'n/a'} />
             <span className="text-[11.5px] text-faint">{STATE_LABEL[(core?.service_status ?? '').toLowerCase()] ?? ''}</span>
           </div>
-          {moved > 0 && (
-            <div className="mb-3 rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11px] leading-relaxed text-muted">
-              启动 / 停止 / 重启 只在页面顶部的「常用操作」条出现一次（{moved} 个动作已收上去），
-              这里不再重复。下面的清单是**其余**服务相关动作。
-            </div>
-          )}
           <div className="space-y-1.5">
-            {readonly ? <div className="text-[11.5px] text-muted">只读内核，无服务控制</div>
+            {readonly ? <div data-keep className="text-[11.5px] text-muted">只读内核，无服务控制</div>
               : svc.length ? svc.map((a) => <ActionRow key={a.id} action={a} onRun={onRun} />)
                 : <div className="text-[11.5px] text-faint">没有登记其它服务动作</div>}
           </div>
@@ -2101,10 +2062,6 @@ function ClientLanShare({ kernel, hostId }: { kernel: string; hostId: string }) 
 
   return (
     <div className="space-y-3">
-      <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
-        客户端的「分享」是**局域网分发**：本机已经有原项目自己的分发服务，
-        同一局域网内的设备可以直接用下列地址取到配置。PCC 只读取与展示，不接管该服务。
-      </div>
       <Card>
         <CardHeader title="局域网分发" icon={<Share2 size={13} />} dense
           subtitle={lanIp ? `本机局域网地址 ${lanIp}` : '未识别到局域网地址'}
@@ -2364,7 +2321,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
                         ? <Badge tone="ok">有</Badge>
                         : <Badge tone="warn">无（只涨不缩）</Badge>}
                   </td>
-                  <td className="td text-[10.5px]">
+                  <td className="td text-[12px]">
                     {s.clear === 'truncate'
                       ? <span>可以（先备份再清空文件）</span>
                       : <span>只能视图级清空（physical:false）</span>}
@@ -2789,9 +2746,6 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
             )
           })}
         </div>
-        <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-faint">
-          完整文件请去「配置」Tab（那里能选文件、切"显示敏感值"）；这一页只摘与上面几项相关的行。
-        </div>
       </Card>
 
       {/* ------------------------------------------------- HY2：证书 / ECH / 跳跃 / 分流 */}
@@ -2837,11 +2791,6 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
                   <CopyButton text={certCommand} label="复制命令" />
                 </div>
                 <code className="block break-all font-mono text-[10.5px] text-muted">{certCommand}</code>
-                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
-                  kctl 没有"原地切换证书模式"的命令：模式是建节点时用
-                  <span className="font-mono"> --cert-mode </span>
-                  定的。要切换请用同一端口/域名重建该节点；副本落后时也可以只换证书副本并重启该节点。
-                </div>
               </div>
             ) : null}
             {hy2?.egress?.rules?.length ? (
@@ -2853,10 +2802,7 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
                 <pre className="max-h-32 overflow-auto p-2 font-mono text-[10.5px] leading-relaxed text-muted">
 {(hy2.egress.rules as any[]).map((r) => r.raw).join('\n')}
                 </pre>
-                <div className="border-t border-line px-2.5 py-1.5 text-[10.5px] text-faint">
-                  默认出口：<span className="font-mono">{hy2.egress.default_outbound || '—'}</span>
-                  （规则顺序就是匹配顺序，改规则请用「出站与分流」Tab，那里有写入校验）
-                </div>
+                <div data-keep className="border-t border-line px-2.5 py-1.5 text-[10.5px] text-faint">默认出口：<span className="font-mono">{hy2.egress.default_outbound || '—'}</span></div>
               </div>
             ) : null}
           </div>
@@ -3060,7 +3006,7 @@ function MihomoStructureTab() {
                       <td className="text-right tabular-nums">
                         {p.node_count_known
                           ? p.node_count
-                          : <span className="text-faint" title="文件缺失或解析不了，节点数未知">—</span>}
+                          : <span className="text-faint">—</span>}
                       </td>
                       <td>
                         {p.matched_by_group.length ? (
@@ -3123,11 +3069,7 @@ function MihomoStructureTab() {
                             <span key={'n' + u} className="tag font-mono text-[10px]">{u}</span>
                           ))}
                           {miss.map((m) => (
-                            <span key={m.kind + m.x}
-                              className="rounded-md border border-danger/30 bg-danger-soft px-1.5 py-0.5 text-[10.5px] font-medium text-danger"
-                              title={m.kind === 'proxy' ? '组里引用了不存在的节点名'
-                                : m.kind === 'file' ? '声明了 provider 但文件不存在（内核会加载 0 个节点）'
-                                  : '组里引用了不存在的 provider'}>
+                            <span key={m.kind + m.x} data-keep className="rounded-md border border-danger/30 bg-danger-soft px-1.5 py-0.5 text-[10.5px] font-medium text-danger" title={m.kind === 'proxy' ? '组里引用了不存在的节点名' : m.kind === 'file' ? '声明了 provider 但文件不存在（内核会加载 0 个节点）' : '组里引用了不存在的 provider'}>
                               {m.kind === 'proxy' ? '缺失节点: ' : m.kind === 'file' ? '缺文件: ' : '缺失来源: '}
                               {m.x}
                             </span>
@@ -3183,9 +3125,6 @@ function MihomoStructureTab() {
                     <span key={x} className="tag">{x}</span>
                   ))}
                 </div>
-                <div className="mt-1 text-[10.5px] text-faint">
-                  内核会加载它们，但界面上选不到 —— 通常是组被删了或改名了。
-                </div>
               </div>
             )}
             {view.orphans.provider_files_not_declared.length > 0 && (
@@ -3197,9 +3136,6 @@ function MihomoStructureTab() {
                       {x.name}{x.node_count_known ? ` · ${x.node_count} 节点` : ''}
                     </span>
                   ))}
-                </div>
-                <div className="mt-1 text-[10.5px] text-faint">
-                  这些节点现在不生效；在 Web 面板里应用一次配置才会被写进 proxy-providers。
                 </div>
               </div>
             )}
@@ -3393,10 +3329,10 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
     <Modal open onClose={running ? () => {} : onClose} width="lg"
       title={<span className="flex items-center gap-2">
         <ArrowUpCircle size={14} className="text-accent" /> 更新内核
-        <span className="text-[11px] font-normal text-faint">备份 → 校验 → 预检 → 重启 → 验证 → 失败自动回退</span>
+        <span data-keep className="text-[11px] font-normal text-faint">备份 → 校验 → 预检 → 重启 → 验证 → 失败自动回退</span>
       </span>}
       footer={running ? (
-        <span className="text-[11px] text-faint">执行中（不可关闭）：内核正在逐个重启单元并验证</span>
+        <span data-keep className="text-[11px] text-faint">执行中（不可关闭）：内核正在逐个重启单元并验证</span>
       ) : (
         <>
           <button className="btn-outline" onClick={onClose}>关闭</button>

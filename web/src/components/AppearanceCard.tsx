@@ -331,7 +331,6 @@ export function AppearanceCard() {
                 <Eye size={12} className="text-accent" /> 登录页伪装
               </div>
               <div className="mt-0.5 flex items-center gap-1 text-[10.5px] text-muted">
-                改的是没登录的人看到的那三句话
                 <Help what="选一套预设会替换下面三段文案，让**没登录的人**只看到一个普通内部管理后台；管理页内部的术语不受影响。" />
               </div>
             </div>
@@ -427,10 +426,7 @@ export function AppearanceCard() {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 text-[12px] font-medium">
               <Sparkles size={12} className="text-accent" /> 登录页氛围效果
-            </div>
-            <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
-              纯 CSS/SVG 的渐变与光斑（本地生成，无外链图片）。默认打开；
-              单台设备也可以在登录页右下角临时关掉。
+              <Help what="纯 CSS/SVG 的渐变与光斑（本地生成，无外链图片）。默认打开。" when="单台设备也可以在登录页右下角临时关掉。" />
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -448,11 +444,7 @@ export function AppearanceCard() {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 text-[12px] font-medium">
               <Sparkles size={12} className="text-accent" /> 登录页角色
-            </div>
-            <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
-              纯 SVG/CSS 画的抽象小角色（漂浮 + 呼吸 + 偶尔眨眼，无外链图片、
-              无第三方素材、无新依赖）。默认打开；关掉就回到纯氛围背景。
-              只在桌面宽屏左侧插画位出现，手机端不渲染，不会遮挡表单。
+              <Help what="纯 SVG/CSS 的抽象小角色（漂浮、呼吸、偶尔眨眼），无外链图片、无第三方素材、无新依赖。默认打开，关掉回到纯氛围背景。" when="只在桌面宽屏左侧插画位出现，手机端不渲染。" />
             </div>
           </div>
           <div className="flex items-center gap-2">

@@ -530,7 +530,7 @@ export default function Egress() {
           <div>
             <div className="mb-1 flex items-center gap-1.5 text-[11.5px] text-muted">
               <History size={12} /> 回滚 / 拒绝记录
-              <span className="text-faint">（验证不过就不切，记录会留在这里）</span>
+              <Help what="验证不过就不切，记录会留在这里。" />
             </div>
             {rollbacks.length === 0 ? (
               <div className="text-[11px] text-faint">还没有回滚记录</div>
@@ -818,7 +818,7 @@ function LanCard({ e, busy, onOpen }: { e: LanEntry; busy: string | null; onOpen
                   <span className="text-faint">strict_route={String(t.strict_route)}</span>
                 )}
                 {t.mtu != null && <span className="text-faint">mtu={String(t.mtu)}</span>}
-                <span className="truncate text-faint" title={t.source}>
+                <span data-keep className="truncate text-faint" title={t.source}>
                   {t.origin === 'distribution' ? '来自配置分发' : '来自内核配置'}：{t.source}
                 </span>
               </div>

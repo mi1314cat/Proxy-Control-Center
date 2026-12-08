@@ -436,19 +436,20 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
           </span>} />
           <KV k="服务单元" v={core?.unit || core?.service_name || 'hysteria-client.service'} mono />
           <KV k="开机自启" v={enabled == null
-            ? (installed ? <span className="text-faint">未知（本机读不到 systemd）</span> : <span className="text-faint">—</span>)
+            ? (installed ? <span className="text-faint">未知（读不到 systemd）</span> : <span className="text-faint">—</span>)
             : <Badge tone={enabled ? 'ok' : 'warn'}>{enabled ? '已启用' : '未启用'}</Badge>} />
           <KV k="客户端目录" v={core?.install_dir || '—'} mono />
         </div>
         <div className="space-y-1.5">
-          <div className="text-[11.5px] font-medium text-ink">
+          <div className="flex items-center gap-1 text-[11.5px] font-medium text-ink">
             本机代理端口{rows.length ? `（${rows.length} 个）` : ''}
+            <Help name="本机代理端口"
+              what="这两个端口来自 current.yaml 的 socks5 / http 监听段，是给本机软件填的代理入口。"
+              when="客户端要先和服务端握手成功，才会真正建出这两个监听。" />
           </div>
           {rows.length === 0 ? (
             <div className="rounded-md border border-line bg-elevated px-2 py-1.5 text-[11px] leading-relaxed text-muted">
-              {installed
-                ? '配置里没有读到 socks5 / http 监听（current.yaml 里没有这两段，或还没导入节点）。'
-                : 'Hysteria2 没在本机检测到，所以没有端口可读。'}
+              {installed ? '没读到 socks5 / http 监听' : 'Hysteria2 未检测到'}
             </div>
           ) : rows.map((r) => (
             <div key={r.kind} className="flex items-center justify-between rounded-md border border-line bg-elevated px-2 py-1.5">
@@ -463,15 +464,19 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
       {/* ---- 局域网开放（真的能开：PCC → kctl client lan → 内核状态机）---- */}
       <div className="space-y-2 border-t border-line px-3 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11.5px] font-medium text-ink">局域网开放状态</span>
           {lanOpen
             ? <Badge tone="ok" dot>已开放到局域网</Badge>
             : <Badge tone="neutral">仅本机（127.0.0.1）</Badge>}
           {lanErr && <span className="text-[10.5px] tone-danger">{lanErr}</span>}
           {!lanOpen && installed && capSupported && (
-            <button className="btn-outline btn-sm ml-auto" disabled={busy} onClick={() => void open()}>
-              {busy ? <Spinner /> : <Wifi size={12} />} 开放到局域网
-            </button>
+            <>
+              <Help name="开放到局域网"
+                what="把监听地址从 127.0.0.1 换成局域网地址并重启 hysteria-client，让同一网段的设备也能用这两个代理端口。"
+                when="客户端要和**服务端**握手成功后才建监听，通常 3~30 秒；超过 30 秒没起来会自动回滚。" />
+              <button className="btn-outline btn-sm ml-auto" disabled={busy} onClick={() => void open()}>
+                {busy ? <Spinner /> : <Wifi size={12} />} 开放到局域网
+              </button>
+            </>
           )}
           {lanOpen && (
             <button className="btn-outline btn-sm ml-auto" disabled={busy}
@@ -483,7 +488,7 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
 
         {lanOpen && lanUrls.length > 0 && (
           <div className="space-y-1">
-            <div className="text-[10.5px] text-faint">同一局域网的设备填这些（点一下复制）：</div>
+            <div className="text-[10.5px] text-faint">局域网设备填这些</div>
             {lanUrls.map((u) => (
               <div key={u} className="flex items-center gap-1.5">
                 <code className="min-w-0 flex-1 truncate rounded bg-elevated px-1.5 py-0.5 font-mono text-[10.5px]">{u}</code>
@@ -496,7 +501,7 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
         )}
 
         {lanOpen && (
-          <div className="text-[10.5px] leading-relaxed tone-warn">
+          <div data-keep className="text-[10.5px] leading-relaxed tone-warn">
             这些是给局域网设备填的入口，不是 PCC 的出网；**别**在路由器上把端口映射到公网。
             {lan?.warning ? ` ${lan.warning}` : ''}
           </div>
@@ -504,8 +509,7 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
 
         {busy && (
           <div className="text-[10.5px] leading-relaxed text-muted">
-            正在改配置并重启 hysteria-client，然后等真实监听出现 —— 客户端是**服务端握手成功之后**
-            才建 socks5/http 监听的，通常 3~30 秒（连不上服务端时最多等 30s 就会自动回滚，不会留坏配置）。
+            正在改配置并重启 hysteria-client，等真实监听出现…
           </div>
         )}
 
@@ -592,31 +596,10 @@ export function Hy2IntroBar({ role }: { role: Role }) {
           {role === 'client' ? '客户端只能看状态 / 启停，无订阅' : '服务端可管理 · 客户端仅状态'}
         </Badge>
         <Hy2Help featureKey="forwarding" />
+        <Help name="Hysteria2 是干什么的"
+          what="只有一种协议 hysteria2：服务端在本机开 UDP 端口让人连进来出网，客户端连别人的 Hysteria2 并在本机开 socks5 / http 端口给本机软件用。没有四合一的机场式订阅——节点行上的「分享」能按单个节点导出 mihomo / sing-box / xray 片段。"
+          when="适合 UDP 容易被限速／封锁的线路（端口跳跃、obfs、按带宽硬发都在这条路上）；不适合多用户、配额、流量统计或订阅分发。" />
       </div>
-      <ul className="mt-2 space-y-1 text-[11.5px] leading-relaxed text-muted">
-        <li>
-          只有一种协议（<span className="font-mono">hysteria2</span>）：没有多协议可切。
-          <b className="text-ink">没有"四合一"订阅</b>（xray 通道会丢弃 hysteria2://，mihomo/sing-box 通道只读
-          各自项目的产物）；但节点行上的「分享」可以<b>按单个节点</b>导出 mihomo / sing-box / xray 片段，
-          并把那一份内容发布成订阅链接（scope=只含这个节点）。
-        </li>
-        <li>
-          服务端在本机开 UDP 端口让别人连进来出网（一个节点＝一份
-          <span className="font-mono"> /etc/hysteria/&lt;名&gt;.yaml</span> ＋一个
-          <span className="font-mono"> hysteria-server@&lt;名&gt;</span> 单元）；
-          客户端连别人的 Hysteria2，在本机开 socks5／http 端口给本机软件用。
-        </li>
-        <li>
-          适合 UDP 容易被限速／封锁的线路（端口跳跃、obfs、按带宽硬发都在这条路上）；
-          不适合需要多用户、配额、流量统计或订阅分发的场景（这些它都没有）。
-        </li>
-        <li>
-          与另外三家最大的区别：它是唯一「单协议」的内核；它的"订阅"只能是**单节点分享**
-          （没有机场式的多节点四合一订阅，也不假装有）。
-          节点／中继／分流的写操作都<b className="text-ink">能在这里做</b>，但都只透传内核的 kctl，
-          而且一律「先写、再应用」两步——写不会重启，应用才重启。
-        </li>
-      </ul>
     </div>
   )
 }
@@ -1693,7 +1676,7 @@ export function Hy2CreateNode({ view, onCreated }:
                 <div className="mb-2 space-y-1.5">
                   {certs.length === 0 ? (
                     <div className="rounded-lg border border-warn/25 bg-warn-soft px-2 py-1.5 text-[11px] leading-relaxed text-warn">
-                      {certNote || '本机没扫到可用的正式证书；建议用自签（切回上一个选项）'}
+                      {certNote || '没扫到可用的正式证书'}
                     </div>
                   ) : (
                     <select className="input h-8 w-full text-[11.5px]"
@@ -1727,6 +1710,9 @@ export function Hy2CreateNode({ view, onCreated }:
                       <div className="mb-0.5 flex items-center gap-1 font-medium text-[11px]">
                         <Lock size={10} className="text-muted" />
                         有 {blockedCerts.length} 个证书本机读不到/复制不了（已从候选里排除，仅列出）
+                        <Help name="读不到的证书"
+                          what="这些证书文件存在，但 PCC 进程读不到或复制不了，所以选不了、也不能拿来建节点。"
+                          when="想用它们：先让 PCC 进程能读（chown/chmod），或者改用域名走自签。" />
                       </div>
                       <ul className="space-y-0.5">
                         {blockedCerts.slice(0, 3).map((x) => (
@@ -1738,10 +1724,6 @@ export function Hy2CreateNode({ view, onCreated }:
                           <li className="text-faint">· 还有 {blockedCerts.length - 3} 个同类证书…</li>
                         )}
                       </ul>
-                      <div className="mt-0.5 text-faint">
-                        想用它们：先让 PCC 进程能读（<span className="font-mono">chown/chmod</span>），
-                        或者改用域名走自签。
-                      </div>
                     </div>
                   )}
                   {certs.length > 0 && blockedCerts.length === 0 && certNote && (
@@ -1848,24 +1830,17 @@ export function Hy2CreateNode({ view, onCreated }:
                   </div>
                   {!countOk && (
                     <div className="rounded-lg border border-line bg-elevated px-2 py-1 text-[10.5px] leading-relaxed text-muted">
-                      {fHop?.count?.reason
-                        || '这台机器的 kctl 没有 `--hop-count` 或 `server ports free`，'
-                           + '只能用下面的「高级：手工指定区间」'}
+                      {fHop?.count?.reason || 'kctl 没有 --hop-count'}
                     </div>
                   )}
                   {hopPreview && (
                     <div className="rounded-lg border border-ok/30 bg-ok-soft px-2 py-1 text-[11px] leading-relaxed text-ok">
-                      将使用 <span className="font-mono font-medium">{hopPreview.range}</span>
-                      （已检测空闲：{hopPreview.count} 个连续端口，扫描 {hopPreview.scanned_ms ?? '?'} ms
-                      {hopPreview.skipped_count > 0 ? `，跳过 ${hopPreview.skipped_count} 个含占用端口的候选` : ''}
-                      {hopPreview.avoided_node_ranges.length > 0
-                        ? `，并避开了 ${hopPreview.avoided_node_ranges.map((r) => r.node).join('/')} 的区间` : ''}）
+                      将使用 <span className="font-mono font-medium">{hopPreview.range}</span>（已检测空闲）
                     </div>
                   )}
                   {!hopPreview && countOk && (
                     <div className="text-[10.5px] leading-relaxed text-faint">
-                      还没挑选：点「自动挑选」让内核挑一段连续空闲端口（只读探测，不占端口）。
-                      不点也能建，但区间由内核从端口起现挑，冲突会明确报回来
+                      还没挑选：点「自动挑选」由内核挑
                     </div>
                   )}
 
@@ -1874,7 +1849,7 @@ export function Hy2CreateNode({ view, onCreated }:
                     <button type="button"
                       className="flex items-center gap-1 text-[11px] text-muted hover:text-ink"
                       onClick={() => setAdvancedHop((v) => !v)}>
-                      {advancedHop ? '▾' : '▸'} 高级：手工指定区间（给需要固定区间的人）
+                      {advancedHop ? '▾' : '▸'} 高级：手工指定区间
                     </button>
                     {advancedHop && (
                       <div className="mt-1 space-y-1">
@@ -1901,24 +1876,22 @@ export function Hy2CreateNode({ view, onCreated }:
                             {form.hopMode === 'manual' ? '已用手工区间' : '改用手工区间'}
                           </button>
                           {form.hopMode === 'count' && countOk && (
-                            <span className="text-[10.5px] text-faint">
-                              （现在提交会按「填个数」走 --hop-count；点左边按钮才改用手工 --hop）
-                            </span>
+                            <span className="text-[10.5px] text-faint">按「填个数」提交</span>
                           )}
                         </div>
-                        <div className="text-[10.5px] leading-relaxed text-faint">
-                          格式「起点-终点」，要求 1024 ≤ 起点 ≤ 终点 ≤ 65535、跨度 ≤{' '}
-                          {fHop.constraints?.span_max ?? 10000} 个端口（跨度越小，本机规则越少）
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] leading-relaxed text-faint">
+                          <span>1024–65535，跨度 ≤ {fHop.constraints?.span_max ?? 10000}</span>
+                          <Help name="跳跃区间格式"
+                            what="区间写成「起点-终点」，起点 ≤ 终点，范围 1024–65535。"
+                            when="跨度越大，本机防火墙规则越多；起点必须等于上面的监听端口。" />
                         </div>
                       </div>
                     )}
                   </div>
 
                   {form.hopStart.trim() !== form.port.trim() && (
-                    <div className="rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
-                      起点（{form.hopStart || '空'}）和监听端口（{form.port || '空'}）不一致：
-                      <b>起点必须等于端口（内核强制）</b>，不一致会被 exit 2 拒绝。
-                      点「自动挑选」重选区间，或把端口改成 {form.hopStart || '起点'}。
+                    <div data-keep className="rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+                      起点（{form.hopStart || '空'}）和监听端口（{form.port || '空'}）不一致：<b>起点必须等于端口（内核强制）</b>，否则内核会 exit 2 拒绝。点「自动挑选」重选区间，或把端口改成 {form.hopStart || '起点'}。
                     </div>
                   )}
                 </div>
@@ -1949,7 +1922,7 @@ export function Hy2CreateNode({ view, onCreated }:
                         className={clsx('btn-sm rounded-md border px-2 py-1 text-[11.5px]',
                           on ? 'border-accent bg-accent-soft text-accent-ink'
                             : 'border-line bg-elevated text-muted')}
-                        title={mode === 'own' ? '内核现生成密钥对（hysteria ech --public-name <幌子域名>）'
+                        title={mode === 'own' ? '内核现生成密钥对（hysteria ech）'
                           : mode === 'public' ? '自有密钥 + 校验发布域名 DNS 里的 ech= 就是本节点这把'
                             : '不写 ech 块（不开也能连）'}
                         onClick={() => {
@@ -1971,46 +1944,29 @@ export function Hy2CreateNode({ view, onCreated }:
               {(form.echMode === 'own' || form.echMode === 'public' || form.echMode === 'on') && (
                 <div className="mt-2 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="w-24 shrink-0 text-[11px] text-muted">幌子域名</span>
+                    <span className="flex w-24 shrink-0 items-center gap-1 text-[11px] text-muted">幌子域名
+                      <Help what="外层明文的 public-name；留空就用上面的伪装域名。" />
+                    </span>
                     <input className="input h-8 w-52 font-mono text-[12px]" value={form.echPublicName}
                       placeholder={form.domain || 'bing.com'}
                       onChange={(e) => set('echPublicName', e.target.value)} />
-                    <span className="text-[10.5px] text-faint">
-                      外层明文的 public-name；留空＝用伪装域名（{form.domain || 'bing.com'}）
-                    </span>
                   </div>
                   {form.echMode === 'public' && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="w-24 shrink-0 text-[11px] text-muted">发布域名</span>
+                      <span className="flex w-24 shrink-0 items-center gap-1 text-[11px] text-muted">发布域名
+                        <Help what="它的 HTTPS/SVCB 记录里必须有本节点 configList 的 ech=。"
+                          when="借用 Cloudflare 的公开 ECH 会被内核 exit 5 拒绝。" />
+                      </span>
                       <input className="input h-8 w-52 font-mono text-[12px]" value={form.echDomain}
                         placeholder="你实际连的域名"
                         onChange={(e) => set('echDomain', e.target.value.trim())} />
-                      <span className="text-[10.5px] text-faint">
-                        它的 HTTPS/SVCB 记录里必须有本节点 configList 的 ech=
-                        （借用 Cloudflare 的公开 ECH 会被内核 exit 5 拒绝）
-                      </span>
                     </div>
                   )}
                 </div>
               )}
 
-              <div className="mt-1 rounded-lg border border-line bg-elevated px-2 py-1.5 text-[10.5px] leading-relaxed text-muted">
-                <div className="flex items-center gap-1 font-medium text-[11px]">
-                  <Info size={10} /> ECH 怎么理解（三条就够）
-                </div>
-                <ul className="mt-0.5 space-y-0.5">
-                  <li>· <b className="text-ink">不开 ECH 也能连</b>：服务端照样接受不开 ECH 的客户端，关掉不影响可用性。</li>
-                  <li>· <b className="text-ink">自有 ECH 不改变 SNI 的用途</b>：内层 SNI 仍是真实证书域名，
-                    仍然决定证书校验（写错照样 0x150），只是对中间设备不可见。</li>
-                  <li>· 选了 own 会让内核现生成密钥（<span className="font-mono">hysteria ech --public-name</span>），
-                    建完这里会给出<b className="text-ink">客户端要填的 configList</b>，可一键复制；
-                    客户端必须是官方 hysteria 内核（mihomo/v2rayN 不认 ech）。</li>
-                  {fEch?.mode_note && <li>· {fEch.mode_note}</li>}
-                </ul>
-                {!fEch?.mode_supported && fEch?.mode_reason && (
-                  <div className="mt-1 text-warn">{fEch.mode_reason}</div>
-                )}
-              </div>
+              {fEch?.mode_note && <div className="mt-1 text-[10.5px] leading-relaxed text-muted">{fEch.mode_note}</div>}
+              {!fEch?.mode_supported && fEch?.mode_reason && <div className="mt-1 text-[10.5px] leading-relaxed text-warn">{fEch.mode_reason}</div>}
 
               <DefaultLine>
                 默认：{fEch?.default_mode === 'own'
@@ -2031,7 +1987,7 @@ export function Hy2CreateNode({ view, onCreated }:
                 <select className="input h-8 w-52 text-[11.5px]" value={form.congestion}
                   onChange={(e) => {
                     const v = e.target.value
-                    // reno/不设置 时把 profile 清掉：内核只认 bbr+profile（否则 exit 2）
+                    // reno 时清掉 profile：内核只认 bbr+profile
                     setForm((f) => ({
                       ...f, congestion: v,
                       bbrProfile: v === 'bbr' ? f.bbrProfile : '',
@@ -2079,6 +2035,9 @@ export function Hy2CreateNode({ view, onCreated }:
               <div className="mb-1 flex items-center gap-1.5 text-[11.5px] font-medium">
                 <Lock size={11} className="text-muted" />
                 这台机器上的 kctl 不支持这 {extraUnsupported.length} 项，所以只展示、不能填
+                <Help name="这几项怎么临时打开"
+                  what="这台机器的 kctl 没有这几个开关，Web 表单里就不出现对应控件。"
+                  when="临时要开：进内核原生菜单建节点（服务端 → 1 多节点管理 → 2 新增节点）。" />
               </div>
               <div className="space-y-1 text-[10.5px] leading-relaxed text-muted">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2115,9 +2074,6 @@ export function Hy2CreateNode({ view, onCreated }:
                     </li>
                   ))}
                 </ul>
-                <div className="text-faint">
-                  临时要开这几项：进内核原生菜单建节点（服务端 → 1 多节点管理 → 2 新增节点）。
-                </div>
               </div>
             </div>
           )}
@@ -2145,9 +2101,7 @@ export function Hy2CreateNode({ view, onCreated }:
                   {failure.errors.map((e, i) => <li key={i}>· {e}</li>)}
                 </ul>
               )}
-              <div className="mt-1 text-[10.5px] text-danger/80">
-                上面是内核自己的原话（PCC 不改写、不吞掉）；对应内核菜单里的同一条校验。
-              </div>
+              <div className="mt-1 text-[10.5px] text-danger/80">内核原文，未改写</div>
             </div>
           )}
 
@@ -2191,17 +2145,14 @@ export function Hy2CreateNode({ view, onCreated }:
                 <div className="mt-1.5 rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
                   <div className="flex flex-wrap items-center gap-1.5 font-medium">
                     <Info size={12} /> 节点已创建，但<b>没有启动</b>
+                    <Help name="为什么建完是停止的"
+                      what="建节点只写配置、不碰服务；点「立即启动」等价于对该单元执行 systemctl enable --now。"
+                      when="启动成功会回 final_state=active；失败会把内核 FATAL 原文贴在下面。" />
                     <button type="button" className="btn-outline btn-sm ml-auto"
                       disabled={startBusy} onClick={() => void startCreated()}
                       title="kctl server node start --name N（与「节点」Tab 的启动按钮同一条路）">
                       {startBusy ? <Spinner className="h-3 w-3" /> : <Play size={11} />} 立即启动
                     </button>
-                  </div>
-                  <div className="mt-0.5 text-[10.5px] text-muted">
-                    为什么是停止的：建节点只写配置、不碰服务（先看再动 —— 端口/证书/ECH 配错了
-                    应该先看见再决定）。点「立即启动」等价于 <span className="font-mono">systemctl enable --now</span>
-                     那个单元；启动成功会回 <span className="font-mono">final_state=active</span>，
-                    失败则把内核 FATAL 原文贴在下面。
                   </div>
                 </div>
               )}
@@ -2212,6 +2163,8 @@ export function Hy2CreateNode({ view, onCreated }:
                 <div className="mt-1 rounded-lg border border-accent/30 bg-accent-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-accent-ink">
                   <div className="mb-0.5 flex items-center gap-1 font-medium text-[11px]">
                     <Lock size={10} /> 已自动生成 ECH 密钥；<b>客户端需要这个 configList</b>
+                    <Help what="这是本节点 ECH 密钥 pem 里的 ECH CONFIGS 块，客户端填到 tls.ech（官方 hysteria 内核才认）。"
+                      when="内层 SNI 仍然是证书域名，不因 ECH 而改变。" />
                     <button type="button" className="ml-auto flex items-center gap-1 text-muted hover:text-ink"
                       title="复制 configList（填到客户端 tls.ech）"
                       onClick={() => void navigator.clipboard?.writeText(result.node.ech_config_list ?? '')}>
@@ -2221,11 +2174,6 @@ export function Hy2CreateNode({ view, onCreated }:
                   <code className="block max-h-24 overflow-auto break-all font-mono text-[10px] text-ink">
                     {result.node.ech_config_list}
                   </code>
-                  <div className="mt-0.5 text-faint">
-                    来自本节点 ECH 密钥 pem 的 <span className="font-mono">ECH CONFIGS</span> 块；
-                    客户端填 <span className="font-mono">tls.ech</span>（官方 hysteria 才能用）。
-                    内层 SNI 仍然是 {result.node.sni || '证书域名'}，不因 ECH 而改变
-                  </div>
                 </div>
               ) : null}
               <div className="mt-1 text-[10.5px] leading-relaxed">
@@ -2452,7 +2400,7 @@ function Hy2FirewallOutcome({ result }: { result: Hy2FirewallResult }) {
       ) : null}
       {result.verified?.still_allowed_by_others && result.action === 'deny' ? (
         <div className="mt-1 text-[10.5px]">
-          注意：这个端口还被<b>你自己手加的规则</b>放着（PCC 不删别人的规则）。
+          仍被你<b>手加的规则</b>放行
         </div>
       ) : null}
       {result.backup ? (
@@ -2600,7 +2548,6 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
               <div className="mb-1 text-[11px] font-semibold">会做什么（先看清楚再点）</div>
               <div className="text-[11px] text-muted">
                 命中后端：<span className="font-mono">{(fw.backends_active || []).join(' + ') || fw.backend || '—'}</span>
-                {impact.backends.length > 1 ? '（每个后端各做一次，逐后端报告）' : ''}
               </div>
               <ul className="mt-1 space-y-0.5">
                 {(impact.willDo.length ? impact.willDo : [{ backend: '—', proto: proto, command: '（后端模板没读到）' }])
@@ -2608,11 +2555,6 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
                     <li key={i} className="break-all font-mono text-[10.5px] text-ink">· {w.command}</li>
                   ))}
               </ul>
-              {impact.willDo.length ? (
-                <div className="mt-1 text-[10.5px] text-faint">
-                  幂等：同端口重复{isAllow ? '放行' : '撤销'}不会再加/删第二条；命令返回码不算数，内核会再复查一遍。
-                </div>
-              ) : null}
             </div>
 
             <div className="rounded-lg border border-line bg-elevated px-2.5 py-2">
@@ -2632,8 +2574,8 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
             </div>
 
             <div className="rounded-lg border border-line bg-elevated px-2.5 py-2 text-[10.5px] leading-relaxed text-faint">
-              这一步只改<b className="text-muted">本机</b>防火墙；主机之外那一层（服务器服务商控制台的
-              入站规则、上游交换机 ACL）PCC 看不到也改不到。
+              这一步只改<b className="text-muted">本机</b>防火墙（ufw / nftables / iptables）；
+              主机之外的网络策略（服务商控制台 / 上游 ACL）由你自己确认。
             </div>
 
             <div className="text-[10.5px] text-faint">
@@ -2650,7 +2592,6 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
           <>
             <Hy2FirewallOutcome result={result} />
             <div className="text-[10.5px] text-faint">
-              PCC 只透传 <span className="font-mono">kctl server firewall {action}</span>；
               实际执行：<span className="font-mono">{(result.command || []).join(' ') || `server firewall ${action}`}</span>
             </div>
           </>
@@ -2798,7 +2739,7 @@ export function Hy2NodesTab() {
     <div className="space-y-3">
       {view.partial && (
         <div className="rounded-lg border border-warn/25 bg-warn-soft px-3 py-2 text-[11.5px] leading-relaxed text-warn">
-          有字段没读到（PCC 不做推断，缺的显示为 —）：{view.partial_fields.slice(0, 6).join('；')}
+          有字段没读到：{view.partial_fields.slice(0, 6).join('；')}
           {view.partial_fields.length > 6 ? ` 等 ${view.partial_fields.length} 项` : ''}
         </div>
       )}
@@ -2946,7 +2887,10 @@ export function Hy2NodesTab() {
                           ) : null}
                         </div>
                         {n.hop?.enabled
-                          ? <div className="mt-0.5 text-[10px] text-faint">跳跃由内核对其它端口做 REDIRECT（本机只看首端口）</div>
+                          ? <div className="mt-0.5 flex items-center gap-1 text-[10px] text-faint">跳跃区间
+                              <Help name="跳跃区间和本机放行"
+                                what="跳跃由内核对其它端口做 REDIRECT，本机只看首端口（nat 先于 filter）。" />
+                            </div>
                           : null}
                       </td>
                       <td>
@@ -2995,21 +2939,18 @@ export function Hy2NodesTab() {
           </div>
         )}
 
-        <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-faint">
-          {ops?.available
-            ? <>启停走 <span className="font-mono">kctl server node start|stop|restart --name N</span>：
-                成功判据是内核轮询 <span className="font-mono">is-active</span>（还要稳得住），
-                <b className="text-ink">不是</b> systemctl 的返回码。</>
-            : <><Lock size={10} className="mr-1 inline align-[-1px]" />{ops?.reason || '启停能力不可用'}（按钮已置灰）</>}
-          {fw?.available
-            ? <> · 防火墙后端：<span className="font-mono">{fw.backend || '—'}</span>
-                {fw.active === false ? '（未启用）' : ''} · 已放行条目 {fw.ports_open_count}
-                {fw.auto_rules_count ? <> · PCC 加的规则 {fw.auto_rules_count} 条（可撤销）</> : null}</>
-            : <> · 防火墙状态：<span className="font-mono">没读到</span>（{fw?.reason || '—'}）</>}
-          {fwAvail?.available
-            ? <> · 放行走 <span className="font-mono">kctl server firewall allow|deny</span>
-                （改前备份规则集、只删 pcc-auto 标记的规则）</>
-            : <> · <Lock size={10} className="mx-1 inline align-[-1px]" />放行能力不可用：{fwOps.reason}</>}
+        <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-2 text-[10.5px] text-faint">
+          {fw?.available && <span>后端 <span className="font-mono">{fw.backend || '—'}</span></span>}
+          {fw?.available && <span>已放行 {fw.ports_open_count}</span>}
+          {fw?.auto_rules_count ? <span>PCC 规则 {fw.auto_rules_count}</span> : null}
+          {!fw?.available && <span>防火墙没读到</span>}
+          {!ops?.available && <span>启停不可用</span>}
+          {!fwAvail?.available && <span>放行不可用</span>}
+          {/* 脚注只留状态；"启停/放行走哪条 kctl、为什么置灰"收进问号 */}
+          <Help name="启停 / 放行落到哪条 kctl"
+            what="启停走 `kctl server node start|stop|restart --name N`：成功判据是内核轮询 is-active（还要稳得住），不是 systemctl 的返回码。放行走 `kctl server firewall allow|deny`（改前备份规则集、只删 pcc-auto 标记的规则）。"
+            when={ops?.available && fwAvail?.available ? ''
+              : `启停能力不可用：${ops?.reason || '这台机器上没有 server.node.start|stop|restart'}（按钮已置灰）`} />
         </div>
         {fw?.notes?.length ? (
           <div className="border-t border-line px-3 py-2 text-[10.5px] leading-relaxed text-muted">
@@ -3034,7 +2975,7 @@ export function Hy2NodesTab() {
         <div className="space-y-2 text-[12px] leading-relaxed">
           <div className="flex items-center gap-2">
             <RiskBadge risk="critical" />
-            <span className="text-[11.5px] text-muted">删除会删配置（不可逆；内核会先备份）</span>
+            <span data-keep className="text-[11.5px] text-muted">删除会删配置（不可逆；内核会先备份）</span>
           </div>
           <div className="rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-2">
             <div className="mb-1 text-[11px] font-semibold text-danger">会删除</div>
@@ -3129,13 +3070,7 @@ export function Hy2NodesRelayTab() {
             action={<button className="btn-outline btn-sm" onClick={() => void load()}>
               <RefreshCw size={12} /> 再试一次</button>} />
           <div className="border-t border-line px-4 py-3 text-[11px] leading-relaxed text-muted">
-            为什么不去直接读配置：Hysteria2 的中继产物分散在 <span className="font-mono">relay.conf</span>、
-            <span className="font-mono"> client-relay.yaml</span> 和 systemd 单元里，
-            PCC 自己去解析等于制造第二套真相。所以这里只认内核自己的
-            <span className="kbd mx-1">kctl.sh</span> 命令
-            <span className="font-mono"> server relay list</span> /
-            <span className="font-mono"> server relay mapping list</span>。
-            {view.kctl ? <div className="mt-1 font-mono text-[10.5px] text-faint">kctl: {view.kctl}</div> : null}
+            kctl：<span className="font-mono">{view.kctl || '—'}</span>
           </div>
         </Card>
       </div>
@@ -3146,7 +3081,7 @@ export function Hy2NodesRelayTab() {
     <div className="space-y-3">
       {view.partial && (
         <div className="rounded-lg border border-warn/25 bg-warn-soft px-3 py-2 text-[11.5px] leading-relaxed text-warn">
-          有字段没读到（PCC 不做推断，缺的显示为 —）：{view.partial_fields.slice(0, 6).join('；')}
+          有字段没读到：{view.partial_fields.slice(0, 6).join('；')}
           {view.partial_fields.length > 6 ? ` 等 ${view.partial_fields.length} 项` : ''}
         </div>
       )}
@@ -3396,7 +3331,7 @@ function ApplyOutcomeCard({ outcome }: { outcome: ApplyOutcome }) {
       <div className="break-words">{outcome.message || '（内核没有给出 message）'}</div>
       {outcome.kernel_error && (
         <div className="mt-1">
-          <div className="text-[10.5px] font-medium opacity-90">内核原文（不改写，方便你搜/贴出去问）：</div>
+          <div className="text-[10.5px] font-medium opacity-90">内核原文：</div>
           <pre className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded border border-current/25 bg-surface/60 p-1.5 font-mono text-[10.5px]">
             {outcome.kernel_error}
           </pre>
@@ -3432,9 +3367,8 @@ function ApplyOutcomeCard({ outcome }: { outcome: ApplyOutcome }) {
         </details>
       )}
       {!outcome.ok && outcome.state === 'ROLLED_BACK' && (
-        <div className="mt-1 text-[10.5px] opacity-90">
-          已自动回滚到写前备份并确认 active：线上跑的还是旧配置，节点没挂。
-          想再试就改一改被内核拒绝的那条（上面的内核原文），或者去内核原生菜单里核对。
+        <div data-keep className="mt-1 text-[10.5px] opacity-90">
+          已自动回滚到写前备份并确认 active：线上跑的还是旧配置，节点没挂。想再试就改一改被内核拒绝的那条（见上面的内核原文）。
         </div>
       )}
     </div>
@@ -3532,7 +3466,7 @@ function AddOutboundModal({ open, node, onClose, onDone }: {
               {tagErr}
             </div>
           ) : form.tag.trim() ? (
-            <div className="mt-1 text-[10.5px] text-ok">✓ 这个名字内核能用（只含字母数字下划线）</div>
+            <div className="mt-1 text-[10.5px] text-ok">✓ 这个名字可用</div>
           ) : null}
         </Field>
 
@@ -3554,7 +3488,7 @@ function AddOutboundModal({ open, node, onClose, onDone }: {
           </div>
         </Field>
 
-        <div className="grid gap-2 sm:grid-cols-3">
+        <div className="grid gap-2 sm:grid-cols-2">
           <Field label="代理地址（addr）" required hint="主机名或 IP，不要带 http:// 前缀">
             <div className="flex items-center gap-1.5">
               <input className="input h-8 flex-1 font-mono text-[12px]" value={form.addr}
@@ -3567,13 +3501,6 @@ function AddOutboundModal({ open, node, onClose, onDone }: {
             <input className="input h-8 w-24 font-mono text-[12px]" value={form.port}
               inputMode="numeric" placeholder="33934"
               onChange={(e) => set('port', e.target.value)} />
-          </Field>
-          <Field label="类型说明" hint="">
-            <div className="text-[10.5px] leading-relaxed text-faint">
-              {form.type === 'socks5'
-                ? 'socks5：账号密码写进 username/password 字段'
-                : 'http：账号密码写进 URL 的 user:pass@ 里'}
-            </div>
           </Field>
         </div>
 
@@ -3621,9 +3548,7 @@ function AddOutboundModal({ open, node, onClose, onDone }: {
                 {failure.errors.map((e, i) => <li key={i}>· {e}</li>)}
               </ul>
             )}
-            <div className="mt-1 text-[10.5px] opacity-80">
-              上面是内核自己的原话（PCC 不改写）；对应的就是面板「2 添加 socks5 出站」那条校验。
-            </div>
+            <div className="mt-1 text-[10.5px] opacity-80">内核原文，未改写</div>
           </div>
         )}
       </div>
@@ -3693,7 +3618,7 @@ function AddRuleModal({ open, node, nodes, egress, onClose, onDone }: {
         加一条分流规则（条件 → 出口）</span>}
       footer={<div className="flex w-full items-center justify-between gap-2">
         <div className="truncate text-[10.5px] text-faint">
-          内核会写成一整行：<span className="font-mono">{preview || '<出口>(<匹配器>:<值>)'}</span>
+          将写入：<span className="font-mono">{preview || '<出口>(<匹配器>:<值>)'}</span>
         </div>
         <div className="flex gap-2">
           <button className="btn-outline btn-sm" onClick={onClose}>取消</button>
