@@ -178,7 +178,7 @@ const RELAY_HELP: Record<string, { name: string; section: string
     when: '中继客户端就跑在这台服务端机器上、想确认"等一下生成的配置连的是不是我以为的那个节点"时用。',
     risk: '保存时会带上 --from-node：内核自己从节点 yaml 抄地址/认证/证书 SAN 写进 '
       + 'relay-server.conf（备份 + 原子写 + 幂等）。改完还要点第 3 步「应用」才生效；'
-      + '也可以继续在终端面板 2 → 9 → 5 里操作。',
+      + '也可以继续在控制台面板 2 → 9 → 5 里操作。',
   },
   localhost: {
     name: '本地端口（你自己电脑上监听的）',
@@ -1611,7 +1611,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
               <button className="btn-outline btn-sm" onClick={() => goStep(2)}>上一步</button>
               <span className="text-[10.5px] text-faint">
                 想改中继服务端（连哪台 HY2）？回到第 1 步在表单里改并保存，再点「应用」生效
-                （也可在终端面板 2 → 9 → 5 操作）
+                （也可在控制台面板 2 → 9 → 5 操作）
               </span>
             </div>
           </div>

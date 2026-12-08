@@ -1174,14 +1174,14 @@ class RelayStep1CopyTest(unittest.TestCase):
         reason = w["steps"][0]["blocked_reason"]
         self.assertIn("编辑中继服务端", reason)
         self.assertIn("保存", reason)
-        self.assertIn("2 → 9 → 5", reason)      # 终端这条路仍然保留
+        self.assertIn("2 → 9 → 5", reason)      # 控制台这条路仍然保留
         self.assertNotIn("没有 Web 端点", reason)
 
     def test_frontend_help_and_step3_point_at_the_form(self):
         src = _read(WEB, "components", "Hy2RelayWizard.tsx")
         self.assertNotIn("仍在内核菜单", src)
         self.assertNotIn("去内核菜单", src)
-        self.assertIn("终端面板 2 → 9 → 5", src)
+        self.assertIn("控制台面板 2 → 9 → 5", src)
         self.assertIn("回到第 1 步在表单里改并保存", src)
 
     def test_only_one_import_dropdown(self):

@@ -108,14 +108,14 @@ export default function Layout() {
             </div>
           ))}
 
-          {/* 辅助入口：PTY 终端不占主导航 */}
+          {/* 辅助入口：PTY 控制台不占主导航 */}
           <div className="mt-1 border-t border-line pt-2">
             <NavLink to="/console"
               className={({ isActive }) => clsx(
                 'flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] transition-colors',
                 isActive ? 'bg-elevated text-ink' : 'text-faint hover:bg-elevated hover:text-muted')}>
               <TerminalSquare size={14} strokeWidth={2} />
-              <span className="flex-1 truncate">原生菜单 / 终端</span>
+              <span className="flex-1 truncate">原生菜单 / 控制台</span>
             </NavLink>
           </div>
         </nav>
@@ -194,7 +194,7 @@ function pageTitle(path: string): string {
     '/operations': '活动与日志',
     '/settings': '系统设置',
     '/security': '安全与审计',
-    '/console': '原生菜单 / 终端',
+    '/console': '原生菜单 / 控制台',
     '/nodes': '节点',
     '/hosts': '主机',
     '/clients': '客户端',

@@ -57,7 +57,7 @@ class ThreeBlocksTest(unittest.TestCase):
         self.blocks = _block(self.src, "function InstallSemantics(")
 
     def test_three_block_titles_exist(self):
-        for title in ("① 这个内核", "② 内核工具（kctl）", "③ PCC 自身"):
+        for title in ("① ${kname(", "② 内核工具（kctl）", "③ PCC 自身"):
             self.assertIn(title, self.blocks, f"缺区块标题：{title}")
 
     def test_each_block_says_what_it_touches(self):
@@ -262,9 +262,9 @@ class DedupeTest(unittest.TestCase):
         # 语义条：这张卡只动内核，不动 PCC。
         # 措辞 2026-12-07 由"三个内核"改成"四个内核"：HY2 客户端进了安装面板
         # （用户报告"「安装缺失」那边也没有缺失选项"），语义条的数目必须跟着真值走。
-        self.assertIn("这张卡只会动这四个内核", panel)
-        self.assertIn("Hysteria2", panel)
-        self.assertIn("不会更新 PCC 自己", panel)
+        self.assertIn("只会装 / 更新四个内核", panel)  # 语义条已收进标题旁的「?」
+        self.assertIn("HY2 内核", panel)
+        self.assertIn("不要用这里更新 PCC 自身", panel)
         # 更新按钮的入口必须与工作区同一个动作，不是自造
         self.assertIn("runUpdate", panel)
 

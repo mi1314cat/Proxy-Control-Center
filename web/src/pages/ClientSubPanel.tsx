@@ -242,7 +242,7 @@ export default function ClientSubPanel() {
       {Object.keys(cliInfo).length > 0 && (
         <Card>
           <CardHeader title="各内核导入路径" icon={<Link2 size={13} />} dense
-            subtitle="PCC 如何把订阅写进该内核：走它的 CLI，还是回退到 PCC 写片段"
+            subtitle="PCC 如何把订阅写进内核：走它的 CLI，还是回退到 PCC 写片段"
             right={
               <button className="btn-ghost btn-sm" onClick={() => void refreshCaps()}
                 disabled={busy === 'caps'}
@@ -273,7 +273,7 @@ export default function ClientSubPanel() {
                   )}
                   {path === 'fragment' && (
                     <span className="text-[10.5px] text-faint">
-                      · 该内核尚未声明 isolated，PCC 用独立片段 + tag 去重写入
+                      · 内核尚未声明 isolated，PCC 用独立片段 + tag 去重写入
                     </span>
                   )}
                   {path === 'unsupported' && (

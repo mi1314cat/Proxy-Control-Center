@@ -245,7 +245,7 @@ class ClientWorkspaceAlignmentTest(unittest.TestCase):
 
     def test_hy2_extras_live_in_advanced_for_clients(self):
         adv = self.src[self.src.index("const ADVANCED_TAB"):]
-        self.assertIn("这个内核是干什么的（说明）", adv)
+        self.assertIn("是干什么的", adv)
         self.assertIn("一键体检（14 项）", adv)
         self.assertIn("<Hy2NodesRelayTab />", adv)
         self.assertIn("<Hy2ShuntTab />", adv)

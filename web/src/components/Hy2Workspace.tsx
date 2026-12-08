@@ -448,7 +448,7 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
             <div className="rounded-md border border-line bg-elevated px-2 py-1.5 text-[11px] leading-relaxed text-muted">
               {installed
                 ? '配置里没有读到 socks5 / http 监听（current.yaml 里没有这两段，或还没导入节点）。'
-                : '这个内核没在本机检测到，所以没有端口可读。'}
+                : 'HY2 内核没在本机检测到，所以没有端口可读。'}
             </div>
           ) : rows.map((r) => (
             <div key={r.kind} className="flex items-center justify-between rounded-md border border-line bg-elevated px-2 py-1.5">
@@ -586,7 +586,7 @@ export function Hy2IntroBar({ role }: { role: Role }) {
     <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2">
         <Info size={13} className="text-accent" />
-        <span className="text-[12.5px] font-semibold">这个内核是干什么的</span>
+        <span className="text-[12.5px] font-semibold">HY2 内核是干什么的</span>
         <Badge tone="accent">单协议内核</Badge>
         <Badge tone="neutral">
           {role === 'client' ? '客户端只能看状态 / 启停，无订阅' : '服务端可管理 · 客户端仅状态'}
@@ -1058,7 +1058,7 @@ const FILE_LABEL: Record<string, string> = {
 }
 
 /* ------------------------------------------------------------------ 新建节点 */
-/** 「默认：xxx」这一行小字：用户反馈"终端里每一步都有默认值，Web 里也要有"。
+/** 「默认：xxx」这一行小字：用户反馈"控制台里每一步都有默认值，Web 里也要有"。
  *  默认值一律来自后端 `create.defaults`（= 面板 hy2-panel-b.sh 里回车即用的值），
  *  并且**显示在界面上**而不是塞进 placeholder —— placeholder 会随输入消失，用户看不到。 */
 function DefaultLine({ children }: { children: ReactNode }) {
@@ -1548,8 +1548,7 @@ export function Hy2CreateNode({ view, onCreated }:
           ))}
 
           {/* ---------------- 节点名 */}
-          <Field label="节点名" required
-            hint="会变成 /etc/hysteria/<节点名>.yaml 与 hysteria-server@<节点名> 单元，建完不能随便改">
+          <Field label="节点名" required>
             <div className="flex items-center gap-1.5">
               <input className="input h-8 flex-1 font-mono text-[12px]" value={form.name}
                 placeholder="例如 hnode1234 或 tokyo"
@@ -1666,8 +1665,7 @@ export function Hy2CreateNode({ view, onCreated }:
           </Field>
 
           {form.certMode === 'self' && (
-            <Field label="伪装域名 / 自签证书 SNI" required
-              hint="自签证书的 CN/SAN、伪装反代地址、客户端 SNI 都由它决定">
+            <Field label="伪装域名 / 自签证书 SNI" required>
               <div className="flex flex-wrap items-center gap-1.5">
                 <input className="input h-8 w-52 font-mono text-[12px]" value={form.domain}
                   placeholder="bing.com" onChange={(e) => set('domain', e.target.value)} />
@@ -1690,8 +1688,7 @@ export function Hy2CreateNode({ view, onCreated }:
           )}
 
           {form.certMode !== 'self' && (
-            <Field label="证书 / 私钥路径" required
-              hint="两个都要填；kctl 会把它们复制到 /etc/hysteria/（hysteria 用户读不到 /root）">
+            <Field label="证书 / 私钥路径" required>
               {form.certMode === 'existing' && (
                 <div className="mb-2 space-y-1.5">
                   {certs.length === 0 ? (
@@ -1768,8 +1765,7 @@ export function Hy2CreateNode({ view, onCreated }:
           )}
 
           {/* ---------------- obfs */}
-          <Field label="obfs 混淆密码（可选）"
-            hint="留空 = 不开混淆（面板默认也是关的）">
+          <Field label="obfs 混淆密码（可选）">
             <div className="flex items-center gap-1.5">
               <input className="input h-8 flex-1 font-mono text-[12px]" value={form.obfs}
                 placeholder="留空表示不开 obfs"
@@ -1788,8 +1784,7 @@ export function Hy2CreateNode({ view, onCreated }:
           </Field>
 
           {/* ---------------- 带宽 */}
-          <Field label="带宽 up / down（可选）"
-            hint="服务端 up = 客户端→服务端；服务端 down = 服务端→客户端。宁小勿大">
+          <Field label="带宽 up / down（可选）">
             <div className="flex flex-wrap items-center gap-1.5">
               <input className="input h-8 w-36 font-mono text-[12px]" value={form.bwUp}
                 placeholder="上行，如 45mbps" onChange={(e) => set('bwUp', e.target.value)} />
@@ -3245,7 +3240,7 @@ const SHUNT_HELP: Record<string, FieldHelp> = {
   type: {
     name: '出站协议（type）',
     section: '§3.16',
-    what: '这个内核的出站只有 socks5 与 http 两种（加上内置的 direct 直连）——'
+    what: 'HY2 内核的出站只有 socks5 与 http 两种（加上内置的 direct 直连）——'
       + '没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站。',
     when: '要 UDP 就别选 http（官方明确 http 出站不支持 UDP）。'
       + '想"链下一跳 HY2"只能在下游机器开一个 socks5 再指过去。',
@@ -3334,7 +3329,7 @@ function ShuntHelp({ field }: { field: string }) {
 /* ------------------------------------------------------------------ 表单初值 */
 function emptyOutbound(): OutboundForm {
   // 默认值照抄面板 shunt_add_outbound 的预设（socks01 / 127.0.0.1 / 33934），
-  // 用户反馈"终端里直接回车就有默认值，Web 里也要有"。名字留空，逼用户自己想一个。
+  // 用户反馈"控制台里直接回车就有默认值，Web 里也要有"。名字留空，逼用户自己想一个。
   return { tag: '', type: 'socks5', addr: '127.0.0.1', port: '33934', user: '', pass: '' }
 }
 
@@ -3541,7 +3536,7 @@ function AddOutboundModal({ open, node, onClose, onDone }: {
           ) : null}
         </Field>
 
-        <Field label="出站协议" required hint="这个内核只有 socks5 和 http 两种代理出站">
+        <Field label="出站协议" required hint="HY2 内核只有 socks5 和 http 两种代理出站">
           <div className="flex flex-wrap items-center gap-1.5">
             {(['socks5', 'http'] as const).map((t) => (
               <button key={t} type="button"
@@ -4280,7 +4275,7 @@ export function Hy2ShuntTab() {
             <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
                 <ShieldQuestion size={11} className="text-accent" />
-                这个内核支持什么出口 / 能写什么
+                HY2 内核支持什么出口 / 能写什么
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-muted">支持：</span>

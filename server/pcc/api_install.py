@@ -104,6 +104,17 @@ def register(router, ctx: Ctx) -> None:
         task_id, snap = node_run.start(ctx, params, req.ctx["user"]["username"])
         return {"ok": True, "run_id": task_id, "run": snap}
 
+    # 预览（dry-run）：只算端口 / 节点名 / 协议 / 每核用的入口，不改任何状态。
+    # 前端「预览」按钮用它 —— 先看清楚再点「一键创建」。
+    @router.post("/api/nodes/run/plan", auth="admin")
+    def node_run_plan(req: Request):
+        """返回一份建节点计划（纯计算 + 只读探测）。**不做任何修改。**"""
+        _require_admin(req)
+        if not role_mod.is_server():
+            raise ApiError(403, "role_mismatch", "建节点只在 Server 角色下执行")
+        params = node_run.make_params(req.json() or {})
+        return {"plan": node_run.plan(params)}
+
     # 注意：`/defaults` 必须注册在上面、`{run_id}` 在下面（Router 按注册顺序匹配）
     @router.get("/api/nodes/run/{run_id}")
     def node_run_snapshot(req: Request, run_id: str):

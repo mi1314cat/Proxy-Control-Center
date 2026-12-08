@@ -514,20 +514,31 @@ def _mihomo_binary(install_dir: str) -> str:
 def _yaml_listeners(text: str) -> list[dict]:
     """Extract the `listeners:` block that Mihomo writes.
 
-    Mihomo emits list items at column 0 ("- name: …"), which is valid YAML, so
-    the parser tracks block membership instead of relying on indentation alone.
+    Two shapes are in production, and both must work (RN 2026-12-08):
+      * `conf/config.yaml` —— `listeners:` 顶格、listener 项也顶格（`- name:`）；
+      * `conf/config.d/*.yaml` —— `listeners:` 顶格、listener 项缩进两格。
+    所以"项缩进"是**第一次遇到的 `- ` 的缩进**，此后同缩进才是新 listener。
+
     Index-only convenience reader: it is NOT a YAML parser and it never writes
     configuration back.
+
+    **嵌套列表不是新 item（52 节点事故的根因之一）**：一个 listener 里会有嵌套
+    列表（`users:` 下的 `- uuid:`、`short-id:` 下的 `- 5f6ba8f…`、`alpn:` 下的
+    `- h2`）。以前只要看见 `- ` 不管缩进就新开 item，于是 18 个 listener 被劈成
+    34 个，多出来的孤儿 dict 没有 name/type/port，被当成节点（16 个幻影）。
     """
     out: list[dict] = []
     in_block = False
     cur: dict | None = None
+    item_indent: int | None = None       # listener 项的缩进（首次 `- ` 决定）
+    key_indent = 0                       # `listeners:` 自身的缩进
 
     def flush():
-        nonlocal cur
+        nonlocal cur, item_indent
         if cur:
             out.append(cur)
-            cur = None
+        cur = None
+        item_indent = None
 
     for raw in text.splitlines():
         line = raw.rstrip()
@@ -536,37 +547,38 @@ def _yaml_listeners(text: str) -> list[dict]:
         indent = len(line) - len(line.lstrip())
         stripped = line.strip()
 
-        if indent == 0:
-            if stripped.startswith("listeners:"):
-                flush()
+        if not in_block:
+            if stripped.startswith("listeners:") and indent <= 1:
+                key_indent = indent
                 in_block = True
                 continue
-            if in_block and stripped.startswith("- "):
+            continue
+
+        if stripped.startswith("- "):
+            if item_indent is None:
+                item_indent = indent
+            if indent == item_indent:
                 flush()
+                item_indent = indent
                 cur = {}
                 body = stripped[2:].strip()
                 if ":" in body:
                     k, _, v = body.partition(":")
                     cur[k.strip()] = v.strip()
                 continue
-            # any other top-level key ends the block
-            flush()
-            in_block = False
+            # 更深的 `- …` = 当前 listener 的嵌套列表（users / alpn / short-id）
             continue
 
-        if not in_block:
+        if item_indent is None:
+            # listeners: 之后、第一个项之前的键（罕见）→ 忽略
             continue
-        if stripped.startswith("- "):
-            flush()
-            cur = {}
-            body = stripped[2:].strip()
-            if ":" in body:
-                k, _, v = body.partition(":")
-                cur[k.strip()] = v.strip()
-            continue
-        if cur is not None and ":" in stripped:
+        if indent > item_indent and cur is not None and ":" in stripped:
             k, _, v = stripped.partition(":")
-            cur[k.strip()] = v.strip()
+            cur.setdefault(k.strip(), v.strip())
+            continue
+        # 缩进回到 <= 项缩进、又不是列表项 → 块结束
+        flush()
+        in_block = False
     flush()
     return out
 
@@ -595,6 +607,39 @@ def _mihomo_protocol_from_type(t: str) -> tuple[str, str, str]:
         "tunnel": ("tunnel", "tcp", "none"),
     }
     return mapping.get(t, (t, "", ""))
+
+
+def _mihomo_listener_meta(lst: dict) -> tuple[str, str, str]:
+    """一个 listener 的 (协议, 传输, 安全) —— 按**它自己的字段**判，不只看 type。
+
+    只看 type 会把所有 vless 都写成 reality、把所有 trojan 都写成 tls，
+    于是订阅/节点表里的"安全"是错的（RN 实测：20006 TLS-WS 被记成 reality，
+    20003 REALITY 被记成 tls）。判据都是文件里已有的键：
+      * 传输：`network:`（ws/grpc/xhttp/h2）优先，其次 `ws-path:` / `grpc-*`；
+      * 安全：`reality-config:` / `reality-opts:` → reality；
+              `certificate:` / `private-key:` / `tls: true` → tls；
+              hysteria2 / tuic / anytls 天生 TLS；其余 none。
+    """
+    protocol, transport, security = _mihomo_protocol_from_type(
+        _yaml_scalar(lst.get("type", "")))
+    net = _yaml_scalar(lst.get("network", "")).lower()
+    if net in ("ws", "grpc", "h2", "xhttp", "tcp"):
+        transport = net
+    elif net == "http":
+        transport = "h2"
+    elif _yaml_scalar(lst.get("ws-path", "")):
+        transport = "ws"
+    keys = {str(k).lower() for k in lst}
+    if "reality-config" in keys or "reality-opts" in keys:
+        security = "reality"
+    elif ("certificate" in keys or "private-key" in keys
+          or _yaml_scalar(lst.get("tls", "")).lower() in ("true", "1", "yes")):
+        security = "tls"
+    elif protocol in ("hysteria2", "tuic", "anytls"):
+        security = "tls"
+    else:
+        security = "none"
+    return protocol, transport, security
 
 
 def probe_mihomo(role: str) -> CoreReport:
@@ -663,7 +708,7 @@ def probe_mihomo(role: str) -> CoreReport:
         t = _yaml_scalar(lst.get("type", ""))
         if not name:
             continue
-        protocol, transport, security = _mihomo_protocol_from_type(t)
+        protocol, transport, security = _mihomo_listener_meta(lst)
         port = _int_or_none(_yaml_scalar(lst.get("port", "")))
         protos.add(protocol)
         rep.nodes.append(_node("mihomo", role, name, name=name, protocol=protocol,
@@ -673,29 +718,36 @@ def probe_mihomo(role: str) -> CoreReport:
     if role == "server":
         frag_dir = _isdir(os.path.join(conf, "config.d"))
         if frag_dir:
-            seen = {n["node_key"] for n in rep.nodes}
+            # 去重口径：**节点名**。以前拿文件名主干（"vless-01"）去和显示名
+            # （"🇺🇸 M-VLESS01-REALITY"）比，永远比不中，于是同一批节点被数两遍
+            # （RN：18 + 18 + 16 幻影 = 52）。片段文件里的 name 与 config.yaml
+            # 完全一致，所以按 name 去重才是对的。
+            seen_names = {_yaml_scalar(n.get("name") or n.get("node_key") or "")
+                          for n in rep.nodes}
+            seen_names.discard("")
             for path in sorted(glob.glob(os.path.join(frag_dir, "*.yaml"))):
                 base = os.path.splitext(os.path.basename(path))[0]
-                if base in seen:
-                    continue
                 frag = _yaml_listeners(_read(path))
-                if frag:
-                    for lst in frag:
-                        name = _yaml_scalar(lst.get("name", "")) or base
-                        protocol, transport, security = _mihomo_protocol_from_type(
-                            _yaml_scalar(lst.get("type", "")))
-                        protos.add(protocol)
-                        rep.nodes.append(_node(
-                            "mihomo", role, name, name=name, protocol=protocol,
-                            transport=transport, security=security,
-                            port=_int_or_none(_yaml_scalar(lst.get("port", ""))),
-                            address=_yaml_scalar(lst.get("listen", "0.0.0.0")),
-                            source=path))
-                else:
-                    protos.add("")
-                    rep.nodes.append(_node("mihomo", role, base, name=base,
-                                           source=path,
-                                           config_state="unparsed-fragment"))
+                # 只有真的解析出 listener（有 type 或 port）才算一个节点；
+                # 解析不出内容的片段不再伪造一个同名节点（那是幻影来源之一）。
+                frag = [lst for lst in frag
+                        if _yaml_scalar(lst.get("type", ""))
+                        or _yaml_scalar(lst.get("port", ""))]
+                if not frag:
+                    continue
+                for lst in frag:
+                    name = _yaml_scalar(lst.get("name", "")) or base
+                    if name in seen_names:
+                        continue
+                    seen_names.add(name)
+                    protocol, transport, security = _mihomo_listener_meta(lst)
+                    protos.add(protocol)
+                    rep.nodes.append(_node(
+                        "mihomo", role, name, name=name, protocol=protocol,
+                        transport=transport, security=security,
+                        port=_int_or_none(_yaml_scalar(lst.get("port", ""))),
+                        address=_yaml_scalar(lst.get("listen", "0.0.0.0")),
+                        source=path))
     rep.protocols = sorted(p for p in protos if p)
     return rep
 
@@ -1611,8 +1663,10 @@ KERNEL_UNITS = {
     "hysteria2": ("hysteria-client.service", "hysteria-server.service",
                   "hysteria-server@.service"),
 }
-KERNEL_LABEL = {"mihomo": "Mihomo", "sing-box": "Sing-box", "xray": "Xray",
-                "hysteria2": "Hysteria2"}
+#: 四内核的显示名（与前端 `web/src/lib/api.ts:KERNEL_LABEL` 同一份口径）。
+#: 用户口径：界面与提示里不写"这个内核"，一律写具体是哪一个。
+KERNEL_LABEL = {"mihomo": "M 内核", "sing-box": "SB 内核", "xray": "X 内核",
+                "hysteria2": "HY2 内核"}
 
 #: journalctl 读取上限（防止一次把 1.3G 拉进内存）
 JOURNAL_MAX_LINES = 5000

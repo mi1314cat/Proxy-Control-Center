@@ -53,7 +53,7 @@ export interface TerminalProps {
   /** 断线横幅上的「重新连接」；由页面负责创建一条全新会话。 */
   onReconnect?: () => void
   reconnectBusy?: boolean
-  /** 全屏目标：默认是终端自身，页面可传整个工作区以便保留底部操作栏。 */
+  /** 全屏目标：默认是控制台自身，页面可传整个工作区以便保留底部操作栏。 */
   fullscreenTarget?: React.RefObject<HTMLElement>
   /** 字号（px）：页面工具栏的「字体大小」用它，改动只影响显示，不重开会话。 */
   fontSize?: number
@@ -114,7 +114,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
   const manualCloseRef = useRef(false)
   const cbRef = useRef({ onExit, onError, onHello, onStatusChange, onResize })
   cbRef.current = { onExit, onError, onHello, onStatusChange, onResize }
-  /* 字号走 ref 读初值：改字号只调 term.options，**不**重建终端/会话。
+  /* 字号走 ref 读初值：改字号只调 term.options，**不**重建控制台/会话。
      放进创建 effect 的依赖里会让每次调字号都断线重连，那就不是"字体大小"了。 */
   const fontRef = useRef(fontSize)
   fontRef.current = fontSize
@@ -222,8 +222,8 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
         url = new URL(withBase(wsUrl), window.location.href)
       } catch {
         setStatus('closed')
-        setMessage('终端地址无效')
-        cbRef.current.onError?.('终端地址无效')
+        setMessage('控制台地址无效')
+        cbRef.current.onError?.('控制台地址无效')
         return
       }
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -287,8 +287,8 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
       ws.onerror = () => {
         if (disposed || wsRef.current !== ws) return
         setStatus('closed')
-        setMessage((prev) => prev || '终端连接异常')
-        cbRef.current.onError?.('终端连接异常，会话已结束')
+        setMessage((prev) => prev || '控制台连接异常')
+        cbRef.current.onError?.('控制台连接异常，会话已结束')
       }
 
       ws.onclose = () => {
@@ -384,7 +384,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
           /* 已断开 */
         }
       }
-      setMessage('已断开网页终端（服务端 PTY 可能仍在运行）')
+      setMessage('已断开控制台（服务端会话 可能仍在运行）')
       setStatus('closed')
     },
     fullscreen: async () => {
@@ -414,11 +414,11 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
 
   return (
     <div ref={rootRef} className="flex h-full min-h-0 w-full flex-col bg-code-bg">
-      {/* 断线/连接横幅：在文档流里，不遮挡终端内容 */}
+      {/* 断线/连接横幅：在文档流里，不遮挡控制台内容 */}
       {connecting && (
         <div className="tone-warn tone-panel flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-[11.5px]">
           <span className="border-warn/60 inline-block h-3 w-3 shrink-0 animate-spin rounded-full border border-t-transparent" />
-          正在连接终端…
+          正在连接控制台…
         </div>
       )}
       {closed && (
@@ -434,7 +434,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
               className="tone-danger btn-outline btn-sm ml-auto shrink-0 hover:bg-danger/15"
               onClick={onReconnect}
               disabled={reconnectBusy}
-              title="结束当前会话并创建一条全新的 PTY 会话"
+              title="结束当前会话并创建一条全新的 会话"
             >
               {reconnectBusy ? <Spinner className="h-3 w-3" /> : <RotateCcw size={12} />}
               重新连接
@@ -443,7 +443,7 @@ const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Terminal(
         </div>
       )}
 
-      {/* 终端本体：占据剩余高度，内部不滚动（xterm 自己管理缓冲） */}
+      {/* 控制台本体：占据剩余高度，内部不滚动（xterm 自己管理缓冲） */}
       <div data-testid="terminal-surface" className="relative min-h-0 flex-1 overflow-hidden">
         <div ref={hostRef} className="h-full w-full overflow-hidden" />
       </div>

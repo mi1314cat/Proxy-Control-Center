@@ -43,7 +43,7 @@ export default function Cores() {
   const [loading, setLoading] = useState(true)
   const [scanning, setScanning] = useState(false)
   const [err, setErr] = useState('')
-  /** 「上次操作（卸载 x）未完成，终端已断开」——来自后端持久登记，
+  /** 「上次操作（卸载 x）未完成，控制台已断开」——来自后端持久登记，
    *  刷新页面后仍然存在；不再是"内存里那个会话还在不在"的猜测。 */
   const [unfinished, setUnfinished] = useState<UnfinishedAction[]>([])
 
@@ -146,7 +146,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
       )}
 
       {/* 「上次操作没做完」：红色横幅，刷新后仍然在（数据来自 action_runs 持久登记）。
-          卸载/安装走网页终端时，浏览器一断，内存里的会话就没了；以前这一页只会
+          卸载/安装走控制台时，浏览器一断，内存里的会话就没了；以前这一页只会
           复述旧快照，用户不知道上次那个卸载停在半路。 */}
       {unfinished.length > 0 && (
         <div className="space-y-2">
@@ -188,7 +188,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                       <Link className="btn-outline btn-sm"
                         to={consoleUrl({ hostId: localHost?.id ?? 'local', projectId: pid,
                           role: runRole, actionId: run.action_id })}
-                        title="重新打开同一个动作的网页终端">
+                        title="重新打开同一个动作的控制台">
                         <RotateCcw size={12} /> 重新执行
                       </Link>
                       <Link className="btn-outline btn-sm"
@@ -322,7 +322,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                       : (c.installed
                         ? (c.running ? '本机 systemd 读数：运行中（正常）'
                           : '本机 systemd 读数：未运行；需要的话进工作区点「启动」')
-                        : '这个内核没装在本机，没有服务状态')}>
+                        : `${KERNEL_LABEL[c.id] ?? c.id} 没装在本机，没有服务状态`)}>
                     {c.needsAttention
                       ? healthLabel(c.stateHealth, false)
                       : (c.installed
@@ -340,7 +340,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[5]]}</div>
                   <div className="tabular-nums">{c.nodeCount}</div>
                   <div className="truncate text-[10px] text-faint"
-                    title={c.protocols.length ? `协议：${c.protocols.join(' / ')}` : '这个内核没上报协议'}>
+                    title={c.protocols.length ? `协议：${c.protocols.join(' / ')}` : `${KERNEL_LABEL[c.id] ?? c.id} 没上报协议`}>
                     协议 {c.protocols.length ? c.protocols.join(' / ') : '—'}
                   </div>
                 </div>
@@ -351,7 +351,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
               <div className="mt-2 rounded-md border border-line bg-elevated px-2 py-1.5 text-[10.5px] leading-relaxed">
                 <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[6]]}</div>
                 {c.listenRows.length === 0
-                  ? <div className="text-muted">—（这个内核不向本页上报端口；完整入口见「局域网出口」）</div>
+                  ? <div className="text-muted">—（不向本页上报端口；完整入口见「局域网出口」）</div>
                   : c.listenRows.map((r) => (
                     <div key={`${r.kind}-${r.address}`} className="font-mono">{listenRowLabel(r)}</div>
                   ))}
@@ -386,7 +386,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   </Link>
                 ) : (
                   <Link to="/setup" className="flex items-center gap-1 font-medium text-accent-ink"
-                    title="本机没有装这个内核：去「一键安装」里装（装的是内核自己的脚本）">
+                    title="本机没有安装：去「一键安装」里装（装的是内核自己的脚本）">
                     <Download size={12} /> 安装
                   </Link>
                 )}

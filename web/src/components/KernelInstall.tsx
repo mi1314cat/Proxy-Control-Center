@@ -25,7 +25,7 @@ import { ActionRunner, TaskDrawer } from './ActionRunner'
 const MANAGED = KERNEL_ORDER
 
 /** 后台安装计划（GET /api/install/plan）与运行状态（/api/install/runs/{id}）。
- *  mode: exec=非交互 / pty=PTY 自动驱动（fragile）/ manual=只能手动进终端 */
+ *  mode: exec=非交互 / pty=PTY 自动驱动（fragile）/ manual=只能手动进控制台 */
 interface InstallKernelState {
   kernel: string
   label?: string
@@ -105,9 +105,9 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   const [runner, setRunner] = useState<ActionDef | null>(null)
   /** 弹窗里那条动作属于哪个内核（更新/重装都可能开弹窗，不能靠 actionId 反查） */
   const [runnerKernel, setRunnerKernel] = useState('')
-  /** kind=pty 的动作只能开网页终端（服务端也会拒绝把它们塞进任务队列） */
+  /** kind=pty 的动作只能开控制台（服务端也会拒绝把它们塞进任务队列） */
   const [ptyIds, setPtyIds] = useState<Set<string>>(new Set())
-  /** 后台安装：run id + 最近一次快照 + 展开的日志（不打开任何终端页面） */
+  /** 后台安装：run id + 最近一次快照 + 展开的日志（不打开任何控制台页面） */
   const [installRunId, setInstallRunId] = useState('')
   const [installRun, setInstallRun] = useState<InstallRun | null>(null)
   const [installLogs, setInstallLogs] = useState<Record<string, string>>({})
@@ -191,7 +191,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
 
   /** 后台一键安装：只调接口 + 轮询进度，**不做任何前端跳转**。
    *  这是用户抱怨的修复点：以前 installAll 对 pty 动作直接 navigate(/console)，
-   *  用户点一下就被带到 Xray 安装终端（并且脚本在终端里等输入）。 */
+   *  用户点一下就被带到 Xray 安装控制台（并且脚本在控制台里等输入）。 */
   const startInstall = useCallback(async (kernels: string[]) => {
     if (!kernels.length) return
     setBusy(kernels.length === 1 ? kernels[0] : '__all__')
@@ -260,24 +260,24 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
     (installRun?.kernels ?? []).find((k) => k.kernel === kernel) ?? null,
   [installRun])
 
-  /** 交互式安装器（原项目的菜单/向导）→ 直接开网页终端，不再假装能后台批量装。 */
-  /** 交互式安装器 → 网页终端，并且**带 intent=menu**：从安装面板点进去也要直达
-   *  该内核该角色的面板，不能在终端里再选一遍主机 / 项目 / 角色（那是用户抱怨的原点）。 */
+  /** 交互式安装器（原项目的菜单/向导）→ 直接开控制台，不再假装能后台批量装。 */
+  /** 交互式安装器 → 控制台，并且**带 intent=menu**：从安装面板点进去也要直达
+   *  该内核该角色的面板，不能在控制台里再选一遍主机 / 项目 / 角色（那是用户抱怨的原点）。 */
   const openInConsole = useCallback((r: Row) => {
     if (!r.action) return
     navigate(consoleUrl(actionTarget(
       localHost?.id ?? 'local', r.kernel, currentRole === 'client' ? 'client' : 'server', r.action.id)))
   }, [navigate, localHost, currentRole])
 
-  /** 返回 true = 已经跑完（成功或失败）；false = 交给用户（需要填表 / 开终端）。 */
+  /** 返回 true = 已经跑完（成功或失败）；false = 交给用户（需要填表 / 开控制台）。 */
   const installOne = async (r: Row): Promise<boolean> => {
     if (!r.action || !localHost) { push('err', '该项目没有登记安装动作'); return false }
-    // 单核安装也走后台（同样的非交互/PTY 驱动），不再因为动作是 pty 就跳终端。
+    // 单核安装也走后台（同样的非交互/PTY 驱动），不再因为动作是 pty 就跳控制台。
     await startInstall([r.kernel])
     return true
   }
 
-  /** 更新内核（`core.update_kernel`）：交互式的直接开网页终端，
+  /** 更新内核（`core.update_kernel`）：交互式的直接开控制台，
    *  非交互的走既有的任务弹窗。**与"重装"不是一件事**，所以单独一个按钮。 */
   const runUpdate = useCallback((r: Row) => {
     if (!r.update) return
@@ -305,7 +305,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
       return
     }
     // 全部交给后端：非交互优先、PTY 自动驱动兜底；前端只显示进度。
-    // **这里绝不能 navigate()** —— 那正是"点一下就跳进 Xray 安装终端"的根因。
+    // **这里绝不能 navigate()** —— 那正是"点一下就跳进 Xray 安装控制台"的根因。
     await startInstall(missing.map((r) => r.kernel))
   }
 
@@ -326,8 +326,8 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           {inst.state === 'manual' && <Badge tone="warn">需手动安装</Badge>}
           {inst.fragile && (
             <span className="rounded border border-warn/40 bg-warn-soft/50 px-1.5 py-0.5 text-warn"
-              title="这个内核没有非交互入口，PCC 在后台用 PTY 按菜单自动应答；内核改菜单后可能失配">
-              PTY 自动驱动（脆弱）
+              title="安装脚本是交互式菜单，PCC 按菜单顺序自动应答；内核改了菜单就可能对不上">
+              自动应答
             </span>
           )}
           {done && inst.version && <span className="text-faint">版本 {inst.version}</span>}
@@ -352,7 +352,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
             </button>
             {r.action && (
               <button className="btn-ghost btn-sm" onClick={() => openInConsole(r)}
-                title="打开网页终端，由你亲手在原项目菜单里安装（兜底，不自动跳转）">
+                title="在控制台里用内核自己的菜单安装">
                 <TerminalSquare size={11} /> 手动安装
               </button>
             )}
@@ -388,12 +388,16 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
     <>
       <Card>
         <CardHeader
-          title="内核安装 / 重装 / 更新（只动内核）"
+          title="内核安装 / 重装 / 更新"
           icon={<ServerCog size={13} />}
           dense={compact}
-          subtitle={allInstalled
-            ? `${summary}；重装 / 更新 / 卸载用每一行的按钮 —— 都只影响这一个内核`
-            : `${summary}；安装调用的是各项目自己的安装脚本`}
+          help={{
+            name: '内核安装',
+            what: '这张卡只会装 / 更新四个内核的二进制与服务单元（X 内核、M 内核、SB 内核、HY2 内核）。'
+              + '安装调用各内核自己的脚本；卸载在「内核工作区」里，先看影响预览再确认。',
+            when: '不要用这里更新 PCC 自身：PCC 的版本与更新在「设置」里看。',
+          }}
+          subtitle={allInstalled ? summary : `${summary}；安装调用内核自己的脚本`}
           right={
             <div className="flex items-center gap-1.5">
               <button className="btn-ghost btn-sm" onClick={() => void load()}>
@@ -410,21 +414,6 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
             </div>
           }
         />
-        {/* 语义条：用户原话"我无法分别是安装的是我的那个项目的东西，还是安装这个内核"。
-            这张卡**只**装/更新内核；PCC 自身是另一件事，明确指出去哪里看。 */}
-        <div className="grid gap-2 border-b border-line px-4 py-2.5 sm:grid-cols-2">
-          <div className="flex items-start gap-1.5 text-[11px] leading-relaxed text-muted">
-            <ShieldCheck size={12} className="mt-0.5 shrink-0 text-ok" />
-            <span><b className="text-ink">这张卡只会动这四个内核</b>（Xray / Mihomo / Sing-box / Hysteria2，
-              含 HY2 客户端）：调它们各自的安装脚本装二进制与服务单元。节点、证书、端口配置不在这一层。</span>
-          </div>
-          <div className="flex items-start gap-1.5 text-[11px] leading-relaxed text-faint">
-            <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
-            <span>它<b className="text-ink">不会更新 PCC 自己</b>（server / web / manifests）。
-              PCC 的版本在<Link to="/settings" className="underline">设置 → 系统</Link>里看，
-              更新要在这台机器上跑 <span className="font-mono">install.sh --mode update</span> —— 那条命令不影响内核。</span>
-          </div>
-        </div>
         {/* 状态条：**这一行是「安装缺失」不再留白的关键**。
             以前四个内核的三个装好、HY2 根本不在列表里时，面板上什么都没有，
             用户无法判断"是都装好了还是这里不显示"。现在无论哪种状态都有一句话。 */}
@@ -437,12 +426,11 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           <span className="text-faint">·</span>
           <span className="text-muted">
             {allInstalled
-              ? '四个内核都在本机；下面每一行仍然可以单独重装 / 更新 / 卸载'
+              ? '每行可单独重装 / 更新 / 卸载'
               : `未安装：${uninstalled.map((r) => KERNEL_NAMES[r.kernel] ?? r.kernel).join('、')}`}
           </span>
         </div>
-        {/* 后台安装汇总：用户要的是"4 个内核：3 成功 1 失败"这种一眼能懂的一句话，
-            而不是被丢进一个终端页面自己看输出。 */}
+        {/* 安装汇总：一句话说清"N 个内核：几个成功 / 几个失败"。 */}
         {installRun && (
           <div className={clsx('space-y-1.5 border-b border-line px-4 py-2.5',
             installRun.state === 'running' ? 'bg-accent-soft/20'
@@ -454,7 +442,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                   ? <XCircle size={14} className="text-danger" />
                   : <CheckCircle2 size={14} className="text-ok" />}
               <b className="text-ink">{installRun.summary.text}</b>
-              <span className="text-faint">· 全程后台安装，不会打开终端页面</span>
+              
               <button className="btn-ghost btn-sm ml-auto"
                 onClick={() => {
                   const target = installRun.kernels.find((k) => k.state === 'failed')
@@ -510,7 +498,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                   {/* 更新内核：清单里有 core.update_kernel 才给按钮，没有就说明原因 */}
                   <span className="inline-flex" title={r.update
                     ? '跑内核自己的更新脚本：当前版本 → 最新版本由内核脚本决定'
-                    : '这个内核的清单没有登记 core.update_kernel，网页里没有更新入口'}>
+                    : '清单里没有登记 core.update_kernel，网页里没有更新入口'}>
                     <button className="btn-outline btn-sm" disabled={!r.update}
                       onClick={() => runUpdate(r)}>
                       <ArrowUpCircle size={12} /> 更新内核
@@ -524,29 +512,23 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
               ) : r.action ? (
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button className="btn-outline btn-sm" disabled={!!busy}
-                    title="后台安装：非交互优先，没有非交互入口的内核由 PCC 用 PTY 自动应答；不会打开终端"
+                    title="安装：调用内核自己的安装脚本，进度与结果都在这张卡里"
                     onClick={() => void installOne(r)}>
                     {busy === r.kernel ? <Spinner /> : <Download size={12} />} 安装
                   </button>
                   <button className="btn-ghost btn-sm" onClick={() => openInConsole(r)}
-                    title="需要亲手在原项目菜单里操作时用（只有点这个按钮才会进终端）">
+                    title="在控制台里用内核自己的菜单安装">
                     <TerminalSquare size={12} /> 手动
                   </button>
                 </div>
               ) : (
                 <span className="flex items-center gap-1 text-[11px] text-faint"
-                  title="这个内核未安装，而清单里没有登记该角色的安装动作；只能用内核自己的脚本/菜单装">
+                  title="未安装，且清单里没有登记该角色的安装动作；只能用内核自己的脚本/菜单装">
                   <CircleSlash size={12} /> 未安装 · 无网页安装入口
                 </span>
               )}
             </div>
           ))}
-        </div>
-        <div className="flex items-start gap-1.5 border-t border-line px-4 py-2 text-[10.5px] leading-relaxed text-faint">
-          <TerminalSquare size={11} className="mt-0.5 shrink-0" />
-          安装 / 更新 / 卸载都调用各项目自己的脚本（部分为交互菜单，会打开原生终端）；PCC 不在本地重新实现安装逻辑。
-          单个内核的卸载在「内核工作区 → ① 这个内核」里，先看影响预览再确认；
-          更新内核也在那里与工作区顶部的常用操作条（同一个动作，只有一份实现）。
         </div>
       </Card>
 

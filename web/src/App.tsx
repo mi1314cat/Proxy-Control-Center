@@ -9,7 +9,7 @@ import ChangePassword from './pages/ChangePassword'
 /**
  * 首屏拆包（Task 3.1）：登录页与改密页是"未登录时的唯一入口"，保持同步引入；
  * 其余页面（含 Layout 外壳）一律 React.lazy —— 登录页只需要 react + router +
- * store + 表单组件，不把仪表盘/图表/终端带进首屏。
+ * store + 表单组件，不把仪表盘/图表/控制台带进首屏。
  */
 const Layout = lazy(() => import('./components/Layout'))
 const Dashboard = lazy(() => import('./pages/Dashboard'))

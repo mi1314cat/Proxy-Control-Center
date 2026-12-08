@@ -5,7 +5,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import clsx from 'clsx'
-import { api, ApiError } from '../lib/api'
+import { api, ApiError, KERNEL_LABEL } from '../lib/api'
 import {
   Badge, Card, CardHeader, CopyButton, ProjectMark, Spinner, Toggle, useToast,
 } from '../components/ui'
@@ -203,7 +203,7 @@ interface EgressResp {
 interface DoctorCheck { id: string; level: 'ok' | 'warn' | 'bad'; title: string; detail: string }
 
 const LABEL: Record<string, string> = {
-  direct: '直连', xray: 'Xray', mihomo: 'Mihomo', 'sing-box': 'Sing-box', hysteria2: 'Hysteria2',
+  direct: '直连', ...KERNEL_LABEL,
 }
 const STAGE_LABEL: Record<string, string> = {
   dns: 'DNS 解析', tcp: 'TCP 连接', proxy: '代理握手', tls: 'TLS 握手',
@@ -381,7 +381,7 @@ export default function Egress() {
     try {
       const r = await api.post<any>('/api/client/lan/open', { kernel })
       if (r.ok) {
-        push('ok', r.already_open ? '该内核已经监听局域网地址' : '已通过内核能力开放到局域网')
+        push('ok', r.already_open ? '已经在监听局域网地址' : '已通过内核能力开放到局域网')
         setLanMsg(null)
         await load()
       } else if (r.unsupported || r.needs_kernel_support) {

@@ -38,7 +38,7 @@ interface PtyAction {
   risk: string
   requires_confirm?: boolean
   description: string
-  /** 影响预览：卸载类动作在开终端之前就把"会删什么 / 保留什么"摊开 */
+  /** 影响预览：卸载类动作在开控制台之前就把"会删什么 / 保留什么"摊开 */
   impact?: { deletes?: string[]; keeps?: string[] }
   params: PtyParams
 }
@@ -127,7 +127,7 @@ export default function NodeConsole() {
   const [busy, setBusy] = useState(false)
   const [openErr, setOpenErr] = useState('')
   const [isFullscreen, setIsFullscreen] = useState(false)
-  /** 局部提示：终端页不用全局 toast，避免浮层盖住终端内容。 */
+  /** 局部提示：控制台页不用全局 toast，避免浮层盖住控制台内容。 */
   const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null)
   const flashTimer = useRef<number | undefined>(undefined)
 
@@ -177,7 +177,7 @@ export default function NodeConsole() {
     setHostId((cur) => {
       if (cur && usableHosts.some((h) => h.id === cur)) return cur
       if (initial.host && usableHosts.some((h) => h.id === initial.host)) return initial.host
-      /* 默认优先在线主机：SSH 主机离线时打开终端会失败。 */
+      /* 默认优先在线主机：SSH 主机离线时打开控制台会失败。 */
       return (usableHosts.find((h) => h.online) ?? usableHosts[0])?.id ?? ''
     })
   }, [usableHosts, initial.host])
@@ -239,7 +239,7 @@ export default function NodeConsole() {
     [actions, projectId, actionId],
   )
 
-  /* 换动作时重置确认状态。交互动作不渲染参数表单：参数由终端里的原项目菜单询问。 */
+  /* 换动作时重置确认状态。交互动作不渲染参数表单：参数由控制台里的原项目菜单询问。 */
   useEffect(() => {
     setConfirmed(false)
     setOpenErr('')
@@ -268,7 +268,7 @@ export default function NodeConsole() {
     setBusy(true)
     setOpenErr('')
     const oldSid = session?.session_id ?? null
-    /* 先卸载旧终端再删会话：旧组件的 WS 回调不会污染新会话状态。 */
+    /* 先卸载旧控制台再删会话：旧组件的 WS 回调不会污染新会话状态。 */
     setSession(null)
     setStatus('idle')
     setPid(null)
@@ -296,7 +296,7 @@ export default function NodeConsole() {
         host: host.id, project: action.project_id, role, action: action.action_id,
         intent: direct ? CONSOLE_INTENT_MENU : null,
       })
-      notify('ok', '终端已启动')
+      notify('ok', '控制台已启动')
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       setOpenErr(msg)
@@ -308,7 +308,7 @@ export default function NodeConsole() {
 
   const endCurrent = useCallback(async () => {
     if (!session) return
-    if (!window.confirm('结束服务端 PTY 会话？终端里正在运行的原项目菜单会被中断。')) return
+    if (!window.confirm('结束服务端 会话？控制台里正在运行的原项目菜单会被中断。')) return
     try {
       await api.del(`/api/pty/sessions/${session.session_id}`)
       notify('ok', '已请求结束会话')
@@ -319,13 +319,13 @@ export default function NodeConsole() {
 
   const disconnect = useCallback(() => {
     terminalRef.current?.disconnect()
-    notify('ok', '已断开网页终端；服务端 PTY 可能仍在运行')
+    notify('ok', '已断开控制台；服务端会话 可能仍在运行')
   }, [notify])
 
   const copyTerminal = useCallback(async () => {
     const r = await terminalRef.current?.copy()
     if (!r || !r.ok) {
-      notify('err', r?.chars ? '浏览器拒绝了剪贴板访问' : '终端里还没有可复制的内容')
+      notify('err', r?.chars ? '浏览器拒绝了剪贴板访问' : '控制台里还没有可复制的内容')
       return
     }
     notify('ok', `已复制 ${r.chars} 个字符`)
@@ -349,7 +349,7 @@ export default function NodeConsole() {
     return () => document.removeEventListener('fullscreenchange', h)
   }, [])
 
-  /* 页面卸载时收尾：终端已经没法再交互，留着只会占服务端会话名额。 */
+  /* 页面卸载时收尾：控制台已经没法再交互，留着只会占服务端会话名额。 */
   const liveSidRef = useRef<string | null>(null)
   useEffect(() => { liveSidRef.current = session?.session_id ?? null }, [session])
   useEffect(() => () => {
@@ -369,7 +369,7 @@ export default function NodeConsole() {
    *   * 带 action（点了某个 pty 动作，例如安装 / 卸载 / 某个菜单）→ 直接附着它，
    *     否则页面会一直显示"正在附着…"却什么都不发生。
    * 高风险动作仍然过 `needsConfirm`：`openTerminal()` 会先拒一次并显示确认项，
-   * 用户勾选后再点「打开终端」才真的跑（自动附着不绕过任何确认）。 */
+   * 用户勾选后再点「打开控制台」才真的跑（自动附着不绕过任何确认）。 */
   const menuIntentRef = useRef(false)
   useEffect(() => {
     if (initial.intent !== 'menu' || menuIntentRef.current) return
@@ -381,10 +381,10 @@ export default function NodeConsole() {
   }, [initial.intent, initial.action, host, action, busy, session, openTerminal])
 
   /* ---------------------------------------------------------------- 直达模式
-   * 用户反馈："你就直接给我我的那个 SSH 终端面板就好了。你给了一大堆，功能还是进终端里面，
+   * 用户反馈："你就直接给我我的那个 SSH 控制台面板就好了。你给了一大堆，功能还是进控制台里面，
    * 我自己选。"  所以从内核工作区（intent=menu）进来时：项目/角色由入口确定，**不再让人选**，
    * 直接附着到该内核该角色的面板动作（manifest 的 panel.open*，argv 全部来自清单）；
-   * 一堆可选动作收进「其它动作」，默认收起，不挡终端。
+   * 一堆可选动作收进「其它动作」，默认收起，不挡控制台。
    * 直接在 /console 打开（没有 intent）时，保持原来的选择器行为不变。 */
   const direct = initial.intent === 'menu' && !!initial.project
   const panelAction = useMemo(
@@ -394,7 +394,7 @@ export default function NodeConsole() {
   const directReady = direct && !!panelAction
   const [moreActions, setMoreActions] = useState(false)
 
-  /* 终端字号：终端的基础能力，默认 13px，记在 localStorage 里，下次进来还是这个大小。 */
+  /* 控制台字号：控制台的基础能力，默认 13px，记在 localStorage 里，下次进来还是这个大小。 */
   const FONT_KEY = 'pcc.terminal.fontSize'
   const [fontSize, setFontSize] = useState<number>(() => {
     const raw = Number(window.localStorage.getItem(FONT_KEY))
@@ -407,7 +407,7 @@ export default function NodeConsole() {
   /* 字号控件：直达模式把它收进「更多」，普通模式放在工具栏右侧。 */
   const fontCtl = (
     <span className="flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5"
-      title="终端字体大小（只影响本机显示，不影响会话）">
+      title="控制台字体大小（只影响本机显示，不影响会话）">
       <Type size={11} className="text-muted" />
       <button type="button" className="px-0.5 text-[12px] leading-none text-muted hover:text-ink"
         onClick={() => setFontSize((v) => Math.max(10, v - 1))} aria-label="减小字号">−</button>
@@ -420,7 +420,7 @@ export default function NodeConsole() {
   const createIntent = initial.intent === 'create'
   const showCreateReady = createIntent && !!createAction && actionId === createAction.action_id
   const statusForUi: PageStatus = session ? status : 'idle'
-  /* 本地断开时服务端 PTY 可能还在跑，不要显示「已结束」。 */
+  /* 本地断开时服务端会话 可能还在跑，不要显示「已结束」。 */
   const statusLabel = statusForUi === 'closed'
     ? (exitCode !== null ? '已结束' : '已断开')
     : STATUS_TEXT[statusForUi]
@@ -438,7 +438,7 @@ export default function NodeConsole() {
     return (
       <div className="flex h-full items-center justify-center p-4">
         <div className="w-full max-w-lg rounded-xl border border-line bg-surface p-4">
-          <div className="mb-2 text-sm font-semibold">无法加载交互终端</div>
+          <div className="mb-2 text-sm font-semibold">无法加载交互控制台</div>
           <div className="tone-danger tone-panel mb-3 rounded-lg border px-3 py-2 text-[12px] leading-relaxed">
             {loadErr}
           </div>
@@ -462,12 +462,12 @@ export default function NodeConsole() {
         {/* 直达模式（从内核工作区带 intent=menu 进来）：
             页头只留「哪个内核 · 哪个角色 · 哪个菜单 + 连接状态」，
             主机/项目/角色/菜单选择器、字体大小、执行器详情、说明文字全部收进「更多」。
-            用户原话："我只要点一下这个内核，它就应该进入它对应的我的那个终端面板……
+            用户原话："我只要点一下这个内核，它就应该进入它对应的我的那个控制台面板……
             你要更简洁更好看一点。" */}
         {directReady ? (
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 px-3 py-2">
             <Link to={`/cores/${initial.project}`} className="btn-ghost btn-sm -ml-1"
-              title="回到该内核工作区（换菜单 / 看状态 / 进出站与分流）">
+              title="回到内核工作区（换菜单 / 看状态 / 进出站与分流）">
               <ChevronLeft size={14} /> 工作区
             </Link>
             <span className="hidden h-4 w-px shrink-0 bg-line sm:block" />
@@ -488,19 +488,19 @@ export default function NodeConsole() {
               {session ? (
                 <button type="button" className="btn-outline btn-sm"
                   onClick={() => void openTerminal()} disabled={busy || !action}
-                  title="结束当前会话并创建一条全新的 PTY 会话">
+                  title="结束当前会话并创建一条全新的 会话">
                   {busy ? <Spinner className="h-3 w-3" /> : <RotateCcw size={12} />} 重开
                 </button>
               ) : (
                 <button type="button" className="btn-primary btn-sm"
                   onClick={() => void openTerminal()}
                   disabled={busy || !host || !action || (needsConfirm && !confirmed)}>
-                  {busy ? <Spinner className="h-3 w-3" /> : <Play size={12} />} 打开终端
+                  {busy ? <Spinner className="h-3 w-3" /> : <Play size={12} />} 打开控制台
                 </button>
               )}
               <button type="button" className="btn-ghost btn-sm"
                 onClick={() => setMoreActions((v) => !v)} aria-expanded={moreActions}
-                title="其它动作 / 显示设置（默认收起，不挡终端）">
+                title="其它动作 / 显示设置（默认收起，不挡控制台）">
                 {moreActions ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 更多
               </button>
             </div>
@@ -509,7 +509,7 @@ export default function NodeConsole() {
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
             <div className="flex shrink-0 items-center gap-1.5">
               <SquareTerminal size={14} className="text-accent" />
-              <span className="text-[12.5px] font-semibold">交互终端</span>
+              <span className="text-[12.5px] font-semibold">交互控制台</span>
               <span className="hidden text-[10.5px] text-muted/80 sm:inline">
                 原项目菜单 · 独立工作区
               </span>
@@ -623,7 +623,7 @@ export default function NodeConsole() {
                   className="btn-outline btn-sm"
                   onClick={() => void openTerminal()}
                   disabled={busy || !action}
-                  title="结束当前会话并创建一条全新的 PTY 会话"
+                  title="结束当前会话并创建一条全新的 会话"
                 >
                   {busy ? <Spinner className="h-3 w-3" /> : <RotateCcw size={12} />} 重开
                 </button>
@@ -635,7 +635,7 @@ export default function NodeConsole() {
                   onClick={() => void openTerminal()}
                   disabled={busy || !host || !action || (needsConfirm && !confirmed)}
                 >
-                  {busy ? <Spinner className="h-3 w-3" /> : <Play size={12} />} 打开终端
+                  {busy ? <Spinner className="h-3 w-3" /> : <Play size={12} />} 打开控制台
                 </button>
               )}
             </div>
@@ -643,7 +643,7 @@ export default function NodeConsole() {
         )}
 
         {/* 直达模式的「更多」：其它动作（同一条白名单 pty 通道）+ 显示设置 + 执行器详情。
-            默认收起，不挡终端；不渲染成实时的"选择器墙"。 */}
+            默认收起，不挡控制台；不渲染成实时的"选择器墙"。 */}
         {directReady && moreActions && (
           <div className="border-t border-line/70 bg-bg/40 px-3 py-2">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -740,15 +740,15 @@ export default function NodeConsole() {
           </div>
         )}
 
-        {/* 交互动作不渲染参数表单：参数由终端里的原项目菜单询问。 */}
+        {/* 交互动作不渲染参数表单：参数由控制台里的原项目菜单询问。 */}
         {!session && (needsConfirm || legacyParamCount > 0 || openErr) && (
           <div className="border-t border-line/70 bg-bg/40 px-3 py-2">
             {legacyParamCount > 0 && (
               <div className="tone-warn tone-panel mb-2 flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] leading-relaxed">
                 <AlertTriangle size={12} className="mt-0.5 shrink-0" />
                 <span className="min-w-0">
-                  该交互动作在清单里仍声明了 {legacyParamCount} 个参数。按新规范网页终端不渲染参数表单，
-                  交互问题请在终端里回答；如果服务端仍要求参数，请更新项目清单。
+                  该交互动作在清单里仍声明了 {legacyParamCount} 个参数。按新规范控制台不渲染参数表单，
+                  交互问题请在控制台里回答；如果服务端仍要求参数，请更新项目清单。
                 </span>
               </div>
             )}
@@ -790,7 +790,7 @@ export default function NodeConsole() {
         )}
       </div>
 
-      {/* ============================================================ 终端区域 */}
+      {/* ============================================================ 控制台区域 */}
       <div data-testid="terminal-area" className="min-h-0 flex-1 overflow-hidden bg-code-bg">
         {session ? (
           <Terminal
@@ -814,23 +814,23 @@ export default function NodeConsole() {
             </div>
             <div className="text-sm font-medium">
               {directReady
-                ? (openErr ? '终端没有打开（原因见下）'
+                ? (openErr ? '控制台没有打开（原因见下）'
                   : !host ? '这台主机上还没有可用的执行器'
-                    : !action ? '这个内核在这个角色下还没有登记面板菜单'
+                    : !action ? '这个角色下还没有登记面板菜单'
                       : '正在附着到本角色面板…')
-                : host && action ? '还没有打开终端' : '先选择主机、项目与角色'}
+                : host && action ? '还没有打开控制台' : '先选择主机、项目与角色'}
             </div>
-            {/* 直达模式：**只留一行**。原来这里有一大段"点击打开终端后会发生什么"，
+            {/* 直达模式：**只留一行**。原来这里有一大段"点击打开控制台后会发生什么"，
                 直达进来的人不需要读（他已经在正确的面板上了）。 */}
             {directReady ? (
               <div className="max-w-md text-[11.5px] leading-relaxed text-muted">
                 {openErr ? '具体原因和需要勾选的确认项就在下面。'
-                  : '入口已经定位到该内核该角色的面板；主机 / 项目 / 角色都收进了右上角「更多」。'}
+                  : '入口已经定位到该角色的面板；主机 / 项目 / 角色都收进了右上角「更多」。'}
               </div>
             ) : (
               <p className="max-w-xl text-xs leading-relaxed text-muted">
                 {host && action
-                  ? `点击「打开终端」后，会在 ${host.name} 上运行 ${project?.name ?? action.project_name} 的原项目菜单（${action.title}）。创建、填参数、确认等交互全部在终端里完成，控制中心不会代替你回答。`
+                  ? `点击「打开控制台」后，会在 ${host.name} 上运行 ${project?.name ?? action.project_name} 的原项目菜单（${action.title}）。创建、填参数、确认等交互全部在控制台里完成，控制中心不会代替你回答。`
                   : usableHosts.length === 0
                     ? '没有已配置执行方式的主机。请先到「主机管理」添加本机或 SSH 执行器。'
                     : projectActions.length === 0
@@ -845,7 +845,7 @@ export default function NodeConsole() {
                   <AlertTriangle size={12} /> 主机当前标记为不可达
                 </div>
                 {host.exec?.transport === 'ssh'
-                  ? 'SSH 主机需要最近一次成功扫描才算可达；请先在「主机管理」里扫描一次，或打开终端时由服务端再次校验。'
+                  ? 'SSH 主机需要最近一次成功扫描才算可达；请先在「主机管理」里扫描一次，或打开控制台时由服务端再次校验。'
                   : '本机执行器通常恒定可达；如果这里显示离线，请检查控制中心的服务状态。'}
               </div>
             )}
@@ -859,16 +859,16 @@ export default function NodeConsole() {
                 <div className="mb-1 flex items-center gap-1.5 font-medium">
                   <AlertTriangle size={12} /> 该项目没有登记交互式创建入口
                 </div>
-                网页终端只能运行清单里登记过的 pty 菜单。当前 {project.name} 的
+                控制台只能运行清单里登记过的 pty 菜单。当前 {project.name} 的
                 <span className="font-mono"> node.create </span>
-                是非交互动作，因此这里只能打开其它已登记的菜单；要让「创建节点」也走终端，
+                是非交互动作，因此这里只能打开其它已登记的菜单；要让「创建节点」也走控制台，
                 需要在项目清单里补一条 pty 类型的 node.create。
               </div>
             )}
 
             {showCreateReady && createAction && (
               <div className="tone-ok tone-panel max-w-xl rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed text-code-ok">
-                已定位到「{createAction.title}」菜单：打开终端后会直接运行原项目脚本。
+                已定位到「{createAction.title}」菜单：打开控制台后会直接运行原项目脚本。
               </div>
             )}
           </div>
@@ -883,7 +883,7 @@ export default function NodeConsole() {
             className="btn-outline btn-sm"
             onClick={disconnect}
             disabled={!session || statusForUi === 'closed'}
-            title="只断开网页与 PTY 的连接，服务端进程可能仍在运行"
+            title="只断开网页与会话的连接，服务端进程可能仍在运行"
           >
             <Unplug size={12} /> 断开会话
           </button>
@@ -892,7 +892,7 @@ export default function NodeConsole() {
             className="tone-danger btn-outline btn-sm hover:bg-danger/10"
             onClick={() => void endCurrent()}
             disabled={!session}
-            title="结束服务端 PTY 会话（中断终端里正在运行的原项目菜单）"
+            title="结束服务端 会话（中断控制台里正在运行的原项目菜单）"
           >
             <Square size={12} /> 结束操作
           </button>
@@ -903,7 +903,7 @@ export default function NodeConsole() {
             onClick={() => void copyTerminal()}
             disabled={!session}
           >
-            <Copy size={12} /> 复制终端内容
+            <Copy size={12} /> 复制控制台内容
           </button>
           <button
             type="button"
@@ -918,7 +918,7 @@ export default function NodeConsole() {
             className="btn-outline btn-sm"
             onClick={() => void toggleFullscreen()}
             disabled={!session}
-            title="全屏终端工作区（工具栏与操作栏保留）"
+            title="全屏控制台工作区（工具栏与操作栏保留）"
           >
             {isFullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
             {isFullscreen ? '退出全屏' : '全屏'}

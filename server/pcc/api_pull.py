@@ -24,8 +24,8 @@ from .web import Request
 
 # 代理内核只有这四个。分享服务是独立服务，不是内核。
 KERNELS = ["xray", "mihomo", "sing-box", "hysteria2"]
-KERNEL_LABEL = {"xray": "Xray", "mihomo": "Mihomo",
-                "sing-box": "Sing-box", "hysteria2": "Hysteria2"}
+KERNEL_LABEL = {"xray": "X 内核", "mihomo": "M 内核",
+                "sing-box": "SB 内核", "hysteria2": "HY2 内核"}
 
 
 def register(router, ctx: Ctx) -> None:

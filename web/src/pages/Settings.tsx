@@ -3,13 +3,15 @@ import { Link } from 'react-router-dom'
 import { AlertTriangle, CheckCircle2, Info, Link2, Server, Terminal, UserRound } from 'lucide-react'
 import { api, fmtBytes } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, KV, PageHeader, ProjectMark, SectionTitle, Spinner, Toggle, useToast } from '../components/ui'
+import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, KV, PageHeader, ProjectMark, SectionTitle, Spinner, Toggle, useToast } from '../components/ui'
 import { AppearanceCard } from '../components/AppearanceCard'
 
 interface SystemInfo {
   server: {
     version: { version: string; codename: string; commit: string; protocol_version: number }
     bind: string; port: number; public_base_url: string
+    /** 对外地址的来源：settings（设置里填的）/ env（启动环境变量）/ auto */
+    public_url_source?: string
     data_dir: string; db_size: number; disk_total: number; disk_free: number
     uptime_hosts: number; manifests: string[]; manifest_errors: string[]
   }
@@ -56,7 +58,11 @@ export default function Settings() {
             <KV k="版本" v={`v${info?.server.version.version ?? me?.version.version} (${info?.server.version.codename ?? me?.version.codename})`} />
             <KV k="提交" v={info?.server.version.commit || '—'} mono />
             <KV k="监听" v={`${info?.server.bind ?? '—'}:${info?.server.port ?? '—'}`} mono />
-            <KV k="对外地址" v={info?.server.public_base_url || '未设置'} mono />
+            <KV k="对外地址（生效值）" mono v={
+              <span title={PUBLIC_URL_SOURCE[info?.server.public_url_source ?? 'auto'] ?? ''}>
+                {info?.server.public_base_url || '未设置'}
+              </span>
+            } />
             <KV k="数据目录" v={info?.server.data_dir ?? '—'} mono />
             <KV k="数据库大小" v={info?.server.db_size != null ? fmtBytes(info.server.db_size) : '—'} />
             <KV k="磁盘剩余" v={info?.server.disk_free != null ? fmtBytes(info.server.disk_free) : '—'} />
@@ -186,7 +192,7 @@ function SiteCard() {
         subtitle={isAdmin ? '生成订阅链接用的对外地址' : '仅管理员可修改'} />
       <div className="space-y-3 p-4">
         <Field label="对外地址"
-          hint="例如 https://203.0.113.10:18788；留空则自动用公网 IP">
+          hint="例如 https://203.0.113.10:18788">
           <input className="input" value={publicUrl} disabled={!isAdmin}
             onChange={(e) => setPublicUrl(e.target.value)}
             placeholder="https://<公网IP或域名>:<端口>" />
@@ -196,7 +202,7 @@ function SiteCard() {
             {busy ? <Spinner /> : null} 保存
           </button>
           <span className="text-[10.5px] leading-relaxed text-faint">
-            品牌名与副标题在下方「外观与品牌」里设置。
+            保存后，「控制中心」里的「对外地址（生效值）」会同步更新。
           </span>
         </div>
       </div>
@@ -268,10 +274,10 @@ function ProfileCard() {
             </Field>
           </div>
         </div>
-        <Field label="头像文字" hint="最多 4 个字符；留空则显示用户名首字母">
+        <Field label="头像文字" hint="最多 4 个字符，留空显示用户名首字母">
           <input className="input" maxLength={4} value={text} onChange={(e) => setText(e.target.value)} placeholder="如 A 或 管" />
         </Field>
-        <Field label="用户名" hint="字母/数字/_.-，2-32 位；修改后下次登录生效">
+        <Field label="用户名" hint="字母 / 数字 / _.-，2-32 位">
           <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} />
         </Field>
         <button className="btn-primary btn-sm" disabled={busy === 'profile'} onClick={() => void saveProfile()}>
@@ -332,6 +338,13 @@ interface PruneResult {
 }
 
 const DAY_LABEL: Record<number, string> = { 0: '永久保留' }
+
+/** 对外地址的来源（「控制中心」只读区旁边的一句话）。 */
+const PUBLIC_URL_SOURCE: Record<string, string> = {
+  settings: '来源：本页「站点地址」里保存的值',
+  env: '来源：启动时的环境变量 PCC_PUBLIC_BASE_URL',
+  auto: '还没设置：按当前访问地址生成',
+}
 
 function LogRetentionCard() {
   const { me } = useStore()
@@ -399,8 +412,8 @@ function LogRetentionCard() {
         subtitle={isAdmin ? '操作日志的保留天数、最大行数与自动清理' : '仅管理员可修改'} />
       <div className="grid gap-4 p-4 lg:grid-cols-2">
         <div className="space-y-3">
-          <Field label="保留天数"
-            hint="到期限自动清理（写入时顺带清理 + 后台线程兜底）。0 = 永久保留">
+          <Field label={<>保留天数
+            <Help name="保留天数" what="超过这个天数的操作日志会被清理；0 = 永久保留。" /></>}>
             <select className="input" value={days} disabled={!isAdmin}
               onChange={(e) => setDays(Number(e.target.value))}>
               {choices.map((d) => (
@@ -410,8 +423,8 @@ function LogRetentionCard() {
               ))}
             </select>
           </Field>
-          <Field label="错误日志单独保留更久"
-            hint="失败/超时/回滚的行更值钱：可以比普通日志留得久，但不能更短">
+          <Field label={<>错误日志单独保留更久
+            <Help name="错误日志保留" what="失败、超时、回滚的行单独按这个天数保留；只能比普通日志长。" /></>}>
             <select className="input" value={errorDays} disabled={!isAdmin}
               onChange={(e) => setErrorDays(Number(e.target.value))}>
               {errChoices.map((d) => (
@@ -421,7 +434,8 @@ function LogRetentionCard() {
               ))}
             </select>
           </Field>
-          <Field label="最大行数" hint="超过就删最旧的（0 = 不限）。5 万行大约几十 MB">
+          <Field label={<>最大行数
+            <Help name="最大行数" what="日志总行数上限，超过就删最旧的；0 = 不限。5 万行大约几十 MB。" /></>}>
             <input className="input" type="number" min={0} step={1000} value={maxRows}
               disabled={!isAdmin}
               onChange={(e) => setMaxRows(Number(e.target.value))} />

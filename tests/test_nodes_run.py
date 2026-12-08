@@ -650,3 +650,112 @@ class ApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CertDomainPickerTests(unittest.TestCase):
+    """用哪一张证书的**哪一个域名**必须能选（用户反馈"没让我选证书域名"）。
+
+    以前「一键建节点」只有"自签 / 已有证书"两档：选了"已有证书"用的是
+    `usable_certs()[0]`，用户既不知道是哪张、也换不了；多 SAN 证书更是只能碰运气。
+    现在：
+      * defaults 返回每张证书的域名 / SAN / 到期 / CA 是否可信 / 是否可用；
+      * 读不到的证书单独列在 `certs_blocked`（带原因），不让用户点了才失败；
+      * 提交的 `cert_domain` 既可以是证书主域名，也可以是它的某个 SAN；
+      * 自签时 `cert_cn` 由用户填，HY2 用它自签（其它内核不接受外部域名，如实说明）。
+    """
+
+    def setUp(self):
+        from pcc import batch, certs, node_run
+        self.nr, self.certs, self.batch = node_run, certs, batch
+        self._old_usable, self._old_blocked = certs.usable_certs, certs.blocked_certs
+        self._old_sources = dict(batch.CERTS_SOURCES) if hasattr(batch, "CERTS_SOURCES") else None
+
+    def tearDown(self):
+        self.certs.usable_certs = self._old_usable
+        self.certs.blocked_certs = self._old_blocked
+
+    def _fake(self, *, sans=None, domain="node-b.example.com", trusted=True):
+        fake = {
+            "domain": domain, "sans": sans or [domain], "cn": domain,
+            "cert_path": f"/home/web/certs/{domain}_cert.pem",
+            "key_path": f"/home/web/certs/{domain}_key.pem",
+            "issuer": "Let's Encrypt", "days_left": 89, "not_after": "Mar  7 2027",
+            "trusted_ca": trusted, "self_signed": False, "usable": True, "reasons": [],
+        }
+        self.certs.usable_certs = lambda **kw: [fake]
+        self.certs.blocked_certs = lambda **kw: []
+
+    def _defaults_certs(self):
+        from pcc import certs as cmod
+        # defaults() 里直接调 usable_certs()/blocked_certs()，这里替换的是同一个模块属性
+        return self.nr.defaults()
+
+    def test_defaults_expose_domain_and_san(self):
+        self._fake(sans=["node-b.example.com", "www.example.com"])
+        d = self._defaults_certs()
+        self.assertTrue(d["certs"], "默认值里要给出可用证书")
+        c = d["certs"][0]
+        for key in ("domain", "sans", "days_left", "trusted_ca", "cert_path", "usable"):
+            self.assertIn(key, c)
+        self.assertEqual(c["sans"], ["node-b.example.com", "www.example.com"])
+        self.assertEqual(d["cert_domain"], "node-b.example.com")
+
+    def test_blocked_certs_carry_the_reason(self):
+        self.certs.usable_certs = lambda **kw: []
+        self.certs.blocked_certs = lambda **kw: [
+            {"domain": "web.example.com", "cert_path": "/home/web/certs/x.pem",
+             "reason": "属主 web、权限 0700，PCC 读不到"}]
+        d = self._defaults_certs()
+        self.assertEqual(d["certs"], [])
+        self.assertEqual(len(d["certs_blocked"]), 1)
+        self.assertIn("PCC 读不到", d["certs_blocked"][0]["reason"])
+        self.assertEqual(d["cert_mode"], "self", "没有可用证书时默认自签")
+
+    def test_cert_domain_may_be_any_san(self):
+        self._fake(sans=["node-b.example.com", "www.example.com"])
+        got = self.nr._pick_cert({"cert_mode": "existing",
+                                  "cert_domain": "www.example.com"})
+        self.assertIsNotNone(got)
+        self.assertEqual(got["domain"], "www.example.com",
+                         "用户挑的 SAN 要成为本次对外用的域名")
+
+    def test_unknown_domain_is_not_silently_substituted(self):
+        self._fake()
+        self.assertIsNone(self.nr._pick_cert({"cert_mode": "existing",
+                                             "cert_domain": "nope.example.com"}))
+
+    def test_self_signed_cn_is_carried_into_params(self):
+        p = self.nr.make_params({"cert_mode": "self", "cert_cn": "hy2.example.com"})
+        self.assertEqual(p["cert_cn"], "hy2.example.com")
+
+    def test_plan_route_exists(self):
+        """预览走 `POST /api/nodes/run/plan`（只算不改）。"""
+        src = os.path.join(ROOT, "server", "pcc", "api_install.py")
+        with open(src, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn('@router.post("/api/nodes/run/plan"', body)
+        self.assertIn("node_run.plan(params)", body)
+
+
+class NodeFormCertUiTests(unittest.TestCase):
+    """前端：选"已有证书"时必须能选域名，且把选中的域名提交上去。"""
+
+    def setUp(self):
+        with open(os.path.join(WEB, "components", "NodeRun.tsx"), encoding="utf-8") as f:
+            self.src = f.read()
+
+    def test_domain_picker_exists(self):
+        self.assertIn("对外域名", self.src)
+        self.assertIn("certHost", self.src)
+        self.assertIn(".sans", self.src)
+
+    def test_selected_domain_is_submitted(self):
+        self.assertIn("cert_domain:", self.src)
+
+    def test_self_signed_domain_field(self):
+        self.assertIn("自签域名 / CN", self.src)
+        self.assertIn("cert_cn:", self.src)
+
+    def test_dry_run_preview_present(self):
+        self.assertIn("/api/nodes/run/plan", self.src)
+        self.assertIn("预览", self.src)

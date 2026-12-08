@@ -374,6 +374,10 @@ def _detect_entry(kernel: str, install_dir: str) -> dict:
                          gate["reason"], gate["fix"])
             gate["clickable"] = True
             notes.append("脚本来自源码缓存而非安装目录")
+        elif not os.path.isfile(os.path.join(os.path.dirname(kctl), os.path.basename(panel))):
+            panel_home = hy2_panel_path(kctl)
+            if panel_home:
+                notes.append(f"面板不在 kctl 同目录：执行时用 HY2_PANEL_B={panel_home} 指过去")
         return {"script": kctl, "source": kctl_src, "state": "ready",
                 "reason": "", "notes": notes, "gate": gate}
 
@@ -491,7 +495,7 @@ def _certs_dir_for(cert: dict) -> tuple[str, list[str]]:
 # --------------------------------------------------------------------------- 规划
 def plan(base_port: int, kernels: list[str], cert: dict | None,
          *, span: int = 400, occupied: set[int] | None = None,
-         server_name: str = "") -> DeployPlan:
+         server_name: str = "", cert_cn: str = "") -> DeployPlan:
     """生成部署计划（纯计算 + 只读探测，不改变任何状态）。"""
     if not role.is_server():
         raise ApiError(403, "role_mismatch", "一键部署只能在 Server 角色下执行")
@@ -569,7 +573,11 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
             kp.cert_mode = "real"
             kp.cert_path = cert.get("cert_path", "")
             kp.key_path = cert.get("key_path", "")
-            kp.cert_domain = cert.get("domain", "")
+            # 多 SAN 证书：用用户**挑中的那个域名**（不是证书主域名）
+            kp.cert_domain = (cert.get("cert_domain") or cert.get("domain") or "")
+        elif cert_cn:
+            # 自签模式：用户填的域名/CN 由内核自签时使用（目前只有 HY2 用它）
+            kp.cert_domain = cert_cn
 
         if kp.available:
             _fill_command(kp, cert_dir, cert_notes, name)
@@ -683,6 +691,68 @@ def hy2_default_masq_domain() -> str:
     return HY2_FALLBACK_MASQ_DOMAIN
 
 
+def hy2_panel_path(kctl_path: str) -> str:
+    """找 kctl 要转交的面板脚本 `hy2-panel-b.sh` → 绝对路径（找不到返回空串）。
+
+    **这是 HY2 建节点失败（RN 2026-12-08，`MISSING_DEPENDENCY`）的根因修复点。**
+    kctl.sh 自己只在这几个位置找面板：`$HY2_PANEL_B` → 自己所在目录 →
+    `/root/catmi/hy2/` → `$INSTALL_DIR` → `/opt/hysteria2/`。而 PCC 的源码缓存在
+    `/var/lib/proxy-control-center/projects/hysteria2/`，不在它的搜索范围里；
+    于是"安装目录有 kctl.sh、面板只在缓存"这种混搭在探测阶段显示 `ready`，
+    真跑起来 kctl 却必然报 `MISSING_DEPENDENCY: 缺少可用的 hy2-panel-b.sh`。
+
+    所以把面板位置**显式**通过 `HY2_PANEL_B` 传给 kctl（它的第一优先级），
+    并且优先取 kctl 同目录的那一份（同一来源，版本一致）。
+    """
+    d = os.path.dirname(kctl_path or "")
+    if d:
+        for name in HY2_PANEL:
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+    for name in HY2_PANEL:
+        p = os.path.join(source_cache(), "hysteria2", name)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def hy2_sample_config_reason(path: str = "") -> str:
+    """HY2 的**服务级**配置是不是还没被任何节点覆盖的上游样例 → 返回原因（人话）。
+
+    判据只有两条文件事实：
+      1. 没有任何生效的 `listen:` 行（上游样例里只有注释 `# listen: :443`）；
+      2. 还留着上游占位 `your.domain.net` / `your@email.com`。
+
+    命中时 hysteria 会用**内置默认 `:443`** 启动；RN 上 UDP 443 被 nginx 的
+    HTTP/3 占着，于是 `FATAL: listen udp :443: bind: address already in use`，
+    单元三秒一重启。PCC 不替用户改 `/etc/hysteria`，所以这里只**如实判定**，
+    由调用方决定"不启动 + 说清原因"。
+    """
+    p = path or os.path.join(INSTALL_DIRS["hysteria2"][1], "config.yaml")
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read(200_000)
+    except OSError:
+        text = ""
+    if not text:
+        return ""
+    body = [ln for ln in text.splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")]
+    has_listen = any(ln.split(":", 1)[0].strip() == "listen"
+                     for ln in body if ":" in ln)
+    placeholder = any(m in text for m in ("your.domain.net", "your@email.com"))
+    if has_listen and not placeholder:
+        return ""
+    why = []
+    if not has_listen:
+        why.append("没有生效的 listen 行（hysteria 会用内置默认 :443）")
+    if placeholder:
+        why.append("acme 域名还是占位值 your.domain.net")
+    return (f"服务配置 {p} 还是上游样例：" + "、".join(why)
+            + "；端口 443 若被别的服务（例如 nginx 的 HTTP/3）占着，启动会直接 FATAL")
+
+
 def _hy2_node_name(prefix: str, port: int | None) -> str:
     """默认节点名：有服务器标识就用 `<标识>-hy2`，否则 `<hy2>-<端口>`。
 
@@ -724,12 +794,16 @@ def _fill_hy2(kp: KernelPlan, server_name: str) -> None:
         kp.notes.append(f"用本机已有证书建节点：{kp.cert_path}"
                         "（--cert-mode 走内核默认 auto）")
     else:
-        dom = hy2_default_masq_domain()
+        dom = kp.cert_domain or hy2_default_masq_domain()
         argv += ["--domain", dom]
         kp.notes.append(f"没有可用证书 → 用内核自签（--domain {dom}，每节点一张证书）")
     argv += ["--json"]
     kp.argv = argv
-    kp.env = {}
+    # 面板位置显式传进去：kctl 不认 PCC 的源码缓存，混搭时只有这条路能过。
+    panel = hy2_panel_path(kp.script)
+    kp.env = {"HY2_PANEL_B": panel} if panel else {}
+    if panel and os.path.dirname(panel) != os.path.dirname(kp.script or ""):
+        kp.notes.append(f"面板取自源码缓存：{panel}（经 HY2_PANEL_B 传给 kctl）")
     kp.notes.append(f"默认节点 {kp.node_name}（端口 {port}）：不开 ECH、不开 obfs、"
                     "不开端口跳跃；建完**不自动启动**")
 

@@ -439,3 +439,77 @@ class InstallStateReflectsServiceTests(ConvergeBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Hy2SampleConfigTests(ConvergeBase):
+    """HY2 的服务级配置还是上游样例时，**不要**去启动它。
+
+    2026-12-08 RN 实测：`/etc/hysteria/config.yaml` 是 `get.hy2.sh` 落地的样例
+    （`# listen: :443` 被注释 + `your.domain.net`），于是 hysteria 用内置默认 :443
+    启动，而 UDP 443 被 nginx 的 HTTP/3 占着：
+
+        FATAL  failed to load server config
+        {"error": "invalid config: listen: listen udp :443: bind: address already in use"}
+
+    PCC 不替用户改 /etc/hysteria，所以只做两件事：判定 + 不启动 + 说清原因。
+    """
+
+    SAMPLE = ("# listen: :443\n\nacme:\n  domains:\n    - your.domain.net\n"
+              "  email: your@email.com\n")
+
+    GOOD = "listen: :44300\nacme:\n  domains:\n    - real.example.com\n"
+
+    def _write_hysteria_conf(self, body: str) -> str:
+        d = tempfile.mkdtemp(prefix="pcc-hy2conf-")
+        path = os.path.join(d, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        return path
+
+    def test_sample_config_is_detected(self):
+        from pcc import batch
+        path = self._write_hysteria_conf(self.SAMPLE)
+        why = batch.hy2_sample_config_reason(path)
+        self.assertIn("上游样例", why)
+        self.assertIn("443", why)
+
+    def test_real_config_is_not_flagged(self):
+        from pcc import batch
+        self.assertEqual(batch.hy2_sample_config_reason(
+            self._write_hysteria_conf(self.GOOD)), "")
+
+    def test_converge_skips_start_and_says_why(self):
+        self.write_unit("hysteria-server.service")
+        self.write_unit("hysteria-server@.service")
+        self._write_hysteria_conf(self.SAMPLE)
+        from pcc import batch
+        fake = FakeSystemd(unit="hysteria-server.service")
+        with mock.patch.object(self.ki, "_systemctl", fake), \
+             mock.patch.object(batch, "hy2_sample_config_reason",
+                               lambda *a, **k: batch_why()):
+            out = self.ki.converge_service("hysteria2", "server")
+        self.assertEqual(fake.did("start"), [], "样例配置上不许真的去启动单元")
+        self.assertTrue(out["judged"])
+        self.assertTrue(out["skipped_start"], out)
+        self.assertIn("样例", out["skipped_start"])
+        self.assertFalse(any(str(a).startswith("start ") for a in out["actions"]),
+                         f"不该尝试启动：{out['actions']}")
+        self.assertTrue(out["suggestion"])
+
+    def test_converge_starts_when_config_is_real(self):
+        self.write_unit("hysteria-server.service")
+        self.write_unit("hysteria-server@.service")
+        from pcc import batch
+        fake = FakeSystemd(unit="hysteria-server.service")
+        with mock.patch.object(self.ki, "_systemctl", fake), \
+             mock.patch.object(batch, "hy2_sample_config_reason", lambda *a, **k: ""):
+            out = self.ki.converge_service("hysteria2", "server")
+        self.assertTrue(fake.did("start"), "配置正常时应该真的启动")
+        self.assertEqual(out["skipped_start"], "")
+        self.assertTrue(any(str(a).startswith("start hysteria-server.service")
+                            for a in out["actions"]), out["actions"])
+
+
+def batch_why():
+    return ("服务配置 /etc/hysteria/config.yaml 还是上游样例："
+            "没有生效的 listen 行（hysteria 会用内置默认 :443）")

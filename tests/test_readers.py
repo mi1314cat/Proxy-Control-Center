@@ -138,3 +138,164 @@ class SystemInfoTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MihomoPhantomNodeTests(unittest.TestCase):
+    """2026-12-08 RN 事故回归：18 个 listener 被数成 52 个节点。
+
+    真实原因有两条，两条都必须钉住：
+      1. `_yaml_listeners` 把 listener 内部的**嵌套列表**（users / alpn / short-id）
+         当成了新 item，一个 listener 被劈成两三个，多出来的孤儿 dict 没有
+         name/type/port —— 后面被当成"节点"（RN 上 16 个幻影）。
+      2. 统计时拿**文件名主干**去和**显示名**比，永远比不中，于是 config.d/ 里的
+         同一批节点被再数一遍（RN 上 +18）。
+    """
+
+    CONFIG = """\
+mixed-port: 0
+listeners:
+- name: 🇺🇸 M-VLESS01-REALITY
+  type: vless
+  listen: 0.0.0.0
+  port: 20000
+  network: tcp
+  tls: true
+  reality-config:
+    dest: mensura.cdn-apple.com:443
+    short-id:
+      - 5f6ba8f535135078
+  users:
+    - uuid: 11111111-2222-3333-4444-555555555555
+      flow: xtls-rprx-vision
+- name: 🇺🇸 M-VLESS02-TLS-WS
+  type: vless
+  port: 20006
+  network: ws
+  ws-path: /wss-2fe1e6d8
+  certificate: /var/lib/proxy-control-center/certs/node-b.example/cert.pem
+  private-key: /var/lib/proxy-control-center/certs/node-b.example/key.pem
+  alpn:
+    - h2
+    - http/1.1
+  users:
+    - uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+- name: 🇺🇸 M-Trojan01-REALITY
+  type: trojan
+  port: 20003
+  password: secret
+  reality-config:
+    dest: mensura.cdn-apple.com:443
+    short-id:
+      - 5f6ba8f535135078
+proxy-groups: []
+rules:
+  - MATCH,DIRECT
+"""
+
+    #: 片段文件与 config.yaml 用**同一批名字**（RN 实测就是一模一样）
+    #: 形态与 RN 现场的 config.d/*.yaml 一致：`listeners:` 顶格、项缩进两个空格
+    FRAGMENTS = {
+        "vless-01.yaml": """\
+# 由 all.sh 一键生成
+listeners:
+  - name: 🇺🇸 M-VLESS01-REALITY
+    type: vless
+    listen: "0.0.0.0"
+    port: 20000
+    users:
+      - uuid: 11111111-2222-3333-4444-555555555555
+        flow: xtls-rprx-vision
+""",
+        "vless-02.yaml": """\
+listeners:
+  - name: 🇺🇸 M-VLESS02-TLS-WS
+    type: vless
+    port: 20006
+""",
+        "trojan-01.yaml": """\
+listeners:
+  - name: 🇺🇸 M-Trojan01-REALITY
+    type: trojan
+    port: 20003
+""",
+    }
+
+    def _root(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        os.makedirs(os.path.join(d, "conf", "config.d"), exist_ok=True)
+        with open(os.path.join(d, "conf", "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write(self.CONFIG)
+        for name, body in self.FRAGMENTS.items():
+            with open(os.path.join(d, "conf", "config.d", name), "w",
+                      encoding="utf-8") as fh:
+                fh.write(body)
+        return d
+
+    def test_security_and_transport_come_from_fields(self):
+        """安全/传输不能只看 type：TLS-WS 的 vless 不是 reality，REALITY 的 trojan 不是 tls。"""
+        items = {i.get("name"): i for i in readers._yaml_listeners(self.CONFIG)}
+        vless_reality = items["🇺🇸 M-VLESS01-REALITY"]
+        self.assertEqual(readers._mihomo_listener_meta(vless_reality)[2], "reality")
+        vless_ws = items["🇺🇸 M-VLESS02-TLS-WS"]
+        proto, transport, security = readers._mihomo_listener_meta(vless_ws)
+        self.assertEqual((proto, transport, security), ("vless", "ws", "tls"))
+        trojan = items["🇺🇸 M-Trojan01-REALITY"]
+        self.assertEqual(readers._mihomo_listener_meta(trojan)[2], "reality")
+
+    def test_fragment_shape_is_parsed(self):
+        """片段文件是「listeners: + 缩进两项」的形态，必须解析出 1 个 listener。"""
+        items = readers._yaml_listeners(self.FRAGMENTS["vless-01.yaml"])
+        self.assertEqual(len(items), 1, items)
+        self.assertEqual(items[0].get("name"), "🇺🇸 M-VLESS01-REALITY")
+        self.assertEqual(items[0].get("port"), "20000")
+
+    def test_nested_lists_do_not_split_a_listener(self):
+        items = readers._yaml_listeners(self.CONFIG)
+        self.assertEqual([i.get("name") for i in items],
+                         ["🇺🇸 M-VLESS01-REALITY", "🇺🇸 M-VLESS02-TLS-WS",
+                          "🇺🇸 M-Trojan01-REALITY"])
+        # 嵌套 users / short-id / alpn 里的键不能被写进 listener 的字段
+        for it in items:
+            self.assertTrue(it.get("type"), it)
+            self.assertTrue(it.get("port"), it)
+
+    def test_no_phantom_listeners(self):
+        items = readers._yaml_listeners(self.CONFIG)
+        self.assertFalse([i for i in items if not i.get("name")])
+
+    def _probe(self, d):
+        """在假安装目录上跑真正的 probe_mihomo（只替换安装目录常量）。"""
+        old = readers.MIHOMO_SERVER_DIRS
+        readers.MIHOMO_SERVER_DIRS = [d]
+        self.addCleanup(setattr, readers, "MIHOMO_SERVER_DIRS", old)
+        return readers.probe_mihomo("server")
+
+    def test_fragments_are_not_double_counted(self):
+        """同一批名字出现在 config.yaml 与 config.d/ 时，只能算一次。"""
+        rep = self._probe(self._root())
+        self.assertEqual(len(rep.nodes), 3, [n.get("name") for n in rep.nodes])
+        self.assertEqual(sorted(n.get("name") for n in rep.nodes),
+                         ["🇺🇸 M-Trojan01-REALITY", "🇺🇸 M-VLESS01-REALITY",
+                          "🇺🇸 M-VLESS02-TLS-WS"])
+
+    def test_fragment_only_node_is_kept(self):
+        """片段里**新**名字（config.yaml 没有的）仍要保留 —— 修 bug 不能把真节点丢掉。"""
+        d = self._root()
+        with open(os.path.join(d, "conf", "config.d", "anytls-01.yaml"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("listeners:\n  - name: 🇺🇸 M-AnyTLS01-TLS\n"
+                     "    type: anytls\n    port: 20013\n")
+        rep = self._probe(d)
+        names = [n.get("name") for n in rep.nodes]
+        self.assertEqual(len(names), 4, names)
+        self.assertIn("🇺🇸 M-AnyTLS01-TLS", names)
+
+    def test_unparsable_fragment_is_not_a_node(self):
+        d = self._root()
+        with open(os.path.join(d, "conf", "config.d", "broken.yaml"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("# 空片段：以前会伪造一个叫 broken 的节点\n")
+        rep = self._probe(d)
+        self.assertNotIn("broken", [n.get("name") for n in rep.nodes])
+        self.assertEqual(len(rep.nodes), 3)

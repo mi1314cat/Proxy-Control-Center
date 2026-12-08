@@ -321,7 +321,7 @@ class SourceWiringTest(unittest.TestCase):
         # 空态 + "我会怎么配" + 支持/不支持清单都要在界面上
         self.assertIn("还没有出站与规则", comp)
         self.assertIn("我会怎么配", comp)
-        self.assertIn("这个内核支持什么出口", comp)
+        self.assertIn("HY2 内核支持什么出口", comp)
 
 
 class WorkspaceInformationArchitectureTest(unittest.TestCase):
@@ -335,7 +335,7 @@ class WorkspaceInformationArchitectureTest(unittest.TestCase):
         self.src = _read(WEB, "pages", "KernelWorkspace.tsx")
 
     def test_install_and_update_are_split_into_three_blocks(self):
-        for title in ("① 这个内核", "② 内核工具（kctl）", "③ PCC 自身"):
+        for title in ("① ${kname(", "② 内核工具（kctl）", "③ PCC 自身"):
             self.assertIn(title, self.src, f"缺区块标题：{title}")
         # ③ 必须自己说清"不影响内核"
         self.assertIn("不影响内核", self.src)

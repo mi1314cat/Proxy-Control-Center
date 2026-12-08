@@ -1,7 +1,7 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import activity, lan, oplog, readers, role as role_mod, util
+from . import activity, lan, oplog, prefs as prefs_mod, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -25,6 +25,20 @@ def _share_health_safe(ctx: Ctx) -> dict:
         return {"ok": True, "detail": res}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+
+
+def _effective_public_url(db) -> tuple[str, str]:
+    """对外地址的生效值 + 来源：settings（设置里填的）> env（启动环境变量）> auto。"""
+    try:
+        configured = (prefs_mod.site_info(db).get("public_url") or "").strip()
+    except Exception:  # noqa: BLE001 —— 读设置失败不能把系统信息整体打挂
+        configured = ""
+    if configured:
+        return configured, "settings"
+    env_value = (CONFIG.public_base_url or "").strip()
+    if env_value:
+        return env_value, "env"
+    return "", "auto"
 
 
 def register(router, ctx: Ctx) -> None:
@@ -432,7 +446,13 @@ def register(router, ctx: Ctx) -> None:
             "server": {
                 "version": __import__("pcc.version", fromlist=["build_info"]).build_info(),
                 "bind": CONFIG.bind, "port": CONFIG.port,
-                "public_base_url": CONFIG.public_base_url,
+                # 对外地址的**生效值**：设置页写的是 DB 里的 site.public_url，
+                # 而 CONFIG.public_base_url 是启动时的环境变量。以前两个字段分别
+                # 喂给「站点地址」卡（可编辑）和「控制中心」卡（只读 KV），
+                # 于是同一个"对外地址"上下各显示一个、还经常不一样（用户反馈）。
+                # 这里统一报生效值，并带上来源，UI 不再出现两个互相矛盾的数字。
+                "public_base_url": _effective_public_url(ctx.db)[0],
+                "public_url_source": _effective_public_url(ctx.db)[1],
                 "data_dir": CONFIG.data_dir,
                 "db_size": os.path.getsize(CONFIG.db_path) if os.path.exists(CONFIG.db_path) else 0,
                 "disk_total": du.total, "disk_free": du.free,

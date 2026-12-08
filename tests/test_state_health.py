@@ -241,7 +241,7 @@ class HealthCardUiTest(unittest.TestCase):
           return m.unfinishedBanner({ title: '卸载 Xray 服务端', state: 'interrupted',
                                       running: false, startedAt: 1796642336 })
         """)
-        self.assertEqual(out["title"], "上次操作（卸载 Xray 服务端）未完成，终端已断开")
+        self.assertEqual(out["title"], "上次操作（卸载 Xray 服务端）未完成，控制台已断开")
         self.assertEqual(out["tone"], "bad")
 
     def test_running_banner_does_not_claim_disconnected(self):

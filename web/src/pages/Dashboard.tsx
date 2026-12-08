@@ -191,8 +191,8 @@ export default function Dashboard() {
             <QuickAction to="/sharing" icon={<Share2 size={16} />} title="分享管理"
               desc="独立分享服务（只读索引）" />
           )}
-          <QuickAction to="/console" icon={<TerminalSquare size={16} />} title="原生菜单 / 终端"
-            desc="复杂操作用真实 PTY" />
+          <QuickAction to="/console" icon={<TerminalSquare size={16} />} title="原生菜单 / 控制台"
+            desc="复杂操作用真实命令行" />
         </div>
       </section>
 

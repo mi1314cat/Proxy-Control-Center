@@ -1,14 +1,14 @@
 /** 「简单操作」的**唯一**前端判定：启动 / 停止 / 重启按钮点下去之后干什么。
  *
  *  用户原话（PCC 2.1 · 2026-12-07）：
- *    "我点击启动，感觉它直接调用了终端，这种简单操作就尽量给个提示就好，不要去终端。
- *     可以有个启动动画，但去终端是多此一举。"
+ *    "我点击启动，感觉它直接调用了控制台，这种简单操作就尽量给个提示就好，不要去控制台。
+ *     可以有个启动动画，但去控制台是多此一举。"
  *
  *  所以这里的规则只有三条：
  *    1. `service.start|stop|restart`（含 `.client`）**永远**走直连接口
  *       `POST /api/kernels/<id>/service`，按钮内联转圈，结果用 toast 说清；
  *    2. 失败 toast 带「查看日志」→ 工作区日志 Tab（`/cores/<id>?tab=logs`），
- *       不把用户丢进终端；
+ *       不把用户丢进控制台；
  *    3. 「原生菜单」是一个**独立**入口（`consoleUrl(menuTarget(...))` 拼出来的
  *       `intent=menu` 直达链接），与启停无关，不许和启停按钮揉在一起
  *       （那是给需要内核原生菜单的人用的）。
@@ -43,7 +43,7 @@ export function serviceOpOf(actionId: string | null | undefined): ServiceOp | nu
   return m ? (m[1] as ServiceOp) : null
 }
 
-/** 这个动作是不是「简单操作」（启停），要直连而不是开终端/任务抽屉。 */
+/** 这个动作是不是「简单操作」（启停），要直连而不是开控制台/任务抽屉。 */
 export function isServiceOp(actionId: string | null | undefined): boolean {
   return serviceOpOf(actionId) !== null
 }

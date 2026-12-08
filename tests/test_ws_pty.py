@@ -140,7 +140,13 @@ class WebSocketPtyE2ETests(unittest.TestCase):
                           PCC_ROOT=ROOT, PCC_MANIFESTS=mandir,
                           PCC_ROLE="server",
                           PCC_TLS_CERT="", PCC_TLS_KEY="")
-        for mod in [m for m in list(sys.modules) if m == "main" or m.startswith("pcc.")]:
+        # 连 `pcc` 包本身一起清掉：只删 `pcc.*` 子模块会留下半清除的包对象，
+        # `from pcc.config import CONFIG` 可能拿回**上一轮**（PCC_ROLE 为空时导入的）
+        # 模块，于是 main.build() 报 "invalid PCC_ROLE=''" 并 SystemExit(4) ——
+        # 这个 SystemExit 在 setUpClass 里会直接杀掉整个 unittest 进程，
+        # 一次顺序变化就把全量结果全吃掉（2026-12-08 复现）。
+        for mod in [m for m in list(sys.modules)
+                    if m == "main" or m == "pcc" or m.startswith("pcc.")]:
             del sys.modules[mod]
         import main as M  # noqa: E402
         cls.ctx = M.build()

@@ -51,8 +51,8 @@ from .config import CONFIG
 
 #: 与 batch.py / api_deploy.py 同一个四核清单与顺序
 KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
-KERNEL_LABEL = {"xray": "Xray", "mihomo": "Mihomo",
-                "sing-box": "Sing-box", "hysteria2": "Hysteria2"}
+KERNEL_LABEL = {"xray": "X 内核", "mihomo": "M 内核",
+                "sing-box": "SB 内核", "hysteria2": "HY2 内核"}
 ROLES = ("server", "client")
 
 #: 每个内核安装后的落点（readers.py 的探测目录；默认值取自内核仓库的安装器）
@@ -534,7 +534,7 @@ def converge_service(kernel: str, role: str,
         "exec_exists": None, "installed": True, "enabled": None, "running": None,
         "listening": None, "listen_ports": [], "active_state": "", "sub_state": "",
         "main_pid": 0, "actions": [], "detail": "", "suggestion": "", "ok": False,
-        "template": "",
+        "template": "", "skipped_start": "",
     }
     if not has_systemd():
         out["detail"] = "本机没有 systemd（/run/systemd/system 不存在），服务与开机自启判不了"
@@ -595,6 +595,23 @@ def converge_service(kernel: str, role: str,
 
     # ---- ② 启动 + 轮询 active/MainPID（稳定 1.5s）
     out.update(judged=True)
+    # HY2 特例：服务级 `/etc/hysteria/config.yaml` 还是上游样例（listen 被注释 + acme
+    # 占位域名）时，启动必然 `FATAL: listen udp :443: bind: address already in use`
+    # （RN：443 被 nginx 的 HTTP/3 占着）。PCC 不替用户改 /etc/hysteria，所以这里
+    # **明确不启动**并把原因说清 —— 不制造一次假的"启动失败/重启循环"。
+    # 已经建出节点实例（hysteria-server@<node>）的不在此列：实例用的是节点自己的
+    # yaml，端口由 kctl 挑，和这份样例配置无关。
+    if start and kernel == "hysteria2" and role == "server" and not instances:
+        from . import batch as batchmod
+        why = batchmod.hy2_sample_config_reason()
+        if why:
+            out.update(judged=True, running=False, listening=None, skipped_start=why,
+                       detail=why,
+                       suggestion=("先建一个节点（节点配置里带自己的 listen 端口），"
+                                   "再用「启动节点」跑 hysteria-server@<节点>；"
+                                   "要用单实例服务的话，请按内核对样例配置填 listen 与证书"))
+            out["actions"].append("skip start（服务配置还是上游样例，启动会用内置 :443）")
+            return out
     if start:
         code, text = _systemctl("start", unit, timeout=60)
         say(f"systemctl start {unit} → rc={code}")

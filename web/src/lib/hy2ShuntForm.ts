@@ -85,7 +85,7 @@ export function checkOutboundForm(form: OutboundForm): string[] {
   const tag = checkTag(form.tag, { what: '出站名' })
   if (!tag.ok) out.push(tag.reason)
   if (form.type !== 'socks5' && form.type !== 'http') {
-    out.push('出站类型只能选 socks5 或 http（这个内核没有别的出站协议）')
+    out.push('出站类型只能选 socks5 或 http（HY2 内核没有别的出站协议）')
   }
   const addr = (form.addr ?? '').trim()
   if (!addr) out.push('代理地址（addr）必须填：socks5/http 的主机名或 IP')

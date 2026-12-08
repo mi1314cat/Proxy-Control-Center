@@ -830,7 +830,7 @@ function KernelLogsPanel() {
           </button>
           <button className="btn-danger-ghost btn-sm" onClick={() => {
             const src = sources.find((s) => s.id === sourceId) || sources[0]
-            if (!src) { push('err', '这个内核没有可清空的日志来源'); return }
+            if (!src) { push('err', '没有可清空的日志来源'); return }
             setClearing({ source: src }); setAckClear(false)
           }} disabled={!sources.length}>
             <Eraser size={13} /> 清空
@@ -852,7 +852,7 @@ function KernelLogsPanel() {
             <tbody>
               {sources.length === 0 && (
                 <tr><td className="td text-[11px] text-muted" colSpan={6}>
-                  这个内核在本机没有找到日志来源（可能没安装，或它不写日志）
+                  本机没有找到它的日志来源（可能没安装，或它不写日志）
                 </td></tr>
               )}
               {sources.map((s) => (
@@ -1078,7 +1078,7 @@ function LanPanel() {
 
             {e.inbounds.length === 0 ? (
               <div className="text-[11px] text-muted">
-                {e.installed ? '这个内核当前没有任何入站端口' : '未安装，因此没有端口可显示'}
+                {e.installed ? '当前没有任何入站端口' : '未安装，因此没有端口可显示'}
               </div>
             ) : (
               <div className="table-wrap">

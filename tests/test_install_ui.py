@@ -83,7 +83,7 @@ class KernelInstallNoNavigationTests(unittest.TestCase):
 
     def test_ui_has_progress_failure_and_fragile_markers(self):
         for text in ("未开始", "安装中", "成功", "失败", "重试", "展开日志",
-                     "PTY 自动驱动（脆弱）", "查看详情"):
+                     "自动应答", "查看详情"):
             with self.subTest(text=text):
                 self.assertIn(text, self.src)
 

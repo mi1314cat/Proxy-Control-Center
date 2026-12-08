@@ -23,8 +23,9 @@ import {
   type ServiceOp, type ServiceOpResult,
 } from '../lib/serviceOps'
 import {
-  Badge, Card, CardHeader, EmptyState, Field, KV, PageHeader, ProjectMark,
+  Badge, Card, CardHeader, EmptyState, Field, Help, KV, PageHeader, ProjectMark,
   RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal, Progress,
+  type HelpSpec,
 } from '../components/ui'
 import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
 import {
@@ -113,7 +114,7 @@ interface DangerSpec {
   /** 不会动什么 */
   keep: string[]
   action: ActionDef
-  /** 交给内核自己的执行入口（PTY 会跳网页终端）时的一句说明 */
+  /** 交给内核自己的执行入口（PTY 会跳控制台）时的一句说明 */
   how?: string
 }
 
@@ -194,6 +195,11 @@ function excludeQuickVerbs(list: ActionDef[]): ActionDef[] {
 }
 
 /* ---------------------------------------------------------------- 危险动作的文案 */
+/** 具体内核名（X 内核 / M 内核 / SB 内核 / HY2 内核）：界面上一律写名字，不写"这个内核"。 */
+function kname(projectId: string, fallback = ''): string {
+  return KERNEL_LABEL[projectId] ?? (fallback || projectId)
+}
+
 type DangerKind = 'stop' | 'update' | 'uninstall'
 
 interface DangerCtx {
@@ -235,7 +241,7 @@ function buildDanger(kind: DangerKind, action: ActionDef, c: DangerCtx): DangerS
         '节点与证书：PCC 不写配置目录，也不会删文件',
         'PCC 自身（③）和 kctl.sh（②）都不在这个动作里 —— 更新内核不等于更新 PCC',
       ],
-      how: '会打开网页终端执行内核自己的更新菜单（PCC 不代跑、不预填答案）',
+      how: '会打开控制台执行内核自己的更新菜单（PCC 不代跑、不预填答案）',
     }
   }
   const builtin = (action as ActionDef & { exec_kind?: string }).exec_kind === 'builtin'
@@ -246,7 +252,7 @@ function buildDanger(kind: DangerKind, action: ActionDef, c: DangerCtx): DangerS
     what: [
       builtin
         ? 'PCC 先自动打包备份，再调用内核自己的卸载入口，最后逐条清掉内核脚本留下的残留'
-        : '由内核自己的卸载脚本删除这个内核（下一步在网页终端里还会再确认一次）',
+        : '由内核自己的卸载脚本删除它（下一步在控制台里还会再确认一次）',
       ...(action.impact?.deletes ?? []),
     ],
     keep: action.impact?.keeps?.length
@@ -254,8 +260,8 @@ function buildDanger(kind: DangerKind, action: ActionDef, c: DangerCtx): DangerS
       : ['PCC 自身与其它内核', '本机的 kctl.sh（② 内核工具）'],
     how: builtin
       ? '确认后立即创建任务：备份 → 内核自己的卸载入口 → 追加清理 → 验证单元与 failed 列表；'
-        + '全程写进任务日志，不需要网页终端'
-      : '会打开网页终端，脚本会再列一遍清单并要求输入确认字样；PCC 不做任何删除',
+        + '全程写进任务日志，不需要控制台'
+      : '会打开控制台，脚本会再列一遍清单并要求输入确认字样；PCC 不做任何删除',
   }
 }
 
@@ -341,8 +347,8 @@ function quickActionsFor(o: {
   const restart = find('service.restart')
   const update = o.actions.find((a) => a.id === 'core.update_kernel') ?? null
   const why = (a: ActionDef | null, what: string): string => {
-    if (o.readonly) return '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'
-    if (!o.installed) return `还没安装：先在上面 ①「这个内核」里点「安装」，装好才有${what}`
+    if (o.readonly) return 'PCC 里为只读：请通过 SSH 用内核自己的菜单管理'
+    if (!o.installed) return `还没安装：先在上面 ①「内核本体」里点「安装」，装好才有${what}`
     if (!a) return `内核清单没有登记「${what}」入口（清单未登记就不能假装能执行）`
     return ''
   }
@@ -354,7 +360,7 @@ function quickActionsFor(o: {
     { id: 'restart', label: '重启', icon: RotateCw, action: restart, reason: why(restart, '重启服务'),
       danger: null },
     { id: 'update', label: '更新内核', icon: ArrowUpCircle, action: update,
-      reason: o.readonly ? '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'
+      reason: o.readonly ? 'PCC 里为只读：请通过 SSH 用内核自己的菜单管理'
         : !update
           ? (o.role === 'client'
             ? '客户端角色没有独立的「更新内核」入口：客户端内核随服务端一起更新'
@@ -372,7 +378,7 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
                           busy, onRun, onAskDanger }:
   { role: 'server' | 'client'; installed: boolean; status: string
     actions: ActionDef[]; readonly: boolean; menuHref: string
-    /** 正在直连执行的动词（null = 空闲）：按钮内联转圈，**不开终端** */
+    /** 正在直连执行的动词（null = 空闲）：按钮内联转圈，**不开控制台** */
     busy: ServiceOp | null
     onRun: (a: ActionDef) => void
     onAskDanger: (kind: DangerKind, a: ActionDef) => void }) {
@@ -388,7 +394,7 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
         <span className="mx-1 h-4 w-px bg-line" />
         {items.map((it) => {
           // 简单操作（启动/停止/重启）走直连：按钮内联转圈 + toast，
-          // 不再跳 `/console`（用户原话：这种操作"去终端是多此一举"）。
+          // 不再跳 `/console`（用户原话：这种操作"去控制台是多此一举"）。
           const op = serviceOpOf(it.action?.id ?? null)
           const busyHere = !!op && busy === op
           const otherBusy = !!op && busy !== null && !busyHere
@@ -407,7 +413,7 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
                   : 'btn-outline btn-sm'
           const title = it.reason
             || (it.id === 'menu'
-              ? `进入本机 ${role === 'client' ? '客户端' : '服务端'}的原生菜单（PCC 已按角色部署，不用在终端里再选）`
+              ? `进入本机 ${role === 'client' ? '客户端' : '服务端'}的原生菜单（PCC 已按角色部署，不用在控制台里再选）`
               : it.id === 'update'
                 ? '调用内核自己的更新入口；当前版本 → 最新版本由内核脚本决定（PCC 不指定版本号）'
                 : it.danger ? `执行前会先展示影响预览并二次确认` : it.action?.title || '')
@@ -449,7 +455,7 @@ function DangerModal({ spec, onClose, onConfirm }:
           onClick={() => { onConfirm(spec.action); onClose() }}>
           {spec.danger
             ? ((spec.action as ActionDef & { exec_kind?: string }).exec_kind === 'builtin'
-                ? '确认卸载（先自动备份）' : '去原生终端卸载')
+                ? '确认卸载（先自动备份）' : '去原生菜单卸载')
             : '确认执行'}
         </button>
       </>}>
@@ -571,7 +577,7 @@ export default function KernelWorkspace() {
   const [tab, setTab] = useState<TabId>('overview')
   /** 失败 toast 的「查看日志」落在 `/cores/<id>?tab=logs`：深链直接切到日志 Tab。 */
   const [searchParams] = useSearchParams()
-  /** 正在直连执行的启停动词（null = 空闲）。**不走任务抽屉、不开终端**。 */
+  /** 正在直连执行的启停动词（null = 空闲）。**不走任务抽屉、不开控制台**。 */
   const [svcBusy, setSvcBusy] = useState<ServiceOp | null>(null)
   const [project, setProject] = useState<ProjectDef | null>(null)
   const [core, setCore] = useState<CoreState | null>(null)
@@ -581,7 +587,7 @@ export default function KernelWorkspace() {
   const [runner, setRunner] = useState<ActionDef | null>(null)
   const [panel, setPanel] = useState<PanelInfo | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
-  /** 交互式（PTY）动作的 id 集合：这些动作不能进任务队列，只能开网页终端。
+  /** 交互式（PTY）动作的 id 集合：这些动作不能进任务队列，只能开控制台。
    *  清单的 to_public() 不暴露 exec，所以用既有的 /api/pty/actions 取这份名单。 */
   const [ptyIds, setPtyIds] = useState<Set<string>>(new Set())
   /** ② 内核工具(kctl) 的只读状态：`GET /api/kernels/cli` 里本内核那一条。
@@ -593,7 +599,7 @@ export default function KernelWorkspace() {
   /** 危险动作的一次性确认（停止 / 更新内核 / 卸载共用同一个弹窗） */
   const [danger, setDanger] = useState<DangerSpec | null>(null)
   /** 「更新内核」弹窗（备份 → 校验 → 预检 → 重启 → 验证 → 失败自动回退）。
-   *  只有 HY2 走这条路：它的 kctl 声明了 server.upgrade；其它内核点了仍是原来的终端/菜单。 */
+   *  只有 HY2 走这条路：它的 kctl 声明了 server.upgrade；其它内核点了仍是原来的控制台/菜单。 */
   const [upgradeOpen, setUpgradeOpen] = useState(false)
   /** "这条命令要在机器上执行"的说明弹窗（重新分发 kctl / 更新 PCC） */
   const [cmdSpec, setCmdSpec] = useState<CommandSpec | null>(null)
@@ -739,11 +745,11 @@ export default function KernelWorkspace() {
     return withParams.length ? withParams : list
   }, [])
 
-  /** 交互式动作 → 网页终端（那里有真 TTY，服务端还会强制 confirm=<action_id>）；
+  /** 交互式动作 → 控制台（那里有真 TTY，服务端还会强制 confirm=<action_id>）；
    *  非交互动作 → 既有的任务弹窗。两条路各自保留确认机制，互不绕过。
    *
    *  两个"不能再错"的地方（都是用户实际踩过的）：
-   *   1. **跳终端必须带 `intent=menu`**：不带的话 NodeConsole 会退回"先选主机 / 项目 /
+   *   1. **跳控制台必须带 `intent=menu`**：不带的话 NodeConsole 会退回"先选主机 / 项目 /
    *      角色 / 菜单"的普通模式，用户点一下就以为又回到了原点。URL 一律由
    *      `consoleUrl()` 拼（`lib/consoleNav.ts`），不在页面里手写字符串。
    *   2. **HY2 的建节点不在这里**：走 Web 表单（切 `hy2nodes` Tab）。放在 `runAction`
@@ -752,10 +758,10 @@ export default function KernelWorkspace() {
    */
   /** 简单操作（启动 / 停止 / 重启）的**唯一**执行入口：直连 + 内联 spinner + toast。
    *
-   *  用户原话："我点击启动，感觉它直接调用了终端，这种简单操作就尽量给个提示就好，
-   *  不要去终端。可以有个启动动画，但去终端是多此一举。"
+   *  用户原话："我点击启动，感觉它直接调用了控制台，这种简单操作就尽量给个提示就好，
+   *  不要去控制台。可以有个启动动画，但去控制台是多此一举。"
    *
-   *  所以这里**不**派发任务（任务抽屉就是用户眼里的终端）、**不**跳 `/console`：
+   *  所以这里**不**派发任务（任务抽屉就是用户眼里的控制台）、**不**跳 `/console`：
    *    * 点下去按钮自己转圈（`svcBusy`），全部服务动词在此期间置灰防连点；
    *    * 成功 → toast 说清单元与真实状态（`unit active`）；
    *    * 失败 → toast 带内核/systemd 原文首行 + 「查看日志」→ 工作区日志 Tab；
@@ -777,7 +783,7 @@ export default function KernelWorkspace() {
       const detail = (e as { detail?: unknown }).detail
       const res = (detail && typeof detail === 'object' ? detail : null) as ServiceOpResult | null
       const t = serviceToast(op, kernelLabel, res, e, projectId)
-      // 失败**不**把用户丢进终端：给一句原文 + 一个「查看日志」的落点
+      // 失败**不**把用户丢进控制台：给一句原文 + 一个「查看日志」的落点
       // （`?tab=logs` 深链 → 工作区日志 Tab，见上面的 searchParams effect）
       push(t.kind, t.msg, t.logLabel ? { label: t.logLabel, to: t.logUrl } : undefined)
     } finally {
@@ -786,13 +792,13 @@ export default function KernelWorkspace() {
     }
   }, [project, projectId, currentRole, push, load])
 
-  /** 所有动作的**分派点**：服务动词直连，交互式动作进网页终端，其余进任务抽屉。
+  /** 所有动作的**分派点**：服务动词直连，交互式动作进控制台，其余进任务抽屉。
    *
    *  服务动词放在 pty 判定**之前**（顺序很重要）：即使某天清单把
-   *  `service.start` 标成 pty，也不会因此把"启动一下"退回终端。
+   *  `service.start` 标成 pty，也不会因此把"启动一下"退回控制台。
    */
   const runAction = (a: ActionDef) => {
-    if (readonly) { push('err', '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'); return }
+    if (readonly) { push('err', 'PCC 里为只读：请通过 SSH 用内核自己的菜单管理'); return }
     // HY2 更新内核：从「原生功能」Tab 的动作列表直接点也是同一件事（同 askDanger 的分流）
     if (projectId === 'hysteria2' && a.id === 'core.update_kernel') { setUpgradeOpen(true); return }
     if (nodeCreateGoesToForm(projectId, a.id)) { setTab(HY2_NODE_FORM_TAB as TabId); return }
@@ -808,10 +814,10 @@ export default function KernelWorkspace() {
    *
    *  为什么抽出来：HY2 的建节点有 Web 表单（走 kctl，带默认值与校验），点「添加节点」
    *  或协议行的「创建」都该切到 `hy2nodes` Tab；两处各写一份必然漂移 —— 上一轮只修了
-   *  `NodesTab`，用户在「协议」Tab 点「创建」还是掉进终端，就是这个原因。
+   *  `NodesTab`，用户在「协议」Tab 点「创建」还是掉进控制台，就是这个原因。
    */
   const openNodeCreate = useCallback((a?: ActionDef | null) => {
-    if (readonly) { push('err', '这个内核在 PCC 中为只读，请通过 SSH 用内核自己的菜单管理'); return }
+    if (readonly) { push('err', 'PCC 里为只读：请通过 SSH 用内核自己的菜单管理'); return }
     if (nodeCreateGoesToForm(projectId, a?.id ?? null)) {
       setTab(HY2_NODE_FORM_TAB as TabId)
       return
@@ -837,7 +843,7 @@ export default function KernelWorkspace() {
 
   /** 危险动作的二次确认：**一个**入口，顶部操作条与 ① 都调它。
    *
-   *  ⚠ HY2 的「更新内核」是例外：它不再是"跳终端点菜单"，而是 PCC 的一键升级
+   *  ⚠ HY2 的「更新内核」是例外：它不再是"跳控制台点菜单"，而是 PCC 的一键升级
    *  （备份→校验→预检→重启→验证→失败自动回退，走 `/api/kernels/<p>/upgrade`）。
    *  在这里分流（而不是改每个按钮），保证顶部操作条与 ① 两个入口行为一致、
    *  且**不会**先弹一个通用确认再弹一个升级预览（两次确认=用户骂的那种）。 */
@@ -855,7 +861,7 @@ export default function KernelWorkspace() {
   if (err) {
     return (
       <Card className="p-6">
-        <div className="text-[13px] font-medium text-danger">无法打开该内核</div>
+        <div className="text-[13px] font-medium text-danger">无法打开内核</div>
         <div className="mt-1 text-[12px] text-muted">{err}</div>
         <Link to="/cores" className="btn-outline btn-sm mt-3"><ChevronLeft size={13} /> 返回内核列表</Link>
       </Card>
@@ -899,12 +905,12 @@ export default function KernelWorkspace() {
             </button>
             {panel?.url ? (
               <a className="btn-outline btn-sm" href={panel.url} target="_blank" rel="noreferrer"
-                title="该内核自带的 Web 管理界面（浏览器里打开，与 PCC 的角色无关）">
+                title="内核自带的 Web 管理界面（浏览器里打开，与 PCC 的角色无关）">
                 <ExternalLink size={13} /> Web 面板
               </a>
             ) : panel ? (
               <button className="btn-outline btn-sm opacity-60" disabled
-                title={panel.reason || '该内核未启用原生 Web 面板'}>
+                title={panel.reason || '内核未启用原生 Web 面板'}>
                 <ExternalLink size={13} /> 无 Web 面板
               </button>
             ) : null}
@@ -936,7 +942,7 @@ export default function KernelWorkspace() {
 
       {readonly && (
         <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
-          这个内核在 PCC 中仅作只读展示。节点、配置与协议请通过 SSH 使用内核自己的菜单管理。
+          PCC 里为只读展示。节点、配置与协议请通过 SSH 使用内核自己的菜单管理。
         </div>
       )}
 
@@ -1039,7 +1045,7 @@ export default function KernelWorkspace() {
             {/* 原本三个独立 Tab 的精细内容：留在同一个「高级」页里折叠，
                 路由不变、能力不减，只是不再占着日常 Tab 条。 */}
             <AdvancedSection title="配置全文（选文件 / 显示敏感值 / 备份与恢复）"
-              hint="内核真实落盘的原文 + 备份归档；PCC 只读不改写">
+              help={{ what: "内核真实落盘的原文与备份归档。PCC 只读，不改写内核配置。" }}>
               {/* 只给 config 组的动作：安装 / 更新 / 卸载 归 ① 那个区块，
                   不在「配置」里再摆一遍（同一动作同一页面只出现一次）。 */}
               <ConfigTab project={project}
@@ -1048,12 +1054,12 @@ export default function KernelWorkspace() {
                 projectId={projectId} />
             </AdvancedSection>
             <AdvancedSection title="服务详情（单元状态 / 其余服务动作 / 日志动作）"
-              hint="启动 / 停止 / 重启 只在顶部常用操作条，这里不重复">
+              help={{ what: "systemd 单元状态与其余服务动作；启动 / 停止 / 重启在顶部常用操作条。" }}>
               <ServiceTab project={project} core={core} actions={serviceActions}
                 logs={logActions} readonly={readonly} onRun={runAction} />
             </AdvancedSection>
             <AdvancedSection title="原生功能全集（清单里登记了什么就能执行什么）"
-              hint="清单的完整索引：界面上任何找不到的入口都在这里">
+              help={{ what: "清单里登记的全部动作。界面上找不到的入口都能在这里执行。" }}>
               <NativeTab actions={actions} readonly={readonly} onRun={runAction} />
             </AdvancedSection>
             {/* ---- HY2 客户端：原本"格格不入"的那几块，全部收进这里 ----
@@ -1061,24 +1067,24 @@ export default function KernelWorkspace() {
                 完全一致；HY2 独有的四块固定排在**最后**，日常 Tab 条不再被它们挤占。 */}
             {isHy2 && currentRole === 'client' && (
               <>
-                <AdvancedSection title="这个内核是干什么的（说明）"
-                  hint="单协议内核 · 没有多协议可切 · 没有四合一订阅">
+                <AdvancedSection title={`${kname(projectId)} 是干什么的`}
+                  help={{ what: "单协议内核：只有一种协议，没有多协议可切，也没有四合一订阅。" }}>
                   <Hy2IntroBar role={currentRole} />
                 </AdvancedSection>
                 <AdvancedSection title="一键体检（14 项）"
-                  hint="服务 / 端口 / 防火墙 / 证书 / ECH / 跳跃 / 中继 / 认证 / 磁盘 / kctl">
+                  help={{ what: "检查服务、端口、防火墙、证书、ECH、跳跃、中继、认证、磁盘与 kctl。" }}>
                   <Hy2Doctor />
                 </AdvancedSection>
                 <AdvancedSection title="中继与分流"
-                  hint="客户端侧的 tcpForwarding/udpForwarding 产物（原本是独立 Tab）">
+                  help={{ what: "客户端侧的 tcpForwarding / udpForwarding 产物。" }}>
                   <Hy2NodesRelayTab />
                 </AdvancedSection>
                 <AdvancedSection title="出站与分流"
-                  hint="ACL / outbounds：让指定域名从指定出口出去（原本是独立 Tab）">
+                  help={{ what: "ACL 与 outbounds：让指定域名从指定出口出去。" }}>
                   <Hy2ShuntTab />
                 </AdvancedSection>
                 <AdvancedSection title="功能说明（9 项，写给非专家）"
-                  hint="端口跳跃 / obfs / ECH / 带宽 / 拥塞 / 中转 / 中继 / 分流 / 伪装，每项带章节号">
+                  help={{ what: "端口跳跃、obfs、ECH、带宽、拥塞、中转、中继、分流、伪装，每项标注内核说明书的章节号。" }}>
                   <Hy2FeaturesCard />
                 </AdvancedSection>
               </>
@@ -1174,7 +1180,7 @@ function OverviewTab({ project, core, nodes, readonly, onRun, currentRole, panel
       <div className="space-y-3">
         <Card>
           <CardHeader title="原生 Web 面板" icon={<ExternalLink size={13} />} dense
-            subtitle="该内核自带的管理 UI（PCC 不接管）" />
+            subtitle="内核自带的管理 UI（PCC 不接管）" />
           <div className="p-3">
             {panel?.url ? (
               <div className="space-y-2">
@@ -1225,7 +1231,7 @@ function OverviewTab({ project, core, nodes, readonly, onRun, currentRole, panel
               </div>
             ) : (
               <div className="text-[11.5px] leading-relaxed text-muted">
-                {panel?.reason || '未检测到该内核的原生 Web 面板。'}
+                {panel?.reason || '未检测到内核的原生 Web 面板。'}
               </div>
             )}
           </div>
@@ -1248,7 +1254,7 @@ function OverviewTab({ project, core, nodes, readonly, onRun, currentRole, panel
             <div className="space-y-1.5 p-3 text-[11.5px] leading-relaxed text-muted">
               <div>启动 / 停止 / 重启 只在顶部操作条出现一次（任何 Tab 都在，不用回概览找）。</div>
               <div className="text-faint">
-                这个内核自己的安装、更新、卸载有独立区块 —— 往下滚到「① 这个内核」，
+                它自己的安装、更新、卸载有独立区块 —— 往下滚到「① 内核本体」，
                 那里的按钮只影响这一个内核。
               </div>
             </div>
@@ -1279,7 +1285,7 @@ function kctlStateView(state: string): { label: string; tone: 'ok' | 'warn' | 'i
     case 'stale': return { label: '落后于发布版（需要重新分发）', tone: 'warn' }
     case 'missing': return { label: '该装但没装 kctl.sh', tone: 'warn' }
     case 'present': return { label: '有 kctl.sh，但发布版比对不可用', tone: 'info' }
-    case 'not-installed': return { label: '这个内核没装（无落点）', tone: 'neutral' }
+    case 'not-installed': return { label: '没装（无落点）', tone: 'neutral' }
     default: return { label: state || '读不到', tone: 'neutral' }
   }
 }
@@ -1318,8 +1324,8 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
     <div className="grid gap-3 lg:grid-cols-3">
       {/* ---------------------------------------------------------- ① 这个内核 */}
       <Card>
-        <CardHeader title="① 这个内核" icon={<Boxes size={13} />} dense
-          subtitle={`${name}（${roleLabel}）· 内核本体`} />
+        <CardHeader title={`① ${kname(projectId, name)}`} icon={<Boxes size={13} />} dense
+          subtitle={`内核本体（${roleLabel}）`} />
         <div className="space-y-2 p-3">
           <KV k="内核版本" v={version || '未检出'} mono />
           {engine && engine !== version && <KV k="引擎版本" v={engine} mono />}
@@ -1473,7 +1479,7 @@ function NodesTab({ nodes, readonly, onChanged, onAdd, onTask }:
     return (
       <Card>
         <EmptyState compact icon={<ListTree size={18} />} title="只读内核"
-          hint="这个内核在 PCC 中为只读；请通过 SSH 用内核自己的菜单增删节点。" />
+          hint="PCC 里为只读；请通过 SSH 用内核自己的菜单增删节点。" />
       </Card>
     )
   }
@@ -1545,9 +1551,9 @@ function NodesTab({ nodes, readonly, onChanged, onAdd, onTask }:
 /* ------------------------------------------------------------------ 协议 */
 /** 「协议」Tab。
  *
- *  用户的操作路径就是这里：内核 → 工作区 → 「协议」→ 点里面的项 → 结果跳进了终端。
+ *  用户的操作路径就是这里：内核 → 工作区 → 「协议」→ 点里面的项 → 结果跳进了控制台。
  *  根因是这里拿到的 `nodeActions` 全是 **pty** 动作（manifest 的 `node.create` 等），
- *  点「创建」等于开终端，既没有直达也没用上 Web 表单。
+ *  点「创建」等于开控制台，既没有直达也没用上 Web 表单。
  *
  *  修法（与「节点」Tab **共用同一个函数**，不各写一份）：
  *   * 创建类的点击一律交给 `onCreate`（= KernelWorkspace.openNodeCreate）；
@@ -1594,16 +1600,14 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
             <div className="text-[11.5px] text-muted">只读内核，无创建入口</div>
           ) : nodeForm ? (
             /* HY2：建节点走 kctl 的非交互写命令，Web 里有带默认值/校验的表单，
-               不需要（也不应该）再把人扔进终端。 */
+               不需要（也不应该）再把人扔进控制台。 */
             <>
               <button className="btn-primary btn-sm w-full" onClick={() => onCreate(primaryCreate)}>
                 <Plus size={12} /> 在 Web 里新建节点
               </button>
               <div className="text-[11px] leading-relaxed text-muted">
-                这个内核只有一种协议，建节点调内核自己的
-                <span className="font-mono"> kctl server node create </span>
-                （PCC 不写 yaml）。点击后切到「节点与中继」的建节点表单，
-                <b className="text-ink">不再打开终端</b>。
+                {KERNEL_LABEL[project?.id ?? ''] ?? '本内核'} 只有一种协议：点上面的按钮会切到「节点与中继」的建节点表单，
+                由 <span className="font-mono">kctl server node create</span> 写入。
               </div>
               <div className="text-[10.5px] leading-relaxed text-faint">
                 端口跳跃 / ECH / 拥塞控制 kctl 不接受，这几项仍在内核原生菜单里；
@@ -1614,7 +1618,7 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
             <ActionRow key={a.id} action={a} onRun={onRun} />
           )) : (
             <div className="text-[11.5px] text-faint">
-              该项目未登记节点创建动作，请使用「原生菜单 / 终端」
+              该项目未登记节点创建动作，请使用「原生菜单 / 控制台」
             </div>
           )}
         </div>
@@ -1890,7 +1894,7 @@ function ShareTab({ kernel, role, hostId, actions, readonly, onRun }:
     return (
       <Card>
         <EmptyState compact icon={<Share2 size={18} />} title="只读内核"
-          hint="这个内核在 PCC 中为只读；分享请通过 SSH 用内核自己的菜单处理。" />
+          hint="PCC 里为只读；请通过 SSH 用内核自己的菜单处理。" />
       </Card>
     )
   }
@@ -2110,7 +2114,7 @@ function ClientLanShare({ kernel, hostId }: { kernel: string; hostId: string }) 
         {loading ? (
           <div className="flex h-24 items-center justify-center"><Spinner /></div>
         ) : mine.length === 0 ? (
-          <EmptyState compact icon={<Share2 size={18} />} title="该内核没有局域网分发入口"
+          <EmptyState compact icon={<Share2 size={18} />} title="没有局域网分发入口"
             hint="可能要安装/启用该项目的客户端分发服务" />
         ) : mine.map((r) => (
           <div key={r.client_id} className="border-b border-line px-4 py-3 last:border-b-0">
@@ -2151,7 +2155,7 @@ function ClientLanShare({ kernel, hostId }: { kernel: string; hostId: string }) 
 /** 「日志」Tab = 与「运维中心 → 内核日志」**同一套操作**（刷新 / 下载 / 清空）。
  *
  *  用户原话："日志有两个入口 —— 运维中心有完整操作，而每个内核工作区里的日志只能看、
- *  无法任何操作。" 以前这里只是一列"查看"按钮（点开还是终端），信息密度和操作能力
+ *  无法任何操作。" 以前这里只是一列"查看"按钮（点开还是控制台），信息密度和操作能力
  *  都跟运维中心差一截。现在两处走**同一批后端接口**、同一套危险动作语义：
  *
  *    GET  /api/kernels/logs                          （来源盘点：类型/大小/轮转/能否清空）
@@ -2309,7 +2313,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
             title={readonly ? '只读内核不能清空日志' : 'admin + 二次确认 + 审计'}
             onClick={() => {
               const src = sources.find((s) => s.id === sourceId) || sources[0]
-              if (!src) { push('err', '这个内核没有可清空的日志来源'); return }
+              if (!src) { push('err', '没有可清空的日志来源'); return }
               setClearing(src)
               setAckClear(false)
             }}>
@@ -2336,7 +2340,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
             <tbody>
               {sources.length === 0 && (
                 <tr><td className="td text-[11px] text-muted" colSpan={6}>
-                  这个内核在本机没有找到日志来源（可能没安装，或它不写日志）
+                  本机没有找到它的日志来源（可能没安装，或它不写日志）
                 </td></tr>
               )}
               {sources.map((s) => (
@@ -2395,7 +2399,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
       {actions.length > 0 && (
         <Card>
           <CardHeader title="内核自己的日志入口" icon={<TerminalSquare size={13} />} dense
-            subtitle="清单里登记的 logs.* 动作（走原项目入口 / 终端），与上面的读法不冲突" />
+            subtitle="清单里登记的 logs.* 动作（走原项目入口 / 控制台），与上面的读法不冲突" />
           <div className="space-y-1.5 p-3">
             {actions.map((a) => (
               <div key={a.id} className="flex items-center justify-between rounded-lg border border-line px-3 py-2">
@@ -2606,14 +2610,16 @@ interface AdvHy2Node {
  *  原生功能全集）挪到这里，**能力不减、路由不变**，只是不再挤日常 Tab。
  *
  *  用原生 `<details>`：无 JS 状态、键盘可操作、默认收起。 */
-function AdvancedSection({ title, hint, children }:
-  { title: string; hint?: string; children: React.ReactNode }) {
+function AdvancedSection({ title, hint, help, children }:
+  { title: string; hint?: React.ReactNode; help?: HelpSpec
+    children: React.ReactNode }) {
   return (
     <details className="card overflow-hidden">
       <summary className="flex cursor-pointer list-none items-center gap-2 border-b border-line
         px-4 py-2.5 text-[13px] font-semibold hover:bg-elevated [&::-webkit-details-marker]:hidden">
         <ChevronRight size={13} className="shrink-0 text-muted" />
         <span className="min-w-0 flex-1 truncate">{title}</span>
+        {help && <Help {...help} />}
         <span className="shrink-0 text-[10.5px] font-normal text-faint">展开 / 收起</span>
       </summary>
       {hint && (
@@ -2729,7 +2735,7 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
         {/* ------------------------------------------------ kctl 原始命令回显 */}
         <Card>
           <CardHeader title="kctl 原始命令回显" icon={<TerminalSquare size={13} />} dense
-            subtitle="PCC 调这个内核时实际会跑的命令（可直接复制去机器上跑）"
+            subtitle="PCC 调用内核时实际会跑的命令（可直接复制去机器上跑）"
             right={<button className="btn-ghost btn-sm" onClick={onCheckKctl}>
               <RefreshCw size={12} /> 检查
             </button>} />
@@ -3419,7 +3425,7 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
         <div className="space-y-3">
           <div className="tone-warn tone-panel rounded-lg border px-3 py-2.5 text-[11.5px] leading-relaxed">
             <div className="mb-1 flex items-center gap-1.5 font-medium">
-              <AlertTriangle size={13} /> 这个内核在 PCC 里还做不到「一键升级」
+              <AlertTriangle size={13} /> 在 PCC 里还做不到「一键升级」
             </div>
             <div className="text-muted">{plan.reason || '内核没有声明 server.upgrade 能力'}</div>
           </div>

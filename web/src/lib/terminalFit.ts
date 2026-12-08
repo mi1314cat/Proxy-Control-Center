@@ -1,9 +1,9 @@
 /**
- * 终端尺寸计算的小工具（从 Terminal.tsx 抽出来，纯函数、无 DOM 依赖）。
+ * 控制台尺寸计算的小工具（从 Terminal.tsx 抽出来，纯函数、无 DOM 依赖）。
  *
  * 为什么单独放一个文件：
  *  - xterm 的 FitAddon 在容器被隐藏 / 尺寸为 0 时 proposeDimensions() 会返回
- *    undefined，直接 fit() 会把终端缩成 0 行或保留上一次的过大尺寸；
+ *    undefined，直接 fit() 会把控制台缩成 0 行或保留上一次的过大尺寸；
  *  - 这里把「容器是否已经具备可测量尺寸」和「propose 结果是否可用」的
  *    判断集中起来，ResizeObserver 每次回调都先过这里，再决定是否 fit。
  *  - 纯函数可以在 node 里直接断言（不依赖 jsdom / 浏览器）。

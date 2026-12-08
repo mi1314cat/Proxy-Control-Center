@@ -119,22 +119,60 @@ def _strip_ansi(text: str) -> str:
 
 
 # --------------------------------------------------------------------------- 表单默认值
+def _cert_option(c) -> dict:
+    if not isinstance(c, dict):
+        c = certmod.to_dict(c)
+    """可用证书 → 下拉框的一项：域名 + 到期 + CA 是否可信 + SAN + 证书路径。
+
+    `sans` 是**同一张证书覆盖的所有域名**：多 SAN 时前端让用户再选一个具体域名
+    （SNI/CN 用哪一个由用户决定，不是 PCC 替他挑）。
+    """
+    sans = [str(x) for x in (c.get("sans") or []) if str(x).strip()]
+    domain = str(c.get("domain") or (sans[0] if sans else ""))
+    if domain and domain not in sans:
+        sans = [domain] + sans
+    return {
+        "domain": domain,
+        "sans": sans,
+        "cn": c.get("cn") or "",
+        "issuer": c.get("issuer") or "",
+        "days_left": c.get("days_left"),
+        "not_after": c.get("not_after") or "",
+        "trusted_ca": bool(c.get("trusted_ca")),
+        "self_signed": bool(c.get("self_signed")),
+        "cert_path": c.get("cert_path") or "",
+        "usable": True,
+    }
+
+
 def defaults() -> dict:
     """表单的默认值 + 每核的协议白名单（前端只渲染后端给的，不自己发明）。"""
-    usable = []
+    usable: list[dict] = []
+    blocked: list[dict] = []
     try:
-        usable = [certmod.to_dict(c) for c in certmod.usable_certs()]
+        usable = [_cert_option(c) for c in certmod.usable_certs()]
     except Exception:  # noqa: BLE001 —— 证书扫描失败不影响建节点（HY2 会自签）
         usable = []
+    try:
+        # 扫描到、但**PCC 搬不动**（属主/权限）的证书：前端标灰并给出原因，
+        # 用户不用点了才失败，也解释了"本机有证书但列表里没有"。
+        blocked = list(certmod.blocked_certs())
+    except Exception:  # noqa: BLE001
+        blocked = []
+    certs = [_cert_option(c) for c in usable]
     return {
         "kernels": list(KERNELS),
         "prefix": DEFAULT_PREFIX,
         "port_mode": "auto",
         "fixed_port": None,
-        "cert_mode": "existing" if usable else "self",
+        "cert_mode": "existing" if certs else "self",
         "protocol": DEFAULT_PROTOCOL,
-        "certs": [{"domain": c.get("domain", ""), "issuer": c.get("issuer", ""),
-                   "days_left": c.get("days_left")} for c in usable],
+        "certs": certs,
+        "certs_blocked": [{"domain": b.get("domain", ""), "cert_path": b.get("cert_path", ""),
+                           "reason": b.get("reason", "")} for b in blocked],
+        # 默认选中的域名：证书的主域名（多 SAN 时用户还可以在下面换一个）
+        "cert_domain": certs[0]["domain"] if certs else "",
+        "cert_cn": "",
         "kernels_meta": {
             k: {
                 "label": KERNEL_LABEL.get(k, k),
@@ -253,22 +291,48 @@ def make_params(body: dict | None = None) -> dict:
         "fixed_port": _fixed_port(body.get("fixed_port")),
         "cert_mode": cert_mode,
         "protocol": (body.get("protocol") or DEFAULT_PROTOCOL).strip().lower(),
+        # 用哪一张证书的哪个域名：`cert_domain` 既可以是证书主域名，也可以是它的
+        # 某个 SAN（多 SAN 证书由用户决定对外用哪一个）。
         "cert_domain": (body.get("cert_domain") or "").strip(),
+        # 自签时的域名/CN（目前只有 HY2 的自签接受外部域名，其它内核忽略）
+        "cert_cn": (body.get("cert_cn") or "").strip()[:253],
     }
 
 
 def _pick_cert(params: dict) -> dict | None:
-    """证书：优先用**进程内已有**的可用证书；用户指名的就按名字找。"""
+    """证书：优先用**进程内已有**的可用证书；用户指名的就按名字找。
+
+    匹配口径：先比证书主域名，再比 SAN 列表 —— 多 SAN 证书允许用户挑其中一个域名
+    对外用（选中的域名写回 `cert_domain`，下游按它生成 SNI/节点域名）。
+    """
     if params.get("cert_mode") != "existing":
         return None
-    usable = certmod.usable_certs()
-    want = params.get("cert_domain") or ""
+    # 统一成 dict：`usable_certs()` 正常返回 CertInfo，但测试/未来实现可能给 dict，
+    # 这里两种都吃（少一个隐式类型假设，就少一类"测试里过、现场挂"）。
+    usable: list[dict] = []
+    for c in certmod.usable_certs():
+        usable.append(c if isinstance(c, dict) else certmod.to_dict(c))
+    want = (params.get("cert_domain") or "").strip().lower()
     if want:
         for c in usable:
-            if c.domain == want:
-                return certmod.to_dict(c)
+            if str(c.get("domain") or "").lower() == want:
+                out = dict(c)
+                out["cert_domain"] = c.get("domain") or ""
+                return out
+        for c in usable:
+            sans = [str(x).lower() for x in (c.get("sans") or [])]
+            if want in sans:
+                out = dict(c)
+                # 用用户挑的那个域名（不是证书主域名）
+                out["cert_domain"] = params["cert_domain"].strip()
+                out["domain"] = out["cert_domain"]
+                return out
         return None
-    return certmod.to_dict(usable[0]) if usable else None
+    if not usable:
+        return None
+    out = dict(usable[0])
+    out["cert_domain"] = usable[0].get("domain") or ""
+    return out
 
 
 def _auto_base(kernels: list[str], need_cert: bool) -> tuple[int, list[str]]:
@@ -319,9 +383,15 @@ def plan(params: dict) -> dict:
         notes.extend(auto_notes)
 
     dp = batch.plan(base, kernels, cert, span=BASE_PORT_SPAN,
-                    server_name=params["prefix"])
+                    server_name=params["prefix"], cert_cn=params.get("cert_cn") or "")
     out = {"ok": False, "base_port": dp.base_port, "cert": cert, "notes": notes,
-           "warnings": list(dp.warnings), "kernels": []}
+           "warnings": list(dp.warnings), "kernels": [],
+           # 这次到底用哪个域名：已有证书 = 用户挑的域名（可能是某个 SAN）；
+           # 自签 = 用户填的 CN（没填就是内核默认伪装域名）
+           "cert_domain": ((cert or {}).get("cert_domain") or (cert or {}).get("domain")
+                           or ""),
+           "cert_cn": (params.get("cert_cn") or "") if params.get("cert_mode") == "self" else "",
+           "cert_mode": params.get("cert_mode")}
     if not dp.ok:
         out["reason"] = dp.reason or "没有可执行的内核"
         out["kernels"] = [{"kernel": k, "label": KERNEL_LABEL.get(k, k),

@@ -1,26 +1,33 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import {
   AlertTriangle, CheckCircle2, CircleSlash, Layers, Play, RefreshCw, XCircle,
 } from 'lucide-react'
-import { api, KERNEL_LABEL } from '../lib/api'
-import { Badge, Card, CardHeader, Field, Spinner, useToast } from './ui'
+import { api, KERNEL_LABEL, kernelFullName } from '../lib/api'
+import { Badge, Card, CardHeader, Field, Help, Spinner, useToast } from './ui'
 
-/** 四核「一键建节点」——照一键安装的体验做。
- *
- *  用户原话（2026-12-08）：
- *    「我想四个内核都生成节点，点一下说没有内核；而且我想知道这个点击会不会又跳终端。
- *      能不能像一键安装那样：填一张有默认值的表格 → 后台自动跑 → 只给我看'已完成'。」
- *
- *  三条硬约束（源码契约测试 `tests/test_nodes_run.py` 钉死）：
- *    1. **绝不 navigate / 绝不跳 /console**：这个文件里没有 `useNavigate`、
- *       没有 `consoleUrl`、没有 `window.location` —— 点哪个按钮都留在本页；
- *    2. 每项都有默认值：进来就能点「一键创建」，不改任何一格也能跑；
- *    3. 每核一行状态：未开始 / 创建中 / 成功（节点名+端口+协议）/ 失败（原因+展开日志+重试）。
+/** 四核「一键建节点」：填一张有默认值的表 → 逐核创建 → 只看「已完成」。
  *
  *  表单字段与默认值全部来自后端 `GET /api/nodes/run/defaults`（前端不发明默认值，
- *  也不自己维护一份协议白名单）。
+ *  也不自己维护一份协议白名单）；预览来自 `POST /api/nodes/run/plan`（纯计算）。
+ *
+ *  文案口径：界面上只写**这一项是什么**；"为什么这么设计"这类解释一律放进标题旁
+ *  的「?」里，不常驻。
  */
+
+interface CertOption {
+  domain: string
+  sans: string[]
+  cn?: string
+  issuer: string
+  days_left: number | null
+  not_after?: string
+  trusted_ca: boolean
+  self_signed: boolean
+  cert_path: string
+  usable: boolean
+}
+interface BlockedCert { domain: string; cert_path: string; reason: string }
 
 interface KernelMeta {
   label: string
@@ -29,7 +36,6 @@ interface KernelMeta {
   /** 默认组合（内核原生入口一次建出来的那一组） */
   combo: string[]
   entry: string
-  /** 为什么只有「默认组合」 */
   why_default_only: string
 }
 
@@ -40,11 +46,39 @@ interface Defaults {
   fixed_port: number | null
   cert_mode: 'existing' | 'self'
   protocol: string
-  certs: { domain: string; issuer?: string; days_left?: number }[]
+  certs: CertOption[]
+  certs_blocked?: BlockedCert[]
+  cert_domain?: string
   kernels_meta: Record<string, KernelMeta>
   port_modes: string[]
   cert_modes: string[]
   note: string
+}
+
+interface PlanKernel {
+  kernel: string
+  label?: string
+  ok: boolean
+  available?: boolean
+  reason?: string
+  protocol?: string
+  node_name?: string
+  port_start?: number | null
+  port_end?: number | null
+  entry?: string
+  combo?: string[]
+  notes?: string[]
+}
+interface Plan {
+  ok: boolean
+  reason?: string
+  base_port?: number
+  cert_domain?: string
+  cert_cn?: string
+  cert_mode?: string
+  notes?: string[]
+  warnings?: string[]
+  kernels: PlanKernel[]
 }
 
 interface NextStep {
@@ -100,6 +134,12 @@ const FALLBACK_META: KernelMeta = {
   why_default_only: '',
 }
 
+/** 证书下拉里的一行：域名 · 到期 · CA 是否可信。 */
+function certLine(c: CertOption): string {
+  const days = c.days_left == null ? '到期未知' : (c.days_left < 0 ? '已过期' : `剩 ${c.days_left} 天`)
+  return `${c.domain} · ${days} · ${c.trusted_ca ? 'CA 可信' : 'CA 未知'}`
+}
+
 export function NodeRunPanel() {
   const { push } = useToast()
   const [def, setDef] = useState<Defaults | null>(null)
@@ -109,8 +149,13 @@ export function NodeRunPanel() {
   const [portMode, setPortMode] = useState<'auto' | 'fixed'>('auto')
   const [fixedPort, setFixedPort] = useState('')
   const [certMode, setCertMode] = useState<'existing' | 'self'>('self')
+  const [certDomain, setCertDomain] = useState('')
+  const [certHost, setCertHost] = useState('')
+  const [certCn, setCertCn] = useState('')
   const [protocol, setProtocol] = useState('default')
   const [busy, setBusy] = useState(false)
+  const [preview, setPreview] = useState<Plan | null>(null)
+  const [previewing, setPreviewing] = useState(false)
   const [runId, setRunId] = useState('')
   const [run, setRun] = useState<NodeRun | null>(null)
   const [logs, setLogs] = useState<Record<string, string>>({})
@@ -122,13 +167,19 @@ export function NodeRunPanel() {
     setLoading(true)
     try {
       const r = await api.get<{ defaults: Defaults }>('/api/nodes/run/defaults')
-      setDef(r.defaults)
-      setKernels(r.defaults.kernels)
-      setPrefix(r.defaults.prefix)
-      setPortMode(r.defaults.port_mode)
-      setFixedPort(r.defaults.fixed_port ? String(r.defaults.fixed_port) : '')
-      setCertMode(r.defaults.cert_mode)
-      setProtocol(r.defaults.protocol)
+      const d = r.defaults
+      setDef(d)
+      setKernels(d.kernels)
+      setPrefix(d.prefix)
+      setPortMode(d.port_mode)
+      setFixedPort(d.fixed_port ? String(d.fixed_port) : '')
+      setCertMode(d.cert_mode)
+      const first = d.certs?.[0]
+      setCertDomain(first?.domain ?? '')
+      setCertHost(first?.domain ?? '')
+      setCertCn('')
+      setProtocol(d.protocol)
+      setPreview(null)
     } catch (e) {
       push('err', `读取建节点默认值失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -138,7 +189,7 @@ export function NodeRunPanel() {
 
   useEffect(() => { void load() }, [load])
 
-  /** 轮询进度：**只更新本页状态**，不跳转任何页面。 */
+  /** 轮询进度：只更新本页状态。 */
   useEffect(() => {
     if (!runId || finishedRef.current === runId) return
     let stopped = false
@@ -165,43 +216,59 @@ export function NodeRunPanel() {
     setKernels((v) => (v.includes(k) ? v.filter((x) => x !== k) : [...v, k]))
   }
 
+  /** 提交给后端的那一份参数（预览与创建共用，避免两处不一致）。 */
+  const body = useMemo(() => ({
+    kernels,
+    prefix: prefix.trim() || 'pcc',
+    port_mode: portMode,
+    fixed_port: portMode === 'fixed' ? Number(fixedPort) || 0 : null,
+    cert_mode: certMode,
+    cert_domain: certMode === 'existing' ? (certHost || certDomain) : '',
+    cert_cn: certMode === 'self' ? certCn.trim() : '',
+    protocol,
+  }), [kernels, prefix, portMode, fixedPort, certMode, certHost, certDomain, certCn, protocol])
+
+  const selectedCert = (def?.certs ?? []).find((c) => c.domain === certDomain) ?? null
+  const hosts = selectedCert?.sans?.length ? selectedCert.sans : (selectedCert ? [selectedCert.domain] : [])
+
+  const doPreview = async () => {
+    setPreviewing(true)
+    try {
+      const r = await api.post<{ plan: Plan }>('/api/nodes/run/plan', body)
+      setPreview(r.plan)
+    } catch (e) {
+      push('err', `预览失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setPreviewing(false)
+    }
+  }
+
   const start = async () => {
     if (!kernels.length) { push('err', '至少选一个内核'); return }
+    if (certMode === 'existing' && !certDomain) {
+      push('err', '选了「用已有证书」，就要选具体是哪一张证书'); return
+    }
     setBusy(true)
     setRun(null)
     setLogs({})
     setOpenLog(new Set())
     finishedRef.current = ''
     try {
-      const r = await api.post<{ run_id: string; run: NodeRun }>('/api/nodes/run', {
-        kernels,
-        prefix: prefix.trim() || 'pcc',
-        port_mode: portMode,
-        fixed_port: portMode === 'fixed' ? Number(fixedPort) || 0 : null,
-        cert_mode: certMode,
-        protocol,
-      })
+      const r = await api.post<{ run_id: string; run: NodeRun }>('/api/nodes/run', body)
       setRunId(r.run_id)
       setRun(r.run)
     } catch (e) {
-      push('err', `启动建节点失败：${e instanceof Error ? e.message : String(e)}`)
+      push('err', `启动失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setBusy(false)
     }
   }
 
   const retry = async (kernel: string) => {
-    // 重试 = 只对这一核再跑一次（同样走后台接口，不跳终端）
     setBusy(true)
     try {
-      const r = await api.post<{ run_id: string; run: NodeRun }>('/api/nodes/run', {
-        kernels: [kernel],
-        prefix: prefix.trim() || 'pcc',
-        port_mode: portMode,
-        fixed_port: portMode === 'fixed' ? Number(fixedPort) || 0 : null,
-        cert_mode: certMode,
-        protocol,
-      })
+      const r = await api.post<{ run_id: string; run: NodeRun }>(
+        '/api/nodes/run', { ...body, kernels: [kernel] })
       setRunId(r.run_id)
       setRun(r.run)
       finishedRef.current = ''
@@ -231,7 +298,7 @@ export function NodeRunPanel() {
     setOpenLog(next)
   }
 
-  /** 下一步（启动 / 待放行）：由后端给出 method/path/body，前端不拼内核命令。 */
+  /** 下一步（启动 / 放行端口）：由后端给出 method/path/body，前端不拼内核命令。 */
   const doStep = async (key: string, s: NextStep) => {
     if (s.manual || !s.path) return
     setStepBusy(key)
@@ -266,13 +333,23 @@ export function NodeRunPanel() {
     return Array.from(out)
   })()
   const singleKernel = kernels.length === 1 ? kernels[0] : ''
+  const blocked = def.certs_blocked ?? []
+  /** 预览里每核的可执行状态：勾选时就地显示「不可用 + 原因」 */
+  const planOf = (k: string) => preview?.kernels.find((x) => x.kernel === k) ?? null
+  const running = run?.state === 'running'
 
   return (
     <Card>
       <CardHeader
-        title="一键建节点（四个内核）"
-        subtitle="填一张有默认值的表 → 后台逐核创建 → 只看「已完成」；不会打开终端，也不会跳转到终端页"
+        title="一键建节点"
+        subtitle="四个内核各建一套默认节点"
         icon={<Layers size={13} />}
+        help={{
+          name: '一键建节点',
+          what: '按下面这张表的参数，为每个内核各创建一个节点，逐个执行；每个内核一行结果，成功会给出节点名与端口。',
+          when: '只想调某一个内核的节点时，去对应内核工作区的「节点」里改，别在这里重跑。',
+          risk: '会写入内核自己的配置文件；建完不会自动启动，也不会自动放行端口。',
+        }}
         right={
           <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>
             <RefreshCw size={12} /> 重置默认值
@@ -282,28 +359,37 @@ export function NodeRunPanel() {
 
       {/* 表单：每项都有默认值，不改也能跑 */}
       <div className="space-y-3 border-b border-line px-4 py-3">
-        <Field label="为哪些内核建节点"
-          hint="全选就是四个内核各建一套默认节点；取消勾选的不动">
+        <Field label={<>为哪些内核建节点
+          <Help name="内核选择" what="勾选的内核这次各建一套默认节点；未勾选的不动。四个内核全选就是四套。" /></>}>
           <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-            {def.kernels.map((k) => (
-              <label key={k} className="flex cursor-pointer items-center gap-1.5 text-[12.5px]">
-                <input type="checkbox" checked={kernels.includes(k)}
-                  onChange={() => toggleKernel(k)} />
-                {KERNEL_LABEL[k] ?? k}
-              </label>
-            ))}
+            {def.kernels.map((k) => {
+              const p = planOf(k)
+              const blockedHere = p && (p.available === false || (!p.ok && p.reason))
+              return (
+                <label key={k} className="flex cursor-pointer items-center gap-1.5 text-[12.5px]">
+                  <input type="checkbox" checked={kernels.includes(k)}
+                    onChange={() => toggleKernel(k)} />
+                  <span title={k === 'hysteria2' ? kernelFullName(k) : KERNEL_LABEL[k]}>
+                    {KERNEL_LABEL[k] ?? k}
+                  </span>
+                  {blockedHere && (
+                    <span className="text-[11px] text-warn" title={p?.reason || ''}>不可用</span>
+                  )}
+                </label>
+              )
+            })}
           </div>
         </Field>
 
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="节点名前缀" hint="HY2 用「前缀-hy2」（内核命名契约：小写，最长 24 位）；
-            另外三个内核的节点名由内核脚本自己生成，前缀经环境变量传进去（mihomo 不接受）">
+          <Field label={<>节点名前缀
+            <Help name="节点名前缀" what="节点名的前缀，用来区分不同机器上的节点；后缀由各内核按自己的命名规则拼接。" /></>}>
             <input className="input" value={prefix} maxLength={32}
               onChange={(e) => setPrefix(e.target.value)} placeholder="pcc" />
           </Field>
 
-          <Field label="端口" hint="自动挑空闲 = 用各内核自己的能力（HY2 用 kctl ports free，
-            其余用 PCC 端口规划）；指定 = 从这个端口开始规划">
+          <Field label={<>端口
+            <Help name="端口" what="自动：由各内核挑空闲端口；指定：从填的这个端口开始向下规划。" /></>}>
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-1.5 text-[12.5px]">
                 <input type="radio" name="nr-port" checked={portMode === 'auto'}
@@ -321,13 +407,15 @@ export function NodeRunPanel() {
             </div>
           </Field>
 
-          <Field label="证书" hint="用已有证书 = 复用本机扫描到的可信证书（不改动原件）；
-            自签 = HY2 由内核自签，sing-box 自己签，xray/mihomo 会跳过 TLS 类协议">
+          <Field label={<>证书来源
+            <Help name="证书来源"
+              what="已有证书：复用本机扫描到的可信证书，不修改原件；自签：由内核自己签发。"
+              when="对外提供 TLS 类协议时不要用自签，客户端会校验失败。" /></>}>
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-1.5 text-[12.5px]">
                 <input type="radio" name="nr-cert" checked={certMode === 'existing'}
-                  onChange={() => setCertMode('existing')} /> 用已有证书
-                {def.certs.length === 0 && <span className="text-faint">（本机没有）</span>}
+                  onChange={() => setCertMode('existing')} /> 已有证书
+                {def.certs.length === 0 && <span className="text-faint">（本机没有可用证书）</span>}
               </label>
               <label className="flex items-center gap-1.5 text-[12.5px]">
                 <input type="radio" name="nr-cert" checked={certMode === 'self'}
@@ -336,9 +424,9 @@ export function NodeRunPanel() {
             </div>
           </Field>
 
-          <Field label="协议" hint={singleKernel
-            ? meta(singleKernel).why_default_only
-            : '只有 HY2 能指定单协议；其它三个内核的原生入口不接受协议参数（kctl 声明 server.node.create 不支持）'}>
+          <Field label={<>协议
+            <Help name="协议" what="默认组合 = 内核原生入口一次建出来的那一组协议；只有 HY2 能选单一协议。"
+              when="其它三个内核的原生入口不接受协议参数，选了也会被忽略。" /></>}>
             <select className="input" value={protocol}
               onChange={(e) => setProtocol(e.target.value)}>
               {protoOptions.map((p) => (
@@ -350,25 +438,114 @@ export function NodeRunPanel() {
           </Field>
         </div>
 
+        {/* 证书：先选证书，再选用哪个域名（多 SAN 时可换） */}
+        {certMode === 'existing' ? (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label={<>证书
+              <Help name="证书" what="下拉里是本机扫描到、且 PCC 有权限读取的证书；每行给出域名、剩余天数与 CA 是否可信。"
+                when="标灰的证书本机存在但 PCC 读不到（属主/权限），要在服务器上调整权限后才能用。" /></>}>
+              <select className="input" value={certDomain}
+                onChange={(e) => {
+                  const d = e.target.value
+                  setCertDomain(d)
+                  const c = def.certs.find((x) => x.domain === d)
+                  setCertHost(c?.sans?.[0] ?? d)
+                }}>
+                <option value="">— 选择证书 —</option>
+                {def.certs.map((c) => (
+                  <option key={c.domain} value={c.domain}>{certLine(c)}</option>
+                ))}
+                {blocked.map((b) => (
+                  <option key={`b:${b.domain}:${b.cert_path}`} value="" disabled>
+                    {b.domain || b.cert_path} · 不可用：{b.reason}
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            <Field label={<>对外域名
+              <Help name="对外域名" what="这张证书覆盖的域名。多 SAN 证书可以选其中任意一个作为本节点对外使用的域名（SNI）。" /></>}>
+              <select className="input" value={certHost} disabled={!hosts.length}
+                onChange={(e) => setCertHost(e.target.value)}>
+                {!hosts.length && <option value="">先选上面的证书</option>}
+                {hosts.map((h) => <option key={h} value={h}>{h}</option>)}
+              </select>
+            </Field>
+          </div>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label={<>自签域名 / CN
+              <Help name="自签域名 / CN" what="自签证书里的域名。留空则由内核用它自己的默认伪装域名。"
+                when="只有 HY2 的自签接受外部域名；其它三个内核自签时用它们各自的默认值。" /></>}>
+              <input className="input" value={certCn} maxLength={253}
+                placeholder="留空用内核默认（如 bing.com）"
+                onChange={(e) => setCertCn(e.target.value.trim())} />
+            </Field>
+          </div>
+        )}
+
         {singleKernel && (
           <div className="text-[11px] leading-relaxed text-muted">
             <b className="text-ink">{KERNEL_LABEL[singleKernel] ?? singleKernel}</b>
             {' '}默认组合：{meta(singleKernel).combo.join('、') || '—'}
-            <span className="text-faint"> · 入口 {meta(singleKernel).entry || '—'}</span>
           </div>
         )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button className="btn-primary btn-sm" onClick={() => void start()}
-            disabled={busy || !kernels.length || run?.state === 'running'}>
-            {busy || run?.state === 'running' ? <Spinner /> : <Play size={13} />}
-            {run?.state === 'running' ? ' 后台创建中…' : ' 一键创建'}
+            disabled={busy || !kernels.length || running}>
+            {busy || running ? <Spinner /> : <Play size={13} />}
+            {running ? ' 创建中…' : ' 一键创建'}
           </button>
-          <span className="text-[11px] text-muted">
-            全程后台；建完**不自动启动**、**不自动放行端口**（结果里给按钮）
-          </span>
+          <button className="btn-outline btn-sm" onClick={() => void doPreview()}
+            disabled={previewing || !kernels.length}>
+            {previewing ? <Spinner /> : null} 预览（不改任何东西）
+          </button>
         </div>
-        <div className="text-[10.5px] leading-relaxed text-faint">{def.note}</div>
+
+        {/* 预览：端口 / 节点名 / 协议 / 每核入口 */}
+        {preview && (
+          <div className="rounded-lg border border-line">
+            <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-[11.5px]">
+              <b className="text-ink">预览</b>
+              <span className="text-muted">
+                基础端口 {preview.base_port ?? '—'}
+                {' · '}证书 {preview.cert_domain || preview.cert_cn || '自签（内核默认域名）'}
+              </span>
+              <button className="btn-ghost btn-sm ml-auto" onClick={() => setPreview(null)}>收起</button>
+            </div>
+            <div className="overflow-x-auto px-3 py-2">
+              <table className="table text-[11.5px]">
+                <thead>
+                  <tr><th>内核</th><th>协议</th><th>节点名</th><th>端口</th><th>结论</th></tr>
+                </thead>
+                <tbody>
+                  {preview.kernels.map((k) => (
+                    <tr key={k.kernel}>
+                      <td>{KERNEL_LABEL[k.kernel] ?? k.kernel}</td>
+                      <td className="font-mono">{k.protocol || '—'}</td>
+                      <td className="font-mono">{k.node_name || '—'}</td>
+                      <td className="tabular-nums">{k.port_start
+                        ? (k.port_end && k.port_end !== k.port_start
+                          ? `${k.port_start}-${k.port_end}` : k.port_start)
+                        : '—'}</td>
+                      <td className={clsx(k.ok ? 'text-ok' : 'text-warn')}>
+                        {k.ok ? '可执行' : (k.reason || '不可执行')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {!!(preview.warnings ?? []).length && (
+              <div className="space-y-0.5 border-t border-line px-3 py-2">
+                {(preview.warnings ?? []).map((w, i) => (
+                  <div key={i} className="text-[10.5px] leading-relaxed text-warn">· {w}</div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 汇总 + 每核一行 */}
@@ -381,7 +558,6 @@ export function NodeRunPanel() {
               : run.summary.failed ? <XCircle size={14} className="text-danger" />
                 : <CheckCircle2 size={14} className="text-ok" />}
             <b className="text-ink">{run.summary.text}</b>
-            <span className="text-faint">· 全程后台，不会打开终端页面</span>
             {run.base_port ? (
               <span className="ml-auto text-[11px] text-muted">基础端口 {run.base_port}</span>
             ) : null}
@@ -396,7 +572,7 @@ export function NodeRunPanel() {
           <div className="divide-y divide-line">
             {run.kernels.map((k) => {
               const st = k.state
-              const running = st === 'running' || st === 'pending'
+              const runningOne = st === 'running' || st === 'pending'
               return (
                 <div key={k.kernel} className="px-4 py-2.5">
                   <div className="flex flex-wrap items-center gap-2 text-[12px]">
@@ -445,7 +621,7 @@ export function NodeRunPanel() {
                     </div>
                   )}
 
-                  {st === 'running' && (
+                  {runningOne && (
                     <div className="mt-1 flex items-center gap-2">
                       <div className="h-1.5 w-32 overflow-hidden rounded-full bg-line">
                         <div className="h-full bg-accent transition-all"
@@ -509,7 +685,7 @@ export function NodeRunPanel() {
                       校验：{k.validation.cmd} → {String(k.validation.ok)}
                     </div>
                   )}
-                  {running && k.stdout_tail && (
+                  {runningOne && k.stdout_tail && (
                     <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded code-block p-2 font-mono text-[10px] text-muted">
                       {k.stdout_tail}
                     </pre>
@@ -524,8 +700,7 @@ export function NodeRunPanel() {
       {!run && (
         <div className="flex items-start gap-1.5 px-4 py-2.5 text-[10.5px] leading-relaxed text-faint">
           <AlertTriangle size={11} className="mt-0.5 shrink-0" />
-          建节点调用的是各内核自己的入口（HY2 走 kctl server node create，另外三个走原生全协议脚本），
-          PCC 不生成配置、不改证书、不开端口、不启服务。
+          建节点调用各内核自己的入口脚本，PCC 不生成配置文件、不改证书、不开端口、不启服务。
         </div>
       )}
     </Card>

@@ -21,12 +21,35 @@ import type { CoreState, Role } from './api'
 export const KERNEL_ORDER = ['xray', 'mihomo', 'sing-box', 'hysteria2'] as const
 export type KernelId = (typeof KERNEL_ORDER)[number]
 
-/** 四内核的中文名。放这里而不是各页面各写一份 `KERNEL_LABEL[k] ?? k`。 */
+/** 四内核的显示名 —— **唯一真源**（X 内核 / M 内核 / SB 内核 / HY2 内核）。
+ *
+ *  为什么放在这里：这个模块没有任何 React / 运行时依赖，`tests/test_core_cards.py`
+ *  可以用 node 直接 import 它做真值断言；`api.KERNEL_LABEL` 从这份 re-export，
+ *  页面里不会再出现"Xray / Mihomo / 这个内核"三种叫法混用。
+ *
+ *  用户口径（2026-12-08）：「一般都写 X 内核、M 内核」——不写"这个内核"。
+ */
 export const KERNEL_NAMES: Record<string, string> = {
+  xray: 'X 内核',
+  mihomo: 'M 内核',
+  'sing-box': 'SB 内核',
+  hysteria2: 'HY2 内核',
+}
+
+/** 内核产品全名：只在说明弹窗里出现一次，避免界面上到处中英混排。 */
+export const KERNEL_PRODUCT: Record<string, string> = {
   xray: 'Xray',
   mihomo: 'Mihomo',
   'sing-box': 'Sing-box',
   hysteria2: 'Hysteria2',
+}
+
+/** 显示名 = `X 内核（Xray）`，只在需要同时给出全名的位置用。 */
+export function kernelFullName(kernel: string): string {
+  const short = KERNEL_NAMES[kernel]
+  const product = KERNEL_PRODUCT[kernel]
+  if (!short) return kernel
+  return product && product !== short ? `${short}（${product}）` : short
 }
 
 /** 卡片上「入口」只有两种：能进工作区，或只能去装。 */
@@ -110,8 +133,8 @@ export function healthTone(h: HealthState): 'ok' | 'bad' | 'neutral' {
 
 /** 「上次操作没做完」横幅的文案（纯函数，测试直接断言）。
  *
- *  用户要求原话：「页面显示"上次操作（卸载 xray）未完成，终端已断开"」。
- *  会话还在跑（用户只是刷新了页面）时说"终端已断开"是不准确的，所以分两句；
+ *  用户要求原话：「页面显示"上次操作（卸载 xray）未完成，控制台已断开"」。
+ *  会话还在跑（用户只是刷新了页面）时说"控制台已断开"是不准确的，所以分两句；
  *  但**都不再说"运行中"**——refresh 之后只认 DB 里的 in_progress/结局。 */
 export function unfinishedBanner(run: {
   title?: string | null; actionId?: string | null; state: string
@@ -124,9 +147,9 @@ export function unfinishedBanner(run: {
   if (run.state === 'interrupted') {
     return {
       tone: 'bad',
-      title: `上次操作（${name}）未完成，终端已断开`,
-      detail: when ? `开始于 ${when}。终端会话已经结束，但这套内核的状态需要你确认`
-        : '终端会话已经结束，但这套内核的状态需要你确认',
+      title: `上次操作（${name}）未完成，控制台已断开`,
+      detail: when ? `开始于 ${when}。控制台会话已经结束，但这套内核的状态需要你确认`
+        : '控制台会话已经结束，但这套内核的状态需要你确认',
     }
   }
   if (run.state === 'failed') {
@@ -140,7 +163,7 @@ export function unfinishedBanner(run: {
     tone: 'warn',
     title: `操作（${name}）仍在进行中`,
     detail: run.running
-      ? '服务端终端还在跑；刷新页面后它不会自动结束，可以回终端继续看'
+      ? '服务端控制台还在跑；刷新页面后它不会自动结束，可以回控制台继续看'
       : '会话状态未知，建议「查看当前状态」后再决定',
   }
 }
@@ -185,13 +208,13 @@ export function coreBadges(traits: KernelTraits | undefined | null): CoreBadge[]
   if (t.singleProtocol) {
     out.push({
       id: 'single-protocol', label: '单协议', tone: 'accent',
-      title: '这个内核只有一种协议：一个协议走天下，不需要在多个协议之间选',
+      title: '单协议内核：一个协议走天下，不需要在多个协议之间选',
     })
   }
   if (!t.clientSubscription) {
     out.push({
       id: 'no-client-subscription', label: '无客户端订阅', tone: 'neutral',
-      title: '这个内核没有客户端订阅/节点导入：节点在它自己的工作区里维护',
+      title: '没有客户端订阅/节点导入：节点在它自己的工作区里维护',
     })
   }
   return out

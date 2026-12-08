@@ -111,7 +111,7 @@ export interface UnfinishedAction {
   /** 开始时间（秒） */
   started_at: number
   ended_at: number | null
-  /** 服务端终端是否还在跑（true = 只是刷新了页面，不是真断线） */
+  /** 服务端控制台是否还在跑（true = 只是刷新了页面，不是真断线） */
   running: boolean
   /** 该项目当前的内核健康度（后端已 join cores，可能为 null） */
   core?: { installed: number | boolean; service_status: string | null
@@ -232,9 +232,12 @@ export interface PullLogEntry {
   bytes: number | null; result: string; detail: string | null
 }
 export const KERNELS = ['xray', 'mihomo', 'sing-box', 'hysteria2'] as const
-export const KERNEL_LABEL: Record<string, string> = {
-  xray: 'Xray', mihomo: 'Mihomo', 'sing-box': 'Sing-box', hysteria2: 'Hysteria2',
-}
+/** 四内核的显示名：**真源在 `coreCards.ts`**（零依赖模块，测试用 node 直接 import）。
+ *  这里只是 re-export，保持 `KERNEL_LABEL` 这个既有名字不被各页面改一遍。 */
+export { KERNEL_NAMES as KERNEL_LABEL, KERNEL_PRODUCT, kernelFullName } from './coreCards'
+import { KERNEL_NAMES as _KERNEL_NAMES } from './coreCards'
+// 同一个模块里也要能直接用（下面的 helper 与常量表达式会引用）
+const KERNEL_LABEL = _KERNEL_NAMES
 
 /* ------------------------------------------------------------------ subscription */
 export interface ChannelStatus {

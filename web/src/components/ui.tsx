@@ -15,16 +15,19 @@ export function Card({ className, children, ...rest }: React.HTMLAttributes<HTML
   return <div className={clsx('card', className)} {...rest}>{children}</div>
 }
 
-export function CardHeader({ title, subtitle, right, icon, dense }:
+export function CardHeader({ title, subtitle, right, icon, dense, help }:
   { title: React.ReactNode; subtitle?: React.ReactNode; right?: React.ReactNode
-    icon?: React.ReactNode; dense?: boolean }) {
+    icon?: React.ReactNode; dense?: boolean; help?: HelpSpec }) {
   return (
     <div className={clsx('flex items-start justify-between gap-3 border-b border-line px-4',
       dense ? 'py-2.5' : 'py-3')}>
       <div className="flex min-w-0 items-start gap-2">
         {icon && <div className="mt-[3px] shrink-0 text-muted">{icon}</div>}
         <div className="min-w-0">
-          <div className="truncate text-[13.5px] font-semibold">{title}</div>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <div className="truncate text-[13.5px] font-semibold">{title}</div>
+            {help && <Help {...help} />}
+          </div>
           {subtitle && <div className="mt-0.5 truncate text-[11.5px] text-muted">{subtitle}</div>}
         </div>
       </div>
@@ -34,14 +37,15 @@ export function CardHeader({ title, subtitle, right, icon, dense }:
 }
 
 /* ------------------------------------------------------------------ 页面骨架 */
-export function PageHeader({ title, subtitle, actions, badge }:
+export function PageHeader({ title, subtitle, actions, badge, help }:
   { title: React.ReactNode; subtitle?: React.ReactNode
-    actions?: React.ReactNode; badge?: React.ReactNode }) {
+    actions?: React.ReactNode; badge?: React.ReactNode; help?: HelpSpec }) {
   return (
     <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
       <div className="min-w-0">
         <div className="flex items-center gap-2">
           <h1 className="truncate">{title}</h1>
+          {help && <Help {...help} />}
           {badge}
         </div>
         {subtitle && <div className="mt-1 truncate text-[12px] text-muted">{subtitle}</div>}
@@ -219,45 +223,63 @@ export function Modal({ open, onClose, title, children, footer, width = 'md' }:
 }
 
 /* ------------------------------------------------------------------ 功能说明 */
-/** 「这个功能是干什么的」的最小实现：点一下开弹窗，不引入任何依赖、不做 hover 提示
- *  （触屏和键盘都能点）。
+/** 标题旁的小「?」：默认不显示任何文字，点开才弹出这一段说明。
  *
- *  文案口径（这是产品硬指标）：先说**解决什么问题**，再说**什么时候别用**，
- *  最后一句**风险**。内容由内核自己的功能说明书 `FEATURES.zh.md` 对应章节转写，
- *  `source` 必须写清章节号 —— 传进来的每一段都不允许是 PCC 自己编的。
+ *  文案口径（产品硬指标）：
+ *    - 只**客观描述这一项是什么 / 会做什么**，一句到底；
+ *    - 不写"为什么我们这么做"、不写开发期的取舍与历史；
+ *    - 每条 ≤2 句，一个没参与过开发的人读完就能用。
+ *  `when` / `risk` / `source` 都是可选的：只有确实需要提醒时才传。
  */
-export function Help({ name, what, when, risk, source }:
-  { name: string; what: string; when: string; risk: string; source: string }) {
+export interface HelpSpec {
+  /** 说明的标题（缺省就写「说明」） */
+  name?: string
+  /** 这一项是什么、点下去会发生什么（必填，1-2 句） */
+  what: string
+  /** 使用前要注意的一条（可选，1 句） */
+  when?: string
+  /** 风险（可选，1 句） */
+  risk?: string
+  /** 来源章节（可选；只有文案来自内核自己的说明书时才传） */
+  source?: string
+}
+
+export function Help({ name, what, when, risk, source }: HelpSpec) {
   const [open, setOpen] = useState(false)
+  const label = name || '说明'
   return (
     <>
       <button type="button" aria-haspopup="dialog" aria-expanded={open}
+        aria-label={`${label}：点开看说明`}
         onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen(true) }}
-        title={`${name}：点开看中文说明`}
-        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-elevated
-          px-1.5 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-ink">
-        <Info size={10} /> 说明
+        title={`${label}：点开看说明`}
+        className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full
+          border border-line bg-elevated text-[10px] font-semibold leading-none text-muted
+          transition-colors hover:border-accent hover:text-accent">
+        ?
       </button>
       <Modal open={open} onClose={() => setOpen(false)} title={
-        <span className="flex items-center gap-2"><Info size={13} className="text-accent" /> {name}</span>
+        <span className="flex items-center gap-2"><Info size={13} className="text-accent" /> {label}</span>
       } footer={<button className="btn-primary btn-sm" onClick={() => setOpen(false)}>知道了</button>}>
         <div className="space-y-3 text-[12px] leading-relaxed">
-          <section>
-            <div className="mb-1 text-[11px] font-semibold text-ok">解决什么问题</div>
-            <p className="text-muted">{what}</p>
-          </section>
-          <section>
-            <div className="mb-1 text-[11px] font-semibold text-warn">什么时候别用</div>
-            <p className="text-muted">{when}</p>
-          </section>
-          <section className="rounded-lg border border-danger/25 bg-danger-soft/40 px-2.5 py-2">
-            <div className="mb-1 text-[11px] font-semibold text-danger">风险（一句话）</div>
-            <p className="text-muted">{risk}</p>
-          </section>
-          <div className="text-[10.5px] text-faint">
-            来源：内核自己的中文功能说明书 <span className="font-mono">{source}</span>
-            （`hysteria2-core/docs/FEATURES.zh.md`）。
-          </div>
+          <p className="text-muted">{what}</p>
+          {when && (
+            <section>
+              <div className="mb-1 text-[11px] font-semibold text-warn">注意</div>
+              <p className="text-muted">{when}</p>
+            </section>
+          )}
+          {risk && (
+            <section className="rounded-lg border border-danger/25 bg-danger-soft/40 px-2.5 py-2">
+              <div className="mb-1 text-[11px] font-semibold text-danger">风险</div>
+              <p className="text-muted">{risk}</p>
+            </section>
+          )}
+          {source && (
+            <div className="text-[10.5px] text-faint">
+              来源：内核自己的中文功能说明书 <span className="font-mono">{source}</span>
+            </div>
+          )}
         </div>
       </Modal>
     </>
@@ -267,7 +289,7 @@ export function Help({ name, what, when, risk, source }:
 /* ------------------------------------------------------------------ 提示 */
 /** 一条 toast 里可选的**动作**：一句文字 + 一个落点。
  *
- *  为什么需要它：用户说"简单操作失败时别把我丢进终端，给个提示就行"——
+ *  为什么需要它：用户说"简单操作失败时别把我丢进控制台，给个提示就行"——
  *  于是失败 toast 必须自带「查看日志」（跳到工作区日志 Tab），而不是让用户
  *  自己回忆去哪个页面看 journalctl。`to` 是路由地址（React Router `Link` 语义），
  *  `onClick` 用于"就地切 Tab"这种不必改路由的场景；两者都给时以 `to` 为准。
@@ -348,11 +370,14 @@ export function CopyButton({ text, label = '复制' }: { text: string; label?: s
   )
 }
 
-export function SectionTitle({ children, right }:
-  { children: React.ReactNode; right?: React.ReactNode }) {
+export function SectionTitle({ children, right, help }:
+  { children: React.ReactNode; right?: React.ReactNode; help?: HelpSpec }) {
   return (
     <div className="mb-3 flex items-center justify-between">
-      <h2 className="tracking-tight">{children}</h2>
+      <div className="flex items-center gap-1.5">
+        <h2 className="tracking-tight">{children}</h2>
+        {help && <Help {...help} />}
+      </div>
       {right}
     </div>
   )
