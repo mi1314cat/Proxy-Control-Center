@@ -27,6 +27,33 @@ def _cookie_path(mount: str = "") -> str:
     return mount + "/" if mount else "/"
 
 
+def _cookie_paths(mount: str) -> list[str]:
+    """登录时要清理/写入的全部 Path：根 + 当前挂载前缀（去重，根在前）。"""
+    paths = ["/"]
+    mp = _cookie_path(mount)
+    if mp not in paths:
+        paths.append(mp)
+    return paths
+
+
+def _clear_cookies(mount: str) -> list[str]:
+    """清除**两个名字 × 两个 Path** 的同类 Cookie，返回多条 Set-Cookie 值。
+
+    为什么要发这么多条：
+      * 旧版本在 ``/`` 下写过 pcc_session；本版本按挂载前缀写。同名不同 Path
+        会并存，浏览器两条都回传 —— 服务端现在虽然会逐个试，但把旧的清掉
+        才能避免"登出后旧会话又被另一条 Cookie 带回来"。
+      * 名字迁移（pcc_session → pcc_session_v2）后旧名字也必须清。
+    注意：浏览器对 **Secure** 旧 Cookie 会拒绝明文 http 的删除（"Leave Secure
+    Cookies Alone"），所以真正兜底的是改名；这里的删除只处理非 Secure 的残留。
+    """
+    out = []
+    for name in (CONFIG.cookie_name, CONFIG.cookie_name_legacy):
+        for path in _cookie_paths(mount):
+            out.append(_clear_cookie(name, path))
+    return out
+
+
 def register(router, ctx: Ctx) -> None:
 
     @router.get("/api/health", auth="public")
@@ -107,7 +134,8 @@ def register(router, ctx: Ctx) -> None:
         ctx.auth.logout(req)
         _kill_terminals(user, "logout")
         resp = json_response({"ok": True})
-        resp.headers.append(("Set-Cookie", _clear_cookie(_mount_of(req))))
+        for c in _clear_cookies(_mount_of(req)):
+            resp.headers.append(("Set-Cookie", c))
         return resp
 
     @router.get("/api/me")
@@ -152,7 +180,8 @@ def register(router, ctx: Ctx) -> None:
         # set_password 已删除全部会话（含当前这条），因此要求客户端重新登录
         resp = json_response({"ok": True, "relogin_required": True,
                               "initial_credential_destroyed": was_initial})
-        resp.headers.append(("Set-Cookie", _clear_cookie(_mount_of(req))))
+        for c in _clear_cookies(_mount_of(req)):
+            resp.headers.append(("Set-Cookie", c))
         return resp
 
     @router.post("/api/me/kick-all")
@@ -163,7 +192,8 @@ def register(router, ctx: Ctx) -> None:
         ctx.db.audit(f"user:{user['username']}", "auth.kick_all", ip=req.client_ip,
                      detail={"sessions": n})
         resp = json_response({"ok": True, "revoked": n})
-        resp.headers.append(("Set-Cookie", _clear_cookie(_mount_of(req))))
+        for c in _clear_cookies(_mount_of(req)):
+            resp.headers.append(("Set-Cookie", c))
         return resp
 
 
@@ -180,6 +210,10 @@ def _session_payload(ctx: Ctx, req: Request, sess: dict, uid: int, username: str
         "base_path": mount,
         "must_change_password": bool(must_change),
     })
+    # 先清掉旧名字 / 其它 Path 的同名 Cookie，再写新会话：
+    # 否则浏览器会同时回传多条，服务端虽然会逐个试，但登出/换账号时容易残留。
+    for c in _clear_cookies(mount):
+        resp.headers.append(("Set-Cookie", c))
     cookie = (f"{CONFIG.cookie_name}={sess['session']}; Path={_cookie_path(mount)}; HttpOnly; "
               f"SameSite=Lax; Max-Age={int(CONFIG.session_ttl)}")
     if CONFIG.cookie_secure:
@@ -188,6 +222,7 @@ def _session_payload(ctx: Ctx, req: Request, sess: dict, uid: int, username: str
     return resp
 
 
-def _clear_cookie(mount: str = "") -> str:
-    return (f"{CONFIG.cookie_name}=; Path={_cookie_path(mount)}; HttpOnly; SameSite=Lax; "
+def _clear_cookie(name: str, path: str) -> str:
+    """一条删除 Cookie 的 Set-Cookie（name/path 由调用方给，便于一次清多个）。"""
+    return (f"{name}=; Path={path}; HttpOnly; SameSite=Lax; "
             f"Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT")

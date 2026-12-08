@@ -91,7 +91,16 @@ class Config:
     login_ip_lockout_secs: int = env_int("PCC_LOGIN_IP_LOCKOUT", 900)
     login_ip_window_secs: int = env_int("PCC_LOGIN_IP_WINDOW", 900)
     cookie_secure: bool = env_bool("PCC_COOKIE_SECURE", False)
-    cookie_name: str = env("PCC_COOKIE_NAME", "pcc_session")
+    # ★ Cookie 名带版本号，是**有意的迁移**，不是随手改名：
+    #   浏览器（Firefox/Chrome 都实现了 "Leave Secure Cookies Alone"）拒绝让
+    #   明文 http 的 Set-Cookie 覆盖一条同名、同 host、同 Path 的 **Secure**
+    #   旧 Cookie。历史版本在 https 下写过 pcc_session（Secure），后来部署退回
+    #   http，普通窗口里那条 Secure 旧 Cookie 永远删不掉、也永远覆盖不掉，
+    #   于是登录 200 但 /api/me 401（隐私窗口没有旧 Cookie 所以能进）。
+    #   服务端无法用 Set-Cookie 删除它（删除同样被拦），改名是唯一可靠解。
+    #   旧名继续被**读取**（见 auth._session_ids），已有会话不会掉线。
+    cookie_name: str = env("PCC_COOKIE_NAME", "pcc_session_v2")
+    cookie_name_legacy: str = env("PCC_COOKIE_NAME_LEGACY", "pcc_session")
     allow_public_api: bool = env_bool("PCC_ALLOW_PUBLIC_API", False)
 
     # agent protocol

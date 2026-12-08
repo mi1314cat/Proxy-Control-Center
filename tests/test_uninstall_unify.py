@@ -278,6 +278,73 @@ class FallbackCleanupTest(_Drill):
                          "脚本退出 0 但没删干净时，PCC 按清单补删")
 
 
+class StopUnitsBeforeDeleteTest(unittest.TestCase):
+    """删单元文件前必须先 stop/disable：否则进程变成孤儿（真机踩过）。"""
+
+    def test_stop_and_disable_before_removal(self):
+        calls = []
+
+        def fake_capture(cmd, timeout=10):
+            calls.append(list(cmd))
+            return 0, ""
+
+        from unittest import mock
+        with mock.patch.object(uninstall, "_capture", side_effect=fake_capture):
+            out = uninstall._stop_units(["mihomo.service", "xrayls.service"], lambda *a: None)
+        self.assertIn(["systemctl", "stop", "mihomo"], calls)
+        self.assertIn(["systemctl", "disable", "xrayls"], calls)
+        self.assertEqual(len(out), 4)
+
+    def test_stop_failure_does_not_abort(self):
+        from unittest import mock
+        with mock.patch.object(uninstall, "_capture", return_value=(5, "not loaded")):
+            out = uninstall._stop_units(["nope.service"], lambda *a: None)
+        self.assertEqual(out, [])
+
+
+class ReadWritePathsMountpointTest(unittest.TestCase):
+    """PCC 自己的 unit 用 ReadWritePaths 把 /etc/hysteria 挂进沙箱。
+
+    沙箱里能清空目录内容，但删不掉挂载点本身（rmdir → EBUSY）。这不等于
+    "卸载失败"：否则用户每次"一键安装 HY2 再卸载"都会看到一条失败。
+    """
+
+    def test_remove_path_reports_empty_mountpoint_as_kept(self):
+        import errno
+        import tempfile
+        from unittest import mock
+        d = tempfile.mkdtemp(prefix="pcc-mountpoint-")
+        try:
+            with mock.patch.object(uninstall, "_empty_bind_mount", return_value=True), \
+                    mock.patch.object(uninstall.shutil, "rmtree",
+                                      side_effect=OSError(errno.EBUSY, "busy")):
+                self.assertEqual(uninstall._remove_path(d), "kept_mountpoint")
+            # 父目录 /etc 只读时是 EROFS（沙箱 ReadWritePaths 的典型 errno）
+            for code in (errno.EROFS, errno.EACCES):
+                with mock.patch.object(uninstall, "_empty_bind_mount", return_value=True), \
+                        mock.patch.object(uninstall.shutil, "rmtree",
+                                          side_effect=OSError(code, "denied")):
+                    self.assertEqual(uninstall._remove_path(d), "kept_mountpoint")
+            # 非空 / 非挂载点的 EBUSY 仍然算失败（不能把真残留吞掉）
+            with mock.patch.object(uninstall, "_empty_bind_mount", return_value=False), \
+                    mock.patch.object(uninstall.shutil, "rmtree",
+                                      side_effect=OSError(errno.EBUSY, "busy")):
+                self.assertEqual(uninstall._remove_path(d), "failed")
+        finally:
+            import shutil as _sh
+            _sh.rmtree(d, ignore_errors=True)
+
+    def test_verify_ignores_empty_mountpoint(self):
+        from unittest import mock
+        with mock.patch.object(uninstall, "_unit_files", return_value=set()), \
+                mock.patch.object(uninstall, "_failed_units", return_value=[]), \
+                mock.patch.object(uninstall.os.path, "exists", return_value=True), \
+                mock.patch.object(uninstall, "_empty_bind_mount", return_value=True):
+            out = uninstall._verify({}, "/etc/hysteria", ["/etc/hysteria"], [])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["paths_remaining"], [])
+
+
 class BackupGuardEmptyTest(_Drill):
     """半删状态下没有配置可备份：builtin 卸载放行，其它动作仍拒绝。"""
 

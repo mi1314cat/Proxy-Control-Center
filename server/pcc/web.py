@@ -30,9 +30,29 @@ MAX_AGENT_BODY = 4 * 1024 * 1024
 _PARAM_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
+def parse_cookies_into(req: "Request", header: str) -> None:
+    """解析 Cookie 头：``cookies`` 保留最后一个（兼容旧调用），
+    ``cookie_values`` 保留**全部**同名值并保持头部顺序。
+
+    为什么要全部：同一个 host 下允许 ``pcc_session`` 同时存在于 ``/`` 与
+    ``/pcc/``。浏览器按 RFC 6265 §5.4 把长 Path 排前面，服务端若只取最后一个
+    （旧实现用 dict 覆盖）就会挑到那条失效的旧 Cookie —— 现象正是"密码正确、
+    登录 200、随后 /api/me 401、页面停在登录页"，且换隐私窗口就好。
+    """
+    for part in (header or "").split(";"):
+        if "=" not in part:
+            continue
+        k, _, v = part.partition("=")
+        k, v = k.strip(), v.strip()
+        if not k:
+            continue
+        req.cookies[k] = v
+        req.cookie_values.setdefault(k, []).append(v)
+
+
 class Request:
     __slots__ = ("method", "path", "raw_path", "query", "headers", "body", "client_ip",
-                 "params", "ctx", "cookies", "handler", "route", "peer")
+                 "params", "ctx", "cookies", "cookie_values", "handler", "route", "peer")
 
     def __init__(self):
         self.method = "GET"
@@ -46,6 +66,10 @@ class Request:
         self.params: dict[str, str] = {}
         self.ctx: dict[str, Any] = {}
         self.cookies: dict[str, str] = {}
+        #: 同名 Cookie 的**全部**值（按请求头里的顺序）。浏览器允许同名、不同 Path
+        #: 的 Cookie 并存，RFC 6265 §5.4 规定较具体的 Path 排在前面；只留最后一个
+        #: 会让"新写的具体 Path + 旧的宽 Path"变成"旧值胜出"（实测会导致登录后 401）。
+        self.cookie_values: dict[str, list[str]] = {}
         self.route = None
         self.handler = None
 
@@ -427,11 +451,7 @@ class _Handler(BaseHTTPRequestHandler):
         req.peer = self.client_address[0] if self.client_address else ""
         req.client_ip = self._client_ip()
         req.body = self._read_body()
-        cookie_hdr = self.headers.get("cookie") or ""
-        for part in cookie_hdr.split(";"):
-            if "=" in part:
-                k, _, v = part.partition("=")
-                req.cookies[k.strip()] = v.strip()
+        parse_cookies_into(req, self.headers.get("cookie") or "")
         return req
 
     def _run(self, method: str):
@@ -511,11 +531,7 @@ class _Handler(BaseHTTPRequestHandler):
                                ).send(self)
                 return True
             req.params = m.groupdict()
-            cookie_hdr = self.headers.get("cookie") or ""
-            for part in cookie_hdr.split(";"):
-                if "=" in part:
-                    k, _, v = part.partition("=")
-                    req.cookies[k.strip()] = v.strip()
+            parse_cookies_into(req, self.headers.get("cookie") or "")
             try:
                 app.auth.authenticate_user(req)
             except ApiError as e:

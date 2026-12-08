@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   AlertTriangle, ArrowUpCircle, CheckCircle2, CircleSlash, Download, RefreshCw,
-  ServerCog, ShieldCheck, TerminalSquare, Trash2,
+  ServerCog, ShieldCheck, TerminalSquare, Trash2, XCircle,
 } from 'lucide-react'
 import { api, fmtTime, KERNEL_LABEL, type ActionDef, type CoreState, type Host, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
@@ -23,6 +23,35 @@ import { ActionRunner, TaskDrawer } from './ActionRunner'
  *  现在四个都在（顺序与「内核管理」页同一个常量），并且**全部已安装时有明确文案**
  *  （见 `installSummary()` → "全部已安装（…）"）。 */
 const MANAGED = KERNEL_ORDER
+
+/** 后台安装计划（GET /api/install/plan）与运行状态（/api/install/runs/{id}）。
+ *  mode: exec=非交互 / pty=PTY 自动驱动（fragile）/ manual=只能手动进终端 */
+interface InstallKernelState {
+  kernel: string
+  label?: string
+  mode: 'exec' | 'pty' | 'manual'
+  fragile: boolean
+  script: string
+  argv: string[]
+  install_dir: string
+  basis: string
+  note: string
+  reason: string
+  state: 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'manual'
+  progress: number
+  message: string
+  version: string
+  duration: number
+  exit_code: number | null
+  log_lines: number
+}
+interface InstallRun {
+  run_id: string
+  state: string
+  role: string
+  summary: { ok: number; failed: number; skipped: number; total: number; text: string }
+  kernels: InstallKernelState[]
+}
 
 interface Row {
   kernel: string
@@ -78,6 +107,14 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   const [runnerKernel, setRunnerKernel] = useState('')
   /** kind=pty 的动作只能开网页终端（服务端也会拒绝把它们塞进任务队列） */
   const [ptyIds, setPtyIds] = useState<Set<string>>(new Set())
+  /** 后台安装：run id + 最近一次快照 + 展开的日志（不打开任何终端页面） */
+  const [installRunId, setInstallRunId] = useState('')
+  const [installRun, setInstallRun] = useState<InstallRun | null>(null)
+  const [installLogs, setInstallLogs] = useState<Record<string, string>>({})
+  const [openLog, setOpenLog] = useState<Set<string>>(new Set())
+  /** 已处理过终态的 run id：防止 push 的引用变化让轮询 effect 重启，
+   *  重启后每次都看到终态 → 无限重复弹"4 个内核：4 成功"的 toast。 */
+  const runFinishedRef = useRef('')
 
   useEffect(() => {
     api.get<{ actions: { project_id: string; action_id: string }[] }>('/api/pty/actions')
@@ -152,6 +189,77 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
 
   const missing = rows.filter((r) => !r.installed && r.action)
 
+  /** 后台一键安装：只调接口 + 轮询进度，**不做任何前端跳转**。
+   *  这是用户抱怨的修复点：以前 installAll 对 pty 动作直接 navigate(/console)，
+   *  用户点一下就被带到 Xray 安装终端（并且脚本在终端里等输入）。 */
+  const startInstall = useCallback(async (kernels: string[]) => {
+    if (!kernels.length) return
+    setBusy(kernels.length === 1 ? kernels[0] : '__all__')
+    setInstallRun(null)
+    setInstallLogs({})
+    setOpenLog(new Set())
+    try {
+      const r = await api.post<{ run_id: string; run: InstallRun }>('/api/install/run', {
+        kernels, role: currentRole,
+      })
+      setInstallRun(r.run)
+      setInstallRunId(r.run_id)
+    } catch (e) {
+      push('err', `启动后台安装失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setBusy(null)
+    }
+  }, [currentRole, push])
+
+  /** 轮询安装进度直到终态；结束后重新清点内核状态（安装结果由后端校验）。 */
+  useEffect(() => {
+    if (!installRunId || runFinishedRef.current === installRunId) return
+    let stopped = false
+    let timer: ReturnType<typeof setInterval> | null = null
+    const tick = async () => {
+      try {
+        const s = await api.get<InstallRun>(`/api/install/runs/${installRunId}`)
+        if (stopped) return
+        setInstallRun(s)
+        if (s.state !== 'running') {
+          stopped = true
+          runFinishedRef.current = installRunId
+          if (timer) clearInterval(timer)
+          // 只弹一次：终态后 effect 可能因 push 引用变化重跑，靠上面的 ref 挡住
+          push(s.summary.failed ? 'err' : 'ok', s.summary.text)
+          void load()
+          void refreshProjects()
+        }
+      } catch { /* 瞬时错误继续轮询 */ }
+    }
+    void tick()
+    timer = setInterval(() => { void tick() }, 1500)
+    return () => { stopped = true; if (timer) clearInterval(timer) }
+  }, [installRunId, push, load, refreshProjects])
+
+  const toggleLog = useCallback(async (kernel: string) => {
+    const next = new Set(openLog)
+    if (next.has(kernel)) next.delete(kernel)
+    else {
+      next.add(kernel)
+      if (!installLogs[kernel] && installRunId) {
+        try {
+          const r = await api.get<{ log: string }>(
+            `/api/install/runs/${installRunId}/log?kernel=${encodeURIComponent(kernel)}`)
+          setInstallLogs((prev) => ({ ...prev, [kernel]: r.log || '（没有输出）' }))
+        } catch (e) {
+          setInstallLogs((prev) => ({ ...prev, [kernel]:
+            `读取日志失败：${e instanceof Error ? e.message : String(e)}` }))
+        }
+      }
+    }
+    setOpenLog(next)
+  }, [openLog, installLogs, installRunId])
+
+  const installStateOf = useCallback((kernel: string): InstallKernelState | null =>
+    (installRun?.kernels ?? []).find((k) => k.kernel === kernel) ?? null,
+  [installRun])
+
   /** 交互式安装器（原项目的菜单/向导）→ 直接开网页终端，不再假装能后台批量装。 */
   /** 交互式安装器 → 网页终端，并且**带 intent=menu**：从安装面板点进去也要直达
    *  该内核该角色的面板，不能在终端里再选一遍主机 / 项目 / 角色（那是用户抱怨的原点）。 */
@@ -164,35 +272,9 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
   /** 返回 true = 已经跑完（成功或失败）；false = 交给用户（需要填表 / 开终端）。 */
   const installOne = async (r: Row): Promise<boolean> => {
     if (!r.action || !localHost) { push('err', '该项目没有登记安装动作'); return false }
-    // 交互式动作只能进终端：派发到队列会被 409 拒绝（pty 护栏）
-    if (isPty(r.kernel, r.action)) { openInConsole(r); return false }
-    // 有参数 -> 用表单
-    if (r.action.params && Object.keys(r.action.params).length > 0) {
-      setRunnerKernel(r.kernel)
-      setRunner(r.action)
-      return false
-    }
-    setBusy(r.kernel)
-    try {
-      const res = await api.post<{ task_id: string }>('/api/actions', {
-        host_id: localHost.id,
-        project_id: r.kernel,
-        action_id: r.actionId,
-        role: currentRole,
-        params: {},
-        title: r.action.title,
-      })
-      setTaskId(res.task_id)
-      const st = await waitTask(res.task_id)
-      const ok = st === 'succeeded'
-      push(ok ? 'ok' : 'err', `${KERNEL_LABEL[r.kernel]} 安装${ok ? '完成' : `结束（${st}）`}`)
-      return ok
-    } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
-      return false
-    } finally {
-      setBusy(null)
-    }
+    // 单核安装也走后台（同样的非交互/PTY 驱动），不再因为动作是 pty 就跳终端。
+    await startInstall([r.kernel])
+    return true
   }
 
   /** 更新内核（`core.update_kernel`）：交互式的直接开网页终端，
@@ -222,25 +304,75 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
         : '没有缺失的内核（未安装的那几个没有登记安装动作，请看行内的「无入口」）')
       return
     }
-    const interactive = missing.filter((r) => isPty(r.kernel, r.action))
-    const scripted = missing.filter((r) => !isPty(r.kernel, r.action))
+    // 全部交给后端：非交互优先、PTY 自动驱动兜底；前端只显示进度。
+    // **这里绝不能 navigate()** —— 那正是"点一下就跳进 Xray 安装终端"的根因。
+    await startInstall(missing.map((r) => r.kernel))
+  }
 
-    // 这些内核的安装是原项目的交互式装机器（要在终端里回答问题），批量只能逐个开。
-    if (!scripted.length) {
-      push('info', `缺失的 ${interactive.length} 个内核都需要交互式安装，正在打开第一个终端…`)
-      if (interactive[0]) openInConsole(interactive[0])
-      return
-    }
-    push('info', `开始依次安装 ${scripted.length} 个内核…`)
-    for (const r of scripted) {
-      const done = await installOne(r)
-      if (!done) break           // 需要人工填表 / 开终端
-      await load()
-    }
-    if (interactive.length) {
-      push('info', `另有 ${interactive.length} 个内核是交互式安装，装完这轮后逐个点「安装」打开终端`)
-    }
-    await Promise.all([load(), refreshProjects()])
+  /** 每核安装状态：一行状态 + 进度条 + 失败动作（重试 / 手动 / 展开日志）。 */
+  const renderInstallStatus = (r: Row) => {
+    const inst = installStateOf(r.kernel)
+    if (!inst) return null
+    const failed = inst.state === 'failed'
+    const done = inst.state === 'succeeded'
+    const running = inst.state === 'running' || inst.state === 'pending'
+    return (
+      <div className="mt-1.5 space-y-1">
+        <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
+          {inst.state === 'pending' && <Badge tone="neutral">未开始</Badge>}
+          {running && <span className="inline-flex items-center gap-1 text-accent"><Spinner /> 安装中</span>}
+          {done && <span className="inline-flex items-center gap-1 text-ok"><CheckCircle2 size={12} /> 成功</span>}
+          {failed && <span className="inline-flex items-center gap-1 text-danger"><XCircle size={12} /> 失败</span>}
+          {inst.state === 'manual' && <Badge tone="warn">需手动安装</Badge>}
+          {inst.fragile && (
+            <span className="rounded border border-warn/40 bg-warn-soft/50 px-1.5 py-0.5 text-warn"
+              title="这个内核没有非交互入口，PCC 在后台用 PTY 按菜单自动应答；内核改菜单后可能失配">
+              PTY 自动驱动（脆弱）
+            </span>
+          )}
+          {done && inst.version && <span className="text-faint">版本 {inst.version}</span>}
+          {inst.duration > 0 && <span className="text-faint">· {inst.duration.toFixed(1)}s</span>}
+          {inst.message && !running && (
+            <span className={clsx('min-w-0 flex-1 truncate', failed ? 'text-danger' : 'text-muted')}
+              title={inst.message}>{inst.message}</span>
+          )}
+        </div>
+        {running && (
+          <div className="flex items-center gap-2">
+            <div className="h-1.5 w-32 overflow-hidden rounded-full bg-line">
+              <div className="h-full bg-accent transition-all" style={{ width: `${Math.max(3, inst.progress)}%` }} />
+            </div>
+            <span className="text-[10px] text-faint">{inst.progress}%</span>
+          </div>
+        )}
+        {(failed || inst.state === 'manual') && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button className="btn-ghost btn-sm" onClick={() => void startInstall([r.kernel])}>
+              <RefreshCw size={11} /> 重试
+            </button>
+            {r.action && (
+              <button className="btn-ghost btn-sm" onClick={() => openInConsole(r)}
+                title="打开网页终端，由你亲手在原项目菜单里安装（兜底，不自动跳转）">
+                <TerminalSquare size={11} /> 手动安装
+              </button>
+            )}
+            <button className="btn-ghost btn-sm" onClick={() => void toggleLog(r.kernel)}>
+              {openLog.has(r.kernel) ? '收起日志' : '展开日志'}
+            </button>
+          </div>
+        )}
+        {done && (
+          <button className="btn-ghost btn-sm" onClick={() => void toggleLog(r.kernel)}>
+            {openLog.has(r.kernel) ? '收起日志' : '展开日志'}
+          </button>
+        )}
+        {openLog.has(r.kernel) && (
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-line bg-elevated/40 p-2 text-[10px] leading-relaxed text-muted">
+            {installLogs[r.kernel] ?? '读取中…'}
+          </pre>
+        )}
+      </div>
+    )
   }
 
   if (loading) {
@@ -268,11 +400,12 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                 <RefreshCw size={12} /> 刷新
               </button>
               <button className="btn-primary btn-sm" onClick={() => void installAll()}
-                disabled={!!busy || missing.length === 0}
+                disabled={!!busy || missing.length === 0 || installRun?.state === 'running'}
                 title={missing.length === 0
                   ? (allInstalled ? `${summary}——没有缺失项` : '未安装的内核没有登记安装动作')
-                  : `依次安装：${missing.map((r) => KERNEL_NAMES[r.kernel] ?? r.kernel).join('、')}`}>
-                {busy ? <Spinner /> : <Download size={13} />} 一键安装缺失（{missing.length}）
+                  : `后台安装：${missing.map((r) => KERNEL_NAMES[r.kernel] ?? r.kernel).join('、')}`}>
+                {busy || installRun?.state === 'running' ? <Spinner /> : <Download size={13} />}
+                {installRun?.state === 'running' ? ' 后台安装中…' : ` 一键安装缺失（${missing.length}）`}
               </button>
             </div>
           }
@@ -308,6 +441,36 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
               : `未安装：${uninstalled.map((r) => KERNEL_NAMES[r.kernel] ?? r.kernel).join('、')}`}
           </span>
         </div>
+        {/* 后台安装汇总：用户要的是"4 个内核：3 成功 1 失败"这种一眼能懂的一句话，
+            而不是被丢进一个终端页面自己看输出。 */}
+        {installRun && (
+          <div className={clsx('space-y-1.5 border-b border-line px-4 py-2.5',
+            installRun.state === 'running' ? 'bg-accent-soft/20'
+              : installRun.summary.failed ? 'bg-danger-soft/20' : 'bg-ok-soft/30')}>
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              {installRun.state === 'running'
+                ? <Spinner />
+                : installRun.summary.failed
+                  ? <XCircle size={14} className="text-danger" />
+                  : <CheckCircle2 size={14} className="text-ok" />}
+              <b className="text-ink">{installRun.summary.text}</b>
+              <span className="text-faint">· 全程后台安装，不会打开终端页面</span>
+              <button className="btn-ghost btn-sm ml-auto"
+                onClick={() => {
+                  const target = installRun.kernels.find((k) => k.state === 'failed')
+                    ?? installRun.kernels[0]
+                  if (target) void toggleLog(target.kernel)
+                }}>
+                查看详情
+              </button>
+            </div>
+            {installRun.kernels.filter((k) => k.state === 'failed').map((k) => (
+              <div key={k.kernel} className="text-[11px] leading-relaxed text-danger">
+                {KERNEL_LABEL[k.kernel] ?? k.kernel}：{k.message || '安装失败'}
+              </div>
+            ))}
+          </div>
+        )}
         <div className="divide-y divide-line">
           {rows.map((r) => (
             <div key={r.kernel} className="flex flex-wrap items-center gap-3 px-4 py-2.5">
@@ -332,6 +495,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                 {r.installed && r.unit && (
                   <div className="truncate font-mono text-[10px] text-faint">{r.unit}</div>
                 )}
+                {renderInstallStatus(r)}
               </div>
               {r.installed ? (
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -358,14 +522,17 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                   </Link>
                 </div>
               ) : r.action ? (
-                <button className="btn-outline btn-sm shrink-0" disabled={!!busy}
-                  title={isPty(r.kernel, r.action)
-                    ? '原项目的交互式安装器：点击后打开网页终端逐项确认'
-                    : '调用内核自己的安装脚本'}
-                  onClick={() => void installOne(r)}>
-                  {busy === r.kernel ? <Spinner /> : <Download size={12} />}
-                  {isPty(r.kernel, r.action) ? ' 安装（终端）' : ' 安装'}
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button className="btn-outline btn-sm" disabled={!!busy}
+                    title="后台安装：非交互优先，没有非交互入口的内核由 PCC 用 PTY 自动应答；不会打开终端"
+                    onClick={() => void installOne(r)}>
+                    {busy === r.kernel ? <Spinner /> : <Download size={12} />} 安装
+                  </button>
+                  <button className="btn-ghost btn-sm" onClick={() => openInConsole(r)}
+                    title="需要亲手在原项目菜单里操作时用（只有点这个按钮才会进终端）">
+                    <TerminalSquare size={12} /> 手动
+                  </button>
+                </div>
               ) : (
                 <span className="flex items-center gap-1 text-[11px] text-faint"
                   title="这个内核未安装，而清单里没有登记该角色的安装动作；只能用内核自己的脚本/菜单装">

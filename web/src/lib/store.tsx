@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, setCsrf, type Appearance, type Host, type ProjectDef, type PccRole, type SiteInfo } from './api'
+import { api, ApiError, setCsrf, type Appearance, type Host, type ProjectDef, type PccRole, type SiteInfo } from './api'
 import { withBase } from './base'
 import {
   DEFAULT_BRAND, FALLBACK_APPEARANCE, applyAppearance, readOverride, resolveMode,
@@ -33,6 +33,10 @@ export interface AppearancePatch {
 interface Store {
   me: Me | null
   loading: boolean
+  /** 会话失效/保存失败时给登录页的一句人话（空 = 没有）。 */
+  authNotice: string
+  /** 清掉本机浏览器缓存并重载（登录页「清除本地缓存并重试」用）。 */
+  clearLocalCache: () => void
   role: PccRole | null
   site: SiteInfo
   appearance: Appearance
@@ -45,7 +49,8 @@ interface Store {
   login: (u: string, p: string) => Promise<void>
   setup: (u: string, p: string) => Promise<void>
   logout: () => Promise<void>
-  refreshMe: () => Promise<void>
+  /** `notify=true` 才把 401 写成登录页可见的提示；首屏匿名访问用 false。 */
+  refreshMe: (notify?: boolean) => Promise<Me | null>
   refreshProjects: () => Promise<void>
   refreshHosts: () => Promise<void>
   refreshAll: () => Promise<void>
@@ -78,6 +83,7 @@ function optimisticAppearance(prev: Appearance, patch: AppearancePatch): Appeara
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [me, setMe] = useState<Me | null>(null)
   const [loading, setLoading] = useState(true)
+  const [authNotice, setAuthNotice] = useState('')
   const [projects, setProjects] = useState<ProjectDef[]>([])
   const [hosts, setHosts] = useState<Host[]>([])
   const [manifestErrors, setManifestErrors] = useState<string[]>([])
@@ -93,13 +99,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     applyAppearance(next.appearance, override)
   }, [])
 
-  const refreshMe = useCallback(async () => {
+  const refreshMe = useCallback(async (notify = false): Promise<Me | null> => {
     try {
       const data = await api.get<Me>('/api/me')
       setCsrf(data.csrf)
       setMe(data)
-    } catch {
+      setAuthNotice('')
+      return data
+    } catch (e) {
       setMe(null)
+      const status = e instanceof ApiError ? e.status : 0
+      // 只有"用户主动登录"或"用着用着会话失效"才提示。首屏匿名访问（没有 Cookie）
+      // 本来就会 401，那是正常登录页，不能一进来就甩一条"会话没有建立"。
+      if (notify) {
+        setAuthNotice(status === 401
+          ? '会话没有建立：登录可能已成功，但浏览器没有把会话 Cookie 带上。请重新登录；仍不行就点「清除本地缓存并重试」。'
+          : (e instanceof Error && e.message
+            ? `读取登录状态失败：${e.message}`
+            : '读取登录状态失败，请稍后重试'))
+      }
+      return null
     }
   }, [])
 
@@ -125,7 +144,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(async (u: string, p: string) => {
     const r = await api.post<{ csrf: string }>('/api/auth/login', { username: u, password: p })
     setCsrf(r.csrf)
-    await refreshMe()
+    // 关键：**登录接口 200 不等于登录成功**。必须再拉一次 /api/me 确认浏览器
+    // 真的带上了会话 Cookie；否则旧实现会弹「登录成功」然后静默停在登录页。
+    const who = await refreshMe(true)
+    if (!who) {
+      throw new Error('登录请求成功了，但浏览器没有保存/回传会话 Cookie。'
+        + '常见原因：浏览器里残留了一条旧的 Secure 同名 Cookie（旧版本 https 部署留下的），'
+        + '明文 http 无法覆盖它。请点「清除本地缓存并重试」；仍不行就手动清除本站 Cookie。')
+    }
     await refreshAll()
   }, [refreshMe, refreshAll])
 
@@ -139,6 +165,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     try { await api.post('/api/auth/logout') } catch { /* ignore */ }
     setMe(null)
+    setAuthNotice('')
+  }, [])
+
+  const clearLocalCache = useCallback(() => {
+    try { localStorage.clear() } catch { /* 隐私模式 */ }
+    try { sessionStorage.clear() } catch { /* 隐私模式 */ }
+    try { location.reload() } catch { /* 无法重载时至少已清缓存 */ }
   }, [])
 
   const refreshSite = useCallback(async () => {
@@ -244,13 +277,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [me, refreshHosts])
 
   useEffect(() => {
-    const h = () => setMe(null)
+    const h = () => {
+      setMe(null)
+      setAuthNotice('会话已失效，请重新登录')
+    }
     window.addEventListener('pcc:unauthorized', h)
     return () => window.removeEventListener('pcc:unauthorized', h)
   }, [])
 
   const value = useMemo<Store>(() => ({
-    me, loading,
+    me, loading, authNotice, clearLocalCache,
     role: me?.role ?? null,
     site,
     appearance: site.appearance,
@@ -258,7 +294,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     can: (capability: string) => Boolean(me?.capabilities?.includes(capability)),
     login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll,
     refreshSite, updateAppearance, setLocalAppearance,
-  }), [me, loading, site, projects, hosts, manifestErrors, connected, events,
+  }), [me, loading, authNotice, clearLocalCache, site, projects, hosts,
+    manifestErrors, connected, events,
     login, setup, logout, refreshMe, refreshProjects, refreshHosts, refreshAll,
     refreshSite, updateAppearance, setLocalAppearance])
 

@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
-import { KeyRound, Lock, ShieldCheck } from 'lucide-react'
+import clsx from 'clsx'
+import { KeyRound, Lock, ShieldCheck, LogOut, CheckCircle2 } from 'lucide-react'
 import { api } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Spinner, useToast } from '../components/ui'
@@ -40,21 +41,39 @@ export default function ChangePassword({ forced = false }: { forced?: boolean })
   }
 
   return (
-    <AuthScene>
-      <div className="mb-5 hidden items-center gap-2 lg:flex">
-        <div className="text-[15px] font-semibold">
-          {forced ? '必须先修改初始密码' : '修改密码'}
+    <AuthScene hint={forced ? '登录已成功。还需要设置一个新密码，设置完自动进入控制中心。' : undefined}>
+      <div className="mb-5 hidden flex-col gap-1 lg:flex">
+        <div className="flex items-center gap-2">
+          {forced && <CheckCircle2 size={15} className="text-ok" />}
+          <div className={clsx('font-semibold', forced ? 'text-[17px] text-ink' : 'text-[15px]')}>
+            {forced ? '登录成功 · 必须先修改初始密码' : '修改密码'}
+          </div>
         </div>
+        {forced && (
+          <div className="text-[11.5px] leading-relaxed text-muted">
+            这是安装时生成的初始密码。设置新密码后<strong className="text-ink">自动进入控制中心</strong>，
+            不需要再登录一次。
+          </div>
+        )}
       </div>
 
-      <form onSubmit={submit} className="card space-y-3 p-5 shadow-sm">
+      <form onSubmit={submit} className={clsx('card space-y-3 p-5 shadow-sm',
+        forced && 'ring-1 ring-accent/25')}>
+        {forced && (
+          <div className="flex items-center gap-2 rounded-lg border border-accent/30 bg-accent-soft/70 px-3 py-2">
+            <CheckCircle2 size={14} className="shrink-0 text-ok" />
+            <div className="text-[11.5px] leading-relaxed text-accent-ink">
+              <strong>登录已成功</strong>（{me?.user.username ?? ''}）—— 还差最后一步：设置新密码。
+            </div>
+          </div>
+        )}
         <div className="mb-1 lg:hidden">
-          <div className="text-[15px] font-semibold">
-            {forced ? '必须先修改初始密码' : '修改密码'}
+          <div className={clsx('font-semibold', forced ? 'text-[16px]' : 'text-[15px]')}>
+            {forced ? '登录成功 · 必须先修改初始密码' : '修改密码'}
           </div>
           <div className="mt-0.5 text-[11.5px] leading-relaxed text-muted">
             {forced
-              ? '这是安装时生成的初始密码，修改后才能使用控制中心'
+              ? '初始密码已通过验证；设置新密码后自动进入控制中心'
               : `当前账户：${me?.user.username ?? ''}`}
           </div>
         </div>
@@ -90,7 +109,7 @@ export default function ChangePassword({ forced = false }: { forced?: boolean })
         )}
         <button className="btn-primary w-full" type="submit" disabled={busy}>
           {busy ? <Spinner /> : <ShieldCheck size={15} />}
-          更新密码并重新登录
+          {forced ? '设置新密码并进入控制中心' : '更新密码并重新登录'}
         </button>
         <div className="text-[11px] leading-relaxed text-muted">
           密码至少 10 位，且需包含至少两类字符（大小写、数字、符号）。
@@ -98,8 +117,13 @@ export default function ChangePassword({ forced = false }: { forced?: boolean })
       </form>
 
       {forced && (
-        <div className="mt-4 text-center text-[11px] text-muted">
-          忘记密码？请联系部署这台服务器的管理员。
+        <div className="mt-4 space-y-1.5 text-center text-[11px] text-muted">
+          <div>忘记密码？请联系部署这台服务器的管理员。</div>
+          <button type="button" onClick={() => void logout()}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-faint
+              transition-colors hover:bg-elevated hover:text-ink">
+            <LogOut size={11} /> 退出登录（换一个账户）
+          </button>
         </div>
       )}
     </AuthScene>

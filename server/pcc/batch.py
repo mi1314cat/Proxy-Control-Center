@@ -144,7 +144,10 @@ def _is_secret(key: str) -> bool:
 # --------------------------------------------------------------------------- 探测
 def _first_dir(paths: list[str]) -> str:
     for p in paths:
-        if os.path.isdir(p):
+        # 空目录不算"装在这里"：PCC 的 install.sh 会为 ReadWritePaths 预建
+        # /etc/hysteria 等空目录（不建的话沙箱内写不进去）。如果空目录算已安装，
+        # 全新机器上 HY2 会显示"已安装但入口缺失"，把用户引到错误的方向。
+        if os.path.isdir(p) and os.listdir(p):
             return p
     return ""
 

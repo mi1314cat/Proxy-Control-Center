@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import errno
 import glob
 import json
 import os
@@ -260,14 +261,39 @@ def _capture(argv: list[str], timeout: int = 20) -> tuple[int, str]:
     return proc.capture(argv, timeout=timeout)
 
 
+#: PCC 的 unit 用 `ReadWritePaths=` 给内核安装器开的目录（install.sh 会预先创建）。
+#: 沙箱内能清空里面的内容，但**删不掉目录本身**：它的父目录 /etc 仍是只读，
+#: rmdir 会 EROFS/EACCES（目录是 bind mount 时是 EBUSY）。这不是卸载失败。
+SANDBOX_KERNEL_DIRS = ("/etc/hysteria", "/etc/mihomo", "/etc/sing-box")
+
+
+def _empty_bind_mount(path: str) -> bool:
+    """空目录，且是 PCC 沙箱开的可写目录（或确实是挂载点）→ 只能保留外壳。"""
+    try:
+        if not (os.path.isdir(path) and not os.listdir(path)):
+            return False
+        real = os.path.realpath(path)
+        if real in {os.path.realpath(p) for p in SANDBOX_KERNEL_DIRS}:
+            return True
+        return bool(os.path.ismount(path))
+    except OSError:
+        return False
+
+
 def _remove_path(path: str) -> str:
-    """删一个**明确列出**的路径。返回 removed / already_gone / failed。"""
+    """删一个**明确列出**的路径。返回 removed / already_gone / kept_mountpoint / failed。"""
     try:
         if os.path.islink(path) or os.path.isfile(path):
             os.unlink(path)
             return "removed"
         if os.path.isdir(path):
-            shutil.rmtree(path)
+            try:
+                shutil.rmtree(path)
+            except OSError as e:
+                if e.errno in (errno.EBUSY, errno.EROFS, errno.EACCES) \
+                        and _empty_bind_mount(path):
+                    return "kept_mountpoint"
+                raise
             return "removed"
         return "already_gone"
     except Exception:                       # noqa: BLE001 - 交给调用方逐条报告
@@ -276,6 +302,31 @@ def _remove_path(path: str) -> str:
 
 def _service_name(unit: str) -> str:
     return unit[:-8] if unit.endswith(".service") else unit
+
+
+def _stop_units(units: list[str], log_cb) -> list[dict]:
+    """删单元文件**之前**先停服务。
+
+    为什么必须做：`systemctl disable/store` 不会因为单元文件被删就结束正在跑的
+    进程。RN 真机实测：uninstall 只删了 /etc/systemd/system/mihomo.service，
+    mihomo/xrayls 进程仍在跑（systemd 里显示 `not-found active running`），
+    并继续占用端口 —— 用户以为卸干净了，实际内核还在。
+    """
+    out: list[dict] = []
+    for unit in units:
+        name = _service_name(unit)
+        for action in ("stop", "disable"):
+            code, _out = _capture(["systemctl", action, name], timeout=20)
+            if action == "stop" and code != 0:
+                # 单元可能本来就没在跑（inactive / not-found）：不算失败
+                continue
+            if action == "disable" and code != 0:
+                continue
+            out.append({"unit": name, "action": action})
+    if out:
+        log_cb("meta", "先停服务再删单元：" + ", ".join(
+            f"{i['action']} {i['unit']}" for i in out))
+    return out
 
 
 def _remove_unit(unit: str) -> list[dict]:
@@ -581,7 +632,11 @@ def _cleanup(pid: str, role: str, spec: dict, install_dir: str,
     if cleanup:
         log_cb("meta", "PCC 追加清理（逐条）：")
         for item in cleanup:
-            if item["result"] != "already_gone":
+            if item["result"] == "kept_mountpoint":
+                log_cb("meta", f"  kept_mountpoint: {item['path']}  — 内容已清空；"
+                               f"该空目录是 PCC 单元 ReadWritePaths 开的目录，"
+                               f"父目录 /etc 只读所以沙箱内不能删（可手动 rmdir）")
+            elif item["result"] != "already_gone":
                 log_cb("meta", f"  {item['result']}: {item['path']}  — {item['note']}")
     return cleanup
 
@@ -608,11 +663,11 @@ def _verify(spec: dict, install_dir: str, abs_extra: list[str],
     ours = {u for u in units}
     our_failed = [u for u in failed if u in ours]
     paths = []
-    if install_dir and os.path.exists(install_dir):
+    if install_dir and os.path.exists(install_dir) and not _empty_bind_mount(install_dir):
         paths.append(install_dir)
     for p in abs_extra:
         path = _sys(p)
-        if os.path.exists(path):
+        if os.path.exists(path) and not _empty_bind_mount(path):
             paths.append(path)
     return {
         "ok": not remaining_units and not our_failed and not paths,
@@ -669,6 +724,8 @@ def run(params: dict, log_cb, progress_cb) -> dict:
         }
 
     progress_cb(65, "清理内核脚本留下的残留")
+    # 先停/禁用：内核脚本可能失败或不存在（半删状态），不能指望它停服务。
+    stopped = _stop_units(units, log_cb)
     cleanup = _cleanup(pid, role, spec, install_dir, config_path, units, log_cb)
     kernel_backups = _collect_kernel_backups(backup, install_dir, log_cb)
 
@@ -694,6 +751,7 @@ def run(params: dict, log_cb, progress_cb) -> dict:
         "kernel": kernel,
         "kernel_backups": kernel_backups,
         "pcc_cleanup": cleanup,
+        "stopped_units": stopped,
         "verify": verify,
         "warnings": warnings,
         "restore_hint": backup.get("restore", ""),

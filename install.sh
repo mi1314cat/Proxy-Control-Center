@@ -1529,6 +1529,7 @@ install_role() {
   install_log_phase_end "write_env"
 
   install_log_phase_begin "render_unit"
+  ensure_kernel_write_dirs
   render_unit
   install_log_phase_end "render_unit"
 
@@ -1772,6 +1773,23 @@ write_tag() {
   printf '%s %s %s\n' "$1" "$(date -u +%FT%TZ)" "$DEPLOY_TAG" >> "$ETC/DEPLOY-TAGS"
 }
 
+# ---------------------------------------------------------------- 内核可写目录
+# ProtectSystem=full 下 ReadWritePaths 里的路径**必须已存在**，否则带 `-` 前缀的
+# 条目会被 systemd 忽略（启动时不挂载可写子挂载），之后再 mkdir 就是 EROFS：
+# 真机实测 hysteria2 官方安装器报
+#   Install /etc/hysteria/config.yaml ... cannot create ... Read-only file system
+# 所以安装/更新 unit 之前先把内核要用的目录建好（幂等）。
+ensure_kernel_write_dirs() {
+  install -d -m 0755 /etc/hysteria /etc/mihomo /etc/sing-box 2>/dev/null || true
+  # hysteria 官方安装器会 `useradd -r -d /var/lib/hysteria -m hysteria`。
+  # useradd 要锁 /etc/passwd、写 /etc/shadow：在 ProtectSystem=full 的沙箱里是
+  # EROFS（真机实测 "useradd: cannot lock /etc/passwd"）。这里在**沙箱外**先按
+  # 官方同样的参数建好（已存在就跳过），既不放开 /etc/passwd，也让一键安装能过。
+  if ! id -u hysteria >/dev/null 2>&1; then
+    useradd -r -d /var/lib/hysteria -m hysteria 2>/dev/null || true
+  fi
+}
+
 # ---------------------------------------------------------------- update
 # 渲染并写入 systemd 单元。
 # ★ 安装和**更新**都必须调用它：否则加固项（如 ReadWritePaths）永远进不到已有安装。
@@ -1801,7 +1819,15 @@ ProtectSystem=full
 # 内核写操作（HY2 建节点会往 /etc/hysteria 复制证书、写节点 yaml）必须可写，
 # 否则子进程继承 ProtectSystem=full 的只读 /etc，cp 直接 EROFS（实测：
 # 内核报"证书复制失败: /home/web/certs/…"，真实原因是 /etc 只读）。
-ReadWritePaths=$DATA $ETC -/etc/hysteria -/etc/environment.d -/etc/profile.d
+# 内核安装器要写的路径（全部是 root 级、却**不在** $DATA/$ETC 里）：
+#   /usr/local/bin        xray / hysteria 官方安装器落地二进制
+#   /usr/local/etc        xray 官方安装器的配置目录
+#   /etc/systemd/system   四个内核都要写自己的 service 单元
+#   /etc/mihomo /etc/sing-box /etc/hysteria  内核默认安装目录
+#   /opt                  xray 客户端(/opt/xray-browser-dialer)、sb 客户端(/opt/sb-client)
+# 不加这些，ProtectSystem=full 会让"一键安装"在最后一步报
+# "Read-only file system"（真机实测：xray/mihomo/hysteria2 三个内核全挂在这）。
+ReadWritePaths=$DATA $ETC -/usr/local/bin -/usr/local/etc -/etc/systemd/system -/etc/mihomo -/etc/sing-box -/etc/hysteria -/opt -/etc/environment.d -/etc/profile.d
 RuntimeDirectory=pcc-$ROLE
 StateDirectory=pcc-$ROLE
 
@@ -1864,6 +1890,7 @@ update_role() {
   # 重新渲染单元：让加固项/环境变量的变更也能到达已安装的实例
   cp -a "/etc/systemd/system/$UNIT" "$bdir/unit.before" 2>/dev/null || true
   install_log_phase_begin "render_unit"
+  ensure_kernel_write_dirs
   render_unit
   systemctl daemon-reload
   install_log_phase_end "render_unit"

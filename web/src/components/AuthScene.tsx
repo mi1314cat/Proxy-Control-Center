@@ -177,11 +177,11 @@ function AmbientArt() {
  *
  * **这里不写任何业务说明**：功能说明只出现在登录之后的页面里。
  */
-function Hero() {
+function Hero({ hint: hintOverride }: { hint?: string }) {
   const { appearance } = useStore()
   const brand = appearance.brand || DEFAULT_BRAND
   const tagline = taglineOf(appearance)
-  const hint = loginHintOf(appearance)
+  const hint = hintOverride || loginHintOf(appearance)
   const mascot = mascotEnabled(appearance)
 
   return (
@@ -205,10 +205,13 @@ function Hero() {
   )
 }
 
-export function AuthScene({ children, wide = false }: {
+export function AuthScene({ children, wide = false, hint }: {
   children: React.ReactNode
   /** 卡片宽度：登录稍宽（要放"记住我"），改密稍窄 */
   wide?: boolean
+  /** 覆盖左侧那句"怎么登录"的提示：强制改密页要明确说"登录已成功，还差一步"，
+   *  否则和登录页共用同一句"请使用分配给你的账号登录"，用户会以为还停在登录页。 */
+  hint?: string
 }) {
   const { appearance } = useStore()
   const [off, setOff] = useState(() => ambientDisabledLocally())
@@ -221,7 +224,7 @@ export function AuthScene({ children, wide = false }: {
       {ambient && <AmbientArt />}
 
       <div className="relative z-10 mx-auto flex w-full max-w-6xl flex-1 items-stretch lg:items-center lg:gap-6 lg:px-10">
-        <Hero />
+        <Hero hint={hint} />
         <div className="flex min-w-0 flex-1 items-center justify-center px-4 py-10 sm:px-6">
           <div className={`login-card w-full ${wide ? 'max-w-[392px]' : 'max-w-[380px]'}`}>
             {/* 小屏：品牌在卡片上方（lg 以上由左侧插画承担，这里不重复渲染角色） */}

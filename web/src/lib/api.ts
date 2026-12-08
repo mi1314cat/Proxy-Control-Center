@@ -33,7 +33,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   try { payload = text ? JSON.parse(text) : null } catch { payload = { raw: text } }
   if (!res.ok) {
     const err = payload?.error ?? {}
-    if (res.status === 401 && !path.startsWith('/api/auth')) {
+    // /api/me 的 401 由 store.refreshMe 自己处理（首屏匿名访问本来就会 401，
+    // 不能在这里广播"会话已失效"——否则一进登录页就先吓用户一跳）。
+    if (res.status === 401 && !path.startsWith('/api/auth') && path !== '/api/me') {
       window.dispatchEvent(new CustomEvent('pcc:unauthorized'))
     }
     throw new ApiError(res.status, err.code ?? 'error', err.message ?? `HTTP ${res.status}`, err.detail)

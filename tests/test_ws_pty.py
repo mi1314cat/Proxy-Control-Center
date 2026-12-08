@@ -155,7 +155,9 @@ class WebSocketPtyE2ETests(unittest.TestCase):
         st, login, ck = cls._call("/api/auth/login",
                                   {"username": "admin", "password": "Verify-2026!x"})
         cls.csrf = login["csrf"]
-        cls.cookie = ck[0].split(";")[0]
+        sess = next(c for c in ck if c.startswith("pcc_session_v2=")
+                    and "Max-Age=0" not in c)
+        cls.cookie = sess.split(";")[0]
         st, host, _ = cls._call("/api/hosts", {"name": "localbox",
                                                "address": "127.0.0.1"},
                                 cls.cookie, cls.csrf)

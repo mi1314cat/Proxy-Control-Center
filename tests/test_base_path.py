@@ -178,7 +178,10 @@ class MountedServerTests(unittest.TestCase):
                                  {"username": "admin", "password": "Verify-2026!x"})
         assert st == 200, (st, body)
         cls.csrf = body["csrf"]
-        cls.cookie = ck[0].split(";")[0]
+        # 登录响应先发「清理旧名/旧 Path」的 Set-Cookie，再发会话；按名字取会话那条。
+        sess = next(c for c in ck if c.startswith("pcc_session_v2=")
+                    and "Max-Age=0" not in c)
+        cls.cookie = sess.split(";")[0]
         st, host, _ = cls._post(f"{BASE}/api/hosts",
                                 {"name": "localbox", "address": "127.0.0.1"},
                                 cls.cookie, cls.csrf)
@@ -377,9 +380,14 @@ class MountedServerTests(unittest.TestCase):
                                    {"username": "admin", "password": "Verify-2026!x"})
         self.assertEqual(st, 200)
         self.assertTrue(ck, "登录必须下发 Set-Cookie")
-        self.assertIn("Path=/pcc/", ck[0], ck[0])
-        self.assertIn("HttpOnly", ck[0])
-        self.assertIn("SameSite=Lax", ck[0])
+        # 登录响应现在会先发若干条「清理旧名/旧 Path」的 Set-Cookie，再发会话；
+        # 所以断言会话那条（按 Cookie 名找），不能假设它是第一条。
+        sess = [c for c in ck if c.startswith("pcc_session_v2=")
+                and "Max-Age=0" not in c]
+        self.assertTrue(sess, ck)
+        self.assertIn("Path=/pcc/", sess[0], sess[0])
+        self.assertIn("HttpOnly", sess[0])
+        self.assertIn("SameSite=Lax", sess[0])
 
     # ------------------------------------------------------------ ⑦ IP 限速
     def test_ip_rate_limit_locks_after_threshold_and_audits(self):
@@ -490,7 +498,9 @@ class XFPPrefixTests(unittest.TestCase):
             {"username": "admin", "password": "Verify-2026!x"},
             headers={"X-Forwarded-Prefix": "/secret-xyz"})
         self.assertEqual(st, 200)
-        self.assertIn("Path=/secret-xyz/", ck[0])
+        sess = [c for c in ck if c.startswith("pcc_session_v2=") and "Max-Age=0" not in c]
+        self.assertTrue(sess, ck)
+        self.assertIn("Path=/secret-xyz/", sess[0])
 
     def test_ws_path_carries_forwarded_prefix(self):
         st, body, ck = self.MS._post(
@@ -498,7 +508,9 @@ class XFPPrefixTests(unittest.TestCase):
             {"username": "admin", "password": "Verify-2026!x"},
             headers={"X-Forwarded-Prefix": "/secret-xyz"})
         self.assertEqual(st, 200)
-        cookie = ck[0].split(";")[0]
+        sess = next(c for c in ck if c.startswith("pcc_session_v2=")
+                    and "Max-Age=0" not in c)
+        cookie = sess.split(";")[0]
         st, sess, _ = self.MS._post(
             "/api/pty/sessions",
             {"host_id": self.MS.host_id, "project_id": "demo",

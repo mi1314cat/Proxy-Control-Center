@@ -245,16 +245,44 @@ class AuthManager:
         })
         return {"session": sid, "csrf": csrf, "expires_at": now + CONFIG.session_ttl}
 
+    @staticmethod
+    def _session_ids(req: "Request") -> list[str]:
+        """本次请求里所有可能是会话令牌的值（新名优先，旧名兼容）。
+
+        为什么是**复数**：
+          * 浏览器允许同名 Cookie 按 Path 并存（``/`` 与 ``/pcc/``），RFC 6265
+            §5.4 把长 Path 排前面；只取一个值会在"新旧 Path 各一条"时挑错，
+            表现为登录 200 → /api/me 401 → 停在登录页。
+          * Cookie 名迁移（pcc_session → pcc_session_v2）后旧客户端还会带着旧名。
+        顺序只影响"先用哪条去查库"，任何一条命中有效会话都算已登录。
+        """
+        names = [CONFIG.cookie_name, CONFIG.cookie_name_legacy]
+        out: list[str] = []
+        values = getattr(req, "cookie_values", None) or {}
+        for name in names:
+            for v in values.get(name, ()):
+                if v and v not in out:
+                    out.append(v)
+        # 兼容只填了 req.cookies 的调用方（测试桩 / 旧代码路径）
+        for name in names:
+            v = (getattr(req, "cookies", None) or {}).get(name)
+            if v and v not in out:
+                out.append(v)
+        return out
+
     def logout(self, req) -> None:
-        sid = req.cookies.get(CONFIG.cookie_name)
-        if sid:
+        for sid in self._session_ids(req):
             self.db.execute("DELETE FROM sessions WHERE id=?", (security.sha256_hex(sid),))
 
     # ------------------------------------------------------------------ request auth
     def _session_row(self, req: "Request"):
-        sid = req.cookies.get(CONFIG.cookie_name)
-        if not sid:
-            return None
+        for sid in self._session_ids(req):
+            row = self._valid_session_row(sid)
+            if row is not None:
+                return row
+        return None
+
+    def _valid_session_row(self, sid: str):
         row = self.db.q1(
             "SELECT s.*, u.username, u.role, u.disabled, u.must_change_password "
             "FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?",

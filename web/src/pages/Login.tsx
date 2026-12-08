@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { ShieldCheck, Lock, User, Eye, EyeOff } from 'lucide-react'
+import { ShieldCheck, Lock, User, Eye, EyeOff, AlertTriangle, Eraser } from 'lucide-react'
 import { api } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Spinner, useToast } from '../components/ui'
@@ -23,7 +23,7 @@ const REMEMBER_KEY = 'pcc-remember-user'
  * "本平台是什么/不是什么"的说明已经删掉——未登录可见的地方不该有任何业务语义。
  */
 export default function Login() {
-  const { login, setup, site, appearance } = useStore()
+  const { login, setup, site, appearance, authNotice, clearLocalCache } = useStore()
   const { push } = useToast()
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null)
   const [username, setUsername] = useState('admin')
@@ -104,6 +104,26 @@ export default function Login() {
           <div className="rounded-lg border border-accent/30 bg-accent-soft/80 px-3 py-2
             text-[11.5px] leading-relaxed text-accent-ink">
             数据库中还没有账户。第一个账户即管理员。
+          </div>
+        )}
+
+        {/* 会话没建立时**必须说出来**：老实现 refreshMe 静默失败，用户只看到
+            "登录成功"停在登录页，完全不知道下一步该做什么。 */}
+        {!needsSetup && authNotice && (
+          <div className="tone-warn tone-panel space-y-1.5 rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
+            <div className="flex items-start gap-1.5">
+              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+              <span>{authNotice}</span>
+            </div>
+            <button type="button" onClick={clearLocalCache}
+              className="inline-flex items-center gap-1 rounded-md border border-current/25 px-2 py-1
+                font-medium transition-colors hover:bg-elevated">
+              <Eraser size={11} /> 清除本地缓存并重试
+            </button>
+            <div className="text-[10.5px] opacity-80">
+              如果仍然提示会话没有建立，请在浏览器设置里清除本站 Cookie（旧的 Secure Cookie
+              无法被网页删除）。
+            </div>
           </div>
         )}
 

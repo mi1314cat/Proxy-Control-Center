@@ -873,14 +873,20 @@ def probe_hysteria2(role: str) -> CoreReport:
         rep.install_dir = d or nodes_dir
         rep.config_path = nodes_dir
         cfg = _exists(os.path.join(nodes_dir, "config.yaml")) if nodes_dir else ""
-        rep.installed = bool(nodes_dir and os.path.isdir(nodes_dir))
+        binary = _hy2_binary()
+        # 不能只看 /etc/hysteria 目录在不在：PCC 自己的 install.sh 会预先创建
+        # 这个目录（它是 unit 的 ReadWritePaths 挂载点）。只建了空目录不代表
+        # 装了 HY2 —— 旧口径会让"刚装好 PCC、还没装内核"的机器显示 HY2 已安装。
+        has_node_yaml = bool(nodes_dir and glob.glob(os.path.join(nodes_dir, "*.yaml")))
+        has_unit = systemd_exists("hysteria-server.service") or \
+            systemd_exists("hysteria-server@.service")
+        rep.installed = bool(binary or cfg or has_node_yaml or has_unit)
         if not rep.installed:
             return rep
         panel = _exists("/root/catmi/hy2/hy2-panel-b.sh", "/usr/local/bin/catmihy2")
         if panel:
             rep.project_version = _version_regex(_read(panel), r"Version:\s*([0-9][0-9A-Za-z.\-]+)") \
                 if panel.endswith(".sh") else ""
-        binary = _hy2_binary()
         if binary:
             _, out = run([binary, "version"], timeout=8)
             rep.engine_version = _version_regex(out, r"(?:Version|version)\s*:?\s*(v?[0-9][0-9A-Za-z.\-]*)")
