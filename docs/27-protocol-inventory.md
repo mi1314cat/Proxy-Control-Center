@@ -1,5 +1,16 @@
 # 四内核协议与 CDN 配置盘点（现场只读）
 
+> **2026-12-08 下午更新（修复后复测）**：下面 §0–§3 是当天上午的**只读快照**，其中
+> 两条"配置问题"已经修好，读本文时以本节为准：
+>
+> | 上午的问题 | 现状 | 怎么修的 | 证据 |
+> |---|---|---|---|
+> | mihomo 9 条 TLS 监听没起来（SAFE_PATHS 拒绝外部证书） | **已修**，18/18 监听 | mihomo 内核单元渲染加 `Environment=SAFE_PATHS=<conf>:<证书库>`（`src/core_install.sh`，可用 `MIHOMO_SAFE_PATHS` 覆盖），RN 上按同内容应用并重启 | 16 TCP + 2 UDP；20005–20010/20013 逐一 `openssl s_client` 握手成功；20011/20012 为 TUIC/Hysteria2 的 UDP |
+> | nginx 4 个残留回源块 → 502 | **已清** | 按 `# >>> xray-core BEGIN/END` 标记删 4 块，保留活的 25504 块；`nginx -t` + reload | 配置里 4 个端口 0 处残留；25504/45136/30029/53783 仍在监听；reload 后无新的 connection refused |
+> | mihomo 3 条带 "CDN" 的节点名不副实 | **仍在**（改名或补 nginx 回源二选一，需产品决定） | — | 见 §3.2 |
+>
+> 未验证：公网 CDN 那一跳的端到端（需要真实客户端）。
+
 数据来源：RN 真机 `2026-12-08T10:0x UTC` 一次只读扫描，脚本
 `scripts/inventory_protocols.py`（`python3 scripts/inventory_protocols.py --pretty`）。
 **只读**：没有写任何内核配置、没有 reload/restart 任何服务、没有碰防火墙。
