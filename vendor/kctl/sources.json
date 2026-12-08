@@ -1,10 +1,10 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-08T13:58:17Z",
+  "generated_at": "2026-12-08T15:02:44Z",
   "projects": {
     "xray": {
-      "repo": "https://github.com/mi1314cat/xray-core",
+      "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
       "commit": "cfdc1b08f0af8d6c88670cde00901c2c6420fdc9",
       "commit_short": "cfdc1b0",
@@ -16,7 +16,7 @@
       "schema": 1
     },
     "mihomo": {
-      "repo": "https://github.com/mi1314cat/mihomo-core",
+      "repo": "https://github.com/mi1314cat/mihomo--core",
       "worktree": "kernel-projects/mihomo--core",
       "commit": "c4fb66a8897c1a6f29a16599d221d7325ea6898b",
       "commit_short": "c4fb66a",

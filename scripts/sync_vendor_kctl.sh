@@ -136,10 +136,16 @@ for pid, dirname in PAIRS:
     path = os.path.join(out, pid, "kctl.sh")
     with open(path, "rb") as fh:
         blob = fh.read()
-    url = old.get(pid, {}).get("repo") or ""
-    if not url:
-        remote = git(repo, "config", "--get", "remote.origin.url")
-        url = remote if remote.startswith("http") else f"https://github.com/mi1314cat/{dirname.removesuffix('--core').removesuffix('-core')}-core"
+    # 来历必须来自**工作树真实的 remote**：以前这里优先沿用 sources.json 里的旧值，
+    # 一旦某次写错（例如把 `mihomo--core` 猜成 `mihomo-core`）就会一直错下去。
+    remote = git(repo, "config", "--get", "remote.origin.url").strip()
+    if remote.startswith("git@"):
+        url = "https://github.com/" + remote.split(":", 1)[1]
+    elif remote.startswith("http"):
+        url = remote
+    else:
+        url = f"https://github.com/mi1314cat/{dirname}"
+    url = url.removesuffix(".git")
     projects[pid] = {
         "repo": url,
         "worktree": f"kernel-projects/{dirname}",

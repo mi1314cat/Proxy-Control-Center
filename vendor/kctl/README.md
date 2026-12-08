@@ -27,8 +27,8 @@
 
 | project | 内核仓库 | commit | 日期 | 字节 | sha256 |
 |---|---|---|---|---|---|
-| `xray` | xray-core | `cfdc1b0` | 2026-12-08 | 21948 | `9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c` |
-| `mihomo` | mihomo-core | `c4fb66a` | 2026-12-08 | 42599 | `59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d` |
+| `xray` | xray--core | `cfdc1b0` | 2026-12-08 | 21948 | `9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c` |
+| `mihomo` | mihomo--core | `c4fb66a` | 2026-12-08 | 42599 | `59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d` |
 | `sing-box` | sing-box-core | `c73ad17` | 2026-12-08 | 27364 | `3511260bb2c1b4adf29a55672a34bf22490c96f3e64eb7154ceaf2cda6b7e5c0` |
 | `hysteria2` | hysteria2-core | `6ccbddc` | 2026-12-08 | 416225 | `90f2af18cdf8312c5e0fa530bc73472993ee299fdf1a98dd637ca4cae7e334e8` |
 
