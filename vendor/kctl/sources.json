@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-08T15:37:18Z",
+  "generated_at": "2026-12-08T15:41:09Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -18,8 +18,8 @@
     "mihomo": {
       "repo": "https://github.com/mi1314cat/mihomo--core",
       "worktree": "kernel-projects/mihomo--core",
-      "commit": "29d37270e4053c1ba14859f2e42df14c22d968d9",
-      "commit_short": "29d3727",
+      "commit": "f55e6bcfb12b374404552a36303695400f361132",
+      "commit_short": "f55e6bc",
       "commit_date": "2026-12-08T21:57:50+08:00",
       "commit_subject": "fix(sanitize): 恢复被过度脱敏误改的私网判定与示例",
       "path": "kctl.sh",
@@ -30,8 +30,8 @@
     "sing-box": {
       "repo": "https://github.com/mi1314cat/sing-box-core",
       "worktree": "kernel-projects/sing-box-core",
-      "commit": "c73ad17c09d90dbd51d00930c58c46692c73eecb",
-      "commit_short": "c73ad17",
+      "commit": "90ddca0755d2c3dd08358c37b441537b446e0707",
+      "commit_short": "90ddca0",
       "commit_date": "2026-12-05T13:27:59+08:00",
       "commit_subject": "chore(version): 重新生成 VERSION 使其与 src 内容一致 (V-10)",
       "path": "kctl.sh",
