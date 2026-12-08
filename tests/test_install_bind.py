@@ -345,7 +345,7 @@ ROLE_LABEL="服务端 Web（Server）"; WANT_TLS=off; TLS_CERT=""
 class TestBindHelpers(unittest.TestCase):
     def test_scope_classification(self):
         p = run_bash(
-            'for a in 127.0.0.1 ::1 localhost 0.0.0.0 :: 192.0.2.5 10.0.0.7 ""; do '
+            'for a in 127.0.0.1 ::1 localhost 0.0.0.0 :: 10.20.30.40 10.0.0.7 ""; do '
             'printf "%s=%s\\n" "${a:-<empty>}" "$(bind_scope_of "$a")"; done')
         self.assertEqual(p.returncode, 0, p.stderr)
         got = dict(line.split("=", 1) for line in p.stdout.strip().splitlines())
@@ -354,7 +354,7 @@ class TestBindHelpers(unittest.TestCase):
         self.assertEqual(got["localhost"], "loopback")
         self.assertEqual(got["0.0.0.0"], "public")
         self.assertEqual(got["::"], "public")
-        self.assertEqual(got["192.0.2.5"], "lan")
+        self.assertEqual(got["10.20.30.40"], "lan")
         self.assertEqual(got["10.0.0.7"], "lan")
         self.assertEqual(got["<empty>"], "unknown")
 

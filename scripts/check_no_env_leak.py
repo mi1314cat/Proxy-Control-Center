@@ -131,8 +131,15 @@ def _extra_patterns() -> list[tuple[re.Pattern[str], str, str]]:
 
 
 def _ipv4_suspicious(line: str) -> str | None:
-    """返回疑似真实的公网 IPv4 的类别名（不带原文）。"""
+    """返回疑似真实的公网 IPv4 的类别名（不带原文）。
+
+    纯网段声明（`192.168.0.0/16`）不算泄漏：那是 RFC1918 定义本身，
+    不是某台机器的地址；有用户信息的是具体主机地址（`192.168.1.178`）。
+    """
     for m in _IPV4_LITERAL.finditer(line):
+        tail = line[m.end():m.end() + 4]
+        if tail.startswith("/16") or tail.startswith("/12") or tail.startswith("/8"):
+            continue
         parts = [int(x) for x in m.groups()]
         if any(p > 255 for p in parts):
             continue

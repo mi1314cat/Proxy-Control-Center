@@ -78,8 +78,10 @@ PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "all_proxy",
 NO_PROXY_KEYS = ("no_proxy", "NO_PROXY")
 
 #: 默认 no_proxy：内网与回环永远直连，避免把"本机/局域网访问"也转进代理。
+#: 注意 192.168.0.0/16 是 RFC1918 私网段，不是文档占位段（192.0.2.0/24）；
+#: 脱敏只替换"具体主机地址"，不能把这个网段一起换掉，否则内网直连规则失效。
 NO_PROXY = ("localhost,127.0.0.1,::1,::ffff:127.0.0.1,"
-            "10.0.0.0/8,172.16.0.0/12,192.0.2.0/16,.local")
+            "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local")
 
 STAGES = ("scheme", "url", "dns", "tcp", "proxy", "tls", "http", "format",
           "selftest", "write")
