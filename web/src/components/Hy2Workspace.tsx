@@ -508,7 +508,7 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
         )}
 
         {busy && (
-          <div className="text-[10.5px] leading-relaxed text-muted">
+          <div data-keep className="text-[10.5px] leading-relaxed text-muted">
             正在改配置并重启 hysteria-client，等真实监听出现…
           </div>
         )}
@@ -1839,7 +1839,7 @@ export function Hy2CreateNode({ view, onCreated }:
                     </div>
                   )}
                   {!hopPreview && countOk && (
-                    <div className="text-[10.5px] leading-relaxed text-faint">
+                    <div data-keep className="text-[10.5px] leading-relaxed text-faint">
                       还没挑选：点「自动挑选」由内核挑
                     </div>
                   )}
@@ -2545,7 +2545,10 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
 
             {/* ---- 影响预览 ---- */}
             <div className="rounded-lg border border-line bg-elevated px-2.5 py-2">
-              <div className="mb-1 text-[11px] font-semibold">会做什么（先看清楚再点）</div>
+              <div className="mb-1 flex items-center gap-1 text-[11px] font-semibold">会做什么（先看清楚再点）
+                <Help name="这一步的改动范围"
+                  what="这一步只改本机的 ufw / nftables / iptables 规则。主机之外的网络策略（服务商控制台的入站规则、上游 ACL）不在这次改动里，需要你自己确认。" />
+              </div>
               <div className="text-[11px] text-muted">
                 命中后端：<span className="font-mono">{(fw.backends_active || []).join(' + ') || fw.backend || '—'}</span>
               </div>
@@ -2571,11 +2574,6 @@ function Hy2FirewallDialog({ view, node, action, onClose, onDone }: {
                   {impact.backendNotes.map((x, i) => <div key={i}>· {x}</div>)}
                 </div>
               ) : null}
-            </div>
-
-            <div className="rounded-lg border border-line bg-elevated px-2.5 py-2 text-[10.5px] leading-relaxed text-faint">
-              这一步只改<b className="text-muted">本机</b>防火墙（ufw / nftables / iptables）；
-              主机之外的网络策略（服务商控制台 / 上游 ACL）由你自己确认。
             </div>
 
             <div className="text-[10.5px] text-faint">
@@ -2738,7 +2736,7 @@ export function Hy2NodesTab() {
   return (
     <div className="space-y-3">
       {view.partial && (
-        <div className="rounded-lg border border-warn/25 bg-warn-soft px-3 py-2 text-[11.5px] leading-relaxed text-warn">
+        <div data-keep className="rounded-lg border border-warn/25 bg-warn-soft px-3 py-2 text-[11.5px] leading-relaxed text-warn">
           有字段没读到：{view.partial_fields.slice(0, 6).join('；')}
           {view.partial_fields.length > 6 ? ` 等 ${view.partial_fields.length} 项` : ''}
         </div>
@@ -3681,13 +3679,13 @@ function AddRuleModal({ open, node, nodes, egress, onClose, onDone }: {
             <ShuntHelp field="outbound" />
           </div>
           {names.length === 0 && (
-            <div className="mt-1 rounded border border-warn/25 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+            <div data-keep className="mt-1 rounded border border-warn/25 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
               这个节点还没有任何出站：现在只能选内建的 direct / reject。
               想让某个域名走代理，先点「加出站」。
             </div>
           )}
           {obMissing && (
-            <div className="mt-1 rounded border border-danger/30 bg-danger-soft px-2 py-1 text-[10.5px] leading-relaxed text-danger">
+            <div data-keep className="mt-1 rounded border border-danger/30 bg-danger-soft px-2 py-1 text-[10.5px] leading-relaxed text-danger">
               出站清单里没有「{form.outbound}」这个名字 → 内核会回 404（NOT_FOUND）。
               请先从下拉里选一个，或先去「加出站」。
             </div>
@@ -3758,7 +3756,8 @@ function DeleteRuleModal({ rule, node, busy, canApply, onClose, onConfirm }: {
         </div>
         <div className="flex items-center gap-1.5">
           <ShuntHelp field="del" />
-          <span className="text-[10.5px] text-faint">编号按当前 yaml 顺序，删一条后面的会前移</span>
+          <Help name="规则编号"
+            what="编号按当前 yaml 的顺序排。删掉一条后，后面的规则会依次前移。" />
         </div>
       </div>
     </Modal>
@@ -3954,7 +3953,10 @@ export function Hy2ShuntTab() {
           subtitle={eg.available
             ? `来自 kctl server shunt show --name ${eg.node || node || '—'} --json · 只读展示，写入走 kctl`
             : '这个节点的出站与分流读不到'}
-          right={select} />
+          right={select}
+          help={{ name: '规则怎么匹配、出站怎么显示',
+            what: eg.note || 'ACL 规则自上而下命中第一条；都不命中时走 outbounds 第一项。',
+            when: '出站只报有没有账号/密码，不回显明文（内核把 http 出站的 url 脱敏成 ***@）。' }} />
 
         {!eg.available ? (
           <EmptyState compact icon={<AlertTriangle size={18} />} title="读不到这个节点的出站与分流"
@@ -4176,9 +4178,8 @@ export function Hy2ShuntTab() {
               <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
                 <Route size={11} className="text-accent" />
                 这个域名现在从哪个出口出去
-                <span className="font-normal text-[10.5px] text-faint">
-                  （按规则自上而下比一遍；只按字面判断域名类条件，不跑用户写的正则）
-                </span>
+                <Help name="这个结果怎么算出来的"
+                  what="按 ACL 规则自上而下比一遍，命中第一条就是结果。只按字面比较域名类条件，不执行规则里写的正则。" />
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <input className="input h-7 w-56 font-mono text-[11.5px]" value={probe}
@@ -4189,10 +4190,8 @@ export function Hy2ShuntTab() {
                 </span>
               </div>
               {!eg.empty && !eg.rules.some((r) => r.kind === 'domain') && (
-                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
-                  当前没有任何域名类规则：gpt.com 这类域名会和其它流量一样走默认出口
-                  「{eg.default_outbound || 'direct'}」。
-                </div>
+                <Help name="还没有域名类规则"
+                  what={`当前没有任何域名类规则：gpt.com 这类域名会和其它流量一样走默认出口「${eg.default_outbound || 'direct'}」。`} />
               )}
             </div>
 
@@ -4227,12 +4226,6 @@ export function Hy2ShuntTab() {
               )}
             </div>
 
-            <div className="text-[10.5px] leading-relaxed text-faint">
-              {eg.note || 'ACL 规则自上而下命中第一条；都不命中时走 outbounds 第一项。'}
-              出站只报"有没有账号/密码"，不回显明文（kctl 自己就把 http 出站的 url 脱敏成 ***@）。
-              写入的内核实现只有一份（<span className="font-mono">shunt_*_core</span>），
-              和原生菜单「服务端 → 5 分流管理」是同一批函数。
-            </div>
           </div>
         )}
       </Card>

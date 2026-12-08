@@ -2296,7 +2296,7 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
             </thead>
             <tbody>
               {sources.length === 0 && (
-                <tr><td className="td text-[11px] text-muted" colSpan={6}>
+                <tr><td className="td text-[11px] text-muted" colSpan={6} data-keep>
                   本机没有找到它的日志来源（可能没安装，或它不写日志）
                 </td></tr>
               )}
@@ -2739,7 +2739,7 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
 {lines.join('\n')}
                     </pre>
                   ) : (
-                    <div className="text-[10.5px] text-faint">配置文件里没有这一项（或没读到）</div>
+                    <div className="text-[10.5px] text-faint" data-keep>配置文件里没有这一项（或没读到）</div>
                   )}
                 </div>
               </div>
@@ -2755,7 +2755,7 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
             subtitle="数据来自 kctl server nodes / server certs（只读；PCC 不解析 /etc/hysteria）" />
           <div className="space-y-2 p-3">
             {!hy2 ? (
-              <div className="text-[11.5px] text-faint">没读到 Hysteria2 概览（kctl 不可用或还没装节点）。</div>
+              <div className="text-[11.5px] text-faint" data-keep>没读到 Hysteria2 概览（kctl 不可用或还没装节点）。</div>
             ) : !hy2.nodes.length ? (
               <div className="text-[11.5px] text-faint">还没有节点。</div>
             ) : hy2.nodes.map((n) => {
@@ -3378,9 +3378,7 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
               </ul>
             </div>
           )}
-          <div className="text-[11px] text-faint">
-            PCC 不会假装能升：这条弹窗就是内核能力的原样回答。要继续用内核自己的交互菜单，点下面。
-          </div>
+          <Help what="PCC 不会假装能升：这条弹窗就是内核能力的原样回答。要继续用内核自己的交互菜单，点下面。" />
         </div>
       )}
 
@@ -3411,7 +3409,7 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
               <AlertTriangle size={12} /> 会重启这些单元（执行期间它们各有约 1~3 秒断流）
             </div>
             {restartUnits.length === 0 ? (
-              <div className="text-[11.5px] text-muted">
+              <div className="text-[11.5px] text-muted" data-keep>
                 没有需要重启的单元（这台机器上没有 active 的 hysteria-server 实例）
               </div>
             ) : (
@@ -3435,9 +3433,7 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
               <li>原子替换 → daemon-reload → 逐个重启 active 单元</li>
               <li>每个单元都要 is-active 稳定 1.5s + 端口在听；**任一失败 → 自动换回旧版本并复核**</li>
             </ol>
-            <div className="mt-1.5 text-[11px] text-faint">
-              校验方式：{plan.verify?.mode === 'local-file' ? '本地产物（无上游 digest 可比对）' : '上游 release digest'} · 停着的实例不会被启动
-            </div>
+            <Help what={`校验方式：${plan.verify?.mode === 'local-file' ? '本地产物（无上游 digest 可比对）' : '上游 release digest'} · 停着的实例不会被启动`} />
           </div>
 
           {plan.upgradable === false && (
@@ -3446,7 +3442,7 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
                 onChange={(e) => setReinstall(e.target.checked)} />
               <span>
                 <b>强制重装同版本</b>（<span className="font-mono text-[11px]">--reinstall</span>）：
-                产物与当前二进制 sha256 相同，默认**不重启**；勾上才会走完整条"替换 + 重启 + 验证"。
+                <Help what="产物与当前二进制 sha256 相同，默认**不重启**；勾上才会走完整条「替换 + 重启 + 验证」。" />
               </span>
             </label>
           )}
@@ -3541,7 +3537,7 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
               </div>
               <div className="text-muted">
                 旧版本已换回 <span className="font-mono">{job.from_version || '（升级前版本）'}</span>；
-                备份在 <span className="font-mono text-[10.5px]">{job.binary_backup || '（见内核输出）'}</span>，
+                备份在 <span className="font-mono text-[10.5px]" data-keep>{job.binary_backup || '（见内核输出）'}</span>，
                 同目录还有 <span className="font-mono text-[10.5px]">restore.sh</span> 可手工再执行一次。
               </div>
             </div>
