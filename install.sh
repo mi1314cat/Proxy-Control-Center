@@ -50,6 +50,16 @@ FORCE_ROLE_SWITCH=0
 WITH_KERNELS=0
 MODE=""
 PCC_SRC="${PCC_SRC:-}"
+# ---------------------------------------------------------------- 供应链 pin
+# 联网取源码时**只认已发布的 tag**：跟随 main 意味着上游一改（或分支漂移），
+# 用户 `--mode update` 就把没审过的代码装到 root 机器上（同类产品有 9.8 分 CVE 的先例）。
+#   PCC_PIN_REF  发布版 tag（默认见下）；想装别的发布版显式覆盖
+#   PCC_PIN_SHA  可选：40 位提交 SHA，设置后 pin 解析结果必须与它逐字符相等
+# 本地已有源码（--src / 安装根自带 / 仓库内直接跑）不受影响。
+PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.1}"
+PCC_PIN_SHA="${PCC_PIN_SHA:-}"
+# 本次实际安装的提交（resolve_src 解析后填入，写进 BUILD_INFO）
+SRC_COMMIT=""
 # 管理员密码的结局：沿用（kept）/ 本次重设（reset）/ 本次新建并打印（GENERATED_PASS）
 ADMIN_PASSWORD_KEPT=0
 ADMIN_PASSWORD_RESET=0
@@ -739,7 +749,7 @@ public_refusal_text() { # $1=flag|env
 确实要对外监听，请二选一：
   1) 加 --allow-public 明确表示你已知晓风险（并自行确保 TLS/反代 + 强密码）：
        PCC_BIND=0.0.0.0 bash install.sh --mode server --yes --allow-public
-  2) 用 --bind <本机内网IP> 只绑定某一块网卡（例如 --bind 192.0.2.10）。
+  2) 用 --bind <本机内网IP> 只绑定某一块网卡（例如 --bind 10.0.0.10）。
 
 安全章节：docs/03-operations.md 1.4「访问控制」、docs/02-architecture.md 7「安全模型」。
 EOF
@@ -1299,19 +1309,31 @@ resolve_port() {
 
 # ---------------------------------------------------------------- source
 resolve_src() {
-  [[ -n "$PCC_SRC" ]] && { SRC_DIR="$PCC_SRC"; return 0; }
-  local here; here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  if [[ -f "$here/server/main.py" ]]; then SRC_DIR="$here"; return 0; fi
-  local tmp; tmp="$(mktemp -d /tmp/pcc-src.XXXXXX)"
-  info "从 GitHub 获取源码（$REPO_SLUG）"
-  if have git; then
-    git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$tmp/src" >/dev/null 2>&1 \
-      || die "git clone 失败"
-  else
-    die "未找到本地源码，且系统没有 git。请用 --src DIR 指定源码目录。"
+  if [[ -n "$PCC_SRC" ]]; then
+    SRC_DIR="$PCC_SRC"
+    SRC_COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || echo "${PCC_SRC_COMMIT:-unknown}")"
+    return 0
   fi
+  local here; here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "$here/server/main.py" ]]; then
+    SRC_DIR="$here"
+    SRC_COMMIT="$(git -C "$here" rev-parse HEAD 2>/dev/null || echo "${PCC_SRC_COMMIT:-unknown}")"
+    return 0
+  fi
+  local tmp; tmp="$(mktemp -d /tmp/pcc-src.XXXXXX)"
+  info "从 GitHub 获取源码（$REPO_SLUG，发布版 ${PCC_PIN_REF}）"
+  have git \
+    || die "未找到本地源码，且系统没有 git。请用 --src DIR 指定源码目录。"
+  # --branch 同时接受分支名与 tag；这里默认给的是 tag，分支漂移就影响不到已发布的安装。
+  git clone --depth 1 --branch "$PCC_PIN_REF" "https://github.com/${REPO_SLUG}.git" "$tmp/src" >/dev/null 2>&1 \
+    || die "无法获取发布版 ${PCC_PIN_REF}（tag 不存在或网络失败）。可用 PCC_PIN_REF=<tag> 指定其它发布版，或用 --src DIR 离线安装。"
   SRC_DIR="$tmp/src"
   CLEANUP_SRC=1
+  SRC_COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
+  [[ -n "$SRC_COMMIT" ]] || die "源码提交无法解析：$SRC_DIR（git 仓库不完整？）"
+  if [[ -n "$PCC_PIN_SHA" && "$SRC_COMMIT" != "$PCC_PIN_SHA" ]]; then
+    die "源码完整性校验失败：期望提交 ${PCC_PIN_SHA}，实际 ${SRC_COMMIT}（发布版 ${PCC_PIN_REF} 可能被移动；请核对 sha 或换 pin）"
+  fi
 }
 
 cleanup_src() { [[ "${CLEANUP_SRC:-0}" == 1 && -n "${SRC_DIR:-}" ]] && rm -rf "$SRC_DIR" || true; }
@@ -1505,10 +1527,14 @@ install_role() {
   install_log_phase_end "copy_files"
 
   install_log_phase_begin "build_info"
-  local commit=""
-  [[ -d "$SRC_DIR/.git" ]] && commit="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
-  printf 'version=%s\nrole=%s\ncommit=%s\ninstalled_at=%s\n' \
-    "$PCC_VERSION" "$ROLE" "$commit" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+  # commit 必须始终有值：空字符串等于"装了什么版本不可追溯"，正是 P9 的成因。
+  local commit="${SRC_COMMIT:-${PCC_SRC_COMMIT:-}}"
+  if [[ -z "$commit" ]]; then
+    warn "源码目录没有 git 元数据（打包目录？），本次无法记录提交；请用 PCC_SRC_COMMIT=<sha> 显式提供"
+    commit="unknown"
+  fi
+  printf 'version=%s\nrole=%s\ncommit=%s\npin=%s\ninstalled_at=%s\n' \
+    "$PCC_VERSION" "$ROLE" "$commit" "${PCC_PIN_REF:-local}" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
   install_log_phase_end "build_info"
 
   # TLS：默认不生成自签。只有显式 --self-signed 才生成。
@@ -1888,13 +1914,15 @@ update_role() {
 
   install_log_phase_begin "build_info"
   # commit 也写进 BUILD_INFO：安装/操作日志里"这次更到哪个提交"才对得上。
-  # 源码目录不是 git 仓库（--src 指向打包目录）时保留旧 commit，别把已知信息抹成空。
+  # 源码目录不是 git 仓库（--src 指向打包目录）时保留旧 commit，别把已知信息抹成空；
+  # 旧 commit 也空（历史遗留的空 BUILD_INFO）时写 unknown，绝不写空字符串。
   local ucommit="" prev_commit=""
   prev_commit="$(env_val "$ROOT/BUILD_INFO" commit)"
-  [[ -d "$SRC_DIR/.git" ]] && ucommit="$(git -C "$SRC_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  ucommit="${SRC_COMMIT:-${PCC_SRC_COMMIT:-}}"
   [[ -n "$ucommit" ]] || ucommit="$prev_commit"
-  printf 'version=%s\nrole=%s\ncommit=%s\nupdated_at=%s\n' \
-    "$PCC_VERSION" "$ROLE" "$ucommit" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
+  [[ -n "$ucommit" ]] || ucommit="unknown"
+  printf 'version=%s\nrole=%s\ncommit=%s\npin=%s\nupdated_at=%s\n' \
+    "$PCC_VERSION" "$ROLE" "$ucommit" "${PCC_PIN_REF:-local}" "$(date -u +%FT%TZ)" > "$ROOT/BUILD_INFO"
   install_log_phase_end "build_info"
   install_log_context          # 角色/版本/commit/监听/入口/目录
 

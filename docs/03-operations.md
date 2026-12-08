@@ -118,7 +118,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 bash install.sh --mode server --yes
 
 # 显式地址：允许（内网网卡）
-PCC_BIND=192.0.2.10 bash install.sh --mode server --yes
+PCC_BIND=10.0.0.10 bash install.sh --mode server --yes
 
 # 对外地址（通配或公网 IP）：必须显式放行，否则安装器在写任何文件之前就拒绝
 PCC_BIND=0.0.0.0 bash install.sh --mode server --yes --allow-public
@@ -278,6 +278,35 @@ bash install.sh --mode uninstall --purge
 
 卸载 PCC **不会**触碰：四个代理内核、分享服务、证书。
 代理内核的卸载在 Web UI 的「内核管理」里，或 `--mode uninstall --with-kernels`。
+
+### 4.1 安装来源与完整性（供应链 pin）
+
+联网安装**只取已发布的 tag**，不跟随 `main`。原因很直白：`main` 每天都在动，
+而安装器以 root 运行；上游一旦被改或被劫持，"更新一次"就等于把没审过的代码装进 root。
+
+```bash
+# 默认取发布版 tag（install.sh 顶部的 PCC_PIN_REF）
+bash install.sh --mode server
+
+# 装别的发布版
+PCC_PIN_REF=pcc-v0.2.2 bash install.sh --mode server
+
+# 再锁死到某个提交（pin 解析结果必须逐字符相等，否则安装器直接退出）
+PCC_PIN_SHA=<40 位 sha> bash install.sh --mode server
+
+# 离线/内网：自己带源码，不走网络
+bash install.sh --mode server --src /path/to/src
+```
+
+- 装完看 `BUILD_INFO`：`commit=` 必须有值（`unknown` 表示源码目录没有 git 元数据，
+  正式发布不该出现），`pin=` 记录本次用的发布版。
+- `proxyctl` 在本机找不到 `install.sh` 时**不再** `curl | bash`，而是要求显式校验值：
+
+```bash
+PCC_INSTALLER_SHA256=<sha256> PCC_INSTALLER_URL=<https 地址> proxyctl update
+```
+
+  没给 `PCC_INSTALLER_SHA256` 就只报错、不下载——一个可变 URL 不值得信任 root 权限。
 
 ## 5. 备份与恢复
 

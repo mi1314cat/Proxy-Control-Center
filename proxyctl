@@ -671,14 +671,43 @@ backup_data() {
 #: 关键点：`proxyctl status`、`proxyctl diag` 这类命令**不经过 require_role**，
 #: 所以这里不能假设 `$ROOT` 已经设置好（以前 `set -u` 下直接 `ROOT: unbound variable`，
 #: 实测 `proxyctl status` 直接崩）。按"就近优先"自己探安装器：
-#:   安装根（安装时会把 install.sh 一起放进去）→ proxyctl 旁边 → 默认安装路径 → 联网拉取
+#:   安装根（安装时会把 install.sh 一起放进去）→ proxyctl 旁边 → 默认安装路径 → 联网取（必须带校验）
 run_installer() {
   local here; here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   local cand
   for cand in "${ROOT:-}" "$(pcc_root_path server)" "$(pcc_root_path client)" "$here"; do
     [[ -n "$cand" && -f "$cand/install.sh" ]] && { bash "$cand/install.sh" "$@"; return $?; }
   done
-  bash <(curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/main/install.sh") "$@"
+  fetch_remote_installer "$@"
+}
+
+#: 本机找不到 install.sh 时的兜底：**只接受带 sha256 的下载**。
+#: 不带校验的 `curl | bash` 等于把 root 权限交给一个可变 URL（上游被改 / DNS 劫持都能中招），
+#: 所以这里直接拒绝，而不是"先装再说是吧"。校验不过同样拒绝，且不执行。
+fetch_remote_installer() {
+  local ref="${PCC_PIN_REF:-${PCC_INSTALLER_REF:-main}}"
+  local url="${PCC_INSTALLER_URL:-https://raw.githubusercontent.com/${REPO_SLUG}/${ref}/install.sh}"
+  local want_sha="${PCC_INSTALLER_SHA256:-}"
+  if [[ -z "$want_sha" ]]; then
+    err "本机找不到 install.sh，拒绝未经校验的联网安装。二选一："
+    err "  1) 用安装根里的副本：/opt/proxy-control-center/install.sh（推荐）"
+    err "  2) 显式给出安装器 sha256 再联网："
+    err "     PCC_INSTALLER_SHA256=<sha256> PCC_INSTALLER_URL=<url> proxyctl $*"
+    die "缺少 PCC_INSTALLER_SHA256，未执行任何下载"
+  fi
+  local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/pcc-installer.XXXXXX.sh")"
+  command -v curl >/dev/null 2>&1 || { rm -f "$tmp"; die "缺少 curl，无法下载安装器"; }
+  curl -fsSL --proto '=https' --max-time 60 "$url" -o "$tmp" \
+    || { rm -f "$tmp"; die "下载安装器失败：$url"; }
+  local got; got="$(sha256sum "$tmp" | awk '{print $1}')"
+  if [[ "$got" != "$want_sha" ]]; then
+    rm -f "$tmp"
+    die "安装器校验失败：期望 $want_sha，实际 $got（$url），未执行"
+  fi
+  bash "$tmp" "$@"
+  local rc=$?
+  rm -f "$tmp"
+  return $rc
 }
 
 restart_svc() {
