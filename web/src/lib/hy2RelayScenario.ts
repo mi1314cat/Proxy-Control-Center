@@ -23,7 +23,7 @@ export type RelayProto = 'tcp' | 'udp'
 export type RelayTargetAuth = 'none' | 'own'
 
 export const RELAY_REACH_OPTIONS: { id: RelayReach; label: string; hint: string }[] = [
-  { id: 'server-local', label: '就在 HY2 服务端这台机器上', hint: '目标只监听/只允许本机访问 → 远端填 127.0.0.1' },
+  { id: 'server-local', label: '就在 Hysteria2 服务端这台机器上', hint: '目标只监听/只允许本机访问 → 远端填 127.0.0.1' },
   { id: 'server-lan', label: '在服务端的内网里（另一台机器）', hint: '填那台机器的内网 IP（服务端能直连的）' },
   { id: 'public', label: '在公网（服务端能直接连到）', hint: '填服务端能解析/连到的公网地址；不要填你自己的地址' },
 ]
@@ -109,7 +109,7 @@ export function planRelayScenario(input: RelayScenarioInput): RelayScenarioPlan 
 
   const authNote = input.auth === 'none'
     ? '目标服务自己不要认证：中继只把字节流搬过去，**这里没有第二套密码要填**。'
-    : '目标服务自己要认证（例如它本身也是个 HY2/socks 代理）：那套账号密码**不要填在这里**。'
+    : '目标服务自己要认证（例如它本身也是个 Hysteria2/socks 代理）：那套账号密码**不要填在这里**。'
       + '中继只是把字节流原样送到目标端口，不解析也不使用它的认证 —— '
       + '等你用这个本地端口时，由你的应用（客户端/浏览器）自己填目标的那套账号密码。'
       + 'PCC 上只需要第 1 步那一次隧道认证（auth/obfs/ECH）。'

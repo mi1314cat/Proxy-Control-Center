@@ -604,7 +604,7 @@ export default function Egress() {
 
           {(lanView?.hysteria2?.installed === false) && (
             <div className="rounded-lg border border-line p-2 text-[11px] leading-relaxed text-muted">
-              <b className="text-fg">HY2 客户端本机还没装</b>：没有 <code className="font-mono">/root/catmi/hy2_client/current.yaml</code>，
+              <b className="text-fg">Hysteria2 客户端本机还没装</b>：没有 <code className="font-mono">/root/catmi/hy2_client/current.yaml</code>，
               也没有 <code className="font-mono">hysteria-client.service</code>。
               PCC 不会替你装内核；装好后这里会自动出现 SOCKS5 监听与局域网 URL。
             </div>

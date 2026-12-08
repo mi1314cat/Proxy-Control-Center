@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { Info } from 'lucide-react'
 import { timeAgo } from '../lib/api'
@@ -148,8 +149,11 @@ export function EmptyState({ icon, title, hint, action, compact }:
     <div className={clsx('flex flex-col items-center justify-center gap-2 text-center',
       compact ? 'px-4 py-8' : 'px-6 py-14')}>
       {icon && <div className="mb-0.5 rounded-full bg-elevated p-2.5 text-faint">{icon}</div>}
-      <div className="text-[13px] font-medium">{title}</div>
-      {hint && <div className="max-w-sm text-[11.5px] leading-relaxed text-muted">{hint}</div>}
+      <div className="flex items-center justify-center gap-1.5">
+        <div className="text-[13px] font-medium">{title}</div>
+        {/* hint 是解释性文字：收进标题旁的「?」，点开才看，不常驻占版面 */}
+        {hint && <Help what={hint} />}
+      </div>
       {action && <div className="mt-2">{action}</div>}
     </div>
   )
@@ -163,9 +167,10 @@ export function Field({ label, hint, children, required }:
     <label className="block">
       <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
         {label}{required && <span className="text-danger">*</span>}
+        {/* hint 只出一个小「?」：默认不出字，点开才看（API 不变，调用点照旧写 hint="…"） */}
+        {hint && <Help what={hint} />}
       </div>
       {children}
-      {hint && <div className="mt-1 text-[11px] leading-relaxed text-faint">{hint}</div>}
     </label>
   )
 }
@@ -258,30 +263,32 @@ export function Help({ name, what, when, risk, source }: HelpSpec) {
           transition-colors hover:border-accent hover:text-accent">
         ?
       </button>
-      <Modal open={open} onClose={() => setOpen(false)} title={
-        <span className="flex items-center gap-2"><Info size={13} className="text-accent" /> {label}</span>
-      } footer={<button className="btn-primary btn-sm" onClick={() => setOpen(false)}>知道了</button>}>
-        <div className="space-y-3 text-[12px] leading-relaxed">
-          <p className="text-muted">{what}</p>
-          {when && (
-            <section>
-              <div className="mb-1 text-[11px] font-semibold text-warn">注意</div>
-              <p className="text-muted">{when}</p>
-            </section>
-          )}
-          {risk && (
-            <section className="rounded-lg border border-danger/25 bg-danger-soft/40 px-2.5 py-2">
-              <div className="mb-1 text-[11px] font-semibold text-danger">风险</div>
-              <p className="text-muted">{risk}</p>
-            </section>
-          )}
-          {source && (
-            <div className="text-[10.5px] text-faint">
-              来源：内核自己的中文功能说明书 <span className="font-mono">{source}</span>
-            </div>
-          )}
-        </div>
-      </Modal>
+      {/* 弹窗挂到 body：Field 的根是 <label>，弹窗留在里面点一下会顺带激活表单控件 */}
+      {open && createPortal(
+        <Modal open onClose={() => setOpen(false)} title={
+          <span className="flex items-center gap-2"><Info size={13} className="text-accent" /> {label}</span>
+        } footer={<button className="btn-primary btn-sm" onClick={() => setOpen(false)}>知道了</button>}>
+          <div className="space-y-3 text-[12px] leading-relaxed">
+            <p className="text-muted">{what}</p>
+            {when && (
+              <section>
+                <div className="mb-1 text-[11px] font-semibold text-warn">注意</div>
+                <p className="text-muted">{when}</p>
+              </section>
+            )}
+            {risk && (
+              <section className="rounded-lg border border-danger/25 bg-danger-soft/40 px-2.5 py-2">
+                <div className="mb-1 text-[11px] font-semibold text-danger">风险</div>
+                <p className="text-muted">{risk}</p>
+              </section>
+            )}
+            {source && (
+              <div className="text-[10.5px] text-faint">
+                来源：内核自己的中文功能说明书 <span className="font-mono">{source}</span>
+              </div>
+            )}
+          </div>
+        </Modal>, document.body)}
     </>
   )
 }

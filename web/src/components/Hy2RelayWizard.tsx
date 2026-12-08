@@ -159,12 +159,12 @@ export interface RelayApplyResult {
 const RELAY_HELP: Record<string, { name: string; section: string
   what: string; when: string; risk: string }> = {
   server: {
-    name: '中继服务端（连接哪台 HY2）',
+    name: '中继服务端（连接哪台 Hysteria2）',
     section: '§3.14',
     what: '中继客户端要连的那台 Hysteria 服务端：地址 + 认证 + SNI。它决定"隧道打到哪去"。'
       + '本页**可以直接编辑**，写的是 relay-server.conf（内核 `kctl server relay server set`：'
       + '先备份、再原子替换、内容没变就幂等跳过）；没有这个文件时展示的是本机 default 节点的回退值。',
-    when: '中继客户端和 HY2 服务端不是同一台机器时必须自己配；'
+    when: '中继客户端和 Hysteria2 服务端不是同一台机器时必须自己配；'
       + '同一台机器（服务端自己也当中继客户端）选「从我的节点导入」最省事（内核自动抄地址/认证/证书 SAN）。',
     risk: '填错地址/认证 → apply 后配置能写、进程能起，但连不上服务端（日志里没有 connected to server），'
       + '映射看起来"配好了却不通"。另外**改完不会立刻生效**，必须第 3 步「应用」。',
@@ -172,7 +172,7 @@ const RELAY_HELP: Record<string, { name: string; section: string
   import: {
     name: '从我的节点导入',
     section: '§3.15',
-    what: '把本机 HY2 节点的关键信息带出来给你核对：地址（127.0.0.1:首端口）、认证是否已设置、'
+    what: '把本机 Hysteria2 节点的关键信息带出来给你核对：地址（127.0.0.1:首端口）、认证是否已设置、'
       + 'SNI、obfs 类型、ECH、端口跳跃区间。**只做展示**，不改任何文件；'
       + '也不会显示认证密码明文（只显示"已设置"）。',
     when: '中继客户端就跑在这台服务端机器上、想确认"等一下生成的配置连的是不是我以为的那个节点"时用。',
@@ -748,7 +748,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
             <span className="mx-1 text-faint">──</span>
             <span className="text-ink">127.0.0.1:{localPort || '<本机端口>'}</span>
             <span className="mx-1 text-faint">──(</span>
-            <span className="text-accent">HY2 隧道</span>
+            <span className="text-accent">Hysteria2 隧道</span>
             <span className="text-faint">)──&gt;</span>
             <span className="ml-1 text-ink">
               {pickNodeInfo ? (nodeAddr(pickNodeInfo) || pickNodeInfo.listen || pickNode) : '<节点>'}
@@ -1011,7 +1011,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
         <div className="mt-2 overflow-x-auto rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[11.5px] leading-relaxed">
           <span className="text-muted">你的电脑</span>
           <span className="mx-1 text-faint">──(</span>
-          <span className="text-accent">HY2 隧道</span>
+          <span className="text-accent">Hysteria2 隧道</span>
           <span className="text-faint">)──&gt;</span>
           <span className="ml-1 text-ink">{server.addr || '<服务端>'}</span>
           <span className="mx-1 text-faint">──&gt;</span>
@@ -1026,7 +1026,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
           <span>
             <b>目标地址以服务端视角填写</b>：{wizard?.topology.note
               || '127.0.0.1:22 是服务端自己的端口，10.0.0.6:80 是服务端内网里的机器。'}
-            这里说的"服务端"就是上面那个 HY2 服务端，<b>不是</b>你眼前这台电脑。
+            这里说的"服务端"就是上面那个 Hysteria2 服务端，<b>不是</b>你眼前这台电脑。
           </span>
         </div>
 
@@ -1037,11 +1037,11 @@ export function Hy2RelayWizard({ view, onChanged }: {
           </summary>
           <div className="mt-1 space-y-1 text-[11px] leading-relaxed text-muted">
             <div>
-              <b className="text-ink">第一套：隧道认证</b> = 客户端连服务端时那个 HY2 节点自己的
+              <b className="text-ink">第一套：隧道认证</b> = 客户端连服务端时那个 Hysteria2 节点自己的
               auth / obfs / ECH —— 就是<b>第 1 步</b>配的那一份，客户端只填这一次。
             </div>
             <div>
-              <b className="text-ink">第二套：目标自己的认证</b>（目标端口本身也是个 HY2/socks 时才有）——
+              <b className="text-ink">第二套：目标自己的认证</b>（目标端口本身也是个 Hysteria2/socks 时才有）——
               <b>不填在这里</b>：中继只把 TCP/UDP 字节流搬到目标端口，<b>不解析、也不使用</b>它的认证；
               等你用这个本地端口时，由你的应用自己填终点的账号密码。
             </div>
@@ -1087,7 +1087,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
       {/* ============================== 第 1 步：中继服务端 */}
       {step === 1 && (
         <Card>
-          <CardHeader title="1. 中继服务端（连哪台 HY2）" dense
+          <CardHeader title="1. 中继服务端（连哪台 Hysteria2）" dense
             icon={<ArrowRight size={13} />}
             subtitle="可直接编辑：写的是 relay-server.conf（kctl server relay server set，备份+原子写+幂等）"
             right={<div className="flex items-center gap-1.5">
@@ -1143,7 +1143,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
                 <Field label="认证密码" hint="留空 = 不改（内核会保留原值）">
                   <input className="input h-8 w-full font-mono text-[11.5px]" value={fAuth}
                     type="password" autoComplete="new-password"
-                    placeholder={((srvResult || srv)?.auth_set) ? '已设置：留空保持不变' : 'HY2 节点的 auth 密码'}
+                    placeholder={((srvResult || srv)?.auth_set) ? '已设置：留空保持不变' : 'Hysteria2 节点的 auth 密码'}
                     onChange={(e) => setFAuth(e.target.value)} />
                 </Field>
                 <Field label="SNI（伪装域名）" hint="留空 = 不改">
@@ -1350,7 +1350,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
                       </Field>
                     )}
                     <Field label="② 目标端口是什么协议？"
-                      hint="HY2 自己走 UDP，但被中继的**目标**可以是 TCP（网页/面板/SSH/数据库）">
+                      hint="Hysteria2 自己走 UDP，但被中继的**目标**可以是 TCP（网页/面板/SSH/数据库）">
                       <select className="input h-8 w-full text-[11.5px]" value={scProto}
                         onChange={(e) => setScProto(e.target.value as 'tcp' | 'udp')}>
                         <option value="tcp">tcp（网页/面板/SSH/数据库）</option>
@@ -1367,7 +1367,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
                       <select className="input h-8 w-full text-[11.5px]" value={scAuth}
                         onChange={(e) => setScAuth(e.target.value as RelayTargetAuth)}>
                         <option value="none">不需要认证（普通服务/面板）</option>
-                        <option value="own">要认证（它本身也是个 HY2/socks 代理）</option>
+                        <option value="own">要认证（它本身也是个 Hysteria2/socks 代理）</option>
                       </select>
                     </Field>
                   </div>
@@ -1610,7 +1610,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
             <div className="flex items-center justify-between">
               <button className="btn-outline btn-sm" onClick={() => goStep(2)}>上一步</button>
               <span className="text-[10.5px] text-faint">
-                想改中继服务端（连哪台 HY2）？回到第 1 步在表单里改并保存，再点「应用」生效
+                想改中继服务端（连哪台 Hysteria2）？回到第 1 步在表单里改并保存，再点「应用」生效
                 （也可在控制台面板 2 → 9 → 5 操作）
               </span>
             </div>
