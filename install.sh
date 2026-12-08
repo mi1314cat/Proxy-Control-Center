@@ -56,7 +56,11 @@ PCC_SRC="${PCC_SRC:-}"
 #   PCC_PIN_REF  发布版 tag（默认见下）；想装别的发布版显式覆盖
 #   PCC_PIN_SHA  可选：40 位提交 SHA，设置后 pin 解析结果必须与它逐字符相等
 # 本地已有源码（--src / 安装根自带 / 仓库内直接跑）不受影响。
-PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.1}"
+#
+# ⚠️ 发布纪律：**每次打新 tag 就同步改这一行**，让它指向最新发布版。
+#    否则 `bash <(curl …/main/install.sh)` 这种"裸装"会装到上一个版本，
+#    而 BUILD_INFO 里的 pin= 也会记成旧 tag（本轮 v0.2.2 就踩到过一次）。
+PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.2}"
 PCC_PIN_SHA="${PCC_PIN_SHA:-}"
 # 本次实际安装的提交（resolve_src 解析后填入，写进 BUILD_INFO）
 SRC_COMMIT=""
