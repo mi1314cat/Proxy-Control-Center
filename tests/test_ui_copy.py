@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -59,6 +60,103 @@ class CopyScannerTests(unittest.TestCase):
         self.assertNotIn("PTY", stripped)
         self.assertIn("这个内核", stripped)   # 字符串里的不算注释
         self.assertTrue(callable(hits))
+
+    def test_no_retired_kernel_alias_in_visible_copy(self):
+        """交付给用户自跑的脚本必须能扫出 `X 内核 / M 内核 / SB 内核 / HY2 内核`。
+
+        （之前只有测试里查，`scripts/check_ui_copy.py` 的词表没覆盖 —— 用户自己
+        跑一遍是"通过"的，等于没门禁。）
+        """
+        report = self.mod.scan([WEB])
+        alias = {p: [h for h in hits if h["kind"] == "retired-alias"]
+                 for p, hits in report.items()}
+        alias = {p: h for p, h in alias.items() if h}
+        self.assertEqual(alias, {}, "内核简称要写全名（Xray / Mihomo / Sing-box / Hysteria2）")
+
+    def test_no_bare_hy2_in_visible_copy(self):
+        """裸 `HY2` 只许留在注释/组件名/变量名里，用户看得见的文案写 `Hysteria2`。"""
+        report = self.mod.scan([WEB])
+        bare = {p: [h for h in hits if h["kind"] == "kernel-alias"]
+                for p, hits in report.items()}
+        bare = {p: h for p, h in bare.items() if h}
+        self.assertEqual(bare, {}, "用户可见文案里的 HY2 要写成 Hysteria2")
+
+    def test_hy2_rule_lets_comments_identifiers_and_filenames_through(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".tsx", encoding="utf-8",
+                                         delete=False) as fh:
+            fh.write('// HY2 一键体检（注释允许）\n'
+                     'const HY2_FEATURES = 1\n'
+                     'const src = "docs/XRAY-HY2-EXPORT.md"\n')
+            path = fh.name
+        try:
+            self.assertEqual(self.mod.scan_file(path), [])
+        finally:
+            os.unlink(path)
+
+    def test_hy2_rule_catches_visible_copy(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".tsx", encoding="utf-8",
+                                         delete=False) as fh:
+            fh.write('export const A = () => <span title="HY2 体检">HY2 隧道</span>\n')
+            path = fh.name
+        try:
+            kinds = [h["kind"] for h in self.mod.scan_file(path)]
+        finally:
+            os.unlink(path)
+        self.assertIn("kernel-alias", kinds)
+
+    def test_retired_alias_rule_catches_visible_copy(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".tsx", encoding="utf-8",
+                                         delete=False) as fh:
+            fh.write('export const A = () => <span>X 内核与 SB 内核都在</span>\n')
+            path = fh.name
+        try:
+            kinds = [h["kind"] for h in self.mod.scan_file(path)]
+        finally:
+            os.unlink(path)
+        self.assertEqual(kinds.count("retired-alias"), 2)
+
+
+class LiteralBoldTests(unittest.TestCase):
+    """`**加粗**` 在 JSX 里不会渲染，用户看到的是字面星号。
+
+    2026-12 口径：新增检测，但文案整改按"先报告数量、再逐处换 `<b>`/语义色"
+    推进；当前是**欠账**（只计数、不阻塞门禁），`--strict` 时才失败。
+    """
+
+    #: 2026-12 实测欠账条数（只许往下走，不许涨）
+    DEBT_CEILING = 77
+
+    def setUp(self):
+        import check_ui_copy
+        self.mod = check_ui_copy
+
+    def test_rule_detects_markdown_bold_in_visible_copy(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".tsx", encoding="utf-8",
+                                         delete=False) as fh:
+            fh.write('export const A = () => <p>这一段有**重点**要强调</p>\n')
+            path = fh.name
+        try:
+            hits = self.mod.scan_file(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual([h["kind"] for h in hits], ["literal-bold"])
+        self.assertIn("**重点**", hits[0]["word"])
+
+    def test_bold_debt_does_not_block_the_gate_but_strict_does(self):
+        report = self.mod.scan([WEB])
+        n = self.mod.counts(report).get("literal-bold", 0)
+        self.assertLessEqual(n, self.DEBT_CEILING,
+                             "`**加粗**` 欠账只许减少；新增文案请直接写 <b> 或语义色")
+        hard, debt = self.mod.split_hits(report)
+        self.assertEqual(hard, {}, "硬门禁不能被欠账带偏")
+        self.assertEqual(sum(len(v) for v in debt.values()), n)
+
+    def test_main_exit_codes_follow_strict_flag(self):
+        """默认只报欠账（退出 0）；`--strict` 时欠账也算失败。"""
+        self.assertEqual(self.mod.main(["prog"]), 0)
+        if self.mod.counts(self.mod.scan([WEB])).get("literal-bold", 0):
+            self.assertEqual(self.mod.main(["prog", "--strict"]), 1)
+
 
 
 #: 四内核显示名的**期望值**（2026-12-08 二次口径：全名，不再用缩写）
