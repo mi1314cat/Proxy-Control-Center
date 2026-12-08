@@ -27,10 +27,10 @@
 
 | project | 内核仓库 | commit | 日期 | 字节 | sha256 |
 |---|---|---|---|---|---|
-| `xray` | xray--core | `cfdc1b0` | 2026-12-08 | 21948 | `9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c` |
-| `mihomo` | mihomo--core | `c4fb66a` | 2026-12-08 | 42599 | `59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d` |
+| `xray` | xray--core | `c71fe4f` | 2026-12-08 | 21948 | `9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c` |
+| `mihomo` | mihomo--core | `29d3727` | 2026-12-08 | 42599 | `59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d` |
 | `sing-box` | sing-box-core | `c73ad17` | 2026-12-08 | 27364 | `3511260bb2c1b4adf29a55672a34bf22490c96f3e64eb7154ceaf2cda6b7e5c0` |
-| `hysteria2` | hysteria2-core | `6ccbddc` | 2026-12-08 | 416225 | `90f2af18cdf8312c5e0fa530bc73472993ee299fdf1a98dd637ca4cae7e334e8` |
+| `hysteria2` | hysteria2-core | `700d8ee` | 2026-12-08 | 416225 | `90f2af18cdf8312c5e0fa530bc73472993ee299fdf1a98dd637ca4cae7e334e8` |
 
 ### 2.1 附件：`hysteria2/hy2-panel-b.sh`（面板本体，与 kctl.sh 同一 commit）
 
@@ -41,7 +41,7 @@ kctl.sh 的**写命令全部转交给上游面板**（`hy2-panel-b.sh` 的 `__HY
 
 | project | 附件 | 来源 commit | 字节 | sha256 |
 |---|---|---|---|---|
-| `hysteria2` | `hy2-panel-b.sh` | `6ccbddc`（hysteria2-core） | 436170 | `2e786fb194407c2e29c76f4393aeab087a8dba129e35fc2303ca970bda58727a` |
+| `hysteria2` | `hy2-panel-b.sh` | `700d8ee`（hysteria2-core） | 436170 | `2e786fb194407c2e29c76f4393aeab087a8dba129e35fc2303ca970bda58727a` |
 
 落地判据比 kctl.sh 多一条：文件里必须有 `__HY2_JSON__`（2.1.6+ 面板的机器入口标记），
 没有就**拒绝落地**（宁可没有面板，也不放个会让 kctl 静默进交互菜单的老面板）。
