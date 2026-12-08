@@ -1467,6 +1467,18 @@ kctl_distribute() { # $1=server|client
 }
 
 # ---------------------------------------------------------------- install
+# 数据目录/配置目录/数据库的权限收口（安装与更新都走这里）。
+# 为什么必须放在安装器里：手工 chmod 过的机器，下一次 `--mode update` 不会自动继承，
+# 实测 CC 上就出现过"手工改成 0700、更新一次又变回 0755"。所以每次安装/更新都重设一遍。
+tighten_data_perms() {
+  chmod 700 "$DATA" "$ETC" 2>/dev/null || true
+  local f
+  for f in "$DATA/pcc.db" "$DATA/pcc.db-wal" "$DATA/pcc.db-shm"; do
+    [[ -f "$f" ]] && chmod 600 "$f" 2>/dev/null || true
+  done
+  return 0
+}
+
 install_role() {
   need_root; detect_os
   role_paths
@@ -1493,7 +1505,7 @@ install_role() {
 
   install_log_phase_begin "prepare_dirs"
   mkdir -p "$ROOT" "$DATA" "$ETC" "$DATA/state"
-  chmod 755 "$ROOT"; chmod 700 "$DATA" "$ETC"
+  chmod 755 "$ROOT"; chmod 700 "$DATA" "$ETC"; tighten_data_perms
   install_log_phase_end "prepare_dirs"
 
   install_log_phase_begin "port"
@@ -1898,6 +1910,7 @@ update_role() {
   mkdir -p "$bdir"
   cp -a "$ETC/." "$bdir/etc" 2>/dev/null || true
   [[ -f "$DATA/pcc.db" ]] && cp -a "$DATA/pcc.db" "$bdir/pcc.db" 2>/dev/null || true
+  tighten_data_perms
   install_log_phase_end "backup_config"
 
   install_log_phase_begin "copy_files"
