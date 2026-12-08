@@ -31,3 +31,6 @@ agent.secret
 *.swp
 
 # note: web/dist IS committed on purpose so `install.sh` works without node.
+
+# 本地交接文档（含服务器信息，不上传）
+docs/HANDOFF.md
