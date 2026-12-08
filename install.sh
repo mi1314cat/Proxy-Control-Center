@@ -1882,7 +1882,12 @@ ProtectSystem=full
 # "Read-only file system"（真机实测：xray/mihomo/hysteria2 三个内核全挂在这）。
 ReadWritePaths=$DATA $ETC -/usr/local/bin -/usr/local/etc -/etc/systemd/system -/etc/mihomo -/etc/sing-box -/etc/hysteria -/opt -/etc/environment.d -/etc/profile.d
 RuntimeDirectory=pcc-$ROLE
+RuntimeDirectoryMode=0700
 StateDirectory=pcc-$ROLE
+# 数据目录默认按 0755 建（systemd 的默认值），而 pcc.db 里有会话哈希与全量拓扑，
+# 同机非 root 用户不该可读。真正管得住的是 StateDirectoryMode：手工 chmod 会在
+# 下次启动被 systemd 盖回去（实测：stop → chmod 700 → start，又变回 0755）。
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target
