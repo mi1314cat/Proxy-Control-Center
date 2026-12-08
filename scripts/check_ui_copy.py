@@ -8,13 +8,22 @@
      注释不算（`//` / `/* */` / `/** */` 一律跳过）。
   2. 不允许写"这个内核 / 该内核 / 此内核"：一律写具体内核名
      （Xray / Mihomo / Sing-box / Hysteria2）。
+  3. 已废弃的内核简称一处都不许留：`X 内核 / M 内核 / SB 内核 / HY2 内核`，
+     以及裸 `HY2`（用户可见文案里写全名 `Hysteria2`；组件名 / 变量名 / 注释
+     不受影响，路径文件名豁免）。
+  4. 不允许把 Markdown 的 `**加粗**` 原样塞进 JSX：React 不会渲染它，
+     用户看到的是字面星号。要强调就用 `<b>` / 语义色。
 
 实现方式：把源码里"可能被渲染出来"的文本取出来再看 —— 字符串字面量
 （'…' / "…" / `…`）与 JSX 文本节点（`>` 与 `<` 之间的中文）。
 不是完整的 TS 解析器，但对"漏一个词"这件事够用；误报比漏报好。
 
+硬门禁（1~3）必须为 0；第 4 条 `literal-bold` 是**欠账**：当前仍在整改，
+只计数不阻塞，`--strict` 时才当失败。
+
 用法：
-    python3 scripts/check_ui_copy.py            # 扫 web/src，违规即非 0 退出
+    python3 scripts/check_ui_copy.py            # 扫 web/src，硬违规即非 0 退出
+    python3 scripts/check_ui_copy.py --strict   # 欠账也算失败（整改收尾时用）
     python3 scripts/check_ui_copy.py --json     # 给测试/CI 用
     python3 scripts/check_ui_copy.py --roots dist/assets   # 扫构建产物
 """
@@ -42,6 +51,20 @@ FORBIDDEN = (
 )
 #: 指代不清的写法（必须写具体内核名）
 VAGUE_KERNEL = ("这个内核", "该内核", "此内核")
+#: 已废弃的内核简称（用户可见文案里一律写全名 Xray / Mihomo / Sing-box / Hysteria2）
+RETIRED_ALIAS = ("X 内核", "M 内核", "SB 内核", "HY2 内核")
+#: 裸写的 HY2（只允许出现在注释、组件名、变量名里，不许出现在用户看得见的文案里）
+HY2_WORD = re.compile(r"(?<![A-Za-z0-9_])HY2(?![A-Za-z0-9_])")
+#: 裸 HY2 的豁免：文件名（`docs/XRAY-HY2-EXPORT.md` 是磁盘上真实的文件名，不许改名）
+FILE_TOKEN = re.compile(
+    r"[\w./-]+\.(?:md|markdown|txt|ya?ml|json|conf|tsx?|py|sh|cfg|ini)\b", re.I)
+#: 字面 Markdown 加粗：`**…**` 在 JSX 里不会被渲染，用户看到的是原文星号
+LITERAL_BOLD = re.compile(r"\*\*[^*\n]{1,60}\*\*")
+
+#: 硬门禁（必须为 0，否则非 0 退出）
+HARD_KINDS = ("dev-term", "vague-kernel", "retired-alias", "kernel-alias")
+#: 欠账（整改中：只计数、不阻塞；`--strict` 时才当失败）
+DEBT_KINDS = ("literal-bold",)
 
 SKIP_DIRS = {"node_modules", "dist", ".git", "__pycache__"}
 SCAN_EXT = (".ts", ".tsx")
@@ -108,6 +131,23 @@ def visible_strings(text: str) -> list[str]:
     return out
 
 
+def _bare_hy2_positions(chunk: str) -> list[int]:
+    """找出裸 `HY2` 的位置；路径/文件名里的不算（那是磁盘上的真名）。"""
+    out: list[int] = []
+    for m in HY2_WORD.finditer(chunk):
+        start = m.start()
+        while start > 0 and not chunk[start - 1].isspace():
+            start -= 1
+        end = m.end()
+        while end < len(chunk) and not chunk[end].isspace():
+            end += 1
+        token = chunk[start:end].strip("()（）「」，,、;；:：\"'`")
+        if FILE_TOKEN.search(token):
+            continue
+        out.append(m.start())
+    return out
+
+
 def scan_file(path: str) -> list[dict]:
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -124,7 +164,18 @@ def scan_file(path: str) -> list[dict]:
             if word in chunk:
                 hits.append({"kind": "vague-kernel", "word": word,
                              "text": chunk.strip()[:120]})
+        for word in RETIRED_ALIAS:
+            if word in chunk:
+                hits.append({"kind": "retired-alias", "word": word,
+                             "text": chunk.strip()[:120]})
+        if _bare_hy2_positions(chunk):
+            hits.append({"kind": "kernel-alias", "word": "HY2",
+                         "text": chunk.strip()[:120]})
+        for m in LITERAL_BOLD.finditer(chunk):
+            hits.append({"kind": "literal-bold", "word": m.group(0)[:24],
+                         "text": chunk.strip()[:120]})
     return hits
+
 
 
 def walk(roots: list[str]) -> list[str]:
@@ -151,29 +202,65 @@ def scan(roots: list[str]) -> dict:
     return report
 
 
+def split_hits(report: dict) -> tuple[dict, dict]:
+    """把报告拆成（硬门禁命中, 欠账命中）。"""
+    hard: dict[str, list[dict]] = {}
+    debt: dict[str, list[dict]] = {}
+    for path, hits in report.items():
+        h = [x for x in hits if x["kind"] in HARD_KINDS]
+        d = [x for x in hits if x["kind"] in DEBT_KINDS]
+        if h:
+            hard[path] = h
+        if d:
+            debt[path] = d
+    return hard, debt
+
+
+def counts(report: dict) -> dict[str, int]:
+    """按 kind 统计条数（测试与交付报告都用它）。"""
+    out: dict[str, int] = {}
+    for hits in report.values():
+        for h in hits:
+            out[h["kind"]] = out.get(h["kind"], 0) + 1
+    return out
+
+
 def main(argv: list[str]) -> int:
     roots = [os.path.join(ROOT, "web", "src")]
     as_json = False
+    strict = False
     i = 1
     while i < len(argv):
         a = argv[i]
         if a == "--json":
             as_json = True
+        elif a == "--strict":
+            strict = True
         elif a == "--roots":
             i += 1
             roots = [os.path.join(ROOT, x) for x in argv[i].split(",")]
         i += 1
     report = scan(roots)
-    total = sum(len(v) for v in report.values())
+    hard, debt = split_hits(report)
+    n_hard = sum(len(v) for v in hard.values())
+    n_debt = sum(len(v) for v in debt.values())
     if as_json:
-        print(json.dumps({"total": total, "files": report}, ensure_ascii=False, indent=2))
+        print(json.dumps({"total": n_hard, "debt_total": n_debt,
+                          "counts": counts(report), "files": report},
+                         ensure_ascii=False, indent=2))
     else:
-        for path, hits in report.items():
+        for path, hits in hard.items():
             print(f"--- {path}")
             for h in hits:
                 print(f"    [{h['kind']}] {h['word']}: {h['text']}")
-        print(f"\n合计 {total} 条违规，涉及 {len(report)} 个文件")
-    return 0 if total == 0 else 1
+        print(f"\n硬违规 {n_hard} 条，涉及 {len(hard)} 个文件")
+        if n_debt:
+            print(f"\n待整改欠账 literal-bold（**加粗** 原样进 JSX）{n_debt} 条，"
+                  f"涉及 {len(debt)} 个文件：")
+            for path, hits in debt.items():
+                print(f"    {len(hits):>3}  {path}")
+    return 0 if (n_hard == 0 and (n_debt == 0 or not strict)) else 1
+
 
 
 if __name__ == "__main__":
