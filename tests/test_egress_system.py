@@ -310,7 +310,7 @@ class FileFormatTests(_Base):
         env = se.parse_env_file(text)
         self.assertEqual(env["https_proxy"], "http://127.0.0.1:7890")
         self.assertEqual(env["http_proxy"], "http://127.0.0.1:7890")
-        self.assertIn("192.0.2.0/16", env["no_proxy"])
+        self.assertIn("192.168.0.0/16", env["no_proxy"])
 
     def test_profile_d_must_export(self):
         text = se.build_profile_text("http://127.0.0.1:7890")
