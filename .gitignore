@@ -37,3 +37,6 @@ agent.secret
 docs/HANDOFF.md
 **/*.local.md
 docs/local/
+
+# 门禁的本地私有清单（每行一个真实值，只在你这台机器上用，绝不提交）
+.leak-extra.txt

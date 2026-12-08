@@ -14,6 +14,7 @@
 
 import importlib.util
 import os
+import pathlib
 import subprocess
 import sys
 import unittest
@@ -75,8 +76,24 @@ class DetectorCatchesRealValuesTests(unittest.TestCase):
     def test_catches_any_public_ipv6(self):
         self.assertHit("url http://[" + "2401" + ":" + "2660" + ":1000:6c8" + "]:9443/\n", "IPv6")
 
-    def test_catches_user_domain_label(self):
-        self.assertHit("sni: " + "hx" + "icc." + "catmi" + "cos" + ".example.org\n", "域名")
+    def test_private_list_catches_arbitrary_domain(self):
+        """门禁本身不能硬编码用户的真实域名（那等于把指纹写进公网仓库），
+        所以任意域名靠本地私有清单 ``.leak-extra.txt`` 补充；这里验证该通路有效。"""
+        import re
+        import tempfile
+        gate = self.gate
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("node-" + "abc.hidden" + ".tld\n")
+            gate.EXTRA_FILE = pathlib.Path(path)
+            gate.COMPILED = ([(re.compile(p), c, h) for p, c, h in gate.PATTERNS]
+                             + gate._extra_patterns())
+            hits = gate.scan_text("sni: node-abc.hidden.tld\n")
+        finally:
+            os.unlink(path)
+            gate.COMPILED = [(re.compile(p), c, h) for p, c, h in gate.PATTERNS] + gate._extra_patterns()
+        self.assertTrue(any("私有清单" in c for _n, c, _h in hits), f"私有清单没生效: {hits}")
 
     def test_catches_user_id_number_in_domain(self):
         self.assertHit("https://node-x." + "689" + "6698" + ".xyz/\n", "标识数字")

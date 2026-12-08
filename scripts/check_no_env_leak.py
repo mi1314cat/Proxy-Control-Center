@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import re
 import subprocess
@@ -51,24 +52,18 @@ BINARY_SUFFIXES = {
 SELF_SKIP = {"scripts/check_no_env_leak.py"}
 
 #: (正则, 类别, 建议占位)。类别里**不要**写原文。
+#:
+#: 设计原则：**门禁本身也会被推到公网**，所以它不能把用户的真实值写进正则里
+#: （否则"防泄漏的脚本"自己就是一份指纹清单）。能用结构描述的用结构描述，
+#: 描述不了的（任意域名/任意主机名）走本地私有清单 ``.leak-extra.txt``（已 gitignore）。
 PATTERNS: list[tuple[str, str, str]] = [
-    # ---- 公网 IPv4 ----
-    (r"\b107\.173\.154\.\d{1,3}\b", "公网IP（用户 VPS 所在 /24）", "198.51.100.10"),
-    (r"\b107\.172\.\d{1,3}\.\d{1,3}\b", "公网IP（用户同服务商 /16 段）", "198.51.100.54"),
-    (r"\b107\.174\.\d{1,3}\.\d{1,3}\b", "公网IP（用户另一台生产机）", "198.51.100.54"),
-    # ---- IPv6 ----
-    (r"\b2001:db8:[0-9a-fA-F:]+\b", "IPv6（用户 HE 隧道段）", "2001:db8::1"),
-    # ---- 内网 IPv4 ----
-    (r"\b192\.168\.1\.\d{1,3}\b", "内网IP（用户 LAN 子网）", "192.0.2.20"),
-    (r"\b192\.168\.31\.\d{1,3}\b", "内网IP（用户家用路由段）", "192.0.2.20"),
-    # ---- 域名 / 主机名 ----
-    (r"(?i)\bnode-a\b", "域名标签（用户真实域名）", "node-a.example.com"),
-    (r"(?i)\bexample.org\b", "域名（用户 DDNS 名称）", "example.com"),
-    (r"(?i)\bnode-b\b", "域名标签（用户真实域名）", "node-b.example.com"),
-    (r"(?i)\bnode-a\b", "域名标签（用户真实域名）", "node-a.example.com"),
-    (r"\bexample\b", "用户标识数字（出现在域名/路径里）", "example"),
-    (r"(?i)\bserver-a\b", "主机名 / VPS 服务商（用户机器）", "server-a"),
-    # armbian 本身是个发行版名字，合法技术文档会写（"客户端机跑 Armbian"）；
+    # ---- 域名 / 主机名：只能按"形状"抓 ----
+    (r"\b\d{6,}\.(?:com|net|org|xyz|top|cc|io|me|dev|site|online)\b",
+     "标识数字（域名里的长数字标签，疑似用户 ID）", "example.com"),
+    (r"(?i)\b(?:racknerd|vultr|linode|digitalocean|contabo|hetzner|ovh|"
+     r"bandwagonhost|hostinger|ionos|colocrossing|leaseweb|netcup)[-_][0-9a-z-]{3,}\b",
+     "主机名（VPS 厂商前缀的机器名）", "server-a"),
+    # armbian 本身是发行版名，合法技术文档会写（"客户端机跑 Armbian"）；
     # 只有**当主机名/SSH 别名**用时才算泄露，所以规则写得窄。
     (r"\b(?:[0-9A-Za-z]+-)?armbian\.(?:local|lan|internal|home)\b",
      "主机名（armbian 带内网后缀）", "client-a"),
@@ -76,7 +71,85 @@ PATTERNS: list[tuple[str, str, str]] = [
     (r"\bssh\s+armbian\b", "SSH 主机别名（armbian）", "client-a"),
 ]
 
-COMPILED = [(re.compile(p), cat, hint) for p, cat, hint in PATTERNS]
+#: 不是 RFC1918 / 不是文档占位段 / 不是回环，就当"疑似真实的公网地址"。
+#: 这一段是兜底：列不全真实 IP，但可以列出"哪些 IP 不可能是用户服务器"。
+_IPV4_LITERAL = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w.])")
+_IPV4_ALLOW_NETS = [
+    "0.0.0.0/8",        # 本网络
+    "10.0.0.0/8",       # RFC1918，文档里常用 10.0.0.x 做示例
+    "100.64.0.0/10",    # CGNAT
+    "127.0.0.0/8",      # 回环
+    "169.254.0.0/16",   # link-local
+    "172.16.0.0/12",    # RFC1918（含 docker 默认段）
+    "192.0.2.0/24",     # RFC5737 TEST-NET-1（本文档约定的占位段）
+    "198.18.0.0/15",    # benchmark
+    "198.51.100.0/24",  # TEST-NET-2
+    "203.0.113.0/24",   # TEST-NET-3
+    "1.2.3.0/24",       # 文档里最常见的"示例地址"
+    "224.0.0.0/4",      # 组播/保留
+    "240.0.0.0/4",      # 保留
+]
+#: 192.168/16 故意**不**在白名单：那是用户最常见的家用/机房 LAN 段，出现即需人工确认。
+_IPV4_DENY_NETS = ["192.168.0.0/16"]
+_IPV4_ALLOW_HOSTS = {
+    "1.1.1.1", "1.0.0.1",          # Cloudflare DNS
+    "8.8.8.8", "8.8.4.4",          # Google DNS
+    "9.9.9.9", "149.112.112.112",  # Quad9
+    "208.67.222.222", "208.67.220.220",  # OpenDNS
+    "255.255.255.255",
+    "223.5.5.5", "223.6.6.6",      # AliDNS
+    "172.32.5.5",                  # 测试用例：证明 172.32/16 不属 RFC1918
+    "3.5.7.7",                     # 前端打包产物里的 SVG 坐标串（3.5 7.7），非地址
+}
+_IPV4_ALLOW_NETOBJS = [ipaddress.ip_network(n) for n in _IPV4_ALLOW_NETS]
+_IPV4_DENY_NETOBJS = [ipaddress.ip_network(n) for n in _IPV4_DENY_NETS]
+
+#: 本地私有清单（.gitignore 里）：每行一个正则或纯字符串，用来补充"任意域名/任意主机名"
+#: 这类只能靠人知道的值，同时不把真实值提交进仓库。
+EXTRA_FILE = ROOT / ".leak-extra.txt"
+
+
+def _extra_patterns() -> list[tuple[re.Pattern[str], str, str]]:
+    if not EXTRA_FILE.is_file():
+        return []
+    out: list[tuple[re.Pattern[str], str, str]] = []
+    try:
+        lines = EXTRA_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            out.append((re.compile(re.escape(line) if not line.startswith("regex:")
+                                   else line[6:]), "本机私有清单（.leak-extra.txt）",
+                        "example.com / server-a"))
+        except re.error:
+            continue
+    return out
+
+
+def _ipv4_suspicious(line: str) -> str | None:
+    """返回疑似真实的公网 IPv4 的类别名（不带原文）。"""
+    for m in _IPV4_LITERAL.finditer(line):
+        parts = [int(x) for x in m.groups()]
+        if any(p > 255 for p in parts):
+            continue
+        try:
+            addr = ipaddress.ip_address(".".join(str(p) for p in parts))
+        except ValueError:
+            continue
+        if str(addr) in _IPV4_ALLOW_HOSTS:
+            continue
+        if any(addr in net for net in _IPV4_DENY_NETOBJS):
+            return "内网IP（192.168/16 用户 LAN 段）"
+        if any(addr in net for net in _IPV4_ALLOW_NETOBJS):
+            continue
+        return "公网IP（不在文档占位段/保留段内，疑似真实服务器）"
+    return None
+
+COMPILED = [(re.compile(p), cat, hint) for p, cat, hint in PATTERNS] + _extra_patterns()
 
 #: 一行里最多报几处（同一行重复命中只报类别，不刷屏）。
 MAX_HITS_PER_LINE = 3
@@ -185,6 +258,11 @@ def scan_text(text: str) -> list[tuple[int, str, str]]:
             if regex.search(line):
                 seen.append(cat)
                 hits.append((lineno, cat, hint))
+        if len(seen) < MAX_HITS_PER_LINE:
+            ipv4_cat = _ipv4_suspicious(line)
+            if ipv4_cat and ipv4_cat not in seen:
+                seen.append(ipv4_cat)
+                hits.append((lineno, ipv4_cat, "198.51.100.10 / 192.0.2.20"))
         if len(seen) < MAX_HITS_PER_LINE and _ipv6_suspicious(line):
             hits.append((lineno, "公网IPv6（非文档占位段，疑似真实地址）", "2001:db8::1"))
     return hits
