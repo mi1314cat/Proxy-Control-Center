@@ -88,7 +88,12 @@ def find_kctl(project: str) -> str:
          PCC 的 install.sh 就是往这些目录下发的，所以这是"官方落点"，
          找它才和分发机制同一套事实来源；
       3. `_CANDIDATES` 历史硬编码兜底（manifest 读不到 / 老机器布局不在 manifest 里时）；
-      4. `~/.pcc/kernels/<project>/kctl.sh`（用户自放的适配层）。
+      4. `~/.pcc/kernels/<project>/kctl.sh`（用户自放的适配层）；
+      5. **源码缓存** `<PCC_SOURCE_CACHE>/<project>/kctl.sh`（PCC「同步原项目源码」
+         的落点）。放在最后，只在前四步都落空时才用 —— 它救的正是真机那种布局：
+         RN 2026-12-08 实测 kctl.sh 只在 `/var/lib/proxy-control-center/projects/
+         hysteria2/kctl.sh`，前四步全都找不到，于是「原生入口探测」说可探测、
+         点「启动节点」却回 DEPENDENCY_MISSING，前后自相矛盾。
     """
     for var in (_env_key(project, "KCTL"), _env_key(project, "DIR")):
         v = (os.environ.get(var) or "").strip()
@@ -109,6 +114,14 @@ def find_kctl(project: str) -> str:
     p = os.path.expanduser(f"~/.pcc/kernels/{project}/kctl.sh")
     if os.path.isfile(p):
         return p
+    # 5) 源码缓存（与 batch.detect 的入口回退同一处；用同一个环境变量覆盖）
+    try:
+        from .batch import source_cache        # 延迟导入：避免模块级循环依赖
+        p = os.path.join(source_cache(), project, "kctl.sh")
+        if os.path.isfile(p) and os.access(p, os.R_OK):
+            return p
+    except Exception:  # noqa: BLE001 —— 定位不到只是少一条回退路径
+        pass
     return ""
 
 

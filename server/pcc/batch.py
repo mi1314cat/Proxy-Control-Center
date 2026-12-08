@@ -46,6 +46,62 @@ INSTALL_DIRS: dict[str, list[str]] = {
 #: 源码缓存（由 PCC 的 project_sync 维护），用于补齐本机缺失的原生脚本
 SOURCE_CACHE = "/var/lib/proxy-control-center/projects"
 
+
+def source_cache() -> str:
+    """源码缓存根目录（可用 ``PCC_SOURCE_CACHE`` 覆盖：测试要能造假的缓存）。
+
+    以前这里是模块级常量、只有 xray 一条路会去读它；现在四个内核都可能在
+    "安装目录里没有入口脚本"时回退到这里，所以必须可注入（否则单测会读到
+    宿主机上的真实缓存，变成"在这台机器上过、在那台机器上挂"）。
+    """
+    return (os.environ.get("PCC_SOURCE_CACHE") or "").strip() or SOURCE_CACHE
+
+
+#: 每个内核的「原生入口脚本」相对路径（顺序即优先级）。
+#:
+#: 这些脚本由内核仓库自己发布，**不一定**会被安装器放进安装目录：
+#: 安装器只保证二进制 + 配置 + 服务单元（RN 实测：/root/catmi/mihomo 下只有
+#: mihomo/conf/out，没有 src/conf/all.sh）。所以探测必须同时看两个地方：
+#:   ① 安装目录（原生落点）
+#:   ② 源码缓存（PCC 同步下来的内核仓库快照）
+#: 以前只有 xray 有 ②，另外三个一律"入口缺失"→ 前端三个灰按钮点不了（用户报告）。
+ENTRY_SPECS: dict[str, dict] = {
+    "mihomo": {
+        "rels": ["src/conf/all.sh", "conf/all.sh"],
+        "label": "全协议入口 src/conf/all.sh",
+    },
+    "sing-box": {
+        "rels": ["sing-box.sh", "conf/batch.sh", "src/conf/batch.sh",
+                 "src/sing-box.sh"],
+        "label": "全协议入口 sing-box.sh / conf/batch.sh",
+    },
+    "xray": {
+        "rels": ["conf/batch.sh"],
+        "label": "批量入口 conf/batch.sh",
+    },
+    "hysteria2": {
+        # HY2 要**两个**文件：kctl.sh 是非交互薄适配层，hy2-panel-b.sh 是它转交的
+        # 机器入口（__node_create）。少一个就建不了节点。
+        "rels": [],
+        "all_of": [["kctl.sh"], ["hy2-panel-b.sh", "hy2-panel.sh"]],
+        "label": "非交互入口 kctl.sh + hy2-panel-b.sh",
+    },
+}
+
+#: 门控原因（前端按 severity 决定"能点 / 能点但带风险提示 / 不能点 + 写原因"）
+GATE_LABELS = {
+    "ok": ("可探测", "ok"),
+    "cache": ("可探测（用源码缓存里的脚本）", "ok"),
+    "partial": ("可探测（信息不全）", "warn"),
+    "not_installed": ("该内核未安装", "block"),
+    "no_entry": ("找不到原生入口脚本", "block"),
+    "wrapper": ("入口是下载壳，拒绝执行", "block"),
+    "kctl_missing": ("缺少 kctl.sh", "block"),
+}
+
+#: kctl capabilities 的进程内缓存（键 = 脚本真实路径 + mtime）
+_CAPS_CACHE: dict[str, tuple[float, dict]] = {}
+
 KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
 
 #: HY2 的非交互入口（kctl.sh 自己再把写命令转交 hy2-panel-b.sh 的机器入口）；
@@ -80,6 +136,9 @@ class KernelPlan:
     #: HY2 专用：自动生成的默认节点名（`kctl server node create --name`）
     node_name: str = ""
     notes: list[str] = field(default_factory=list)
+    #: 原生入口门控（`detect()["gate"]`）：能点 / 不能点 + **具体原因**。
+    #: 前端拿它决定复选框是否可点、灰的时候该写什么字。
+    gate: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -104,7 +163,7 @@ class DeployPlan:
                  "port_start": k.port_start, "port_end": k.port_end,
                  "cert_mode": k.cert_mode, "cert_path": k.cert_path,
                  "cert_domain": k.cert_domain, "notes": k.notes,
-                 "node_name": k.node_name,
+                 "node_name": k.node_name, "gate": k.gate or {},
                  "env": {kk: vv for kk, vv in k.env.items() if not _is_secret(kk)}}
                 for k in self.kernels
             ],
@@ -185,114 +244,215 @@ def _is_wrapper(path: str) -> bool:
     return False
 
 
-def _script_in(directory: str, rel_candidates: list[str]) -> str:
-    for rel in rel_candidates:
-        p = os.path.join(directory, rel)
+def kctl_capabilities(kctl: str) -> dict:
+    """读**这一个** kctl.sh 的 `capabilities --json`（只读，按 mtime 缓存）。
+
+    为什么不去问 `kernelcli`：它的 `find_kctl()` 按 manifest 目录找，找到的
+    可能不是即将执行的那个脚本。这里问的就是"待会儿真要跑的那份"，
+    它自己说支持什么才算支持（用户要的是"如实反映"，不是我们的猜测）。
+    """
+    if not kctl or not os.path.isfile(kctl):
+        return {}
+    try:
+        key = os.path.realpath(kctl)
+        mtime = os.path.getmtime(key)
+    except OSError:
+        return {}
+    hit = _CAPS_CACHE.get(key)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    doc: dict = {}
+    try:
+        p = subprocess.run(["bash", kctl, "capabilities", "--json"],
+                           capture_output=True, text=True, timeout=25,
+                           stdin=subprocess.DEVNULL, errors="replace")
+        doc = _parse_kctl_json(p.stdout or "")
+    except Exception:  # noqa: BLE001 —— 读不到能力表不是致命错误
+        doc = {}
+    _CAPS_CACHE[key] = (mtime, doc)
+    return doc
+
+
+def _kctl_command(kctl: str, key: str) -> dict:
+    """kctl capabilities 里某条命令的声明（`{supported, reason, since}`）。"""
+    caps = kctl_capabilities(kctl)
+    data = caps.get("data") if isinstance(caps.get("data"), dict) else {}
+    cmds = data.get("commands") if isinstance(data.get("commands"), dict) else {}
+    item = cmds.get(key)
+    return item if isinstance(item, dict) else {}
+
+
+def _gate(code: str, reason: str = "", fix: str = "",
+          clickable: bool | None = None) -> dict:
+    label, severity = GATE_LABELS.get(code, ("未知状态", "block"))
+    if clickable is None:
+        clickable = severity != "block"
+    return {"code": code, "label": label, "severity": severity,
+            "clickable": bool(clickable), "reason": reason, "fix": fix}
+
+
+def _find_entry(install_dir: str, rels: list[str]) -> tuple[str, str]:
+    """在安装目录里找入口脚本 → (path, source)。source = local / ""。"""
+    for rel in rels:
+        p = os.path.join(install_dir, rel) if install_dir else ""
+        if p and os.path.isfile(p):
+            return p, "local"
+    return "", ""
+
+
+def _find_cached(kernel: str, rels: list[str]) -> tuple[str, str]:
+    """在源码缓存里找入口脚本 → (path, source)。source = cache / ""。"""
+    root = os.path.join(source_cache(), kernel)
+    for rel in rels:
+        p = os.path.join(root, rel)
         if os.path.isfile(p):
-            return p
-    return ""
+            return p, "cache"
+    return "", ""
+
+
+def _detect_entry(kernel: str, install_dir: str) -> dict:
+    """入口脚本探测的**共用实现**（四个内核同一条判定链）。
+
+    返回 {script, source, state, reason, notes, gate}：
+      1. 安装目录里有 → 用它（本地脚本优先，永远是第一顺位）；
+      2. 安装目录里有但是**下载壳** → 直接拒绝（不能拿壳当"审计过的脚本"，
+         更不能反过来偷偷用缓存里的另一份：那会让用户以为在跑本机的脚本）；
+      3. 安装目录里没有 → 回退源码缓存（cache）；
+      4. 两边都没有 → `no_entry` + 说清放哪儿、怎么补。
+    """
+    spec = ENTRY_SPECS[kernel]
+    if spec.get("all_of"):
+        # 多文件契约（HY2）：每个组都要命中，允许"一个在本地、一个在缓存"
+        picked: dict[str, tuple[str, str]] = {}
+        for group in spec["all_of"]:
+            path, src = _find_entry(install_dir, group)
+            if not path:
+                path, src = _find_cached(kernel, group)
+            picked[group[0]] = (path, src)
+        missing = [g for g, (p, _s) in picked.items() if not p]
+        if missing:
+            return {
+                "script": "", "source": "local", "state": "no_entry",
+                "reason": (f"已安装但缺少非交互入口：{install_dir or '(无安装目录)'} "
+                           f"与源码缓存 {os.path.join(source_cache(), kernel)} 下都没有 "
+                           + " / ".join(missing)),
+                "notes": [],
+                "gate": _gate("kctl_missing" if missing == ["kctl.sh"] else "no_entry",
+                              f"缺少 {' / '.join(missing)}：HY2 只有交互菜单，"
+                              "没有 kctl 时 PCC 不能自己写 /etc/hysteria",
+                              "执行「同步原项目源码」把内核仓库快照取到 "
+                              f"{os.path.join(source_cache(), kernel)}"),
+            }
+        kctl, kctl_src = picked["kctl.sh"]
+        panel, _panel_src = picked["hy2-panel-b.sh"] if "hy2-panel-b.sh" in picked \
+            else picked["hy2-panel.sh"]
+        if _is_wrapper(kctl) or _is_wrapper(panel):
+            return {"script": "", "source": "local", "state": "wrapper",
+                    "reason": "hy2 的 kctl.sh / hy2-panel-b.sh 是 curl 下载壳，不是本地脚本",
+                    "notes": [], "gate": _gate("wrapper", "入口是下载壳", "")}
+        notes = [f"非交互入口：{kctl}（写命令转交 {panel} 的机器入口）",
+                 "HY2 是单协议：一次建一个节点 = 一个协议位；"
+                 "默认节点建完**不启动**，需要再点「启动」"]
+        # 能探测（脚本齐）→ 允许点；但 kctl 自己声明不支持就如实标出来，
+        # 不要用一句"入口缺失"把它盖成灰按钮（用户要看到具体原因）。
+        gate = _gate("ok")
+        item = _kctl_command(kctl, "server.node.create")
+        if item and item.get("supported") is False:
+            why = str(item.get("reason") or "").strip()
+            gate = _gate("partial",
+                         "kctl 声明 server.node.create 不支持" + (f"：{why}" if why else ""),
+                         "升级 hysteria2-core（或换一版 kctl.sh）后才有非交互建节点；"
+                         "现在点下去会由内核自己报错，PCC 不替你猜")
+            gate["clickable"] = True
+            notes.append("kctl 能力：server.node.create 声明为不支持 —— 点下去会拿到内核原文")
+        elif not item:
+            gate = _gate("partial", "这个 kctl.sh 没有 capabilities 输出，读不到能力声明",
+                         "内核仓库版本较旧；PCC 会直接执行，失败时把内核原文带回来")
+            gate["clickable"] = True
+        if kctl_src == "cache":
+            gate = _gate("cache" if gate["code"] == "ok" else gate["code"],
+                         gate["reason"], gate["fix"])
+            gate["clickable"] = True
+            notes.append("脚本来自源码缓存而非安装目录")
+        return {"script": kctl, "source": kctl_src, "state": "ready",
+                "reason": "", "notes": notes, "gate": gate}
+
+    rels = list(spec["rels"])
+    path, src = _find_entry(install_dir, rels)
+    if path:
+        if _is_wrapper(path):
+            return {"script": "", "source": "local", "state": "wrapper",
+                    "reason": f"{path} 是 curl 下载壳，不是本地脚本",
+                    "notes": [], "gate": _gate("wrapper", f"{path} 是 curl 下载壳",
+                                               "用「同步原项目源码」把真脚本换进来")}
+        return {"script": path, "source": "local", "state": "ready",
+                "reason": "", "notes": [], "gate": _gate("ok")}
+
+    cached, cache_src = _find_cached(kernel, rels)
+    if cached:
+        if _is_wrapper(cached):
+            return {"script": "", "source": "cache", "state": "wrapper",
+                    "reason": f"源码缓存里的 {cached} 是 curl 下载壳，拒绝执行",
+                    "notes": [], "gate": _gate("wrapper", f"{cached} 是下载壳", "")}
+        return {
+            "script": cached, "source": "cache", "state": "ready", "reason": "",
+            "notes": [f"使用源码缓存里的 {os.path.basename(cached)}"
+                      "（安装目录中不存在；内核仓库不把入口脚本装进安装目录）"],
+            "gate": _gate("cache", "本机安装目录里没有入口脚本，用源码缓存里的那一份",
+                          f"想让本机自带脚本：把内核仓库放到 {install_dir or '(安装目录)'}"),
+        }
+
+    return {
+        "script": "", "source": "local", "state": "no_entry",
+        "reason": (f"已安装但缺少全协议入口：安装目录 {install_dir} 里没有 "
+                   f"{' / '.join(rels)}，源码缓存也没有。"),
+        "notes": [],
+        "gate": _gate(
+            "no_entry",
+            f"{' / '.join(rels)} 在本机安装目录与源码缓存里都找不到",
+            f"执行「同步原项目源码」把脚本取到 "
+            f"{os.path.join(source_cache(), kernel)}；或确认内核真的装在这个目录"),
+    }
 
 
 def detect(kernel: str) -> dict:
-    """返回该内核的全协议入口可用性。"""
+    """返回该内核的原生入口可用性（含**为什么不能点**的机器可读原因）。
+
+    返回值（向后兼容旧字段）：
+      kernel / install_dir / script / available / state / reason / source / notes
+    新增：
+      gate = {code,label,severity,clickable,reason,fix}
+        * severity=ok    能探测，点得动；
+        * severity=warn  能点，但信息不全 / 内核声明能力受限（前端给黄色提示）；
+        * severity=block 不能点，reason + fix 说明**具体**原因与下一步。
+    """
     d = _dir_for(kernel)
     out = {"kernel": kernel, "install_dir": d, "script": "", "available": False,
-           "state": "not_installed", "reason": "", "source": "local", "notes": []}
+           "state": "not_installed", "reason": "", "source": "local", "notes": [],
+           "gate": _gate("not_installed")}
 
     if not d:
-        out["state"] = "not_installed"
+        dirs = " / ".join(INSTALL_DIRS.get(kernel, []))
+        out["gate"] = _gate(
+            "not_installed", f"本机没有 {kernel} 的安装目录（找过 {dirs}）",
+            "先在「内核安装」里把它装上；未安装的内核没有可调的脚本")
         out["reason"] = (f"本机未安装 {kernel}（找不到 {INSTALL_DIRS.get(kernel)}）；"
                          "需先运行该项目的安装脚本")
         return out
 
-    if kernel == "mihomo":
-        s = _script_in(d, ["src/conf/all.sh", "conf/all.sh"])
-        if s and _is_wrapper(s):
-            out["reason"] = f"{s} 是 curl 下载壳，不是本地脚本"
-            return out
-        out["script"] = s
-        out["available"] = bool(s)
-        if not s:
-            out["state"] = "no_entry"
-            out["reason"] = f"已安装但缺少全协议入口：{d} 下没有 src/conf/all.sh"
-        else:
-            out["state"] = "ready"
+    if kernel not in ENTRY_SPECS:
+        out["reason"] = f"未知内核: {kernel}"
+        out["gate"] = _gate("no_entry", out["reason"], "PCC 未登记该内核的入口脚本")
         return out
 
-    if kernel == "sing-box":
-        s = _script_in(d, ["sing-box.sh", "conf/batch.sh", "src/conf/batch.sh"])
-        if s and _is_wrapper(s):
-            out["reason"] = f"{s} 是 curl 下载壳，不是本地脚本"
-            return out
-        out["script"] = s
-        out["available"] = bool(s)
-        if not s:
-            out["state"] = "no_entry"
-            out["reason"] = f"已安装但缺少全协议入口：{d} 下没有 sing-box.sh / conf/batch.sh"
-        else:
-            out["state"] = "ready"
-        return out
-
-    if kernel == "xray":
-        s = _script_in(d, ["conf/batch.sh"])
-        if s and _is_wrapper(s):
-            out["reason"] = f"{s} 是 curl 下载壳，不是本地脚本"
-            return out
-        if s:
-            out["script"] = s
-            out["available"] = True
-            out["state"] = "ready"
-            return out
-        cached = os.path.join(SOURCE_CACHE, "xray", "conf", "batch.sh")
-        if os.path.isfile(cached) and _is_wrapper(cached):
-            out["reason"] = f"源码缓存里的 {cached} 是 curl 下载壳，拒绝执行"
-            return out
-        if os.path.isfile(cached):
-            out["script"] = cached
-            out["available"] = True
-            out["state"] = "ready"
-            out["source"] = "cache"
-            out["notes"].append("使用源码缓存里的 conf/batch.sh（安装目录中不存在）")
-            return out
-        out["state"] = "no_entry"
-        out["reason"] = ("已安装但缺少全协议入口：安装目录里没有 conf/batch.sh，"
-                         "源码缓存也没有。需先执行「同步原项目源码」把脚本取到 "
-                         f"{SOURCE_CACHE}/xray")
-        return out
-
-    if kernel == "hysteria2":
-        # 判据是"有没有**非交互**入口"，不是"有没有面板脚本"：
-        #   * kctl.sh           —— 官方 CLI 薄适配层（server node create/firewall/ports）
-        #   * hy2-panel-b.sh    —— kctl 的写命令最终转交给它的机器入口 __node_create
-        # 只有 hy2-panel.sh（甚至只是它的 curl 下载壳）时一律不可编排：那只有一个
-        # 交互菜单，PCC 进去也只能"把菜单画到网页上"，不能算一键装。
-        kctl = _script_in(d, [HY2_KCTL])
-        panel = _script_in(d, list(HY2_PANEL))
-        if kctl and panel:
-            if _is_wrapper(kctl) or _is_wrapper(panel):
-                out["reason"] = "hy2 的 kctl.sh / hy2-panel-b.sh 是 curl 下载壳，不是本地脚本"
-                out["state"] = "no_entry"
-                return out
-            out["script"] = kctl
-            out["available"] = True
-            out["state"] = "ready"
-            out["notes"].append(f"非交互入口：{kctl}（写命令转交 {panel} 的机器入口）")
-            out["notes"].append("HY2 是单协议：一次建一个节点 = 一个协议位；"
-                                "默认节点建完**不启动**，需要再点「启动」")
-            return out
-        out["state"] = "no_entry"
-        if not kctl:
-            out["reason"] = (f"已安装但缺少非交互入口：{d} 下没有 kctl.sh"
-                             "（HY2 只有交互菜单，没有 kctl 时 PCC 不能自己写 /etc/hysteria）")
-            if panel and _is_wrapper(panel):
-                out["reason"] = ("本机的 hy2-panel.sh 是 curl 下载壳，且没有 kctl.sh："
-                                 "既没有本地脚本也没有非交互入口")
-        else:
-            out["reason"] = (f"有 {kctl} 但缺 {' / '.join(HY2_PANEL)}：kctl 的写命令要转交"
-                             "面板机器入口（__node_create），面板缺失时建不了节点")
-        return out
-
-    out["reason"] = f"未知内核: {kernel}"
+    det = _detect_entry(kernel, d)
+    out.update({k: det[k] for k in ("script", "source", "state", "notes")})
+    out["available"] = det["state"] == "ready" and bool(det["script"])
+    out["reason"] = det["reason"]
+    out["gate"] = det["gate"]
+    if not out["available"] and out["gate"]["code"] in ("ok", "cache"):
+        # 兜底：状态不一致时宁可说"不能点"，也不留一个没有原因的灰按钮
+        out["gate"] = _gate("no_entry", out["reason"], "")
     return out
 
 
@@ -399,6 +559,7 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
         kp.available = det["available"]
         kp.reason = det["reason"]
         kp.notes.extend(det.get("notes") or [])
+        kp.gate = dict(det.get("gate") or {})
         ports_k = sorted(spans.get(k) or [])
         if ports_k:
             kp.port_start = ports_k[0]
@@ -412,6 +573,9 @@ def plan(base_port: int, kernels: list[str], cert: dict | None,
 
         if kp.available:
             _fill_command(kp, cert_dir, cert_notes, name)
+            if det.get("source") == "cache" and not any(
+                    "源码缓存" in n for n in kp.notes):
+                kp.notes.append("脚本来自源码缓存而非安装目录")
         p.kernels.append(kp)
 
     # 汇总提示
@@ -497,8 +661,6 @@ def _fill_command(kp: KernelPlan, cert_dir: str, cert_notes: list[str],
             kp.env["X_BATCH_DOMAIN"] = kp.cert_domain
         kp.notes.append("Xray 批量入口没有证书路径参数；域名经 X_BATCH_DOMAIN 传入，"
                         "证书由 x_cert_ensure 之后修正，PCC 部署后核验")
-        if kp.script and kp.script.startswith(SOURCE_CACHE):
-            kp.notes.append("脚本来自源码缓存而非安装目录")
         return
 
 
@@ -617,11 +779,37 @@ def _validate(kernel: str, install_dir: str, timeout: int = 300,
         return {"cmd": " ".join(argv), "ok": bool(ok) if ok is not None else None,
                 "detail": detail}
 
+    # sing-box 的校验用**内核二进制自己**（`sing-box check -D <root> -C <config>`）：
+    # `conf/batch.sh` 建出来的是一组 *.json（RN 实测 12 个），只有二进制能整体校验。
+    # 以前这里写的是 `<install_dir>/sing-box.sh check`——那个文件根本不在安装目录里
+    # （入口脚本由内核仓库发布，不在安装落点），于是**校验必然失败**，把已经建好的
+    # 节点误报成"配置校验失败，No such file or directory"。
+    if kernel == "sing-box":
+        binary = ""
+        for cand in (os.path.join(install_dir, "sing-box"),
+                     "/usr/local/bin/sing-box", "/usr/bin/sing-box"):
+            if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                binary = cand
+                break
+        cfg_dir = os.path.join(install_dir, "config")
+        if binary and os.path.isdir(cfg_dir):
+            argv = [binary, "check", "-D", install_dir, "-C", cfg_dir]
+            r = _run(argv, {}, install_dir, timeout)
+            return {"cmd": " ".join(argv), "ok": bool(r["ok"]),
+                    "detail": (r["stderr"] or r["stdout"])[-600:]}
+        script = detect(kernel).get("script") or ""
+        if script:
+            argv = ["bash", script, "check"]
+            r = _run(argv, {}, os.path.dirname(script) or install_dir, timeout)
+            return {"cmd": " ".join(argv), "ok": bool(r["ok"]),
+                    "detail": (r["stderr"] or r["stdout"])[-600:]}
+        return {"cmd": "", "ok": None,
+                "detail": "找不到 sing-box 二进制与校验脚本 → 本次未校验"}
+
     cmds = {
         "xray": ["xray", "run", "-test", "-confdir", os.path.join(install_dir, "conf")],
         "mihomo": [os.path.join(install_dir, "mihomo"), "-t", "-d",
                    os.path.join(install_dir, "conf")],
-        "sing-box": ["bash", os.path.join(install_dir, "sing-box.sh"), "check"],
     }
     argv = cmds.get(kernel)
     if not argv:

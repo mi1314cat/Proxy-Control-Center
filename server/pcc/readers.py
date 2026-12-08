@@ -109,15 +109,13 @@ def systemd_exists(unit: str) -> bool:
     return code == 0
 
 
-def systemd_enabled(unit: str) -> bool | None:
-    """开机自启状态（`systemctl is-enabled`）。
+def parse_enabled(code: int, out: str) -> bool | None:
+    """`systemctl is-enabled` 的**唯一**解析器（`None` = 这台机器判不了）。
 
-    `None` = 这台机器判不了（没有 systemd / 单元不存在）——**不猜 True/False**，
-    前端把 None 渲染成"未知"，而不是伪造一个"已启用"。
+    抽成纯函数是为了让安装编排（`kernel_install.unit_enabled`）复用同一份口径：
+    "开机自启"只有一个答案，不能两处各写一套判定。`None` 时**不猜** True/False，
+    前端渲染成"未知"，而不是伪造一个"已启用"。
     """
-    if not unit:
-        return None
-    code, out = run([_systemctl_cmd(), "is-enabled", unit], timeout=4)
     text = (out or "").strip().lower()
     first = text.splitlines()[0].strip() if text else ""
     if "not been booted with systemd" in text or "failed to connect to bus" in text:
@@ -130,6 +128,14 @@ def systemd_enabled(unit: str) -> bool | None:
     if code == 127:
         return None
     return None
+
+
+def systemd_enabled(unit: str) -> bool | None:
+    """开机自启状态（`systemctl is-enabled`）。判定口径见 `parse_enabled`。"""
+    if not unit:
+        return None
+    code, out = run([_systemctl_cmd(), "is-enabled", unit], timeout=4)
+    return parse_enabled(code, out)
 
 
 #: 内核健康度的四个取值（与前端 `CoreCard.stateHealth` 同源）。

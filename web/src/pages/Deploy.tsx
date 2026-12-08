@@ -7,7 +7,18 @@ import { api, KERNELS, KERNEL_LABEL } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Badge, Card, CardHeader, Field, ProjectMark, Spinner, useToast } from '../components/ui'
 import { KernelInstallPanel } from '../components/KernelInstall'
+import { NodeRunPanel } from '../components/NodeRun'
 
+/** 原生入口门控：后端判定「能不能点 + 为什么」，前端**只照着渲染**。
+ *  以前这里只有一个灰按钮（`disabled={!k.available}`），用户看不到原因。 */
+interface Gate {
+  code: string
+  label: string
+  severity: 'ok' | 'warn' | 'block' | string
+  clickable: boolean
+  reason: string
+  fix: string
+}
 interface KernelAvail {
   kernel: string
   available: boolean
@@ -17,6 +28,7 @@ interface KernelAvail {
   install_dir: string
   source: string
   notes: string[]
+  gate?: Gate
 }
 interface CertOpt {
   domain: string
@@ -32,6 +44,7 @@ interface StatusResp {
   certs: CertOpt[]
   last_scan_at: number | null
   confirm_token: string
+  role_gate?: Gate | null
 }
 interface Alloc { kernel: string; slot: string; port: number; proto: string }
 interface PlanKernel {
@@ -96,9 +109,12 @@ export default function Deploy() {
   useEffect(() => { void load() }, [load])
 
   const isServer = role === 'server'
+  /** 能点 = 后端说 clickable（缺省退回 available）；灰的时候一定有原因可显示。 */
+  const canPick = useCallback((k: KernelAvail) => (k.gate ? k.gate.clickable : k.available),
+    [])
   const available = useMemo(
-    () => new Set((status?.kernels ?? []).filter((k) => k.available).map((k) => k.kernel)),
-    [status],
+    () => new Set((status?.kernels ?? []).filter((k) => canPick(k)).map((k) => k.kernel)),
+    [status, canPick],
   )
 
   const doPlan = async () => {
@@ -166,11 +182,24 @@ export default function Deploy() {
     }
   }
 
-  if (!isServer) {    return (
+  if (!isServer) {
+    // 角色门控也要**写明原因**（不是一句"仅服务端可用"就完了）：
+    // 后端在 /api/deploy/status 里给 role_gate，这里直接展示它的文案。
+    const rg = status?.role_gate
+    return (
       <Card>
-        <CardHeader title="一键全协议部署" subtitle="仅服务端角色可用" />
-        <div className="p-4 text-[12.5px] text-muted">
-          当前是客户端实例。一键部署只在 Server（服务端角色）上执行。
+        <CardHeader title="一键全协议部署" subtitle="仅服务端角色可用"
+          icon={<ShieldAlert size={14} />} />
+        <div className="space-y-1 p-4 text-[12.5px] leading-relaxed">
+          <div className="text-muted">
+            当前是客户端实例。一键部署与一键建节点都只在 Server（服务端角色）上执行。
+          </div>
+          {rg && (
+            <div className="tone-warn tone-panel rounded-lg border px-2.5 py-1.5 text-[11.5px]">
+              为什么点不了：{rg.reason}
+              {rg.fix && <span className="text-faint"> · 怎么修：{rg.fix}</span>}
+            </div>
+          )}
         </div>
       </Card>
     )
@@ -185,6 +214,9 @@ export default function Deploy() {
       {/* 前置：内核与服务安装（缺内核时先在这里装） */}
       <KernelInstallPanel compact />
 
+      {/* 一键建节点：填表 → 后台逐核建 → 只看"已完成"（不跳终端、不跳 /console） */}
+      <NodeRunPanel />
+
       {/* 入口可用性 */}
       <Card>
         <CardHeader title="原生入口探测" subtitle="只调用各项目自己的全协议脚本，PCC 不生成配置"
@@ -193,34 +225,60 @@ export default function Deploy() {
             <RefreshCw size={13} /> 重新检测
           </button>} />
         <div className="grid gap-2 p-4 sm:grid-cols-2">
-          {(status?.kernels ?? []).map((k) => (
-            <label key={k.kernel} className={clsx(
-              'flex cursor-pointer items-start gap-2.5 rounded-lg border p-2.5',
-              k.available ? 'border-line' : 'border-line/60 opacity-70')}>
-              <input type="checkbox" className="mt-1" disabled={!k.available}
-                checked={kernels.includes(k.kernel)}
-                onChange={() => setKernels((v) =>
-                  v.includes(k.kernel) ? v.filter((x) => x !== k.kernel) : [...v, k.kernel])} />
-              <ProjectMark projectId={k.kernel} name={KERNEL_LABEL[k.kernel]} size="sm" />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[12.5px] font-medium">{KERNEL_LABEL[k.kernel]}</span>
-                  {k.available
-                    ? <Badge tone="ok">入口就绪</Badge>
-                    : k.state === 'not_installed'
-                      ? <Badge tone="warn">未安装</Badge>
-                      : <Badge tone="warn">入口缺失</Badge>}
-                  {k.source === 'cache' && <Badge>源码缓存</Badge>}
+          {(status?.kernels ?? []).map((k) => {
+            const gate = k.gate
+            const pickable = canPick(k)
+            const warn = gate?.severity === 'warn'
+            return (
+              <label key={k.kernel} className={clsx(
+                'flex items-start gap-2.5 rounded-lg border p-2.5',
+                pickable ? 'border-line cursor-pointer' : 'border-line/60',
+                !pickable && 'bg-elevated/20')}
+              title={pickable
+                ? (warn ? `可探测，但有提醒：${gate?.reason ?? ''}` : '可探测')
+                : `不能探测：${gate?.reason || k.reason}`}>
+                <input type="checkbox" className="mt-1" disabled={!pickable}
+                  checked={kernels.includes(k.kernel)}
+                  onChange={() => setKernels((v) =>
+                    v.includes(k.kernel) ? v.filter((x) => x !== k.kernel) : [...v, k.kernel])} />
+                <ProjectMark projectId={k.kernel} name={KERNEL_LABEL[k.kernel]} size="sm" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[12.5px] font-medium">{KERNEL_LABEL[k.kernel]}</span>
+                    {/* 徽标直接说结论：可探测 / 可探测但有提醒 / 不能探测 + 具体原因 */}
+                    {pickable
+                      ? (warn
+                        ? <Badge tone="warn">{gate?.label ?? '可探测（有提醒）'}</Badge>
+                        : <Badge tone="ok">{gate?.label ?? '入口就绪'}</Badge>)
+                      : <Badge tone="bad">{gate?.label ?? (k.state === 'not_installed'
+                        ? '该内核未安装' : '入口缺失')}</Badge>}
+                    {k.source === 'cache' && <Badge>源码缓存</Badge>}
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[10px] text-muted">
+                    {k.script || k.install_dir || '—'}
+                  </div>
+                  {/* 不能点的**具体**原因 + 怎么修（不再只是一个灰按钮） */}
+                  {!pickable && (
+                    <div className="tone-warn mt-1 space-y-0.5 text-[10.5px] leading-relaxed">
+                      <div>为什么点不了：{gate?.reason || k.reason}</div>
+                      {gate?.fix && <div className="text-faint">怎么修：{gate.fix}</div>}
+                    </div>
+                  )}
+                  {pickable && warn && (
+                    <div className="tone-warn mt-1 space-y-0.5 text-[10.5px] leading-relaxed">
+                      <div>可以点，但要知道：{gate?.reason}</div>
+                      {gate?.fix && <div className="text-faint">{gate.fix}</div>}
+                    </div>
+                  )}
+                  {pickable && k.source === 'cache' && !warn && (
+                    <div className="mt-1 text-[10.5px] leading-relaxed text-muted">
+                      用源码缓存里的脚本（内核仓库不把入口脚本装进安装目录）
+                    </div>
+                  )}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[10px] text-muted">
-                  {k.script || k.install_dir || '—'}
-                </div>
-                {!k.available && (
-                  <div className="tone-warn mt-1 text-[10.5px] leading-relaxed">{k.reason}</div>
-                )}
-              </div>
-            </label>
-          ))}
+              </label>
+            )
+          })}
         </div>
       </Card>
 

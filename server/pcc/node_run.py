@@ -1,0 +1,866 @@
+"""四核「一键建节点」：填一张**有默认值**的表 → 后台逐核建默认节点 → 只看"已完成"。
+
+用户原话（PCC 2.1 · 2026-12-08）：
+
+    「我想四个内核都生成节点，点一下说没有内核；而且我想知道这个点击会不会又跳终端。
+      能不能像一键安装那样：填一张有默认值的表格 → 后台自动跑 → 只给我看'已完成'。」
+
+所以这里做三件事，一件都不多做：
+
+  1. **一张表单，每项都有默认值**（不改任何东西就能点「一键创建」）：
+     内核多选 / 节点名前缀 / 端口（自动挑空闲·指定）/ 证书（用已有·自签）/ 协议（默认组合·指定）；
+  2. **后台逐核执行**，每核独立状态机（失败**不阻塞**其它内核），日志进 task_logs，
+     前端只轮询进度 —— **绝不 navigate、绝不跳 /console**（源码契约测试钉死）；
+  3. **不自动启用、不自动放行端口**（沿用既有语义）：结果里给「启动 / 放行」按钮，
+     由用户点了才动（见 `next_steps`）。
+
+为什么不是"每核 kctl 建一个节点"：
+  实测四个内核的 `kctl.sh capabilities --json`（RN 2026-12-08，证据
+  `/tmp/nodes-install/C-kctl-caps-json.txt`）：
+    * hysteria2  → `server.node.create` supported=true（一次一个节点，名字/端口/证书都能传）；
+    * xray      → supported=false，reason「conf/mknode.sh 为纯交互菜单，需上游增加 argv」；
+    * mihomo    → supported=false，reason「协议脚本为交互式，需上游参数化」；
+    * sing-box  → supported=false，reason「协议模块为交互式菜单，需上游增加 add --json」。
+  所以**只有 HY2 能"建一个节点"**；另外三个只能跑它们自己的原生全协议入口
+  （xray `conf/batch.sh --auto`、mihomo `src/conf/all.sh --quick`、sing-box
+  `conf/batch.sh batch`），一次生成该内核的**默认组合**。这一层必须如实说清：
+  协议下拉里那三个内核只有「默认组合」，点单协议会被**明确拒绝并说明原因**
+  （见 `resolve_protocol`），不假装支持。
+
+复用而不是重写：端口规划 / 证书注入 / argv 组装 / 校验 / HY2 payload 解析全部走
+`batch.py` 里已经过测试的同一套实现（一键部署与一键建节点只有一份真源）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
+from typing import Callable
+
+from . import batch, certs as certmod, ports as portplan, readers, role as role_mod, util
+
+KERNELS = batch.KERNELS
+KERNEL_LABEL = readers.KERNEL_LABEL
+
+#: 表单默认值（前端不改任何一格也能直接点「一键创建」）
+DEFAULT_PREFIX = "pcc"
+#: 自动挑端口时的起点（bounded scan；不着 30000 以下，避免撞系统/常用端口）
+BASE_PORT_START = 30000
+BASE_PORT_SPAN = 400
+BASE_PORT_TRIES = 8
+
+#: 每核的「默认组合」与协议白名单。
+#:
+#: `protocols` 是**可被接受的协议值**（表单下拉就渲染这几个）：
+#:   * 三个内核只有 "default" —— 原生入口不接受协议参数，整组创建；
+#:   * HY2 是单协议内核，除了 default 还接受显式 "hysteria2"。
+#: 请求了白名单外的协议 → 该内核 `unsupported_protocol` 失败（其它内核照跑）。
+COMBOS: dict[str, dict] = {
+    "xray": {
+        "protocols": ["default"],
+        "combo": ["VLESS+REALITY", "VLESS+xhttp", "Trojan", "SS2022",
+                  "Hysteria2(UDP)"],
+        "entry": "conf/batch.sh --auto",
+        "why": ("xray 的原生入口 `conf/batch.sh` 只接受端口区间（整组创建）；"
+                "kctl 明确声明 server.node.create 不支持（conf/mknode.sh 是纯交互菜单）"),
+    },
+    "mihomo": {
+        "protocols": ["default"],
+        "combo": ["vmess", "trojan", "ss", "socks", "hysteria2(UDP)"],
+        "entry": "src/conf/all.sh --quick",
+        "why": ("mihomo 的原生入口 `all.sh --quick` 整组创建；kctl 声明 "
+                "server.node.create 不支持（协议脚本为交互式）"),
+    },
+    "sing-box": {
+        "protocols": ["default"],
+        "combo": ["vless", "vmess", "trojan", "ss", "hysteria2(UDP)", "tuic(UDP)"],
+        "entry": "conf/batch.sh batch",
+        "why": ("sing-box 的原生入口 `conf/batch.sh batch` 整组创建；kctl 声明 "
+                "server.node.create 不支持（协议模块为交互式菜单）"),
+    },
+    "hysteria2": {
+        "protocols": ["hysteria2", "default"],
+        "combo": ["hysteria2"],
+        "entry": "kctl.sh server node create",
+        "why": "HY2 是单协议内核：一次建一个节点（kctl server node.create 支持）",
+    },
+}
+
+#: 默认协议（表单不改就是它）
+DEFAULT_PROTOCOL = "default"
+
+#: 证书策略
+CERT_MODES = ("existing", "self")
+
+#: 单个内核建节点的超时（原生全协议入口可能跑几分钟）
+DEFAULT_TIMEOUT = int(os.environ.get("PCC_NODE_TIMEOUT", "900"))
+
+#: 单核「多久没有任何输出就认定它卡住了」（秒）。
+#:
+#: RN 实测（2026-12-08）：`mihomo/src/conf/all.sh --quick` 仍然会因为某个提问去读
+#: stdin —— 而 PCC 把 stdin 开成 PIPE 又不关，它就**永远等在那里**（跑了 23 分钟
+#: 没有任何输出）。所以两件事一起做：
+#:   1. 没有应答脚本的内核一律 stdin=DEVNULL（读到 EOF 就走默认分支）；
+#:   2. 再有"长时间零输出"就当卡死，杀掉并如实报错，不拖着整轮任务。
+DEFAULT_IDLE = int(os.environ.get("PCC_NODE_IDLE", "180"))
+
+#: sing-box `conf/batch.sh` 的交互问答（与 `batch._fill_command().stdin_data` 同源）
+SINGBOX_ANSWERS = "2\n0\n"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\r")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", str(text or ""))
+
+
+# --------------------------------------------------------------------------- 表单默认值
+def defaults() -> dict:
+    """表单的默认值 + 每核的协议白名单（前端只渲染后端给的，不自己发明）。"""
+    usable = []
+    try:
+        usable = [certmod.to_dict(c) for c in certmod.usable_certs()]
+    except Exception:  # noqa: BLE001 —— 证书扫描失败不影响建节点（HY2 会自签）
+        usable = []
+    return {
+        "kernels": list(KERNELS),
+        "prefix": DEFAULT_PREFIX,
+        "port_mode": "auto",
+        "fixed_port": None,
+        "cert_mode": "existing" if usable else "self",
+        "protocol": DEFAULT_PROTOCOL,
+        "certs": [{"domain": c.get("domain", ""), "issuer": c.get("issuer", ""),
+                   "days_left": c.get("days_left")} for c in usable],
+        "kernels_meta": {
+            k: {
+                "label": KERNEL_LABEL.get(k, k),
+                "protocols": list(COMBOS[k]["protocols"]),
+                "combo": list(COMBOS[k]["combo"]),
+                "entry": COMBOS[k]["entry"],
+                "why_default_only": COMBOS[k]["why"],
+            } for k in KERNELS
+        },
+        "port_modes": ["auto", "fixed"],
+        "cert_modes": list(CERT_MODES),
+        "note": ("默认值就是可直接跑的：4 个内核 / 前缀 pcc / 自动挑空闲端口 /"
+                 + ("用已有证书" if usable else "自签")
+                 + " / 每核默认组合。建完不自动启用、不自动放行端口。"),
+    }
+
+
+# --------------------------------------------------------------------------- 参数校验
+def resolve_protocol(kernel: str, protocol: str) -> tuple[str, str]:
+    """协议白名单：返回 (生效协议, 拒绝原因)。原因非空 = 这个内核不能这么建。"""
+    proto = (protocol or DEFAULT_PROTOCOL).strip().lower() or DEFAULT_PROTOCOL
+    allowed = COMBOS.get(kernel, {}).get("protocols") or [DEFAULT_PROTOCOL]
+    if proto in allowed:
+        return proto, ""
+    return proto, (f"{KERNEL_LABEL.get(kernel, kernel)} 不支持协议 {proto!r}："
+                   f"可选 {', '.join(allowed)}。{COMBOS.get(kernel, {}).get('why', '')}")
+
+
+def clean_name(prefix: str, kernel: str, port: int | None = None) -> str:
+    """节点名前缀 → 该内核的合法节点名（各内核命名契约不同，分别清洗）。
+
+    * HY2：`^[a-z0-9][a-z0-9_-]{0,23}$`，且不能是 config/default/hysteria/server
+      —— 内核会**直接拒绝**而不是静默改名（见 `batch._hy2_node_name`）。
+    * 其它三个：节点名由内核脚本自己生成（`naming.py` 加旗帜 + 主机名），
+      PCC 只把前缀通过环境变量传进去（xray X_SERVER_NAME / sing-box SB_SERVER_NAME，
+      mihomo 不接受 —— 这一条在结果里如实说明，不假装生效）。
+    """
+    p = re.sub(r"[^A-Za-z0-9_-]", "-", (prefix or DEFAULT_PREFIX).strip())
+    p = re.sub(r"-{2,}", "-", p).strip("-_").lower() or DEFAULT_PREFIX
+    if kernel == "hysteria2":
+        return batch._hy2_node_name(p[:20], port)
+    return f"{p[:24]}-{kernel}"
+
+
+def _fixed_port(raw) -> int | None:
+    if raw in (None, "", 0):
+        return None
+    try:
+        port = int(raw)
+    except (TypeError, ValueError):
+        raise util.bad_request("端口必须是数字")
+    if not (1 <= port <= 65535):
+        raise util.bad_request("端口必须在 1..65535")
+    return port
+
+
+def _hy2_free_port(preferred: int | None) -> tuple[int | None, str]:
+    """HY2 自己的「挑空闲端口」：`kctl server ports free --count 1`（supported since 6）。
+
+    用内核自己的实现（它同时探 TCP/UDP、避开别的节点 listen 段），
+    失败/旧版就返回 (None, 原因)，由调用方退回 PCC 的端口规划。
+    """
+    det = batch.detect("hysteria2")
+    kctl = det.get("script") or ""
+    if not kctl:
+        return None, "没有 kctl.sh，改由 PCC 端口规划挑"
+    item = batch._kctl_command(kctl, "server.ports.free")
+    if item.get("supported") is False:
+        return None, "kctl 声明 server.ports.free 不支持，改由 PCC 端口规划挑"
+    argv = ["bash", kctl, "server", "ports", "free", "--count", "1",
+            "--proto", "both", "--json"]
+    if preferred:
+        argv += ["--min", str(max(1024, preferred - 20)),
+                 "--max", str(min(65535, preferred + 20))]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, errors="replace")
+        doc = batch._parse_kctl_json(p.stdout or "")
+    except Exception as e:  # noqa: BLE001
+        return None, f"kctl ports free 调用失败（{type(e).__name__}: {e}），改用 PCC 端口规划"
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    if not doc.get("ok") or not data:
+        return None, ("kctl ports free 没给出结果"
+                      f"（{doc.get('code') or 'ERROR'}: {doc.get('message') or '无输出'}），"
+                      "改用 PCC 端口规划")
+    try:
+        start = int(data.get("start") or 0)
+    except (TypeError, ValueError):
+        start = 0
+    if start:
+        return start, f"kctl server ports free 挑出 {start}"
+    return None, "kctl ports free 结果不可解析，改用 PCC 端口规划"
+
+
+# --------------------------------------------------------------------------- 计划
+def make_params(body: dict | None = None) -> dict:
+    """把请求体收敛成一份**结构化的建节点参数**（含每项默认值）。"""
+    body = body or {}
+    # 注意：`kernels` **缺省** = 四个全选；但显式传 [] 是"一个都不选"，
+    # 必须拒绝（不能悄悄当成全选——用户会以为只建了某一核却建了四核）。
+    raw = body.get("kernels", None)
+    wanted = list(KERNELS) if raw is None else list(raw or [])
+    kernels = [k for k in wanted if k in KERNELS]
+    if not kernels:
+        raise util.bad_request("至少选择一个内核")
+    port_mode = (body.get("port_mode") or "auto").strip().lower()
+    if port_mode not in ("auto", "fixed"):
+        raise util.bad_request("port_mode 只能是 auto / fixed")
+    cert_mode = (body.get("cert_mode") or "existing").strip().lower()
+    if cert_mode not in CERT_MODES:
+        raise util.bad_request("cert_mode 只能是 existing / self")
+    return {
+        "kernels": kernels,
+        "prefix": (body.get("prefix") or DEFAULT_PREFIX).strip()[:32] or DEFAULT_PREFIX,
+        "port_mode": port_mode,
+        "fixed_port": _fixed_port(body.get("fixed_port")),
+        "cert_mode": cert_mode,
+        "protocol": (body.get("protocol") or DEFAULT_PROTOCOL).strip().lower(),
+        "cert_domain": (body.get("cert_domain") or "").strip(),
+    }
+
+
+def _pick_cert(params: dict) -> dict | None:
+    """证书：优先用**进程内已有**的可用证书；用户指名的就按名字找。"""
+    if params.get("cert_mode") != "existing":
+        return None
+    usable = certmod.usable_certs()
+    want = params.get("cert_domain") or ""
+    if want:
+        for c in usable:
+            if c.domain == want:
+                return certmod.to_dict(c)
+        return None
+    return certmod.to_dict(usable[0]) if usable else None
+
+
+def _auto_base(kernels: list[str], need_cert: bool) -> tuple[int, list[str]]:
+    """自动挑一段空闲端口：从 BASE_PORT_START 起有界扫描（PCC 端口规划自己的实现）。"""
+    notes: list[str] = []
+    for i in range(BASE_PORT_TRIES):
+        base = BASE_PORT_START + i * BASE_PORT_SPAN
+        try:
+            p = batch.plan(base, kernels, None, span=BASE_PORT_SPAN)
+        except Exception:  # noqa: BLE001
+            continue
+        if p.ok and p.allocations:
+            notes.append(f"自动挑端口：基础端口 {base}（第 {i + 1} 次试算命中空闲区间）")
+            return base, notes
+    notes.append(f"自动挑端口失败（试了 {BASE_PORT_TRIES} 段），退回 {BASE_PORT_START}")
+    return BASE_PORT_START, notes
+
+
+def plan(params: dict) -> dict:
+    """生成每核的建节点计划（纯计算 + 只读探测，不改任何状态）。
+
+    返回 {ok, base_port, cert, kernels:[{kernel,label,ok,reason,protocol,node_name,
+          argv,env,combo,notes,next_steps_hint}], notes}
+    """
+    kernels = list(params["kernels"])
+    cert = _pick_cert(params)
+    notes: list[str] = []
+    if params["cert_mode"] == "existing" and cert is None:
+        notes.append("没有可用的已有证书 → 本次按「自签 / 跳过 TLS 类协议」处理"
+                     "（HY2 用内核自签，sing-box 用 SB_BATCH_CERT=self，"
+                     "xray/mihomo 的批量入口会跳过 TLS 类协议）")
+
+    fixed = params.get("fixed_port")
+    hy2_port, hy2_note = (None, "")
+    if "hysteria2" in kernels:
+        hy2_port, hy2_note = _hy2_free_port(fixed)
+        if hy2_note:
+            notes.append(f"HY2：{hy2_note}")
+
+    if fixed:
+        base = fixed
+        notes.append(f"指定端口：基础端口 {base}（各内核仍按自己的协议位顺序占用）")
+    elif hy2_port and len(kernels) == 1:
+        base = hy2_port
+        notes.append(f"用 HY2 内核自己挑出的空闲端口 {base}")
+    else:
+        base, auto_notes = _auto_base(kernels, cert is not None)
+        notes.extend(auto_notes)
+
+    dp = batch.plan(base, kernels, cert, span=BASE_PORT_SPAN,
+                    server_name=params["prefix"])
+    out = {"ok": False, "base_port": dp.base_port, "cert": cert, "notes": notes,
+           "warnings": list(dp.warnings), "kernels": []}
+    if not dp.ok:
+        out["reason"] = dp.reason or "没有可执行的内核"
+        out["kernels"] = [{"kernel": k, "label": KERNEL_LABEL.get(k, k),
+                           "ok": False, "available": False,
+                           "reason": next((x.reason for x in dp.kernels
+                                           if x.kernel == k), ""),
+                           "gate": next((x.gate for x in dp.kernels
+                                         if x.kernel == k), {}),
+                           "protocol": "", "node_name": "", "argv": [],
+                           "combo": [], "notes": []} for k in kernels]
+        return out
+
+    want_proto = params.get("protocol") or DEFAULT_PROTOCOL
+    for kp in dp.kernels:
+        proto, reject = resolve_protocol(kp.kernel, want_proto)
+        knotes = list(kp.notes)
+        if not kp.available:
+            out["kernels"].append({
+                "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
+                "ok": False, "available": False, "reason": kp.reason,
+                "gate": kp.gate or {}, "protocol": proto, "node_name": "",
+                "argv": [], "combo": list(COMBOS[kp.kernel]["combo"]),
+                "notes": knotes,
+            })
+            continue
+        if reject:
+            out["kernels"].append({
+                "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
+                "ok": False, "available": True, "reason": reject,
+                "code": "unsupported_protocol", "gate": kp.gate or {},
+                "protocol": proto, "node_name": "", "argv": [],
+                "combo": list(COMBOS[kp.kernel]["combo"]), "notes": knotes,
+            })
+            continue
+        # HY2 用内核自己挑的端口（如果挑到了），其余用端口规划的结果
+        if kp.kernel == "hysteria2" and hy2_port:
+            kp.port_start = hy2_port
+            kp.port_end = hy2_port
+            kp.node_name = batch._hy2_node_name(params["prefix"][:20], hy2_port)
+            batch._fill_hy2(kp, params["prefix"])
+        name = kp.node_name if kp.kernel == "hysteria2" else clean_name(
+            params["prefix"], kp.kernel, kp.port_start)
+        if params["cert_mode"] == "self" and kp.kernel != "hysteria2":
+            knotes.append("自签模式：该内核的批量入口不接收外部证书；"
+                          "sing-box 会自己签（SB_BATCH_CERT=self），"
+                          "xray/mihomo 会跳过 TLS 类协议")
+        out["kernels"].append({
+            "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
+            "ok": True, "available": True, "reason": "", "gate": kp.gate or {},
+            "protocol": proto, "node_name": name,
+            "port_start": kp.port_start, "port_end": kp.port_end,
+            "entry": COMBOS[kp.kernel]["entry"], "combo": list(COMBOS[kp.kernel]["combo"]),
+            "argv": list(kp.argv), "env": dict(kp.env),
+            # 与 `batch.execute()` 同一口径：cwd 是脚本所在目录（脚本自己用
+            # XRAY_BASE / SRV_ROOT / SB_ROOT 定位安装目录，cwd 只是兜底）
+            "cwd": os.path.dirname(kp.script or "") or kp.install_dir,
+            "notes": knotes,
+        })
+    out["ok"] = any(k["ok"] for k in out["kernels"])
+    return out
+
+
+# --------------------------------------------------------------------------- 节点清点
+def probe_nodes(kernel: str, role: str = "server") -> list[dict]:
+    """只读清点某内核当前的节点（用 readers 的同一套探测，不另写解析）。"""
+    probe = {
+        "xray": lambda: readers.probe_xray_server(),
+        "mihomo": lambda: readers.probe_mihomo(role),
+        "sing-box": lambda: readers.probe_singbox(role),
+        "hysteria2": lambda: readers.probe_hysteria2(role),
+    }.get(kernel)
+    if probe is None:
+        return []
+    try:
+        rep = probe()
+    except Exception:  # noqa: BLE001 —— 清点失败不能把"建成功"翻成失败
+        return []
+    out = []
+    for n in rep.nodes or []:
+        out.append({"name": str(n.get("name") or n.get("node_key") or ""),
+                    "protocol": str(n.get("protocol") or ""),
+                    "port": n.get("port"),
+                    "transport": str(n.get("transport") or ""),
+                    "security": str(n.get("security") or "")})
+    return out
+
+
+def _node_keys(nodes: list[dict]) -> set[str]:
+    return {f"{n.get('name')}|{n.get('port')}|{n.get('protocol')}" for n in nodes}
+
+
+# --------------------------------------------------------------------------- 运行
+class NodeRun:
+    """一次「一键建节点」的后台运行（状态机与 InstallRun 同构，便于前端复用体验）。"""
+
+    def __init__(self, task_id: str, plan: dict, actor: str):
+        self.id = task_id
+        self.actor = actor
+        self.plan = plan
+        self.started_at = util.now()
+        self.ended_at: float | None = None
+        self.state = "running"
+        self.kernels: dict[str, dict] = {}
+        self.lock = threading.RLock()
+        self.cancel = threading.Event()
+        self._ctx = None
+        self._lines: dict[str, list[str]] = {}
+        self._pending: list[dict] = []
+        self._flush_lock = threading.Lock()
+        for item in plan["kernels"]:
+            self.kernels[item["kernel"]] = {
+                **item, "state": "pending", "progress": 0, "message": "",
+                "nodes": [], "new_nodes": [], "duration": 0.0, "exit_code": None,
+                "stdout_tail": "", "log_lines": 0, "validation": {},
+                "next_steps": [],
+            }
+
+    # ---- 日志
+    def add_log(self, kernel: str, line: str, *, stream: str = "stdout") -> None:
+        line = _strip_ansi(str(line).rstrip("\r\n"))
+        if not line:
+            return
+        with self.lock:
+            buf = self._lines.setdefault(kernel, [])
+            buf.append(line)
+            if len(buf) > 1500:
+                del buf[: len(buf) - 1500]
+            self.kernels[kernel]["log_lines"] = len(buf)
+            self._pending.append({"stream": stream, "line": f"[{kernel}] {line}"})
+        self.flush_logs()
+
+    def flush_logs(self, force: bool = False) -> None:
+        with self._flush_lock:
+            if not self._pending:
+                return
+            entries = list(self._pending)
+            self._pending.clear()
+        ctx = self._ctx
+        if ctx is None or ctx.hub is None:
+            return
+        try:
+            ctx.hub.append_logs(self.id, entries)
+        except Exception:  # noqa: BLE001 —— 日志失败不影响建节点
+            pass
+
+    def set_state(self, kernel: str, **fields) -> None:
+        with self.lock:
+            self.kernels[kernel].update(fields)
+        self.persist()
+
+    def summary(self) -> dict:
+        ok = sum(1 for k in self.kernels.values() if k["state"] == "succeeded")
+        failed = sum(1 for k in self.kernels.values() if k["state"] == "failed")
+        skipped = sum(1 for k in self.kernels.values() if k["state"] == "skipped")
+        total = len(self.kernels)
+        if self.state == "running":
+            text = f"正在为 {total} 个内核建节点（成功 {ok} / 失败 {failed}）"
+        else:
+            text = f"{total} 个内核：{ok} 成功"
+            if failed:
+                text += f" {failed} 失败"
+            if skipped:
+                text += f" {skipped} 跳过"
+        return {"ok": ok, "failed": failed, "skipped": skipped, "total": total,
+                "text": text}
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            ks = [dict(v) for v in self.kernels.values()]
+        return {"run_id": self.id, "state": self.state, "actor": self.actor,
+                "started_at": self.started_at, "ended_at": self.ended_at,
+                "params": {k: v for k, v in self.plan.items() if k != "kernels"},
+                "base_port": self.plan.get("base_port"),
+                "notes": self.plan.get("notes") or [],
+                "summary": self.summary(), "kernels": ks}
+
+    def persist(self) -> None:
+        ctx = getattr(self, "_ctx", None)
+        if ctx is None:
+            return
+        data = self.snapshot()
+        try:
+            ctx.db.execute(
+                "UPDATE tasks SET state=?, progress=?, result=?, error=?, ended_at=? "
+                "WHERE id=?", (self.state, _progress_of(data), util.dumps(data),
+                               self._error_text(), self.ended_at, self.id))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _error_text(self) -> str:
+        bad = [f"{k}: {v['message']}" for k, v in self.kernels.items()
+               if v["state"] == "failed"]
+        return "；".join(bad)[:2000]
+
+    # ---- 执行
+    def run(self) -> None:
+        try:
+            for kernel in list(self.kernels):
+                if self.cancel.is_set():
+                    self.set_state(kernel, state="skipped", message="运行被取消")
+                    continue
+                self._run_kernel(kernel)
+            self.state = "succeeded"
+            with self.lock:
+                if any(v["state"] == "failed" for v in self.kernels.values()):
+                    self.state = "failed"
+        except Exception as e:  # noqa: BLE001
+            self.state = "failed"
+            for kernel in self.kernels:
+                if self.kernels[kernel]["state"] in ("pending", "running"):
+                    self.set_state(kernel, state="failed",
+                                   message=f"建节点编排异常：{type(e).__name__}: {e}")
+        finally:
+            self.ended_at = util.now()
+            self.persist()
+            try:
+                from . import inventory
+                from .db import to_dict
+                row = self._ctx.db.q1("SELECT * FROM hosts WHERE id='local'") \
+                    if self._ctx else None
+                if row is not None:
+                    inventory.scan_host(self._ctx, to_dict(row))
+            except Exception:  # noqa: BLE001 —— 清点失败不影响建节点结论
+                pass
+            self.flush_logs(force=True)
+
+    def _run_kernel(self, kernel: str) -> None:
+        item = self.kernels[kernel]
+        t0 = time.time()
+        if not item.get("ok"):
+            # 门控挡住 / 协议不支持：一行说清原因，**不影响**其它内核
+            self.set_state(kernel, state="skipped", progress=100,
+                           message=item.get("reason") or "该内核本次不建节点")
+            self.add_log(kernel, f"跳过：{item.get('reason')}", stream="meta")
+            return
+        self.set_state(kernel, state="running", progress=10, message="准备建节点")
+        before = probe_nodes(kernel)
+        self.add_log(kernel, f"方式：{item.get('entry')}（组合："
+                             + "、".join(item.get("combo") or []) + "）", stream="meta")
+        try:
+            res = self._execute(kernel, item)
+        except Exception as e:  # noqa: BLE001
+            self.set_state(kernel, state="failed", progress=100,
+                           message=f"建节点异常：{type(e).__name__}: {e}",
+                           duration=round(time.time() - t0, 1))
+            self.add_log(kernel, f"异常：{type(e).__name__}: {e}", stream="stderr")
+            return
+        item["exit_code"] = res.get("code")
+        self.set_state(kernel, stdout_tail=(res.get("stdout") or "")[-2000:])
+        if not res.get("ok"):
+            self.set_state(kernel, state="failed", progress=100,
+                           message=res.get("message") or "建节点失败",
+                           duration=round(time.time() - t0, 1))
+            self.add_log(kernel, f"失败：{res.get('message')}", stream="stderr")
+            return
+        # 校验（内核自己的校验器；HY2 按节点校验）
+        self.set_state(kernel, progress=80, message="校验配置")
+        val = {}
+        try:
+            val = batch._validate(kernel, batch._dir_for(kernel),
+                                  node_name=item.get("node_name") or "")
+        except Exception as e:  # noqa: BLE001
+            val = {"cmd": "", "ok": None, "detail": f"校验器异常：{e}"}
+        self.set_state(kernel, validation=val)
+        if val.get("ok") is False:
+            self.set_state(kernel, state="failed", progress=100,
+                           message="节点已生成但配置校验失败：" + (val.get("detail") or "")[:300],
+                           duration=round(time.time() - t0, 1))
+            return
+        after = probe_nodes(kernel)
+        new_keys = _node_keys(after) - _node_keys(before)
+        new_nodes = [n for n in after
+                     if f"{n.get('name')}|{n.get('port')}|{n.get('protocol')}" in new_keys]
+        if not new_nodes:
+            # 内核没生成新节点（可能整组已经存在）：如实说"没有新增"，不编造
+            new_nodes = []
+        self.set_state(kernel, nodes=after, new_nodes=new_nodes)
+        steps = _next_steps(kernel, new_nodes or after, item)
+        self.set_state(kernel, next_steps=steps)
+        if new_nodes:
+            names = "、".join(f"{n['name']}({n.get('port') or '?'} "
+                              f"{n.get('protocol') or '?'})" for n in new_nodes[:8])
+            msg = f"已创建 {len(new_nodes)} 个节点：{names}"
+        else:
+            msg = ("执行完成（内核没有新增节点：可能整组已存在，见日志与节点列表）")
+        self.set_state(kernel, state="succeeded", progress=100, message=msg,
+                       duration=round(time.time() - t0, 1))
+        self.add_log(kernel, msg, stream="meta")
+
+    def _execute(self, kernel: str, item: dict) -> dict:
+        """跑内核自己的入口（逐行流进日志；失败把内核原文带回来）。
+
+        用**泵线程 + 队列**而不是 `iter(readline)`：主循环必须能在"没有任何输出"
+        时定期醒来看超时（否则一个等 stdin 的内核会把整轮任务挂死，见
+        `DEFAULT_IDLE` 的注释）。
+        """
+        argv = list(item.get("argv") or [])
+        if not argv:
+            return {"ok": False, "message": "没有可执行的入口命令（探测结果为空）"}
+        env = dict(os.environ)
+        env.update({k: str(v) for k, v in (item.get("env") or {}).items()})
+        env.setdefault("TERM", "dumb")
+        cwd = item.get("cwd") or batch._dir_for(kernel) or "/"
+        self.add_log(kernel, "$ " + " ".join(argv), stream="meta")
+        timeout = int(os.environ.get("PCC_NODE_TIMEOUT", DEFAULT_TIMEOUT))
+        idle = int(os.environ.get("PCC_NODE_IDLE", DEFAULT_IDLE))
+        # 只有 sing-box 的 batch.sh 会问两个问题（与 `batch._fill_command` 同一口径）；
+        # 其余内核一律 DEVNULL —— 让"读 stdin"立刻拿到 EOF，绝不挂住。
+        stdin_data = SINGBOX_ANSWERS if kernel == "sing-box" else ""
+        t0 = time.time()
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=cwd or None, env=env,
+                stdin=subprocess.PIPE if stdin_data else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, start_new_session=True)
+        except OSError as e:
+            return {"ok": False, "message": f"无法启动内核入口：{e}"}
+        if stdin_data and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_data)
+                proc.stdin.flush()
+            except OSError:
+                pass
+        # 应答写完**立刻关掉** stdin：不然内核再读一次就永远等下去
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+        q: "queue.Queue[str]" = queue.Queue()
+        stdout: list[str] = []
+
+        def _pump() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in iter(proc.stdout.readline, ""):
+                    q.put(line)
+            except Exception:  # noqa: BLE001 —— 读线程不能把异常抛给任务
+                pass
+            finally:
+                q.put("")
+
+        threading.Thread(target=_pump, name=f"pcc-nodes-{kernel}", daemon=True).start()
+        last_output = time.time()
+        code: int | None = None
+        try:
+            while True:
+                try:
+                    line = q.get(timeout=0.5)
+                except queue.Empty:
+                    line = None
+                if line == "":
+                    break
+                if line is not None:
+                    last_output = time.time()
+                    self.add_log(kernel, line)
+                    stdout.append(_strip_ansi(line))
+                    pct = min(75, 15 + int((time.time() - t0) / max(timeout, 1) * 60))
+                    with self.lock:
+                        self.kernels[kernel]["progress"] = max(
+                            self.kernels[kernel]["progress"], pct)
+                now = time.time()
+                if now - t0 > timeout:
+                    _kill(proc)
+                    return {"ok": False, "code": None, "stdout": "".join(stdout),
+                            "message": f"建节点超时（>{timeout}s）"}
+                if proc.poll() is not None and q.empty() and line is None:
+                    break
+                if now - last_output > idle:
+                    _kill(proc)
+                    return {"ok": False, "code": None, "stdout": "".join(stdout),
+                            "message": (f"内核入口 {idle}s 没有任何输出（很可能在等交互输入）："
+                                        + " ".join(argv))}
+            code = proc.wait()
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        text = "".join(stdout)
+        if code != 0:
+            return {"ok": False, "code": code, "stdout": text,
+                    "message": _failure_message(kernel, text, code)}
+        if kernel == "hysteria2":
+            doc = batch._parse_kctl_json(text)
+            data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+            if not doc.get("ok") or not data.get("created"):
+                return {"ok": False, "code": code, "stdout": text,
+                        "message": (f"{doc.get('code') or 'NOT_CREATED'}: "
+                                    f"{doc.get('message') or '内核没有回报 created:true'}")}
+            self.set_state(kernel, node=batch._hy2_node_from_payload(data))
+        return {"ok": True, "code": code, "stdout": text}
+
+
+def _kill(proc: "subprocess.Popen") -> None:
+    """杀掉内核入口（连带它的进程组：原生脚本会再 fork 子进程）。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), 9)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _failure_message(kernel: str, text: str, code: int | None) -> str:
+    """失败时优先搬内核自己的话（kctl 的 JSON / 脚本最后几行），不吞成"退出码 1"。"""
+    doc = batch._parse_kctl_json(text)
+    if doc.get("message"):
+        return f"{doc.get('code') or 'ERROR'}: {doc.get('message')}"
+    tail = [ln for ln in _strip_ansi(text).splitlines() if ln.strip()][-6:]
+    return f"{KERNEL_LABEL.get(kernel, kernel)} 入口退出码 {code}" + (
+        f"：{' '.join(tail)}"[:400] if tail else "")
+
+
+def _next_steps(kernel: str, nodes: list[dict], item: dict) -> list[dict]:
+    """结果里的「下一步」按钮（前端直接画，不拼命令）。
+
+    **不自动启用、不自动放行端口**（既有语义）：启动与放行都要用户点。
+    """
+    steps: list[dict] = []
+    first = nodes[0] if nodes else {}
+    if kernel == "hysteria2" and first.get("name"):
+        steps = batch._hy2_next_steps({
+            "name": first.get("name"), "port": first.get("port")})
+    else:
+        steps.append({
+            "id": f"{kernel}.service.start", "label": "启动内核服务",
+            "hint": "POST /api/kernels/<kernel>/service（只 systemctl start，不改配置）",
+            "method": "POST", "path": f"/api/kernels/{kernel}/service",
+            "body": {"op": "start", "role": "server"},
+        })
+        # 放行端口：PCC 目前只有 HY2 的 `/api/client/hysteria2/firewall/allow`
+        # （kctl server firewall allow）。其余三个内核**没有**这个接口 ——
+        # 不编一个假按钮，只把该放行的端口写进 hint 让用户去宿主/云侧放行。
+        port = first.get("port")
+        if port:
+            steps.append({
+                "id": f"{kernel}.firewall.manual", "label": f"待放行端口 {port}",
+                "hint": (f"宿主防火墙与云安全组要放行 {port}；PCC 里这个内核还没有"
+                         "放行接口（HY2 才有 kctl server firewall allow）"),
+                "manual": True,
+            })
+    return steps
+
+
+def _progress_of(data: dict) -> int:
+    ks = data.get("kernels") or []
+    if not ks:
+        return 0
+    return int(sum(int(k.get("progress") or 0) for k in ks) / len(ks))
+
+
+# --------------------------------------------------------------------------- 对外 API
+_RUNS: dict[str, NodeRun] = {}
+_LOCK = threading.RLock()
+_ACTIVE = {"id": ""}
+
+
+def start(ctx, params: dict, actor: str) -> tuple[str, dict]:
+    """创建一次后台「一键建节点」任务并启动线程。返回 (task_id, 计划快照)。"""
+    if not role_mod.is_server():
+        raise util.ApiError(403, "role_mismatch", "建节点只在 Server 角色下执行")
+    plan_doc = plan(params)
+    if not any(k["ok"] for k in plan_doc["kernels"]):
+        raise util.ApiError(409, "nothing_to_create",
+                            plan_doc.get("reason")
+                            or "没有任何可执行的内核（看每核的门控原因）")
+    with _LOCK:
+        active = _ACTIVE.get("id") or ""
+        if active and active in _RUNS and _RUNS[active].state == "running":
+            raise util.conflict("已经有一个建节点任务在跑，等它结束再试")
+        task_id = util.new_id("task", 14)
+        run = NodeRun(task_id, plan_doc, actor)
+        run._ctx = ctx
+        local = ctx.db.q1("SELECT id FROM hosts WHERE id='local'")
+        ctx.db.insert("tasks", {
+            "id": task_id, "host_id": (local["id"] if local else "local"),
+            "project_id": None, "role": "server", "action": "nodes.create",
+            "title": f"一键建节点（{len(plan_doc['kernels'])} 个内核）",
+            "params": util.dumps({k: v for k, v in params.items()}),
+            "state": "running", "progress": 0, "created_by": actor,
+            "created_at": util.now(), "started_at": util.now(),
+        })
+        _RUNS[task_id] = run
+        _ACTIVE["id"] = task_id
+    ctx.db.audit(actor, "nodes.create.start", target="server",
+                 detail={"task_id": task_id, "params": params,
+                         "base_port": plan_doc.get("base_port"),
+                         "cert": (plan_doc.get("cert") or {}).get("domain", "")})
+    threading.Thread(target=run.run, name=f"pcc-nodes-{task_id[-6:]}",
+                     daemon=True).start()
+    return task_id, run.snapshot()
+
+
+def snapshot(ctx, run_id: str) -> dict:
+    run = _RUNS.get(run_id)
+    if run is not None:
+        return run.snapshot()
+    row = ctx.db.q1("SELECT * FROM tasks WHERE id=? AND action='nodes.create'",
+                    (run_id,))
+    if row is None:
+        raise util.not_found(f"unknown nodes run {run_id}")
+    try:
+        data = json.loads(row["result"] or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if not data:
+        data = {"run_id": run_id, "state": row["state"], "kernels": []}
+    data["run_id"] = run_id
+    data.setdefault("state", row["state"])
+    data.setdefault("summary", {"ok": 0, "failed": 0, "skipped": 0, "total": 0,
+                                "text": "任务已不在内存中（服务重启过）"})
+    return data
+
+
+def log_text(ctx, run_id: str, kernel: str = "") -> str:
+    run = _RUNS.get(run_id)
+    if run is not None:
+        with run.lock:
+            if kernel:
+                return "\n".join(run._lines.get(kernel) or [])
+            parts = []
+            for k in run.kernels:
+                parts.append(f"===== {k} =====")
+                parts.extend(run._lines.get(k) or [])
+            return "\n".join(parts)
+    rows = ctx.db.q("SELECT line FROM task_logs WHERE task_id=? ORDER BY seq",
+                    (run_id,))
+    text = "\n".join(str(r["line"]) for r in rows)
+    if kernel:
+        text = "\n".join(ln for ln in text.splitlines()
+                         if ln.startswith(f"[{kernel}]"))
+    return text

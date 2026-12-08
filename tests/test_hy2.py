@@ -128,6 +128,11 @@ class _KctlBase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="pcc-hy2-")
         self.dir = os.path.join(self.tmp, "hy2")
         os.makedirs(self.dir, exist_ok=True)
+        # 源码缓存也要隔离：kernelcli.find_kctl 现在会回退到
+        # <PCC_SOURCE_CACHE>/hysteria2/kctl.sh（真机上 kctl.sh 就在这里）。
+        # 不隔离的话"这台机器没有 kctl"的用例会在装了内核的机器上失败。
+        self.old_cache = os.environ.get("PCC_SOURCE_CACHE")
+        os.environ["PCC_SOURCE_CACHE"] = os.path.join(self.tmp, "cache")
         self.old_env = os.environ.get(ENV_KCTL)
         kernelcli.invalidate()
         if self.script:
@@ -138,6 +143,10 @@ class _KctlBase(unittest.TestCase):
         from pcc import kernelcli
         _restore_role(self.old_role)
         kernelcli.invalidate()
+        if getattr(self, "old_cache", None) is None:
+            os.environ.pop("PCC_SOURCE_CACHE", None)
+        else:
+            os.environ["PCC_SOURCE_CACHE"] = self.old_cache
         if self.old_env is None:
             os.environ.pop(ENV_KCTL, None)
         else:

@@ -114,6 +114,9 @@ class _Base(unittest.TestCase):
         os.makedirs(self.dir, exist_ok=True)
         self.rec = os.path.join(self.tmp, "calls.txt")
         self.old_env = {k: os.environ.get(k) for k in (ENV_KCTL, ENV_REC, ENV_DATA)}
+        # 源码缓存隔离（kctl 的第五条回退路径；见 kernelcli.find_kctl）
+        self.old_cache = os.environ.get("PCC_SOURCE_CACHE")
+        os.environ["PCC_SOURCE_CACHE"] = os.path.join(self.tmp, "cache")
         os.environ[ENV_REC] = self.rec
         kernelcli.invalidate()
         self.old_role = CONFIG.role
@@ -126,6 +129,10 @@ class _Base(unittest.TestCase):
         from pcc.config import CONFIG
         CONFIG.role = self.old_role
         kernelcli.invalidate()
+        if getattr(self, "old_cache", None) is None:
+            os.environ.pop("PCC_SOURCE_CACHE", None)
+        else:
+            os.environ["PCC_SOURCE_CACHE"] = self.old_cache
         for k, v in self.old_env.items():
             if v is None:
                 os.environ.pop(k, None)

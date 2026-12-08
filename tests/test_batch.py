@@ -49,11 +49,31 @@ class Base(unittest.TestCase):
         self._envs = []
         from pcc import batch
         self.batch = batch
+        # 源码缓存必须隔离：`detect()` 在「安装目录里没有入口脚本」时会回退到
+        # SOURCE_CACHE。宿主机（开发机 / CI）上可能有真实缓存，不隔离就会出现
+        # "这台机器过、那台机器挂"。默认给一个空目录 = 本机没有缓存。
+        self.cache = os.path.join(self.tmp, "cache")
+        os.makedirs(self.cache, exist_ok=True)
+        os.environ["PCC_SOURCE_CACHE"] = self.cache
+        self._envs.append("PCC_SOURCE_CACHE")
+        self.batch._CAPS_CACHE.clear()
 
     def tearDown(self):
         for k in self._envs + ["PCC_ROLE", "PCC_ETC_DIR", "PCC_DATA_DIR"]:
             os.environ.pop(k, None)
+        self.batch._CAPS_CACHE.clear()
         _restore()
+
+    def fake_cache(self, kernel: str, files: dict[str, str]) -> str:
+        """在（隔离的）源码缓存里放脚本，模拟"内核仓库快照"里的入口。"""
+        d = os.path.join(self.cache, kernel)
+        for rel, content in files.items():
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.chmod(p, 0o755)
+        return d
 
     def fake_kernel(self, kernel: str, files: dict[str, str]) -> str:
         d = os.path.join(self.tmp, kernel)

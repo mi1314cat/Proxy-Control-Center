@@ -1,0 +1,652 @@
+"""四核「一键建节点」测试（问题 4）。
+
+用户原话：
+    「我想四个内核都生成节点，点一下说没有内核；而且我想知道这个点击会不会又跳终端。
+      能不能像一键安装那样：填一张有默认值的表格 → 后台自动跑 → 只给我看'已完成'。」
+
+守的不变量：
+  1. **每项都有默认值**：不改任何一格也能直接点「一键创建」；
+  2. **协议白名单**：不支持的要**拒绝并说明**（三个内核只能整组创建、只有 HY2 能指定单协议），
+     而且一个内核被拒绝**不阻塞**其它内核；
+  3. **端口**：优先用内核自己的能力（HY2 `kctl server ports free`），没有则用 PCC 端口规划；
+  4. **后台状态机**：pending → running → succeeded / failed / skipped，失败不阻塞、
+     汇总是人话（"4 个内核：3 成功 1 失败"）；
+  5. **绝对不跳终端、不跳 /console**（源码契约：前端组件里没有 navigate / consoleUrl /
+     window.location，后端不给 pty 动作）；
+  6. **不自动启用、不自动放行端口**：结果里只给"下一步"按钮。
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+WEB = os.path.join(ROOT, "web", "src")
+
+
+class DefaultsTests(unittest.TestCase):
+    """表单默认值：每项都非空，且白名单只有一个真源（后端）。"""
+
+    def setUp(self):
+        from pcc import node_run
+        self.nr = node_run
+        self.tmp = tempfile.mkdtemp(prefix="pcc-nodes-def-")
+        self._env = mock.patch.dict(os.environ, {"PCC_KERNEL_XRAY_DIR": self.tmp})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_every_field_has_a_default(self):
+        d = self.nr.defaults()
+        self.assertEqual(d["kernels"], ["xray", "mihomo", "sing-box", "hysteria2"],
+                         "默认四核全选")
+        self.assertEqual(d["prefix"], "pcc")
+        self.assertEqual(d["port_mode"], "auto")
+        self.assertIn(d["cert_mode"], ("existing", "self"))
+        self.assertEqual(d["protocol"], "default")
+        self.assertTrue(d["port_modes"])
+        self.assertTrue(d["cert_modes"])
+        self.assertIn("不自动", d["note"], "默认值说明里要写清不自动启服务/放行")
+
+    def test_protocol_whitelist_is_backend_owned(self):
+        d = self.nr.defaults()
+        self.assertEqual(d["kernels_meta"]["hysteria2"]["protocols"],
+                         ["hysteria2", "default"])
+        for k in ("xray", "mihomo", "sing-box"):
+            self.assertEqual(d["kernels_meta"][k]["protocols"], ["default"],
+                             f"{k} 的原生入口不接受协议参数")
+            self.assertTrue(d["kernels_meta"][k]["why_default_only"],
+                            "要能解释为什么只有默认组合")
+
+    def test_params_defaults_when_body_is_empty(self):
+        p = self.nr.make_params({})
+        self.assertEqual(p["kernels"], list(self.nr.KERNELS))
+        self.assertEqual(p["prefix"], "pcc")
+        self.assertEqual(p["port_mode"], "auto")
+        self.assertEqual(p["cert_mode"], "existing")
+        self.assertIsNone(p["fixed_port"])
+
+    def test_bad_params_are_rejected(self):
+        from pcc.util import ApiError
+        with self.assertRaises(ApiError):
+            self.nr.make_params({"kernels": []})
+        with self.assertRaises(ApiError):
+            self.nr.make_params({"port_mode": "whatever"})
+        with self.assertRaises(ApiError):
+            self.nr.make_params({"cert_mode": "whatever"})
+        with self.assertRaises(ApiError):
+            self.nr.make_params({"fixed_port": 70000})
+
+
+class NamingAndPortTests(unittest.TestCase):
+    """节点名清洗 + 端口挑选。"""
+
+    def setUp(self):
+        from pcc import node_run
+        self.nr = node_run
+
+    def test_hy2_name_meets_kernel_contract(self):
+        """HY2 的命名契约：^[a-z0-9][a-z0-9_-]{0,23}$ 且不能是保留名。"""
+        for raw in ("pcc", "PCC Main!", "  RN-US  ", "config", "hysteria", "-x-"):
+            name = self.nr.clean_name(raw, "hysteria2", 31000)
+            self.assertRegex(name, r"^[a-z0-9][a-z0-9_-]{0,23}$",
+                             f"{raw!r} → {name!r}")
+            self.assertNotIn(name, ("config", "default", "hysteria", "server"))
+
+    def test_other_kernels_prefix_kept_but_sanitised(self):
+        self.assertEqual(self.nr.clean_name("pcc", "xray"), "pcc-xray")
+        self.assertEqual(self.nr.clean_name("A B!", "sing-box"), "a-b-sing-box")
+
+    def test_hy2_uses_its_own_free_port_capability(self):
+        """端口优先用内核自己的能力（kctl server ports free），失败了才退回通道规划。"""
+        d = tempfile.mkdtemp(prefix="pcc-nodes-port-")
+        kctl = os.path.join(d, "kctl.sh")
+        with open(kctl, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/bash\nif [ "$1 $2 $3 $4" = "server ports free --count" ]; then\n'
+                     '  echo \'{"ok":true,"code":"OK","data":{"start":31500,'
+                     '"end":31500,"count":1}}\'\n  exit 0\nfi\n'
+                     'if [ "$1" = "capabilities" ]; then\n'
+                     '  echo \'{"ok":true,"data":{"commands":{"server.ports.free":'
+                     '{"supported":true}}}}\'\n  exit 0\nfi\nexit 0\n')
+        os.chmod(kctl, 0o755)
+        with mock.patch.object(self.nr.batch, "detect",
+                               lambda k: {"script": kctl} if k == "hysteria2"
+                               else {"script": "", "available": False,
+                                     "install_dir": "", "reason": ""}):
+            self.nr.batch._CAPS_CACHE.clear()
+            port, note = self.nr._hy2_free_port(None)
+        self.assertEqual(port, 31500, note)
+        self.assertIn("ports free", note)
+
+    def test_hy2_falls_back_to_planning_when_capability_missing(self):
+        with mock.patch.object(self.nr.batch, "detect",
+                               lambda k: {"script": "", "available": False,
+                                          "install_dir": "", "reason": ""}):
+            port, note = self.nr._hy2_free_port(None)
+        self.assertIsNone(port)
+        self.assertIn("端口规划", note)
+
+
+class ProtocolWhitelistTests(unittest.TestCase):
+    """协议白名单：不支持的要拒绝**并说明**，且不阻塞其它内核。"""
+
+    def setUp(self):
+        from pcc import node_run
+        self.nr = node_run
+        self.tmp = tempfile.mkdtemp(prefix="pcc-nodes-proto-")
+
+    def test_resolve_allows_default_everywhere(self):
+        for k in self.nr.KERNELS:
+            proto, reject = self.nr.resolve_protocol(k, "default")
+            self.assertEqual(proto, "default")
+            self.assertEqual(reject, "")
+
+    def test_resolve_rejects_unknown_protocol_with_reason(self):
+        proto, reject = self.nr.resolve_protocol("xray", "vless")
+        self.assertEqual(proto, "vless")
+        self.assertTrue(reject)
+        self.assertIn("不支持协议", reject)
+        self.assertIn("default", reject, "要说清可选什么")
+        self.assertIn("整组创建", reject, "要说清为什么（kctl server.node.create 不支持）")
+
+    def test_hy2_accepts_explicit_hysteria2(self):
+        proto, reject = self.nr.resolve_protocol("hysteria2", "hysteria2")
+        self.assertEqual((proto, reject), ("hysteria2", ""))
+
+    def test_rejected_kernel_does_not_block_others(self):
+        """一个内核被协议白名单拒掉，其它内核照跑（失败不阻塞）。"""
+        plan = {
+            "ok": True, "base_port": 30000, "cert": None, "notes": [],
+            "warnings": [], "kernels": [
+                {"kernel": "xray", "label": "Xray", "ok": False,
+                 "available": True, "reason": "不支持协议 'vless'",
+                 "code": "unsupported_protocol", "gate": {}, "protocol": "vless",
+                 "node_name": "", "argv": [], "combo": [], "notes": []},
+                {"kernel": "mihomo", "label": "Mihomo", "ok": True,
+                 "available": True, "reason": "", "gate": {}, "protocol": "default",
+                 "node_name": "pcc-mihomo", "argv": ["bash", "all.sh", "--quick"],
+                 "env": {}, "combo": ["vmess"], "notes": []},
+            ]}
+        run = self.nr.NodeRun("task-x", plan, "tester")
+        calls: list[str] = []
+
+        def fake_exec(_self, kernel, item):
+            calls.append(kernel)
+            return {"ok": True, "code": 0, "stdout": "ok"}
+
+        with mock.patch.object(self.nr.NodeRun, "_execute", fake_exec), \
+                mock.patch.object(self.nr, "probe_nodes", lambda k, role="server": []), \
+                mock.patch.object(self.nr.batch, "_validate",
+                                  lambda *a, **kw: {"ok": None, "detail": "test"}):
+            run.run()
+        snap = run.snapshot()
+        by = {k["kernel"]: k["state"] for k in snap["kernels"]}
+        self.assertEqual(by["xray"], "skipped")
+        self.assertEqual(by["mihomo"], "succeeded")
+        self.assertEqual(calls, ["mihomo"], "被拒的内核不该被执行")
+        self.assertIn("1 成功", snap["summary"]["text"])
+        self.assertIn("1 跳过", snap["summary"]["text"])
+
+
+class RunStateMachineTests(unittest.TestCase):
+    """后台状态机：成功/失败/重试、失败不阻塞、汇总是人话。"""
+
+    def setUp(self):
+        from pcc import node_run
+        self.nr = node_run
+
+    def _plan(self, kernels, ok_map=None):
+        ok_map = ok_map or {}
+        return {
+            "ok": True, "base_port": 30000, "cert": None, "notes": ["自动挑端口"],
+            "warnings": [], "kernels": [
+                {"kernel": k, "label": self.nr.KERNEL_LABEL.get(k, k),
+                 "ok": ok_map.get(k, True), "available": True,
+                 "reason": "" if ok_map.get(k, True) else "被门控挡住",
+                 "gate": {}, "protocol": "default", "node_name": f"pcc-{k}",
+                 "argv": ["bash", "x.sh"], "env": {}, "combo": ["a"], "notes": []}
+                for k in kernels]}
+
+    def _patch(self, *, nodes=None, fails=(), validate_ok=True,
+               validate_detail=""):
+        """统一打桩：执行结果 / 节点清点（第一次空、之后有）/ 内核校验。"""
+        nodes = nodes or {}
+        seen: dict[str, int] = {}
+
+        def fake_exec(_self, kernel, item):
+            if kernel in fails:
+                return {"ok": False, "code": 3, "stdout": "boom",
+                        "message": fails[kernel]}
+            return {"ok": True, "code": 0, "stdout": "ok"}
+
+        def fake_probe(kernel, role="server"):
+            seen[kernel] = seen.get(kernel, 0) + 1
+            # 第一次 = 建之前（空），第二次 = 建之后（内核真的写出节点）
+            return [] if seen[kernel] == 1 else list(nodes.get(kernel, []))
+
+        def fake_validate(*a, **kw):
+            return {"ok": validate_ok, "detail": validate_detail}
+
+        return [
+            mock.patch.object(self.nr.NodeRun, "_execute", fake_exec),
+            mock.patch.object(self.nr, "probe_nodes", fake_probe),
+            mock.patch.object(self.nr.batch, "_validate", fake_validate),
+        ]
+
+    def _run(self, run, patches, *, callback=None):
+        for p in patches:
+            p.start()
+        try:
+            run.run()
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_failure_does_not_block_and_summary_is_human(self):
+        plan = self._plan(["xray", "mihomo", "sing-box", "hysteria2"])
+        run = self.nr.NodeRun("task-1", plan, "tester")
+        nodes = {"xray": [{"name": "pcc-xray", "protocol": "vless", "port": 30001}],
+                 "mihomo": [{"name": "pcc-mihomo", "protocol": "vmess", "port": 30002}],
+                 "sing-box": [],
+                 "hysteria2": [{"name": "pcc-hy2", "protocol": "hysteria2",
+                                "port": 30003}]}
+        self._run(run, self._patch(nodes=nodes,
+                                   fails={"sing-box": "sing-box 入口退出码 3：配置冲突"}))
+        snap = run.snapshot()
+        by = {k["kernel"]: k for k in snap["kernels"]}
+        self.assertEqual(by["sing-box"]["state"], "failed")
+        self.assertIn("配置冲突", by["sing-box"]["message"])
+        self.assertEqual(by["xray"]["state"], "succeeded")
+        self.assertEqual(by["mihomo"]["state"], "succeeded")
+        self.assertEqual(by["hysteria2"]["state"], "succeeded")
+        self.assertEqual(snap["state"], "failed")
+        self.assertIn("4 个内核：3 成功", snap["summary"]["text"])
+        self.assertIn("1 失败", snap["summary"]["text"])
+        # 成功的那几行要能直接看到"节点名+端口+协议"
+        self.assertTrue(by["xray"]["new_nodes"])
+        self.assertEqual(by["xray"]["new_nodes"][0]["port"], 30001)
+        self.assertIn("pcc-xray", by["xray"]["message"])
+
+    def test_gated_kernel_is_skipped_not_failed(self):
+        plan = self._plan(["xray", "mihomo"], ok_map={"mihomo": False})
+        run = self.nr.NodeRun("task-2", plan, "tester")
+        self._run(run, self._patch())
+        by = {k["kernel"]: k for k in run.snapshot()["kernels"]}
+        self.assertEqual(by["mihomo"]["state"], "skipped")
+        self.assertIn("被门控挡住", by["mihomo"]["message"])
+        self.assertEqual(by["xray"]["state"], "succeeded")
+
+    def test_validation_failure_turns_success_into_failed(self):
+        """退出码 0 但内核校验不过 → 不算成功（不许假装）。"""
+        plan = self._plan(["xray"])
+        run = self.nr.NodeRun("task-3", plan, "tester")
+        self._run(run, self._patch(validate_ok=False,
+                                   validate_detail="xray -test 失败"))
+        k = run.snapshot()["kernels"][0]
+        self.assertEqual(k["state"], "failed")
+        self.assertIn("校验失败", k["message"])
+        self.assertIn("xray -test 失败", k["message"])
+
+    def test_next_steps_never_auto_start_or_open_firewall(self):
+        """不自动启用/不自动放行：只给按钮，且 HY2 指向真实的两条接口。"""
+        plan = self._plan(["hysteria2"])
+        run = self.nr.NodeRun("task-4", plan, "tester")
+        nodes = {"hysteria2": [{"name": "pcc-hy2", "protocol": "hysteria2",
+                                "port": 31000}]}
+        self._run(run, self._patch(nodes=nodes))
+        k = run.snapshot()["kernels"][0]
+        self.assertEqual(k["state"], "succeeded", k)
+        ids = {s["id"] for s in k["next_steps"]}
+        self.assertIn("hy2.node.start", ids)
+        self.assertIn("hy2.firewall.allow", ids)
+        for s in k["next_steps"]:
+            self.assertTrue(s["path"].startswith("/api/"))
+            self.assertFalse(s.get("manual"))
+
+    def test_other_kernel_next_step_has_no_fake_firewall_endpoint(self):
+        """xray/mihomo/sing-box 没有放行接口 → 只给「待放行」提示，不编假按钮。"""
+        plan = self._plan(["mihomo"])
+        run = self.nr.NodeRun("task-5", plan, "tester")
+        nodes = {"mihomo": [{"name": "pcc-mihomo", "protocol": "vmess", "port": 32000}]}
+        self._run(run, self._patch(nodes=nodes))
+        steps = {s["id"]: s for s in run.snapshot()["kernels"][0]["next_steps"]}
+        self.assertIn("mihomo.service.start", steps)
+        self.assertTrue(steps["mihomo.service.start"]["path"]
+                        .startswith("/api/kernels/"))
+        manual = steps["mihomo.firewall.manual"]
+        self.assertTrue(manual.get("manual"), "没有接口就不许画成按钮")
+        self.assertNotIn("path", manual)
+
+    def test_summary_text_for_running_state(self):
+        plan = self._plan(["xray", "mihomo"])
+        run = self.nr.NodeRun("task-6", plan, "tester")
+        text = run.summary()["text"]
+        self.assertIn("正在为 2 个内核建节点", text)
+
+
+class ExecutorRobustnessTests(unittest.TestCase):
+    """真起子进程：交互式内核入口不能把整轮任务挂死（RN 2026-12-08 实测）。
+
+    `mihomo/src/conf/all.sh --quick` 仍会读 stdin；PCC 之前把 stdin 开成 PIPE 又
+    不关，它就一直等 —— 真机上跑了 23 分钟、零输出，整轮任务卡在第一个内核。
+    """
+
+    def setUp(self):
+        from pcc import node_run
+        self.nr = node_run
+        self.tmp = tempfile.mkdtemp(prefix="pcc-nodes-exec-")
+
+    def _script(self, body: str) -> str:
+        path = os.path.join(self.tmp, "entry.sh")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/bash\n" + body)
+        os.chmod(path, 0o755)
+        return path
+
+    def _run(self, kernel: str, script: str, **env):
+        plan = {"ok": True, "base_port": 30000, "cert": None, "notes": [],
+                "warnings": [], "kernels": [
+                    {"kernel": kernel, "label": kernel, "ok": True, "available": True,
+                     "reason": "", "gate": {}, "protocol": "default",
+                     "node_name": f"pcc-{kernel}", "argv": ["bash", script],
+                     "env": {}, "combo": [], "notes": []}]}
+        run = self.nr.NodeRun("task-exec", plan, "tester")
+        item = run.kernels[kernel]
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update({k: str(v) for k, v in env.items()})
+        try:
+            return run, run._execute(kernel, item)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_entry_that_reads_stdin_gets_eof_instead_of_hanging(self):
+        """读 stdin 的入口必须立刻拿到 EOF（DEVNULL），不许挂住。"""
+        script = self._script('read -r x || true\necho "got[$x] ok"\nexit 0\n')
+        run, res = self._run("mihomo", script, PCC_NODE_IDLE=10, PCC_NODE_TIMEOUT=10)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("got[] ok", res["stdout"])
+
+    def test_silent_entry_hits_idle_timeout_and_is_killed(self):
+        """零输出卡死：按 idle 超时杀掉并如实报错（不是干等 900s）。"""
+        script = self._script("sleep 30\n")
+        t0 = time.time()
+        run, res = self._run("mihomo", script, PCC_NODE_IDLE=1,
+                             PCC_NODE_TIMEOUT=60)
+        self.assertFalse(res["ok"])
+        self.assertIn("没有任何输出", res["message"])
+        self.assertIn("等交互输入", res["message"])
+        self.assertLess(time.time() - t0, 15, "必须真的提前杀掉，不能等满 60s")
+
+    def test_singbox_answers_are_fed_then_stdin_closed(self):
+        """sing-box 的 batch.sh 会问两个问题：喂 2 / 0 后立刻 EOF。"""
+        script = self._script('read -r a; read -r b; read -r c || true\n'
+                             'echo "a=$a b=$b c=${c:-EOF}"\nexit 0\n')
+        run, res = self._run("sing-box", script, PCC_NODE_IDLE=10, PCC_NODE_TIMEOUT=10)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("a=2 b=0 c=EOF", res["stdout"])
+
+    def test_other_kernels_never_receive_singbox_answers(self):
+        """答案只给 sing-box：别的内核收到多余 stdin 会做出错误选择。"""
+        script = self._script('read -r a || true\necho "a=[${a}]"\nexit 0\n')
+        run, res = self._run("xray", script, PCC_NODE_IDLE=10, PCC_NODE_TIMEOUT=10)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("a=[]", res["stdout"])
+
+
+class SingboxValidatorTests(unittest.TestCase):
+    """sing-box 的校验器必须是**内核二进制**，不是"安装目录里的 sing-box.sh"。
+
+    RN 2026-12-08 实测：`/root/catmi/sing-box/sing-box.sh` 不存在（入口脚本在
+    `src/sing-box.sh` / 源码缓存里），旧实现 `bash <install>/sing-box.sh check`
+    必然失败 → 12 个已经建好的节点被误报成"配置校验失败：No such file or directory"。
+    """
+
+    def setUp(self):
+        from pcc import batch
+        self.batch = batch
+        self.tmp = tempfile.mkdtemp(prefix="pcc-sb-val-")
+        os.makedirs(os.path.join(self.tmp, "config"), exist_ok=True)
+        with open(os.path.join(self.tmp, "config", "vless-01.json"), "w") as fh:
+            fh.write("{}")
+
+    def _binary(self, body: str) -> str:
+        p = os.path.join(self.tmp, "sing-box")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/bash\necho \"$@\"\n" + body)
+        os.chmod(p, 0o755)
+        return p
+
+    def test_uses_binary_check_with_root_and_config_dir(self):
+        self._binary("exit 0\n")
+        val = self.batch._validate("sing-box", self.tmp, timeout=30)
+        self.assertTrue(val["ok"], val)
+        self.assertIn("check", val["cmd"])
+        self.assertIn("-C", val["cmd"])
+        self.assertIn(os.path.join(self.tmp, "config"), val["cmd"])
+        self.assertNotIn("sing-box.sh", val["cmd"], "不能再去跑安装目录里不存在的脚本")
+
+    def test_binary_check_failure_is_reported_as_false(self):
+        self._binary("echo 'bad config' >&2\nexit 1\n")
+        val = self.batch._validate("sing-box", self.tmp, timeout=30)
+        self.assertFalse(val["ok"])
+        self.assertIn("bad config", val["detail"])
+
+    def test_no_validator_is_unknown_not_failure(self):
+        """连二进制都没有 → ok=None（"本次未校验"），不是"校验失败"。"""
+        val = self.batch._validate("sing-box", os.path.join(self.tmp, "empty"),
+                                   timeout=30)
+        self.assertIsNone(val["ok"])
+        self.assertIn("未校验", val["detail"])
+
+
+class NoTerminalContractTests(unittest.TestCase):
+    """源码契约：一键建节点**绝不跳终端 / 绝不跳 /console**。
+
+    这条是用户明确担心的：「我想知道这个点击会不会又跳终端」。
+    所以不靠自觉 —— 直接扫源码，出现跳转痕迹就失败。
+    """
+
+    FORBIDDEN = (
+        "useNavigate", "navigate(", "consoleUrl", "window.location",
+        "location.href", "/console", "TerminalSquare", "Terminal",
+    )
+
+    def _read(self, rel: str) -> str:
+        path = os.path.join(WEB, rel)
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_frontend_component_has_no_navigation(self):
+        src = self._read(os.path.join("components", "NodeRun.tsx"))
+        # 注释里出现这些词是允许的（解释"为什么不做"）；只看真正的 JSX/调用
+        code = "\n".join(
+            ln for ln in src.splitlines()
+            if not ln.strip().startswith(("*", "//", "/*")))
+        for token in self.FORBIDDEN:
+            self.assertNotIn(token, code,
+                             f"一键建节点组件里出现了跳转痕迹：{token}")
+        self.assertIn("/api/nodes/run", code, "必须只调后台接口")
+
+    def test_deploy_page_puts_no_terminal_hook_around_node_run(self):
+        src = self._read(os.path.join("pages", "Deploy.tsx"))
+        self.assertIn("<NodeRunPanel />", src)
+        # 组件只被挂载一次，且不带任何 onOpenTerminal / onNavigate 之类的回调
+        self.assertEqual(src.count("<NodeRunPanel />"), 1)
+        self.assertNotRegex(src, r"<NodeRunPanel[^>]+on[A-Z]")
+
+    def test_backend_never_returns_a_pty_action_for_nodes(self):
+        """后端的下一步动作里不许出现终端 / console 跳转目标。"""
+        from pcc import node_run
+        plan = {"ok": True, "base_port": 30000, "cert": None, "notes": [],
+                "warnings": [], "kernels": []}
+        steps = node_run._next_steps("mihomo", [{"name": "n", "port": 32000}], {})
+        steps += node_run._next_steps("hysteria2", [{"name": "pcc-hy2",
+                                                    "port": 31000}], {})
+        self.assertTrue(steps)
+        for s in steps:
+            path = s.get("path") or ""
+            self.assertNotIn("/console", path)
+            self.assertNotIn("pty", path)
+            self.assertFalse(path.startswith("/api/pty"), path)
+        # 更不能自己偷偷启服务：编排只"给按钮"
+        self.assertFalse(hasattr(node_run, "_autostart"))
+
+
+def _first_empty_then(nodes: list[dict]):
+    """probe_nodes 的桩：第一次（建之前）空，之后（建之后）给节点。"""
+    state = {"n": 0}
+
+    def probe(kernel, role="server"):
+        state["n"] += 1
+        return [] if state["n"] == 1 else list(nodes)
+    return probe
+
+
+class ApiTests(unittest.TestCase):
+    """接口层：默认值 / 启动 / 轮询 / 日志（真路由 + 真 session）。"""
+
+    def setUp(self):
+        from pcc.config import CONFIG
+        self.CONFIG = CONFIG
+        self.tmp = tempfile.mkdtemp(prefix="pcc-nodes-api-")
+        self._saved = {k: getattr(CONFIG, k) for k in
+                       ("role", "data_dir", "etc_dir", "state_dir")}
+        CONFIG.role = "server"
+        CONFIG.data_dir = os.path.join(self.tmp, "data")
+        CONFIG.etc_dir = os.path.join(self.tmp, "etc")
+        CONFIG.state_dir = os.path.join(self.tmp, "data", "state")
+        CONFIG.ensure_dirs()
+        from pcc import api_install, node_run
+        from pcc.auth import AuthManager
+        from pcc.context import Ctx
+        from pcc.db import Database
+        from pcc.hub import Hub
+        from pcc.web import App, Router
+        self.nr = node_run
+        self.db = Database(CONFIG.db_path)
+        self.db.init()
+        self.db.insert("hosts", {"id": "local", "name": "local", "address": "127.0.0.1",
+                                 "kind": "local", "transport": "local", "notes": "",
+                                 "enabled": 1, "created_at": 1, "updated_at": 1})
+        self.auth = AuthManager(self.db)
+        self.auth.create_user("admin", "Admin-Pass-2026!x", role="admin")
+        self.ctx = Ctx(db=self.db, auth=self.auth, hub=Hub(self.db), reg=None,
+                       cfg=CONFIG)
+        router = Router()
+        api_install.register(router, self.ctx)
+        self.app = App(router, self.auth)
+        sess = self.auth.login("admin", "Admin-Pass-2026!x", "127.0.0.1", "test")
+        self.sid, self.csrf = sess["session"], sess["csrf"]
+        # 计划/执行全部打桩：不碰真机
+        self._patches = [
+            mock.patch.object(node_run, "plan", lambda params: {
+                "ok": True, "base_port": 30000, "cert": None,
+                "notes": ["自动挑端口"], "warnings": [],
+                "kernels": [{"kernel": "xray", "label": "Xray", "ok": True,
+                             "available": True, "reason": "", "gate": {},
+                             "protocol": "default", "node_name": "pcc-xray",
+                             "argv": ["bash", "x.sh"], "env": {}, "combo": ["a"],
+                             "notes": []}]}),
+            mock.patch.object(node_run.NodeRun, "_execute",
+                              lambda self_, k, i: {"ok": True, "code": 0,
+                                                   "stdout": "created"}),
+            mock.patch.object(node_run, "probe_nodes",
+                              _first_empty_then([{"name": "pcc-xray",
+                                                  "protocol": "vless",
+                                                  "port": 30001}])),
+            mock.patch.object(node_run.batch, "_validate",
+                              lambda *a, **kw: {"ok": True, "detail": ""}),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        for k, v in self._saved.items():
+            setattr(self.CONFIG, k, v)
+
+    # ---- 请求辅助
+    def _get(self, path: str):
+        import urllib.parse
+        from pcc.web import Request, parse_cookies_into
+        parsed = urllib.parse.urlsplit(path)
+        req = Request()
+        req.method = "GET"
+        req.path = parsed.path
+        req.raw_path = path
+        req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        req.client_ip = "127.0.0.1"
+        req.headers = {"cookie": f"pcc_session_v2={self.sid}"}
+        parse_cookies_into(req, req.headers["cookie"])
+        return self.app.handle(req)
+
+    def _post(self, path: str, body: dict):
+        import json as _json
+        from pcc.web import Request, parse_cookies_into
+        req = Request()
+        req.method = "POST"
+        req.path = path
+        req.raw_path = path
+        req.query = {}
+        req.client_ip = "127.0.0.1"
+        req.headers = {"cookie": f"pcc_session_v2={self.sid}",
+                       "content-type": "application/json",
+                       "x-csrf-token": self.csrf}
+        parse_cookies_into(req, req.headers["cookie"])
+        req.body = _json.dumps(body).encode()
+        return self.app.handle(req)
+
+    def test_defaults_endpoint(self):
+        body = self._get("/api/nodes/run/defaults").body
+        self.assertEqual(set(body["defaults"]["kernels"]),
+                         {"xray", "mihomo", "sing-box", "hysteria2"})
+        self.assertEqual(body["defaults"]["prefix"], "pcc")
+
+    def test_run_and_poll_returns_nodes_on_each_row(self):
+        body = self._post("/api/nodes/run", {}).body
+        self.assertTrue(body["ok"])
+        run_id = body["run_id"]
+        end = time.time() + 20
+        snap = body["run"]
+        while time.time() < end:
+            snap = self._get(f"/api/nodes/run/{run_id}").body
+            if snap["state"] != "running":
+                break
+            time.sleep(0.1)
+        self.assertEqual(snap["state"], "succeeded", snap)
+        k = snap["kernels"][0]
+        self.assertEqual(k["state"], "succeeded")
+        self.assertEqual(k["new_nodes"][0]["name"], "pcc-xray")
+        self.assertEqual(k["new_nodes"][0]["port"], 30001)
+        log = self._get(f"/api/nodes/run/{run_id}/log?kernel=xray").body
+        self.assertIn("已创建 1 个节点", log["log"])
+        self.assertIn("pcc-xray", log["log"])
+
+    def test_run_rejects_client_role(self):
+        from pcc.util import ApiError
+        self.CONFIG.role = "client"
+        with self.assertRaises(ApiError) as cm:
+            self._post("/api/nodes/run", {})
+        self.assertEqual(cm.exception.status, 403)
+
+    def test_unknown_run_is_404(self):
+        from pcc.util import ApiError
+        with self.assertRaises(ApiError) as cm:
+            self._get("/api/nodes/run/task-nope")
+        self.assertEqual(cm.exception.status, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

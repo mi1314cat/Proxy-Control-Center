@@ -15,11 +15,22 @@ KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
 CONFIRM_TOKEN = "DEPLOY"
 
 
-def _require_admin(req: Request) -> None:
-    if not role.is_server():
-        raise ApiError(403, "role_mismatch", "一键部署只能在 Server 角色下执行")
+def _require_admin_user(req: Request) -> None:
+    """只要管理员（**不看实例角色**）：只读接口用它。
+
+    `/api/deploy/status` 是只读的，必须允许客户端实例也能读 —— 否则客户端上
+    用户只会看到一个 403，而看不到"本实例是客户端角色，一键部署只能在服务端执行"
+    这句真正的原因（用户要求：不能探测时按钮上要写具体原因）。
+    """
     if req.ctx.get("user", {}).get("role") != "admin":
         raise ApiError(403, "admin_required", "需要管理员账户")
+
+
+def _require_admin(req: Request) -> None:
+    """写操作要管理员 + 服务端角色（客户端实例不允许真部署）。"""
+    if not role.is_server():
+        raise ApiError(403, "role_mismatch", "一键部署只能在 Server 角色下执行")
+    _require_admin_user(req)
 
 
 def _pick_cert(domain: str) -> dict | None:
@@ -42,7 +53,8 @@ def register(router, ctx: Ctx) -> None:
 
     @router.get("/api/deploy/status")
     def status(req: Request):
-        _require_admin(req)
+        # 只读：客户端实例也允许读，好让 UI 说明"为什么这里点不了"
+        _require_admin_user(req)
         kernels = []
         for k in KERNELS:
             det = batch.detect(k)
@@ -55,11 +67,23 @@ def register(router, ctx: Ctx) -> None:
                 "install_dir": det["install_dir"],
                 "source": det.get("source", "local"),
                 "notes": det.get("notes") or [],
+                # 门控：前端据此决定"能点 / 能点但带警告 / 不能点 + 写具体原因"。
+                # 用户报告"其他三个是灰色的，点不了，无法探测" —— 灰按钮必须自解释。
+                "gate": det.get("gate") or {},
             })
+        # 角色不是 server 时，一键部署 / 建节点都不该被点（原因要能显示出来，
+        # 而不是让用户对着一个灰按钮猜）。
+        role_gate = None
+        if not role.is_server():
+            role_gate = {"code": "role", "label": "客户端角色不支持",
+                         "severity": "block", "clickable": False,
+                         "reason": f"本实例角色是 {role.current()}：一键部署只在 Server 上执行",
+                         "fix": "到服务端实例上操作"}
         certs = [certmod.to_dict(c) for c in certmod.usable_certs()]
         hosts = ctx.db.q("SELECT id, last_scan_at FROM hosts WHERE id='local'")
         return {
             "role": role.current(),
+            "role_gate": role_gate,
             "kernels": kernels,
             "certs": certs,
             "last_scan_at": hosts[0]["last_scan_at"] if hosts else None,

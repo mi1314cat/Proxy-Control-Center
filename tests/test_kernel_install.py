@@ -133,9 +133,15 @@ class KernelInstallRunTests(unittest.TestCase):
         self._probes.start()
         from pcc import kernel_install as ki
         self.ki = ki
+        # 服务收敛层要机器无关：没有 systemd 的机器上"判不了"→ 不影响安装结论。
+        # （真正验证 enable/start/监听 的用例在 test_install_service_converge.py）
+        self._nosystemd = mock.patch.object(ki, "has_systemd", lambda: False)
+        self._nosystemd.start()
 
     def tearDown(self):
         self._probes.stop()
+        if getattr(self, "_nosystemd", None) is not None:
+            self._nosystemd.stop()
         for k, v in self._saved.items():
             setattr(self.CONFIG, k, v)
 
@@ -301,6 +307,8 @@ class KernelInstallApiTests(unittest.TestCase):
 
     def tearDown(self):
         self._probes.stop()
+        if getattr(self, "_nosystemd", None) is not None:
+            self._nosystemd.stop()
         for k, v in self._saved.items():
             setattr(self.CONFIG, k, v)
 
