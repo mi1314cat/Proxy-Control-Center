@@ -7,7 +7,7 @@ import {
 import clsx from 'clsx'
 import { api, ApiError, KERNEL_LABEL } from '../lib/api'
 import {
-  Badge, Card, CardHeader, CopyButton, ProjectMark, Spinner, Toggle, useToast,
+  Badge, Card, CardHeader, CopyButton, Help, ProjectMark, Spinner, Toggle, useToast,
 } from '../components/ui'
 
 /* ------------------------------------------------------------------ 类型 */
@@ -510,9 +510,7 @@ export default function Egress() {
             <button className="btn-ghost btn-sm" disabled={!!busy} onClick={() => void load()}>
               <RefreshCw size={13} /> 刷新状态
             </button>
-            <span className="text-[10.5px] text-faint">
-              开启前会先测 github.com 与 raw.githubusercontent.com，两个都通才写
-            </span>
+            <Help what="开启前会先测 github.com 与 raw.githubusercontent.com，两个都通才写入。" />
           </div>
 
           {doctor && (
@@ -575,10 +573,9 @@ export default function Egress() {
             <span className="text-faint">·</span>
             <span className="tone-warn">公网不要暴露（别把端口映射到公网）</span>
           </div>
-          <div className="text-[10.5px] text-faint">
+          <div className="flex items-center gap-1 text-[10.5px] text-faint">
             局域网设备填 <code className="font-mono">socks5://&lt;本机 LAN IP&gt;:&lt;端口&gt;</code>
-            （混合端口也可填 <code className="font-mono">http://&lt;本机 LAN IP&gt;:&lt;端口&gt;</code>）；
-            这是给别的设备用的入口，不是 PCC 自己的出网。
+            <Help what="混合端口也可以写成 http://<本机 LAN IP>:<端口>；这些入口是给别的设备用的，不是 PCC 自己的出网。" />
           </div>
 
           {(lanView?.entries ?? []).map((e) => (

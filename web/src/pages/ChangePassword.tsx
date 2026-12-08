@@ -50,7 +50,7 @@ export default function ChangePassword({ forced = false }: { forced?: boolean })
           </div>
         </div>
         {forced && (
-          <div className="text-[11.5px] leading-relaxed text-muted">
+          <div data-keep className="text-[11.5px] leading-relaxed text-muted">
             这是安装时生成的初始密码。设置新密码后<strong className="text-ink">自动进入控制中心</strong>，
             不需要再登录一次。
           </div>
@@ -62,7 +62,7 @@ export default function ChangePassword({ forced = false }: { forced?: boolean })
         {forced && (
           <div className="flex items-center gap-2 rounded-lg border border-accent/30 bg-accent-soft/70 px-3 py-2">
             <CheckCircle2 size={14} className="shrink-0 text-ok" />
-            <div className="text-[11.5px] leading-relaxed text-accent-ink">
+            <div data-keep className="text-[11.5px] leading-relaxed text-accent-ink">
               <strong>登录已成功</strong>（{me?.user.username ?? ''}）—— 还差最后一步：设置新密码。
             </div>
           </div>
@@ -78,7 +78,7 @@ export default function ChangePassword({ forced = false }: { forced?: boolean })
           </div>
         </div>
         {forced && (
-          <div className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
+          <div data-keep className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
             初始凭据保存在服务器 <code className="font-mono">/etc/…/initial-admin</code>（仅 root 可读）。
             修改成功后该文件会被销毁，其他登录会话也会失效。
           </div>

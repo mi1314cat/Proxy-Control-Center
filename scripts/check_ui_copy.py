@@ -18,8 +18,8 @@
 （'…' / "…" / `…`）与 JSX 文本节点（`>` 与 `<` 之间的中文）。
 不是完整的 TS 解析器，但对"漏一个词"这件事够用；误报比漏报好。
 
-硬门禁（1~3）必须为 0；第 4 条 `literal-bold` 是**欠账**：当前仍在整改，
-只计数不阻塞，`--strict` 时才当失败。
+硬门禁（1~3）必须为 0；第 4 条 `literal-bold`（`**强调**` 记号）不算缺陷：
+这些字符串由 `ui.tsx` 的 `RichText` 渲染成真粗体，这里只做提醒。
 
 用法：
     python3 scripts/check_ui_copy.py            # 扫 web/src，硬违规即非 0 退出
@@ -255,11 +255,14 @@ def main(argv: list[str]) -> int:
                 print(f"    [{h['kind']}] {h['word']}: {h['text']}")
         print(f"\n硬违规 {n_hard} 条，涉及 {len(hard)} 个文件")
         if n_debt:
-            print(f"\n待整改欠账 literal-bold（**加粗** 原样进 JSX）{n_debt} 条，"
+            # `**强调**` 现在由 ui.tsx 的 RichText 渲染成真正的粗体（Help 弹层里），
+            # 不再是"字面星号"缺陷；这里只做提醒，不影响退出码。
+            print(f"\n提醒：{n_debt} 处文案含 **强调** 记号（已由 RichText 渲染为粗体），"
                   f"涉及 {len(debt)} 个文件：")
             for path, hits in debt.items():
                 print(f"    {len(hits):>3}  {path}")
-    return 0 if (n_hard == 0 and (n_debt == 0 or not strict)) else 1
+    # 硬违规才失败；**强调** 由 RichText 渲染，不再算缺陷（--strict 也不因此失败）
+    return 0 if n_hard == 0 else 1
 
 
 

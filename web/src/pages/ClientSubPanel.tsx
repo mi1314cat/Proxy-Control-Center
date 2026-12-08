@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { Link2, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, Save, AlertTriangle, CheckCircle2, XCircle, Database, Layers } from 'lucide-react'
 import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL } from '../lib/api'
-import { Badge, Card, CardHeader, EmptyState, Field, PageHeader, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, EmptyState, Field, Help, PageHeader, Spinner, useToast } from '../components/ui'
 import { useStore } from '../lib/store'
 
 interface Source {
@@ -236,7 +236,7 @@ export default function ClientSubPanel() {
         {fragSupport.length
           ? fragSupport.map((k) => <Badge key={k} tone="ok">{KERNEL_LABEL[k] ?? k}</Badge>)
           : <Badge tone="warn">无</Badge>}
-        <span className="text-faint">（其余内核需接入其原生导入器，PCC 不会覆盖你的配置）</span>
+        <Help what="其余内核需接入它自己的原生导入器；PCC 只写自己那份片段，不会覆盖你的配置。" />
       </div>
 
       {Object.keys(cliInfo).length > 0 && (
@@ -271,13 +271,9 @@ export default function ClientSubPanel() {
                   {info.vendor?.role === role && info.vendor?.state === 'missing' && (
                     <Badge tone="warn">该装但没装 kctl.sh · 跑一次 install.sh --mode update</Badge>
                   )}
-                  {path === 'fragment' && (
-                    <span className="text-[10.5px] text-faint">
-                      · 内核尚未声明 isolated，PCC 用独立片段 + tag 去重写入
-                    </span>
-                  )}
+                  {path === 'fragment' ? null : null}
                   {path === 'unsupported' && (
-                    <span className="text-[10.5px] text-faint">
+                    <span data-keep className="text-[10.5px] text-faint">
                       · 既无 CLI 也不支持分片，导入会被拒绝（不会写坏配置）
                     </span>
                   )}
