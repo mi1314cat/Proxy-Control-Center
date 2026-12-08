@@ -21,35 +21,34 @@ import type { CoreState, Role } from './api'
 export const KERNEL_ORDER = ['xray', 'mihomo', 'sing-box', 'hysteria2'] as const
 export type KernelId = (typeof KERNEL_ORDER)[number]
 
-/** 四内核的显示名 —— **唯一真源**（X 内核 / M 内核 / SB 内核 / HY2 内核）。
+/** 四内核的显示名 —— **唯一真源**（Xray / Mihomo / Sing-box / Hysteria2）。
  *
  *  为什么放在这里：这个模块没有任何 React / 运行时依赖，`tests/test_core_cards.py`
  *  可以用 node 直接 import 它做真值断言；`api.KERNEL_LABEL` 从这份 re-export，
  *  页面里不会再出现"Xray / Mihomo / 这个内核"三种叫法混用。
  *
- *  用户口径（2026-12-08）：「一般都写 X 内核、M 内核」——不写"这个内核"。
+ *  用户口径（2026-12-08 二次确认）：一律写**全名**，不再用 X / M / SB / HY2 缩写；
+ *  也不写"这个内核"。**内部标识一律不变**（project_id `sing-box`、路由 `/cores/<id>`、
+ *  安装目录、单元名）—— 改的只是"给人看的那一层"。
+ *
+ *  大小写：Xray / Mihomo / Hysteria2 按官方首字母大写；sing-box 官方是全小写，
+ *  这里跟随本项目既有的用户可见文案写成 `Sing-box`（`pages/Cores.tsx` 的说明段
+ *  一直这么写）。要改成全小写只需动下面一行 + 后端 `readers.KERNEL_LABEL` 一处。
  */
 export const KERNEL_NAMES: Record<string, string> = {
-  xray: 'X 内核',
-  mihomo: 'M 内核',
-  'sing-box': 'SB 内核',
-  hysteria2: 'HY2 内核',
-}
-
-/** 内核产品全名：只在说明弹窗里出现一次，避免界面上到处中英混排。 */
-export const KERNEL_PRODUCT: Record<string, string> = {
   xray: 'Xray',
   mihomo: 'Mihomo',
   'sing-box': 'Sing-box',
   hysteria2: 'Hysteria2',
 }
 
-/** 显示名 = `X 内核（Xray）`，只在需要同时给出全名的位置用。 */
+/** 内核产品名：显示名本身已经是全名，这里保留同一个对象（旧调用方仍可用）。 */
+export const KERNEL_PRODUCT: Record<string, string> = KERNEL_NAMES
+
+/** 全名 = 显示名（以前是 `短名（全名）` 两层，现在名就是全名，不再拼括号）。
+ *  保留这个函数是因为调用点（如 `NodeRun` 的 tooltip）只关心"给一句完整名字"。 */
 export function kernelFullName(kernel: string): string {
-  const short = KERNEL_NAMES[kernel]
-  const product = KERNEL_PRODUCT[kernel]
-  if (!short) return kernel
-  return product && product !== short ? `${short}（${product}）` : short
+  return KERNEL_NAMES[kernel] ?? kernel
 }
 
 /** 卡片上「入口」只有两种：能进工作区，或只能去装。 */
@@ -222,7 +221,7 @@ export function coreBadges(traits: KernelTraits | undefined | null): CoreBadge[]
 
 /** 卡片正文的**字段顺序**（四核完全一致；页面按它画，测试按它断言）。
  *
- *  用户反馈："HY2 内核的样式和其它内核不一致" —— 根因是页面里按 kernel 名字
+ *  用户反馈："Hysteria2 的样式和其它内核不一致" —— 根因是页面里按 kernel 名字
  *  换标签/换单位/加独占段落。字段集合写在这里之后，四张卡不可能再长得不一样。
  */
 export const CORE_CARD_FIELDS = [

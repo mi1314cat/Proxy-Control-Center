@@ -377,7 +377,7 @@ def plan(params: dict) -> dict:
         notes.append(f"指定端口：基础端口 {base}（各内核仍按自己的协议位顺序占用）")
     elif hy2_port and len(kernels) == 1:
         base = hy2_port
-        notes.append(f"用 HY2 内核自己挑出的空闲端口 {base}")
+        notes.append(f"用 Hysteria2 自己挑出的空闲端口 {base}")
     else:
         base, auto_notes = _auto_base(kernels, cert is not None)
         notes.extend(auto_notes)
@@ -657,9 +657,18 @@ class NodeRun:
             val = {"cmd": "", "ok": None, "detail": f"校验器异常：{e}"}
         self.set_state(kernel, validation=val)
         if val.get("ok") is False:
+            # 失败原因**不许为空**：RN 2026-12-08 现场"节点已生成但配置校验失败："
+            # 后面什么都没有（校验器缺面板时 detail 是空串），用户无法判断要修什么。
+            # 这里再兜一层：就算 batch 那边漏了，也要把命令与内核原文摆出来。
+            reason = str(val.get("detail") or "").strip()
+            if not reason:
+                cmd = str(val.get("cmd") or "").strip()
+                reason = ("内核校验器没有给出原因" + (f"（命令：{cmd}）" if cmd else
+                                                  "（且没有可用的校验命令）"))
             self.set_state(kernel, state="failed", progress=100,
-                           message="节点已生成但配置校验失败：" + (val.get("detail") or "")[:300],
+                           message="节点已生成但配置校验失败：" + reason[:300],
                            duration=round(time.time() - t0, 1))
+            self.add_log(kernel, f"校验失败：{reason}", stream="stderr")
             return
         after = probe_nodes(kernel)
         new_keys = _node_keys(after) - _node_keys(before)

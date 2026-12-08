@@ -195,7 +195,7 @@ function excludeQuickVerbs(list: ActionDef[]): ActionDef[] {
 }
 
 /* ---------------------------------------------------------------- 危险动作的文案 */
-/** 具体内核名（X 内核 / M 内核 / SB 内核 / HY2 内核）：界面上一律写名字，不写"这个内核"。 */
+/** 具体内核名（Xray / Mihomo / Sing-box / Hysteria2）：界面上一律写名字，不写"这个内核"。 */
 function kname(projectId: string, fallback = ''): string {
   return KERNEL_LABEL[projectId] ?? (fallback || projectId)
 }

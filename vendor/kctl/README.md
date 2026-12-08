@@ -30,16 +30,31 @@
 | `xray` | xray-core | `4603391` | 2026-12-05 | 21948 | `9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c` |
 | `mihomo` | mihomo-core | `12f8bfd` | 2026-12-05 | 42599 | `59e95e443e6f1e01bc2277f186736f6125aa9202a8ea625e997b9a83f675df5d` |
 | `sing-box` | sing-box-core | `3310cb6` | 2026-12-05 | 27364 | `3511260bb2c1b4adf29a55672a34bf22490c96f3e64eb7154ceaf2cda6b7e5c0` |
-| `hysteria2` | hysteria2-core | `8038e9e` | 2026-12-07 | 414350 | `de2a53f7950b8d3fed3db695365bb5e6f5a6764b8365a4fa36b8f3d60c6e0a02` |
+| `hysteria2` | hysteria2-core | `e3b5d98` | 2026-12-08 | 416182 | `bd772c375c705ba16c97a33b153eb445142f203c79fe03d4cfa757e12b3675f9` |
 
-机器可读版本见 `sources.json`（`proxyctl kctl status` 读它显示"发布版 revision"）。
+### 2.1 附件：`hysteria2/hy2-panel-b.sh`（面板本体，与 kctl.sh 同一 commit）
+
+kctl.sh 的**写命令全部转交给上游面板**（`hy2-panel-b.sh` 的 `__HY2_JSON__` 机器入口）。
+面板不由任何内核安装器下发，PCC 以前也不下发 —— 于是"kctl 在安装目录、面板不在"
+的机器上，`kctl server config validate` 必然回 `MISSING_DEPENDENCY: 缺少可用的 hy2-panel-b.sh`
+（RN 2026-12-08 的一键建节点失败就是这个）。所以面板与 kctl.sh 走**同一条分发链**：
+
+| project | 附件 | 来源 commit | 字节 | sha256 |
+|---|---|---|---|---|
+| `hysteria2` | `hy2-panel-b.sh` | `e3b5d98`（hysteria2-core） | 436139 | `255d31590e8f4b4d3ad605d521140d0fe5f7fb9036dc50954892c4d30b08ec72` |
+
+落地判据比 kctl.sh 多一条：文件里必须有 `__HY2_JSON__`（2.1.6+ 面板的机器入口标记），
+没有就**拒绝落地**（宁可没有面板，也不放个会让 kctl 静默进交互菜单的老面板）。
+
+机器可读版本见 `sources.json`（`proxyctl kctl status` 读它显示"发布版 revision"；
+附件在 `artifacts.<project>[]` 里）。
 复制时四个内核仓库工作树都是干净的（`git status --porcelain` 为空），
 即这份副本与上表 commit **一一对应**，不是"从脏工作树抓的"。
 
 校验方法：
 
 ```bash
-sha256sum vendor/kctl/*/kctl.sh        # 应与上表一致
+sha256sum vendor/kctl/*/kctl.sh vendor/kctl/hysteria2/hy2-panel-b.sh   # 应与上表一致
 ```
 
 ## 3. 更新流程（内核发新版时）
@@ -67,7 +82,7 @@ git status --short vendor/kctl
 | `xray` | `/root/catmi/xray/kctl.sh` | `/opt/xray-browser-dialer/kctl.sh` |
 | `mihomo` | `/root/catmi/mihomo/kctl.sh` | `/root/catmi/mihomo-client/kctl.sh` |
 | `sing-box` | `/root/catmi/sing-box/kctl.sh` | `/opt/sb-client/kctl.sh` |
-| `hysteria2` | `/root/catmi/hy2/kctl.sh` | `/root/catmi/hy2_client/kctl.sh` |
+| `hysteria2` | `/root/catmi/hy2/kctl.sh` + `hy2-panel-b.sh` | `/root/catmi/hy2_client/kctl.sh` + `hy2-panel-b.sh` |
 
 （上表的路径来自 2026-12-07 的 manifest；改 manifest 就跟着变，本表只是让你一眼看懂形状。）
 
@@ -77,4 +92,8 @@ git status --short vendor/kctl
 - 任何一步失败 → **只 warn，不让 PCC 安装失败**（kctl 是可选通道）。
 - 新文件 `chmod 0755` 并过 `bash -n`；语法不过的副本**拒绝落地**（不覆盖好的旧文件）。
 
-回滚：`cp -a /root/catmi/<x>/kctl.sh.bak-<epoch> /root/catmi/<x>/kctl.sh`。
+附件的落地规则与 kctl.sh 完全相同（同一个 `kctldist.py`、同一套 `create/update/uptodate`），
+只是名字不同：`hy2-panel-b.sh` / `hy2-panel-b.sh.bak-<epoch>`。
+
+回滚：`cp -a /root/catmi/<x>/kctl.sh.bak-<epoch> /root/catmi/<x>/kctl.sh`；
+面板同理 `cp -a /root/catmi/hy2/hy2-panel-b.sh.bak-<epoch> /root/catmi/hy2/hy2-panel-b.sh`。

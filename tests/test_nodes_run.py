@@ -294,6 +294,17 @@ class RunStateMachineTests(unittest.TestCase):
         self.assertIn("校验失败", k["message"])
         self.assertIn("xray -test 失败", k["message"])
 
+    def test_empty_validation_detail_still_says_something(self):
+        """校验失败但内核没给原因 → 也要写出人话（不许只剩一个冒号）。"""
+        plan = self._plan(["hysteria2"])
+        run = self.nr.NodeRun("task-3b", plan, "tester")
+        self._run(run, self._patch(validate_ok=False, validate_detail=""))
+        k = run.snapshot()["kernels"][0]
+        self.assertEqual(k["state"], "failed")
+        tail = k["message"].split("配置校验失败：", 1)[-1].strip()
+        self.assertTrue(tail, f"冒号后面不许是空的：{k['message']!r}")
+        self.assertIn("内核校验器没有给出原因", tail)
+
     def test_next_steps_never_auto_start_or_open_firewall(self):
         """不自动启用/不自动放行：只给按钮，且 HY2 指向真实的两条接口。"""
         plan = self._plan(["hysteria2"])
@@ -329,6 +340,73 @@ class RunStateMachineTests(unittest.TestCase):
         run = self.nr.NodeRun("task-6", plan, "tester")
         text = run.summary()["text"]
         self.assertIn("正在为 2 个内核建节点", text)
+
+
+class ValidationReasonTests(unittest.TestCase):
+    """校验失败的原因**不许为空**（RN 2026-12-08 现场只剩一个冒号）。
+
+    真实现场（task_logs）：
+        节点已生成但配置校验失败：
+    后面什么都没有 —— 因为 kctl 回的是 `MISSING_DEPENDENCY`，原因在顶层
+    `message` 里，而 PCC 只读了 `data.errors`/stderr（两者都空）。
+    """
+
+    def setUp(self):
+        from pcc import batch
+        self.batch = batch
+        self.tmp = tempfile.mkdtemp(prefix="pcc-hy2validate-")
+        # 假安装目录 + 假 kctl：按现场那样只回顶层 message，data.errors 为空
+        self.install = os.path.join(self.tmp, "hy2")
+        os.makedirs(self.install, exist_ok=True)
+        self.kctl = os.path.join(self.install, "kctl.sh")
+        self._write(self.kctl, """#!/usr/bin/env bash
+case "$1 $2 $3" in
+  "server config validate")
+    printf '%s\n' '{"ok":false,"code":"MISSING_DEPENDENCY","message":"缺少依赖: 缺少可用的 hy2-panel-b.sh（找过 /root/catmi/hy2/hy2-panel-b.sh）","data":null}'
+    exit 7 ;;
+esac
+printf '%s\n' '{"ok":true,"code":"OK","message":"ok","data":{"ok":true}}'
+""")
+        # 面板与 kctl 同目录（生产上就是这么落的）
+        self.panel = os.path.join(self.install, "hy2-panel-b.sh")
+        self._write(self.panel, "#!/usr/bin/env bash\n# __HY2_JSON__\nexit 0\n")
+
+    def _write(self, path: str, text: str) -> None:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(path, 0o755)
+
+    def test_missing_dependency_reason_is_nonempty_and_names_it(self):
+        val = self.batch._validate("hysteria2", self.install, node_name="pcc-hy2")
+        self.assertIs(val["ok"], False)
+        detail = str(val.get("detail") or "")
+        self.assertTrue(detail.strip(), "detail 不许为空（界面就是靠它说清原因）")
+        self.assertIn("hy2-panel-b.sh", detail, "要带上缺的依赖名")
+        self.assertEqual(val.get("code"), "MISSING_DEPENDENCY",
+                         "内核的结构化 code 要一起带回去（界面/日志靠它分类）")
+
+    def test_validator_receives_the_panel_through_env(self):
+        """校验必须和建节点用同一个面板（HY2_PANEL_B 指过去）。"""
+        self._write(self.kctl, """#!/usr/bin/env bash
+case "$1 $2 $3" in
+  "server config validate")
+    printf '{"ok":false,"code":"X","message":"panel=%s","data":null}\n' "${HY2_PANEL_B:-none}"
+    exit 7 ;;
+esac
+exit 0
+""")
+        val = self.batch._validate("hysteria2", self.install, node_name="n")
+        self.assertIn(self.panel, str(val.get("detail") or ""),
+                      "校验器没拿到 HY2_PANEL_B → 面板在源码缓存时又会假失败")
+
+    def test_silent_validator_still_yields_a_reason(self):
+        """校验器失败但一声不吭：也要给出命令与退出码，不留空串。"""
+        self._write(self.kctl, "#!/usr/bin/env bash\nexit 9\n")
+        val = self.batch._validate("hysteria2", self.install, node_name="n")
+        self.assertIs(val["ok"], False)
+        detail = str(val.get("detail") or "")
+        self.assertIn("内核校验器没有给出原因", detail)
+        self.assertIn("config validate", detail, "要让人看到是哪条命令")
 
 
 class ExecutorRobustnessTests(unittest.TestCase):

@@ -4,7 +4,7 @@
 
 > 「之后的人肯定不知道，他看为什么有终端这个词，感觉很奇怪。」
 > 「像我们这个外部面板有很多地方都是这样，比如工作区这边，它上面写了个'这个内核'，
->   你不感觉很奇怪吗？一般都写 X 内核、M 内核。」
+>   你不感觉很奇怪吗？一般都写 Xray、Mihomo。」
 > 「很多小字太密，感官不好。能不能在标题旁边放一个小按钮，点开才显示提示？」
 
 **这套界面是给用户看的，不是给改代码的人看的。** 开发期的取舍、历史 bug、
@@ -17,11 +17,18 @@
 | 终端 / PTY / 网页终端 | 控制台（页面名：原生菜单 / 控制台） |
 | 全程后台 / 不会打开终端 / 不会跳转 / 零导航 | **删除**（用户不关心我们的导航实现） |
 | navigate / 跳转 / `（前端不再 navigate）` | **删除** |
-| 这个内核 / 该内核 / 此内核 | 具体名字：X 内核 / M 内核 / SB 内核 / HY2 内核 |
+| 这个内核 / 该内核 / 此内核 | 具体名字：Xray / Mihomo / Sing-box / Hysteria2 |
 
 内核显示名**唯一真源**是 `web/src/lib/coreCards.ts` 的 `KERNEL_NAMES`
 （后端 `readers.KERNEL_LABEL` 与它同一份口径，`tests/test_ui_copy.py` 会比对）。
-产品全名（Xray / Mihomo / Sing-box / Hysteria2）只在说明弹窗里出现一次。
+
+**2026-12-08 二次口径：显示名就是全名**——`Xray / Mihomo / Sing-box / Hysteria2`，
+不再有 `X 内核 / M 内核 / SB 内核 / HY2 内核` 这套缩写（`tests/test_ui_copy.py` 的
+`test_retired_abbreviations_gone_everywhere` 会拦）。因为名就是全名，
+`kernelFullName()` 现在直接返回显示名（不再拼成 `短名（全名）`），`KERNEL_PRODUCT`
+与 `KERNEL_NAMES` 是同一个对象。后端四个模块（readers / api_pull / kernel_install /
+lan）都只是 `readers.KERNEL_LABEL` 的别名，不许再各抄一份字面量。
+**内部标识一律不变**：`project_id`（`sing-box`）、路由 `/cores/<id>`、安装目录、单元名。
 
 `*/箭头`：`注释不算`。`// …`、`/* … */`、`/** … */` 里随便写，
 里面正是保存"为什么"的地方。

@@ -448,7 +448,7 @@ export function Hy2ClientAccessCard({ core, onGotoLogs, onGotoSetup }:
             <div className="rounded-md border border-line bg-elevated px-2 py-1.5 text-[11px] leading-relaxed text-muted">
               {installed
                 ? '配置里没有读到 socks5 / http 监听（current.yaml 里没有这两段，或还没导入节点）。'
-                : 'HY2 内核没在本机检测到，所以没有端口可读。'}
+                : 'Hysteria2 没在本机检测到，所以没有端口可读。'}
             </div>
           ) : rows.map((r) => (
             <div key={r.kind} className="flex items-center justify-between rounded-md border border-line bg-elevated px-2 py-1.5">
@@ -586,7 +586,7 @@ export function Hy2IntroBar({ role }: { role: Role }) {
     <div className="rounded-xl border border-line bg-elevated/60 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2">
         <Info size={13} className="text-accent" />
-        <span className="text-[12.5px] font-semibold">HY2 内核是干什么的</span>
+        <span className="text-[12.5px] font-semibold">Hysteria2 是干什么的</span>
         <Badge tone="accent">单协议内核</Badge>
         <Badge tone="neutral">
           {role === 'client' ? '客户端只能看状态 / 启停，无订阅' : '服务端可管理 · 客户端仅状态'}
@@ -3240,7 +3240,7 @@ const SHUNT_HELP: Record<string, FieldHelp> = {
   type: {
     name: '出站协议（type）',
     section: '§3.16',
-    what: 'HY2 内核的出站只有 socks5 与 http 两种（加上内置的 direct 直连）——'
+    what: 'Hysteria2 的出站只有 socks5 与 http 两种（加上内置的 direct 直连）——'
       + '没有 VMess / VLESS / Trojan / Shadowsocks / Hysteria2 出站。',
     when: '要 UDP 就别选 http（官方明确 http 出站不支持 UDP）。'
       + '想"链下一跳 HY2"只能在下游机器开一个 socks5 再指过去。',
@@ -3536,7 +3536,7 @@ function AddOutboundModal({ open, node, onClose, onDone }: {
           ) : null}
         </Field>
 
-        <Field label="出站协议" required hint="HY2 内核只有 socks5 和 http 两种代理出站">
+        <Field label="出站协议" required hint="Hysteria2 只有 socks5 和 http 两种代理出站">
           <div className="flex flex-wrap items-center gap-1.5">
             {(['socks5', 'http'] as const).map((t) => (
               <button key={t} type="button"
@@ -4275,7 +4275,7 @@ export function Hy2ShuntTab() {
             <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium">
                 <ShieldQuestion size={11} className="text-accent" />
-                HY2 内核支持什么出口 / 能写什么
+                Hysteria2 支持什么出口 / 能写什么
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-muted">支持：</span>

@@ -50,6 +50,23 @@ SKIP_EMPTY = "skip-empty"              # 目录在但是空的（占位残留）
 SKIP_NO_INSTALL_DIR = "skip-no-install-dir"  # manifest 没给 install_dir
 SKIP_SYNTAX = "skip-syntax"            # 发布版过不了 bash -n（绝不落地）
 SKIP_BROKEN = "skip-broken"            # 目标机上的旧文件异常（如不是普通文件）
+SKIP_NO_MARKER = "skip-no-marker"      # 发布版附件缺内容契约（如面板里没有 __HY2_JSON__）
+
+#: 与 kctl.sh 走**同一条分发链**的附件：{project: ({name, marker, why}, ...)}
+#:
+#: 为什么需要：hysteria2 的 kctl.sh 只是 PCC 的适配层，**写命令全部转交给上游面板**
+#: `hy2-panel-b.sh`（`__HY2_JSON__` 机器入口）。面板不由任何内核安装器下发，
+#: PCC 以前也不下发 —— 于是"kctl 落到了 /root/catmi/hy2/、面板没落"的机器上，
+#: `kctl server config validate` 必然回 `MISSING_DEPENDENCY: 缺少可用的 hy2-panel-b.sh`
+#: （RN 2026-12-08 一键建节点只勾 Hysteria2 失败，就是这个）。
+#: `marker` = 该附件成立的最小内容契约：落地前 grep 复核，宁可没有也不放老面板
+#: （2.1.6 之前的面板没有机器入口，kctl 一调就静默进交互菜单）。
+ARTIFACTS = {
+    "hysteria2": (
+        {"name": "hy2-panel-b.sh", "marker": "__HY2_JSON__",
+         "why": "kctl 的写命令全部转交给面板；内核安装器从不下发它"},
+    ),
+}
 
 #: 需要"动文件"的动作（其余都是跳过/无操作）
 WRITE_ACTIONS = (ACTION_CREATE, ACTION_UPDATE)
@@ -166,8 +183,35 @@ def read_sources(vendor_dir: str | None = None) -> dict[str, dict]:
     return projects if isinstance(projects, dict) else {}
 
 
+def read_artifact_sources(vendor_dir: str | None = None) -> dict[str, list[dict]]:
+    """读 `sources.json` 的 `artifacts` 段：{project: [{name, sha256, bytes, commit…}]}。
+
+    与 `read_sources()`（projects 段）分开读：老版本 sources.json 没有这一节，
+    返回 {} 就行（调用方只把它当"有没有发布版、sha 对不对"的旁证）。
+    """
+    path = os.path.join(vendor_dir or default_vendor_dir(), "sources.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh) or {}
+    except (OSError, ValueError):
+        return {}
+    arts = doc.get("artifacts")
+    if not isinstance(arts, dict):
+        return {}
+    out: dict[str, list[dict]] = {}
+    for pid, rows in arts.items():
+        if isinstance(rows, list):
+            out[str(pid)] = [r for r in rows if isinstance(r, dict)]
+    return out
+
+
 def vendor_file(project: str, vendor_dir: str | None = None) -> str:
     return os.path.join(vendor_dir or default_vendor_dir(), project, "kctl.sh")
+
+
+def vendor_artifact(project: str, name: str, vendor_dir: str | None = None) -> str:
+    """附件的发布版路径：`vendor/kctl/<project>/<name>`。"""
+    return os.path.join(vendor_dir or default_vendor_dir(), project, name)
 
 
 # --------------------------------------------------------------------------- plan
@@ -183,6 +227,22 @@ def _dir_state(install_dir: str) -> str:
     return "present"
 
 
+def _file_has(path: str, needle: str) -> bool:
+    """文件里有没有某个标记（只读，按块扫，避免把 400KB 面板一次读进内存两遍）。"""
+    if not needle:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    return False
+                if needle.encode() in chunk:
+                    return True
+    except OSError:
+        return False
+
+
 def _syntax_ok(path: str) -> bool:
     """`bash -n` 过一遍：发布版坏了就绝不落地（宁可没有，也不放个跑不起来的）。"""
     try:
@@ -193,13 +253,61 @@ def _syntax_ok(path: str) -> bool:
     return proc.returncode == 0
 
 
+def _plan_target(pid: str, role: str, install_dir: str, src: str, fname: str,
+                 *, label: str, marker: str = "",
+                 check_syntax: bool = True) -> dict:
+    """单个落地目标（kctl.sh 或附件）该不该落。**纯只读**。
+
+    返回字段：project / role / name / label / install_dir / source（发布版路径）/
+    dest（落地路径）/ action（ACTION_* / SKIP_*）/ current_sha256 / vendor_sha256 /
+    reason（人读）。
+    """
+    item = {"project": pid, "role": role, "name": fname, "label": label,
+            "install_dir": install_dir, "source": src,
+            "dest": os.path.join(install_dir, fname) if install_dir else "",
+            "action": "", "current_sha256": "", "vendor_sha256": "", "reason": ""}
+    if not install_dir:
+        item.update(action=SKIP_NO_INSTALL_DIR,
+                    reason="manifest 没有为该项目声明该角色的 install_dir")
+        return item
+    if not os.path.isfile(src):
+        item.update(action=SKIP_NO_VENDOR, reason=f"发布版缺失：{src}")
+        return item
+    item["vendor_sha256"] = sha256_file(src)
+    state = _dir_state(install_dir)
+    if state == "absent":
+        item.update(action=SKIP_ABSENT,
+                    reason=f"安装目录不存在（该内核未安装）：{install_dir}")
+        return item
+    if state == "empty":
+        item.update(action=SKIP_EMPTY, reason=f"安装目录为空（视为未安装）：{install_dir}")
+        return item
+    dest = item["dest"]
+    if os.path.exists(dest) and not os.path.isfile(dest):
+        item.update(action=SKIP_BROKEN, reason=f"目标已存在但不是普通文件：{dest}")
+        return item
+    item["current_sha256"] = sha256_file(dest) if os.path.isfile(dest) else ""
+    if marker and not _file_has(src, marker):
+        item.update(action=SKIP_NO_MARKER,
+                    reason=f"发布版里没有 {marker}（版本太旧，落地也不会被内核认）：{src}")
+        return item
+    if check_syntax and not _syntax_ok(src):
+        item.update(action=SKIP_SYNTAX, reason="发布版过不了 bash -n，拒绝落地")
+        return item
+    if not item["current_sha256"]:
+        item.update(action=ACTION_CREATE, reason=f"安装目录里没有 {fname}，补一份")
+    elif item["current_sha256"] == item["vendor_sha256"]:
+        item.update(action=ACTION_UPTODATE, reason="与发布版一致")
+    else:
+        item.update(action=ACTION_UPDATE, reason="与本发布版不同，覆盖并保留 .bak")
+    return item
+
+
 def plan(role: str, manifests_dir: str | None = None,
          vendor_dir: str | None = None, *, check_syntax: bool = True) -> list[dict]:
     """算出"这一角色下四个内核各自的 kctl 该不该落地"。
 
-    返回按 PROJECTS 顺序的 list[dict]，字段：
-      project / role / install_dir / source（发布版路径）/ dest（落地路径）
-      action（ACTION_* / SKIP_*）/ current_sha256 / vendor_sha256 / reason（人读）
+    返回按 PROJECTS 顺序的 list[dict]，字段见 `_plan_target()`。
     **纯只读**：不建目录、不动文件。
     """
     mdir = manifests_dir or default_manifests_dir()
@@ -209,47 +317,46 @@ def plan(role: str, manifests_dir: str | None = None,
     for pid in PROJECTS:
         entry = entries.get(pid) or {}
         install_dir = (entry.get("install_dirs") or {}).get(role, "")
-        src = vendor_file(pid, vdir)
-        item = {"project": pid, "role": role, "install_dir": install_dir,
-                "source": src, "dest": os.path.join(install_dir, "kctl.sh") if install_dir else "",
-                "action": "", "current_sha256": "", "vendor_sha256": "", "reason": ""}
-        if not install_dir:
-            item.update(action=SKIP_NO_INSTALL_DIR,
-                        reason="manifest 没有为该项目声明该角色的 install_dir")
-            out.append(item)
-            continue
-        if not os.path.isfile(src):
-            item.update(action=SKIP_NO_VENDOR, reason=f"发布版缺失：{src}")
-            out.append(item)
-            continue
-        item["vendor_sha256"] = sha256_file(src)
-        state = _dir_state(install_dir)
-        if state == "absent":
-            item.update(action=SKIP_ABSENT, reason=f"安装目录不存在（该内核未安装）：{install_dir}")
-            out.append(item)
-            continue
-        if state == "empty":
-            item.update(action=SKIP_EMPTY, reason=f"安装目录为空（视为未安装）：{install_dir}")
-            out.append(item)
-            continue
-        dest = item["dest"]
-        if os.path.exists(dest) and not os.path.isfile(dest):
-            item.update(action=SKIP_BROKEN, reason=f"目标已存在但不是普通文件：{dest}")
-            out.append(item)
-            continue
-        item["current_sha256"] = sha256_file(dest) if os.path.isfile(dest) else ""
-        if check_syntax and not _syntax_ok(src):
-            item.update(action=SKIP_SYNTAX, reason="发布版过不了 bash -n，拒绝落地")
-            out.append(item)
-            continue
-        if not item["current_sha256"]:
-            item.update(action=ACTION_CREATE, reason="安装目录里没有 kctl，补一份")
-        elif item["current_sha256"] == item["vendor_sha256"]:
-            item.update(action=ACTION_UPTODATE, reason="与发布版一致")
-        else:
-            item.update(action=ACTION_UPDATE, reason="与本发布版不同，覆盖并保留 .bak")
-        out.append(item)
+        out.append(_plan_target(pid, role, install_dir, vendor_file(pid, vdir), "kctl.sh",
+                                label=f"kctl {pid}", check_syntax=check_syntax))
     return out
+
+
+def plan_artifacts(role: str, manifests_dir: str | None = None,
+                   vendor_dir: str | None = None, *,
+                   check_syntax: bool = True) -> list[dict]:
+    """算出"这一角色下各内核的附件（目前只有 hy2 面板）该不该落地"。字段同 `plan()`。
+
+    与 kctl.sh 同一套 create/update/uptodate/skip 语义、同一个落点规则
+    （manifest 的 install_dir）、同一份 `.bak-<epoch>` 备份约定 —— 差别只有两条：
+      * 落地前多一道内容契约（`marker`，如面板里的 `__HY2_JSON__`）；
+      * 名字不同（`hy2-panel-b.sh` 而不是 `kctl.sh`）。
+    """
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    entries = load_manifests(mdir)
+    out: list[dict] = []
+    for pid in PROJECTS:
+        specs = ARTIFACTS.get(pid) or ()
+        if not specs:
+            continue
+        install_dir = (entries.get(pid) or {}).get("install_dirs", {}).get(role, "")
+        for spec in specs:
+            name = str(spec.get("name") or "")
+            out.append(_plan_target(pid, role, install_dir,
+                                    vendor_artifact(pid, name, vdir), name,
+                                    label=f"{pid} 附件 {name}",
+                                    marker=str(spec.get("marker") or ""),
+                                    check_syntax=check_syntax))
+    return out
+
+
+def plan_all(role: str, manifests_dir: str | None = None,
+             vendor_dir: str | None = None, *,
+             check_syntax: bool = True) -> list[dict]:
+    """`plan()` + `plan_artifacts()`：一次拿到这一角色要落的**全部**文件。"""
+    return (plan(role, manifests_dir, vendor_dir, check_syntax=check_syntax)
+            + plan_artifacts(role, manifests_dir, vendor_dir, check_syntax=check_syntax))
 
 
 # --------------------------------------------------------------------------- apply
@@ -374,6 +481,7 @@ def status(manifests_dir: str | None = None, vendor_dir: str | None = None,
     vdir = vendor_dir or default_vendor_dir()
     entries = load_manifests(mdir)
     sources = read_sources(vdir)
+    art_sources = read_artifact_sources(vdir)
     out: dict[str, dict] = {}
     for pid in PROJECTS:
         src = vendor_file(pid, vdir)
@@ -403,7 +511,10 @@ def status(manifests_dir: str | None = None, vendor_dir: str | None = None,
                 state = "present"
             row = {"role": role, "install_dir": install_dir, "path": dest,
                    "exists": exists, "state": state, "sha256": cur,
-                   "vendored": have_vendor}
+                   "vendored": have_vendor,
+                   # 附件（如 hy2 面板）也挂在角色行下面：`install.sh` 的逐核日志
+                   # 与界面诊断只要看这一行就知道"kctl 在、面板在不在"
+                   "artifacts": _artifact_rows(pid, role, install_dir, art_sources, vdir)}
             if probe and exists:
                 row["reported"] = _probe_kctl(dest)
                 row["revision"] = _probe_revision(dest)
@@ -424,8 +535,75 @@ def status(manifests_dir: str | None = None, vendor_dir: str | None = None,
                 "repo": meta.get("repo") or "",
             },
             "installs": installs,
+            "artifacts": _all_artifact_rows(pid, installs),
+            "artifacts_ok": _artifacts_ok(pid, installs, art_sources, vdir),
         }
     return {"schema": 1, "manifests": mdir, "vendor_dir": vdir, "projects": out}
+
+
+def _artifact_rows(pid: str, role: str, install_dir: str,
+                   art_sources: dict[str, list[dict]],
+                   vdir: str) -> list[dict]:
+    """附件在**单个角色**下的状态（词表与 kctl 行一致：missing/uptodate/stale/…）。"""
+    declared_map = {}
+    for row in art_sources.get(pid) or ():
+        name = str(row.get("name") or "")
+        if name:
+            declared_map[name] = str(row.get("sha256") or "")
+    out: list[dict] = []
+    for spec in ARTIFACTS.get(pid) or ():
+        name = str(spec.get("name") or "")
+        src = vendor_artifact(pid, name, vdir)
+        have_vendor = os.path.isfile(src)
+        vsha = sha256_file(src) if have_vendor else ""
+        declared_sha = declared_map.get(name, "")
+        path = os.path.join(install_dir, name) if install_dir else ""
+        exists = bool(path) and os.path.isfile(path)
+        cur = sha256_file(path) if exists else ""
+        if not install_dir:
+            state = "no-install-dir"
+        elif _dir_state(install_dir) != "present":
+            state = "not-installed"
+        elif not exists:
+            state = "missing"
+        elif have_vendor and cur == vsha:
+            state = "uptodate"
+        elif have_vendor:
+            state = "stale"
+        else:
+            state = "present"
+        out.append({"role": role, "name": name, "path": path, "exists": exists,
+                    "state": state, "sha256": cur, "vendored": have_vendor,
+                    "vendor_sha256": vsha,
+                    "tampered": bool(declared_sha and vsha and declared_sha != vsha)})
+    return out
+
+
+def _all_artifact_rows(pid: str, installs: list[dict]) -> list[dict]:
+    rows: list[dict] = []
+    for inst in installs:
+        rows.extend(inst.get("artifacts") or ())
+    return rows
+
+
+def _artifacts_ok(pid: str, installs: list[dict],
+                  art_sources: dict[str, list[dict]], vdir: str) -> bool:
+    """该项目的附件"发布版齐、没被改过"（与 distributable 同一判据，只是看附件）。"""
+    specs = ARTIFACTS.get(pid) or ()
+    if not specs:
+        return True
+    declared = {str(r.get("name") or ""): str(r.get("sha256") or "")
+                for r in art_sources.get(pid) or ()}
+    for spec in specs:
+        name = str(spec.get("name") or "")
+        src = vendor_artifact(pid, name, vdir)
+        if not os.path.isfile(src):
+            return False
+        vsha = sha256_file(src)
+        declared_sha = declared.get(name, "")
+        if declared_sha and declared_sha != vsha:
+            return False
+    return True
 
 
 # --------------------------------------------------------------------------- 文本输出
@@ -487,6 +665,16 @@ def format_status(doc: dict, *, probe: bool = False) -> list[str]:
                 if rev is not None:
                     extra += f" · 修订号 {rev}"
             lines.append(f"    {_pad(row['role'], 8)}{_pad(label, 22)}{path}{extra}")
+            # 附件（如 hy2 面板）：与 kctl 同一套状态词表，缩进再一层，
+            # 让人一眼看出"kctl 在、面板缺"这种半落地状态
+            for art in row.get("artifacts") or ():
+                alabel = _STATE_LABEL.get(art["state"], art["state"])
+                aname = art.get("name") or ""
+                anote = "" if art.get("vendored") else "（发布版缺失）"
+                if art.get("tampered"):
+                    anote = "（发布版与 sources.json 不一致）"
+                lines.append(f"      └ {_pad(aname, 20)}{_pad(alabel, 22)}"
+                             f"{art.get('path') or '—'}{anote}")
     lines.append("")
     lines.append("  说明：install.sh --mode server|client 只会写**本机角色**那一行；"
                  "另一角色的目录存在与否跟这台机器的分发无关（不是故障）。")
@@ -499,19 +687,20 @@ def format_plan(items: list[dict]) -> list[str]:
         act = item["result"] if item.get("result") else item["action"]
         dest = item["dest"] or "—"
         msg = item.get("message") or ""
+        name = item.get("label") or f"kctl {item['project']}"
         if act in ("created", "updated", "create", "update"):
             head = "已更新" if act in ("updated", "update") else "已下发"
             if item.get("backup"):
                 msg = f"{msg}（旧版备份 {item['backup']}）"
-            lines.append(f"  kctl {item['project']} {head}: {dest}  {msg}".rstrip())
+            lines.append(f"  {name} {head}: {dest}  {msg}".rstrip())
         elif act == "uptodate":
-            lines.append(f"  kctl {item['project']} 已是最新: {dest}")
+            lines.append(f"  {name} 已是最新: {dest}")
         elif act == "dry-run":
-            lines.append(f"  kctl {item['project']} 预演（未改动）: {dest}")
+            lines.append(f"  {name} 预演（未改动）: {dest}")
         elif act == "failed":
-            lines.append(f"  kctl {item['project']} 失败: {dest}  {msg}")
+            lines.append(f"  {name} 失败: {dest}  {msg}")
         else:
-            lines.append(f"  kctl {item['project']} 跳过: {msg}".rstrip())
+            lines.append(f"  {name} 跳过: {msg}".rstrip())
     return lines
 
 
@@ -548,8 +737,8 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(format_status(doc, probe=args.probe)))
         return 0
 
-    items = plan(args.role, args.manifests, args.vendor,
-                 check_syntax=not args.no_syntax_check)
+    items = plan_all(args.role, args.manifests, args.vendor,
+                     check_syntax=not args.no_syntax_check)
     if args.cmd == "plan":
         results = apply(items, dry_run=True) if args.dry_run else [
             dict(i, result=i["action"]) for i in items]

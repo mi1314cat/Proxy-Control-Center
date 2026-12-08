@@ -37,8 +37,8 @@ import socket
 from . import egress, kernelcli, readers
 
 KERNELS = ("mihomo", "sing-box", "xray", "hysteria2")
-LABEL = {"mihomo": "Mihomo", "sing-box": "Sing-box", "xray": "Xray",
-         "hysteria2": "Hysteria2"}
+#: 显示名只从 readers 取（后端唯一真源；以前这里也有第四份字面量）
+LABEL = readers.KERNEL_LABEL
 
 #: 客户端单元候选（只看"文件是否存在"，不去 start/stop 任何东西）
 UNITS = {
@@ -67,7 +67,7 @@ SCHEME_OF_TYPE = {
 
 # --------------------------------------------------------------------------- 入站三分类
 # 用户问题（原话）：
-#     "客户端 SB 内核的局域网分发，它其实有两个链接，我记得还有一个，
+#     "客户端 Sing-box 的局域网分发，它其实有两个链接，我记得还有一个，
 #      **后面有一个 TUN 的东西**。"
 #
 # 实机核实（CC，2026-12）：sing-box 客户端真正在听的只有 `mixed` 0.0.0.0:2080

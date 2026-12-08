@@ -1,7 +1,7 @@
 """四核「后台一键安装」：非交互优先，PTY 自动驱动兜底（问题 2）。
 
 背景（用户原话）：
-    「我点一键安装的一瞬间，它直接跳到 X 内核的安装，安装失败，进入了 X 内核的
+    「我点一键安装的一瞬间，它直接跳到 Xray 的安装，安装失败，进入了 Xray 的
       面板。一键安装最好尽量减少终端，在我们后台去安装，然后显示'安装成功完成'。」
 
 旧行为：`KernelInstallPanel` 发现安装动作是 manifest 里的 `kind=pty`（xray 的
@@ -20,7 +20,7 @@
     pending → running → succeeded | degraded | failed | skipped | manual
 
 `succeeded` 的判据在 2026-12-08 收紧过一次（用户原话："有两个内核没有运行起来"、
-"HY2 内核好像也没有开机自启"）：
+"Hysteria2 好像也没有开机自启"）：
 
     装完只看 `installed` 是**不够**的 —— 四个内核的安装器行为不一致：
       * xray  `bin/xray_install.sh:435,466` → `enable` + `restart` + `is-active` 复查；
@@ -51,8 +51,8 @@ from .config import CONFIG
 
 #: 与 batch.py / api_deploy.py 同一个四核清单与顺序
 KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
-KERNEL_LABEL = {"xray": "X 内核", "mihomo": "M 内核",
-                "sing-box": "SB 内核", "hysteria2": "HY2 内核"}
+#: 显示名只从 readers 取（后端唯一真源，见 readers.KERNEL_LABEL 的注释）
+KERNEL_LABEL = readers.KERNEL_LABEL
 ROLES = ("server", "client")
 
 #: 每个内核安装后的落点（readers.py 的探测目录；默认值取自内核仓库的安装器）

@@ -263,7 +263,7 @@ class DedupeTest(unittest.TestCase):
         # 措辞 2026-12-07 由"三个内核"改成"四个内核"：HY2 客户端进了安装面板
         # （用户报告"「安装缺失」那边也没有缺失选项"），语义条的数目必须跟着真值走。
         self.assertIn("只会装 / 更新四个内核", panel)  # 语义条已收进标题旁的「?」
-        self.assertIn("HY2 内核", panel)
+        self.assertIn("Hysteria2", panel)
         self.assertIn("不要用这里更新 PCC 自身", panel)
         # 更新按钮的入口必须与工作区同一个动作，不是自造
         self.assertIn("runUpdate", panel)

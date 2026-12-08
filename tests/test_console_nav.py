@@ -321,7 +321,7 @@ class SourceWiringTest(unittest.TestCase):
         # 空态 + "我会怎么配" + 支持/不支持清单都要在界面上
         self.assertIn("还没有出站与规则", comp)
         self.assertIn("我会怎么配", comp)
-        self.assertIn("HY2 内核支持什么出口", comp)
+        self.assertIn("Hysteria2 支持什么出口", comp)
 
 
 class WorkspaceInformationArchitectureTest(unittest.TestCase):

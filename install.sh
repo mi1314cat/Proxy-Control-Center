@@ -491,14 +491,21 @@ install_log_argv_masked() {
 }
 
 #: kctl 分发的**逐核结果**（四核各一行；读操作，不写文件）
+#: 附件（hysteria2 的 hy2-panel-b.sh）也在这里报：面板与 kctl.sh 是同一条链，
+#: 只报 kctl 会让"kctl 在、面板缺"看起来像正常（现场就这么误判过）。
 install_log_kctl_state() { # $1=role $2=manifests $3=vendor $4=helper
   [[ -n "${INSTALL_LOG:-}" ]] || return 0
-  local role="$1" mdir="$2" vdir="$3" helper="$4" pid state label dest n=0
-  while IFS=$'\t' read -r pid state label dest; do
+  local role="$1" mdir="$2" vdir="$3" helper="$4" pid state label dest arts n=0
+  while IFS=$'\t' read -r pid state label dest arts; do
     [[ -z "$pid" ]] && continue
     n=$((n + 1))
-    install_log_event info kctl kctl "kctl ${pid}：${label}" \
-      "$(_json_obj project "$pid" result "$state" dest "$dest" role "$role")"
+    if [[ -n "$arts" ]]; then
+      install_log_event info kctl kctl "kctl ${pid}：${label}（附件 ${arts}）" \
+        "$(_json_obj project "$pid" result "$state" dest "$dest" role "$role" artifacts "$arts")"
+    else
+      install_log_event info kctl kctl "kctl ${pid}：${label}" \
+        "$(_json_obj project "$pid" result "$state" dest "$dest" role "$role")"
+    fi
   done < <(python3 - "$helper" "$mdir" "$vdir" "$role" <<'PY' 2>/dev/null
 import importlib.util, sys
 helper, mdir, vdir, role = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -517,7 +524,11 @@ for pid, item in (doc.get("projects") or {}).items():
     if row is None:
         continue
     state = str(row.get("state") or "")
-    print("%s\t%s\t%s\t%s" % (pid, state, LABELS.get(state, state), row.get("path") or ""))
+    arts = "，".join("%s=%s" % (a.get("name") or "", LABELS.get(str(a.get("state") or ""),
+                                                         str(a.get("state") or "")))
+                     for a in (row.get("artifacts") or [])) if row.get("artifacts") else ""
+    print("%s\t%s\t%s\t%s\t%s" % (pid, state, LABELS.get(state, state),
+                                    row.get("path") or "", arts))
 PY
   )
   (( n == 0 )) && install_log_event warn kctl kctl "拿不到 kctl 逐核状态（见上方分发输出）" '{}'

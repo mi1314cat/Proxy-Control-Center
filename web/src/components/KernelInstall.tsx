@@ -393,7 +393,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           dense={compact}
           help={{
             name: '内核安装',
-            what: '这张卡只会装 / 更新四个内核的二进制与服务单元（X 内核、M 内核、SB 内核、HY2 内核）。'
+            what: '这张卡只会装 / 更新四个内核的二进制与服务单元（Xray、Mihomo、Sing-box、Hysteria2）。'
               + '安装调用各内核自己的脚本；卸载在「内核工作区」里，先看影响预览再确认。',
             when: '不要用这里更新 PCC 自身：PCC 的版本与更新在「设置」里看。',
           }}

@@ -14,6 +14,7 @@ import json
 import os
 import time
 
+from . import readers
 from . import role as role_mod
 from . import util
 from .config import CONFIG
@@ -24,8 +25,8 @@ from .web import Request
 
 # 代理内核只有这四个。分享服务是独立服务，不是内核。
 KERNELS = ["xray", "mihomo", "sing-box", "hysteria2"]
-KERNEL_LABEL = {"xray": "X 内核", "mihomo": "M 内核",
-                "sing-box": "SB 内核", "hysteria2": "HY2 内核"}
+#: 显示名只从 readers 取（后端唯一真源，别在这里再抄一份字面量）
+KERNEL_LABEL = readers.KERNEL_LABEL
 
 
 def register(router, ctx: Ctx) -> None:

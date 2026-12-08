@@ -1663,10 +1663,16 @@ KERNEL_UNITS = {
     "hysteria2": ("hysteria-client.service", "hysteria-server.service",
                   "hysteria-server@.service"),
 }
-#: 四内核的显示名（与前端 `web/src/lib/api.ts:KERNEL_LABEL` 同一份口径）。
-#: 用户口径：界面与提示里不写"这个内核"，一律写具体是哪一个。
-KERNEL_LABEL = {"mihomo": "M 内核", "sing-box": "SB 内核", "xray": "X 内核",
-                "hysteria2": "HY2 内核"}
+#: 四内核的显示名 —— **后端唯一真源**（与前端 `web/src/lib/coreCards.ts:KERNEL_NAMES` 同口径）。
+#:
+#: 用户口径（2026-12-08 二次确认）：一律用**全名**，不再用 X / M / SB / HY2 缩写；
+#: 界面与提示里也不写"这个内核"，写具体是哪一个。
+#:   xray → Xray · mihomo → Mihomo · sing-box → Sing-box · hysteria2 → Hysteria2
+#: 其它模块（api_pull / kernel_install / node_run / lan）都从这里取，不许再各自抄一份 ——
+#: 抄一份就会漂（改名前 api_pull / kernel_install / readers 三份并存）。
+#: 内部标识（project_id / 目录名 / 单元名）一律不变，改的只是"给人看的那层"。
+KERNEL_LABEL = {"xray": "Xray", "mihomo": "Mihomo",
+                "sing-box": "Sing-box", "hysteria2": "Hysteria2"}
 
 #: journalctl 读取上限（防止一次把 1.3G 拉进内存）
 JOURNAL_MAX_LINES = 5000

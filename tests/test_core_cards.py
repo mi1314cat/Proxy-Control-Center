@@ -172,12 +172,12 @@ class CoreCardsTruthTest(unittest.TestCase):
     # -------------------------------------------------------------- 文案
     def test_all_installed_has_explicit_sentence(self):
         self.assertIn("全部已安装", self.out["summaryAll"])
-        self.assertIn("HY2 内核", self.out["summaryAll"],
+        self.assertIn("Hysteria2", self.out["summaryAll"],
                       "全部已安装时要把四个内核的名字说出来")
 
     def test_missing_summary_names_the_missing_kernels(self):
         self.assertIn("缺少 1 个内核", self.out["summaryClient"])
-        self.assertIn("HY2 内核", self.out["summaryClient"])
+        self.assertIn("Hysteria2", self.out["summaryClient"])
         self.assertFalse(self.out["allInstalled"])
 
     def test_auto_scan_is_session_throttled_not_age_only(self):

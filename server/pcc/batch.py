@@ -829,6 +829,21 @@ def _run(argv: list[str], env: dict, cwd: str, timeout: int,
                 "duration": time.time() - t0}
 
 
+def _validate_reason(detail: str, cmd: str, code=None) -> str:
+    """校验失败原因**绝不允许为空**（RN 2026-12-08：界面上只剩冒号）。
+
+    优先级：内核给的结构化原因 > 校验器 stderr > 一条把命令与退出码写清楚的兜底。
+    "没有原因"本身就是信息：说明校验器自己没说话，用户需要看到是哪条命令。
+    """
+    text = str(detail or "").strip()
+    if text:
+        return text[:600]
+    tail = f"（命令：{cmd}）" if cmd else ""
+    if code is not None:
+        tail = f"（退出码 {code}{'；命令：' + cmd if cmd else ''}）"
+    return "内核校验器没有给出原因" + tail
+
+
 def _validate(kernel: str, install_dir: str, timeout: int = 300,
               node_name: str = "") -> dict:
     """调用各内核自己的校验器（只读）。"""
@@ -842,16 +857,31 @@ def _validate(kernel: str, install_dir: str, timeout: int = 300,
         if not os.path.isfile(kctl):
             return {"cmd": "", "ok": None, "detail": f"校验器不存在: {kctl}"}
         argv = ["bash", kctl, "server", "config", "validate", "--name", node_name, "--json"]
-        r = _run(argv, {}, install_dir, timeout)
+        # 面板位置显式传给 kctl（`HY2_PANEL_B` 是它的第一优先级）。
+        # 建节点那条路（`_fill_hy2`）早就这么传了，校验却没传 —— RN 现场于是出现
+        # "节点确实建成了、校验却说缺少 hy2-panel-b.sh"的自相矛盾结果。
+        panel = hy2_panel_path(kctl)
+        env = {"HY2_PANEL_B": panel} if panel else {}
+        r = _run(argv, env, install_dir, timeout)
         doc = _parse_kctl_json(r["stdout"])
         data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
         ok = data.get("ok")
         if ok is None:                       # 内核没回 ok（脚本坏了/版本旧）→ 只报现象
             ok = r["ok"]
         errors = data.get("errors") or []
-        detail = "；".join(str(x) for x in errors)[:600] or (r["stderr"] or "")[-600:]
+        # kctl 的**结构化** message/code 是权威：`MISSING_DEPENDENCY: 缺少可用的
+        # hy2-panel-b.sh` 这类原因只在这里，以前被丢掉 → 界面只剩一个冒号。
+        kcode = str(doc.get("code") or "").strip()
+        kmessage = str(doc.get("message") or "").strip()
+        parts = [str(x) for x in errors if str(x).strip()]
+        if kmessage:
+            parts.append(kmessage)
+        detail = "；".join(parts)[:600] or (r["stderr"] or "").strip()[-600:]
+        if not detail and kcode:
+            detail = f"内核校验器返回 {kcode}"
         return {"cmd": " ".join(argv), "ok": bool(ok) if ok is not None else None,
-                "detail": detail}
+                "detail": _validate_reason(detail, " ".join(argv), r.get("code")),
+                "code": kcode}
 
     # sing-box 的校验用**内核二进制自己**（`sing-box check -D <root> -C <config>`）：
     # `conf/batch.sh` 建出来的是一组 *.json（RN 实测 12 个），只有二进制能整体校验。
@@ -870,13 +900,15 @@ def _validate(kernel: str, install_dir: str, timeout: int = 300,
             argv = [binary, "check", "-D", install_dir, "-C", cfg_dir]
             r = _run(argv, {}, install_dir, timeout)
             return {"cmd": " ".join(argv), "ok": bool(r["ok"]),
-                    "detail": (r["stderr"] or r["stdout"])[-600:]}
+                    "detail": _validate_reason((r["stderr"] or r["stdout"])[-600:],
+                                               " ".join(argv), r.get("code"))}
         script = detect(kernel).get("script") or ""
         if script:
             argv = ["bash", script, "check"]
             r = _run(argv, {}, os.path.dirname(script) or install_dir, timeout)
             return {"cmd": " ".join(argv), "ok": bool(r["ok"]),
-                    "detail": (r["stderr"] or r["stdout"])[-600:]}
+                    "detail": _validate_reason((r["stderr"] or r["stdout"])[-600:],
+                                               " ".join(argv), r.get("code"))}
         return {"cmd": "", "ok": None,
                 "detail": "找不到 sing-box 二进制与校验脚本 → 本次未校验"}
 
@@ -892,7 +924,9 @@ def _validate(kernel: str, install_dir: str, timeout: int = 300,
     if os.path.sep in exe and not os.path.isfile(exe):
         return {"cmd": " ".join(argv), "ok": None, "detail": f"校验器不存在: {exe}"}
     r = _run(argv, {}, install_dir, timeout)
-    return {"cmd": " ".join(argv), "ok": r["ok"], "detail": (r["stderr"] or r["stdout"])[-600:]}
+    return {"cmd": " ".join(argv), "ok": r["ok"],
+            "detail": _validate_reason((r["stderr"] or r["stdout"])[-600:],
+                                       " ".join(argv), r.get("code"))}
 
 
 def _parse_kctl_json(text: str) -> dict:
@@ -1031,7 +1065,11 @@ def execute(p: DeployPlan, *, timeout: int | None = None,
         if val.get("ok") is False:
             r.stage = "validate"
             r.ok = False
-            r.message = "生成成功但配置校验失败"
+            # 原因不许为空（与 node_run 同一口径：界面上只剩"配置校验失败"没有下文，
+            # 用户根本不知道要修哪一半）
+            why = str(val.get("detail") or "").strip() or _validate_reason(
+                "", str(val.get("cmd") or ""))
+            r.message = "生成成功但配置校验失败：" + why[:300]
             results.append(r)
             continue
 

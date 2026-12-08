@@ -11,7 +11,7 @@
 | PCC 前端 | 39 个 `.ts/.tsx/.css` / 16,690 行（`Hy2Workspace.tsx` 单文件 4,060 行） | `web/src/**` |
 | 测试 | **1109 项全绿**，60.7s | `python3 -m unittest discover -s tests` |
 | 知识库 | `docs/` 21 篇 + `engineering-knowledge/` 28 文件 / verified **59 条** / ADR **14 条** | 见 §2 末 |
-| RN（服务端） | HY2 内核 **2.12.3**，6 个节点，3 个实例在跑，`kctl` 修订号 **11** | `rn-hy2-nodes.json` / `rn-caps.txt` |
+| RN（服务端） | Hysteria2 **2.12.3**，6 个节点，3 个实例在跑，`kctl` 修订号 **11** | `rn-hy2-nodes.json` / `rn-caps.txt` |
 | RN 内核 CLI 覆盖 | 四核只有 **2/4** 有 `kctl.sh`（hy2、sing-box） | `ssh rn 'ls /root/catmi/*/kctl.sh'` |
 | CC（客户端） | 四核 `kctl.sh` **0/4**；**没有 HY2 客户端**（只有二进制，无单元/无配置） | `cc-state.txt` / `cc-state2.txt` |
 

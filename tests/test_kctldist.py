@@ -41,6 +41,16 @@ esac
 """
 
 
+#: 假 hy2 面板：必须含机器入口标记（kctldist 落地前会 grep 它）
+FAKE_PANEL = """#!/usr/bin/env bash
+# __HY2_JSON__ v9.9.9
+case "${1:-}" in
+  __selftest) printf '%s\\n' '{"ok":true}' ;;
+  *) exit 0 ;;
+esac
+"""
+
+
 def _read_json(path: str):
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
@@ -92,6 +102,16 @@ class Sandbox(unittest.TestCase):
                                    kctldist.sha256_file(os.path.join(self.vendor, pid, "kctl.sh")),
                                    "commit": f"c0{idx}" * 8, "bytes": len(FAKE_KCTL)}
                              for idx, pid in enumerate(kctldist.PROJECTS)}}
+        # 附件（hy2 面板）与 kctl.sh 同一条分发链：假发布版里也得有一份
+        art_rows = []
+        for spec in kctldist.ARTIFACTS.get("hysteria2", ()):
+            path = _write(os.path.join(self.vendor, "hysteria2", spec["name"]),
+                          FAKE_PANEL, 0o755)
+            art_rows.append({"name": spec["name"], "path": f"hysteria2/{spec['name']}",
+                             "bytes": len(FAKE_PANEL),
+                             "sha256": kctldist.sha256_file(path),
+                             "commit": "c0hy2" * 8, "commit_short": "c0hy2"})
+        meta["artifacts"] = {"hysteria2": art_rows}
         _write(os.path.join(self.vendor, "sources.json"),
                json.dumps(meta, ensure_ascii=False))
 
@@ -411,6 +431,123 @@ class CliTests(Sandbox):
         self.assertIn("kctl 分发状态", buf.getvalue())
 
 
+# ---------------------------------------------------------------- 4b. 附件（hy2 面板）
+class ArtifactTests(Sandbox):
+    """面板与 kctl.sh 走同一条分发链：同一套 create/update/uptodate/安全跳过。
+
+    RN 2026-12-08 的真实教训：kctl.sh 落到了 /root/catmi/hy2/，面板没落，
+    于是 `kctl server config validate` 必然 MISSING_DEPENDENCY，一键建节点全红。
+    """
+
+    def art(self, role: str, name: str = "hy2-panel-b.sh") -> dict:
+        for it in kctldist.plan_artifacts(role, self.manifests, self.vendor):
+            if it["project"] == "hysteria2" and it["name"] == name:
+                return it
+        raise AssertionError(f"附件 {name} 不在 plan_artifacts({role}) 里")
+
+    def test_plan_all_includes_the_panel(self):
+        names = [(i["project"], i["name"]) for i in
+                 kctldist.plan_all("server", self.manifests, self.vendor)]
+        self.assertEqual(names, [("xray", "kctl.sh"), ("mihomo", "kctl.sh"),
+                                 ("sing-box", "kctl.sh"), ("hysteria2", "kctl.sh"),
+                                 ("hysteria2", "hy2-panel-b.sh")],
+                         "面板必须和四份 kctl 一起出现在 plan_all 里（同一条链）")
+
+    def test_panel_dest_is_the_install_dir(self):
+        """落点仍然只来自 manifest（不硬编码 /root/catmi/hy2）。"""
+        it = self.art("server")
+        self.assertEqual(it["dest"], os.path.join(self.kernels, "hysteria2", "server",
+                                                  "hy2-panel-b.sh"))
+
+    def test_panel_skipped_when_kernel_not_installed(self):
+        self.assertEqual(self.art("server")["action"], kctldist.SKIP_ABSENT)
+        self.assertFalse(os.path.exists(os.path.join(self.kernels, "hysteria2")))
+
+    def test_panel_created_next_to_kctl(self):
+        d = self.install_kernel("hysteria2", "server")
+        _write(os.path.join(d, "kctl.sh"), FAKE_KCTL, 0o755)
+        res = kctldist.apply(kctldist.plan_artifacts("server", self.manifests,
+                                                     self.vendor), stamp="11")
+        row = res[0]
+        self.assertEqual(row["result"], "created")
+        self.assertTrue(os.path.isfile(row["dest"]))
+        self.assertEqual(stat.S_IMODE(os.stat(row["dest"]).st_mode) & 0o111, 0o111,
+                         "面板要 755（kctl 是 bash 方式调用，但人和内核脚本也会直接跑它）")
+        self.assertEqual(kctldist.sha256_file(row["dest"]), row["vendor_sha256"])
+        self.assertTrue(os.path.isfile(os.path.join(d, "kctl.sh")),
+                        "附件不该把同目录的 kctl.sh 弄丢")
+
+    def test_panel_uptodate_is_not_touched(self):
+        d = self.install_kernel("hysteria2", "server")
+        dest = _write(os.path.join(d, "hy2-panel-b.sh"), FAKE_PANEL, 0o755)
+        os.utime(dest, (1_600_000_000, 1_600_000_000))
+        res = kctldist.apply(kctldist.plan_artifacts("server", self.manifests,
+                                                     self.vendor), stamp="12")
+        self.assertEqual(res[0]["result"], kctldist.ACTION_UPTODATE)
+        self.assertEqual(int(os.stat(dest).st_mtime), 1_600_000_000)
+        self.assertEqual([f for f in os.listdir(d) if ".bak-" in f], [])
+
+    def test_panel_update_backs_up_old_copy(self):
+        d = self.install_kernel("hysteria2", "server")
+        old = "#!/usr/bin/env bash\n# __HY2_JSON__ v2.0.0 (old)\n"
+        _write(os.path.join(d, "hy2-panel-b.sh"), old, 0o644)
+        res = kctldist.apply(kctldist.plan_artifacts("server", self.manifests,
+                                                     self.vendor), stamp="13")
+        row = res[0]
+        self.assertEqual(row["result"], "updated")
+        self.assertTrue(row["backup"].endswith("hy2-panel-b.sh.bak-13"))
+        with open(row["backup"], encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), old)
+        with open(row["dest"], encoding="utf-8") as fh:
+            self.assertIn("__HY2_JSON__", fh.read())
+
+    def test_panel_without_marker_is_refused(self):
+        """发布版面板里没有 __HY2_JSON__ → 拒绝落地（放个老面板等于没放）。"""
+        _write(os.path.join(self.vendor, "hysteria2", "hy2-panel-b.sh"),
+               "#!/usr/bin/env bash\nexit 0\n", 0o755)
+        self.install_kernel("hysteria2", "server")
+        it = self.art("server")
+        self.assertEqual(it["action"], kctldist.SKIP_NO_MARKER)
+        self.assertIn("__HY2_JSON__", it["reason"])
+
+    def test_panel_missing_from_vendor_is_reported(self):
+        os.unlink(os.path.join(self.vendor, "hysteria2", "hy2-panel-b.sh"))
+        self.install_kernel("hysteria2", "server")
+        it = self.art("server")
+        self.assertEqual(it["action"], kctldist.SKIP_NO_VENDOR)
+        self.assertIn("hy2-panel-b.sh", it["reason"])
+
+    def test_status_reports_panel_per_role(self):
+        d = self.install_kernel("hysteria2", "server")
+        _write(os.path.join(d, "kctl.sh"), FAKE_KCTL, 0o755)
+        doc = kctldist.status(self.manifests, self.vendor)
+        h = doc["projects"]["hysteria2"]
+        server = [r for r in h["installs"] if r["role"] == "server"][0]
+        client = [r for r in h["installs"] if r["role"] == "client"][0]
+        self.assertEqual(server["artifacts"][0]["state"], "missing")
+        self.assertEqual(server["artifacts"][0]["name"], "hy2-panel-b.sh")
+        self.assertEqual(client["artifacts"][0]["state"], "not-installed")
+        self.assertTrue(h["artifacts_ok"], "发布版齐、没被改过 → 可分发")
+        kctldist.apply(kctldist.plan_artifacts("server", self.manifests, self.vendor))
+        doc2 = kctldist.status(self.manifests, self.vendor)
+        server2 = [r for r in doc2["projects"]["hysteria2"]["installs"]
+                   if r["role"] == "server"][0]
+        self.assertEqual(server2["artifacts"][0]["state"], "uptodate")
+
+    def test_status_text_mentions_the_panel(self):
+        self.install_kernel("hysteria2", "server")
+        text = "\n".join(kctldist.format_status(kctldist.status(self.manifests, self.vendor)))
+        self.assertIn("hy2-panel-b.sh", text, "状态表要能看出面板在不在")
+
+    def test_format_plan_does_not_call_the_panel_kctl(self):
+        self.install_kernel("hysteria2", "server")
+        res = kctldist.apply(kctldist.plan_artifacts("server", self.manifests,
+                                                     self.vendor), dry_run=True)
+        text = "\n".join(kctldist.format_plan(res))
+        self.assertIn("hysteria2 附件 hy2-panel-b.sh", text)
+        self.assertNotIn("kctl hysteria2 附件", text)
+
+
 # ---------------------------------------------------------------- 5. 接线（install.sh / proxyctl）
 class WiringTests(unittest.TestCase):
     def _read(self, name: str) -> str:
@@ -461,6 +598,37 @@ class WiringTests(unittest.TestCase):
             self.assertEqual(kctldist.sha256_file(path), sources[pid]["sha256"],
                              f"{pid}: vendor 副本与 sources.json 不一致（改过却没更新清单？）")
             self.assertTrue(sources[pid]["commit"])
+
+    def test_vendor_panel_matches_artifacts_sources(self):
+        """真发布版的 hy2 面板必须与 sources.json 的 artifacts 段一致，且带机器入口标记。"""
+        arts = kctldist.read_artifact_sources(os.path.join(ROOT, "vendor", "kctl"))
+        self.assertIn("hysteria2", arts, "sources.json 缺 artifacts 段（面板没登记来历）")
+        rows = {r["name"]: r for r in arts["hysteria2"]}
+        self.assertIn("hy2-panel-b.sh", rows)
+        path = os.path.join(ROOT, "vendor", "kctl", "hysteria2", "hy2-panel-b.sh")
+        self.assertTrue(os.path.isfile(path), path)
+        self.assertEqual(kctldist.sha256_file(path), rows["hy2-panel-b.sh"]["sha256"])
+        self.assertTrue(rows["hy2-panel-b.sh"]["commit"])
+        with open(path, "rb") as fh:
+            blob = fh.read()
+        self.assertIn(b"__HY2_JSON__", blob, "面板里没有机器入口标记 → kctl 调不动它")
+        proc = subprocess.run(["bash", "-n", path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr[:300])
+
+    def test_install_sh_logs_panel_state(self):
+        """install.sh 的逐核日志也要报附件，否则"kctl 在、面板缺"看起来像正常。"""
+        with open(os.path.join(ROOT, "install.sh"), encoding="utf-8") as fh:
+            sh = fh.read()
+        self.assertIn("artifacts", sh)
+        self.assertIn("附件 ${arts}", sh)
+
+    def test_sync_script_copies_the_panel(self):
+        with open(os.path.join(ROOT, "scripts", "sync_vendor_kctl.sh"),
+                  encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("hy2-panel-b.sh", src)
+        self.assertIn("ARTIFACTS=", src)
+        self.assertIn("artifacts", src)
 
     def test_vendor_scripts_are_valid_bash(self):
         for pid in kctldist.PROJECTS:
