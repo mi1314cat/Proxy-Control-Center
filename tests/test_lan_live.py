@@ -9,7 +9,7 @@
 
   * xray 的配置路径被 `xrayls.service` 的 `-confdir` 解析到 **空目录**
     （/root/catmi/xray/conf），页面显示"没有找到 xray 配置"，可进程正在
-    192.0.2.178:1080/10809 上监听（CC 实测，见 docs/15-...）；
+    192.0.2.20:1080/10809 上监听（CC 实测，见 docs/15-...）；
   * HY2 客户端根本没装（/root/catmi/hy2_client 不存在），但机器上有 hysteria
     二进制，老逻辑判成"已安装"。
 
@@ -37,12 +37,12 @@ ENV_KEYS = ("PCC_LAN_IP", "PCC_UNIT_DIR", "PCC_SINGBOX_CONF_DIR",
 XRAY_CONF = json.dumps({"inbounds": [
     {"protocol": "socks", "listen": "127.0.0.1", "port": 1080},
     {"protocol": "http", "listen": "127.0.0.1", "port": 10808},
-    {"protocol": "http", "listen": "192.0.2.178", "port": 10809},
+    {"protocol": "http", "listen": "192.0.2.20", "port": 10809},
     {"protocol": "dokodemo-door", "listen": "127.0.0.1", "port": 18085},
 ]})
 
 
-def _listener(port, host="192.0.2.178", process="xray", pid=4242,
+def _listener(port, host="192.0.2.20", process="xray", pid=4242,
               cgroup="", exe=""):
     return {"host": host, "port": port, "process": process, "pid": pid,
             "wildcard": host in ("0.0.0.0", "*", "::"), "local": f"{host}:{port}",
@@ -50,7 +50,7 @@ def _listener(port, host="192.0.2.178", process="xray", pid=4242,
 
 
 class _Base(unittest.TestCase):
-    LAN_IP = "192.0.2.178"
+    LAN_IP = "192.0.2.20"
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pcc-lanlive-")
@@ -175,7 +175,7 @@ class PriorityTest(_Base):
         return d
 
     def test_live_listener_beats_config(self):
-        """配置文件说 127.0.0.1:1080，真实监听是 192.0.2.178:1080 → 信 ss。"""
+        """配置文件说 127.0.0.1:1080，真实监听是 192.0.2.20:1080 → 信 ss。"""
         self._xray_setup()
         self.set_listeners([
             _listener(1080, cgroup="0::/system.slice/xray-client.service"),
@@ -269,7 +269,7 @@ class PriorityTest(_Base):
         e = lan.entry("mihomo")
         ports = [i["bind_port"] for i in e["inbounds"] if i.get("live")]
         self.assertEqual(ports, [7890])
-        self.assertIn("http://192.0.2.178:7890", e["lan_urls"])
+        self.assertIn("http://192.0.2.20:7890", e["lan_urls"])
 
     def test_singbox_clash_api_port_is_excluded(self):
         """CC 实测：clash_api.external_controller=0.0.0.0:19090 不是代理入口。"""
@@ -291,7 +291,7 @@ class PriorityTest(_Base):
         e = lan.entry("sing-box")
         ports = [i["bind_port"] for i in e["inbounds"] if i.get("live")]
         self.assertEqual(ports, [2080])
-        self.assertIn("socks5://192.0.2.178:2080", e["lan_urls"])
+        self.assertIn("socks5://192.0.2.20:2080", e["lan_urls"])
 
     def test_header_is_documented(self):
         self._xray_setup()

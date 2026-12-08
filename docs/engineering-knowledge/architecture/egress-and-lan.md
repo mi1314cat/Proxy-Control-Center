@@ -220,7 +220,7 @@ URL 还会用**局域网 IP 反连一次**（`tcp_probe`），连不通就标 `�
 |---|---|---|
 | mihomo | `*:7890`（mixed，`allow-lan: true`、`bind-address: '*'`） | 已对局域网开放 |
 | sing-box | `0.0.0.0:2080`（mixed inbound） | 已对局域网开放 |
-| xray | `192.0.2.178:1080`（socks）、`192.0.2.178:10809`（http） | 已对局域网开放 |
+| xray | `192.0.2.20:1080`（socks）、`192.0.2.20:10809`（http） | 已对局域网开放 |
 | **hysteria2** | **无**：`hysteria-client.service` 不存在、`/root/catmi/hy2_client/` 不存在、`/etc/hysteria` 不存在（只有服务端 `hysteria-server`，且 disabled） | **客户端未安装 → 没有 LAN 入口** |
 
 所以用户说的"HY2 也应该有局域网入口"在 CC 上的真实答案是：**先得有 HY2 客户端**，
@@ -284,7 +284,7 @@ ss -lntp | grep 26542                        # 自检：应当是 0.0.0.0:26542
 
 | 地址:端口 | 协议 | 来源文件 | 归类 |
 |---|---|---|---|
-| `0.0.0.0:2080` | mixed（TCP，socks+http 同口） | `/opt/sb-client/conf/00-mixed.json` | proxy → `http://192.0.2.178:2080`、`socks5://192.0.2.178:2080` |
+| `0.0.0.0:2080` | mixed（TCP，socks+http 同口） | `/opt/sb-client/conf/00-mixed.json` | proxy → `http://192.0.2.20:2080`、`socks5://192.0.2.20:2080` |
 | `0.0.0.0:19090` | clash_api 控制口 | `/opt/sb-client/conf/01-clash.json` | control（不是代理口，早已排除） |
 | `0.0.0.0:9293` | HTTP 配置分发（`sb-client-sub.service`，python3） | `/opt/sb-client/share-state/sub_server.py` | 分发链接，**不是**代理口 |
 
@@ -297,7 +297,7 @@ ss -lntp | grep 26542                        # 自检：应当是 0.0.0.0:26542
 
 所以 `/api/kernels/lan`（= `/api/client/lan`）里 sing-box 的条目**同时**包含：
 
-- `lan_urls` / `proxy_inbounds`：`http://192.0.2.178:2080`、`socks5://192.0.2.178:2080`；
+- `lan_urls` / `proxy_inbounds`：`http://192.0.2.20:2080`、`socks5://192.0.2.20:2080`；
 - `tun`：`present=true`、`label="TUN 模式（透明代理，作用于本机路由）"`、`what` / `affects`、
   `entries[]`（`origin=distribution`、`copyable=false`、`copy_url=""`），`copy_urls` 恒为 `[]`；
 - `lan_distributions[]`：两条链接（token 只给掩码），`tun_variant=true`；

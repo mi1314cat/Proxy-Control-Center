@@ -33,7 +33,7 @@
 | **A1** | **mihomo / xray 客户端订阅导入未接通** | 订阅功能对这两个内核"能预演、不能落地"，用户以为同步成功其实没应用 | 已改为**明确拒绝**（`stage=unsupported`）并解释原因，不会写错地方；但功能仍缺 |
 | **A2** | **RN 的 HY2 证书 2026-12-14 到期（约 10 天内）** | HY2 服务之后会不可用 | 你自管。续期链路是断的（无 certbot/acme.sh；cron 指向缺失的 `~/auto_cert_renewal.sh`；80 端口被 Docker nginx 占） |
 | **A3** | Xray 部署后"实际使用的证书"核验为空 | 无法确认部署用了哪张证书 | 脚本生成物里没有可读的证书路径；已记录为缺口 |
-| **A4** | Sing-box 部署时无法强制指定证书 | 你选的是 node-a，它实际用了 node-b | 已在 UI 明确提示"由它自己挑，PCC 事后核验"，**未解决**（需改 sing-box-core） |
+| **A4** | Sing-box 部署时无法强制指定证书 | 你选的是 node-a.example.com，它实际用了 node-b.example.com | 已在 UI 明确提示"由它自己挑，PCC 事后核验"，**未解决**（需改 sing-box-core） |
 | **A5** | 一键部署从未在"全新机器"上完整验证 | 未装内核时能否一键装好，未实测 | 安装动作是**交互式 PTY 菜单**，必须人工点；"一键安装缺失"实际是跳终端 |
 | **A6** | 订阅明文 token 只存哈希 | 链接丢了只能重新生成 | 已加「重新生成链接」按钮（一次性展示） |
 
@@ -119,7 +119,7 @@
 
 | # | 事项 | 为什么 | 建议形态 |
 |---|---|---|---|
-| S1 | `batch.sh` 不要无条件重置 `SB_BATCH_CERT_*` | PCC 无法强制指定证书（实测选了 node-a 它用 node-b） | 保留外部传入的证书变量，只有未设时才自行扫描 |
+| S1 | `batch.sh` 不要无条件重置 `SB_BATCH_CERT_*` | PCC 无法强制指定证书（实测选了 node-a.example.com 它用 node-b.example.com） | 保留外部传入的证书变量，只有未设时才自行扫描 |
 | S2 | （可选）`client.sh` 增加 `--json` 输出 | 便于结构化展示 | `client.sh list --json` |
 
 > sing-box 的其他能力已经够用：分片合并 ✔、`SB_SERVER_NAME` ✔、`client.sh` 17 个 argv ✔。

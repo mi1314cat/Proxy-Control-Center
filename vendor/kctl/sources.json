@@ -1,15 +1,15 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-08T09:45:49Z",
+  "generated_at": "2026-12-08T13:23:34Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray-core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "460339135fdb5c5eddc31f9b844d38ffd9f3c55b",
-      "commit_short": "4603391",
-      "commit_date": "2026-12-05T17:04:59+08:00",
-      "commit_subject": "fix(发布包): 客户端包按已清洗的树重打，包内不再含真实地址",
+      "commit": "a2d6bd6da9d391518a94ec288a5ea9ab5c37e5a8",
+      "commit_short": "a2d6bd6",
+      "commit_date": "2026-12-08T21:22:38+08:00",
+      "commit_subject": "fix(安全): 清除 README 与 check_libs.sh 中的用户真实网络信息",
       "path": "kctl.sh",
       "bytes": 21948,
       "sha256": "9739675555474f4d3b842da2580a3060714841b6027f62008e20d494d859c93c",
@@ -42,13 +42,13 @@
     "hysteria2": {
       "repo": "https://github.com/mi1314cat/hysteria2-core",
       "worktree": "kernel-projects/hysteria2-core",
-      "commit": "e3b5d98344af964f7863518d79ddd923df941231",
-      "commit_short": "e3b5d98",
-      "commit_date": "2026-12-08T17:45:14+08:00",
-      "commit_subject": "fix(kctl): 找面板的候选表去重 + 找不到时给准确路径（RN 报「/root/catmi/hy2/、/root/catmi/hy2/」像 bug）",
+      "commit": "5736454a8b34c853b37730e4e800b26b4c7afd9d",
+      "commit_short": "5736454",
+      "commit_date": "2026-12-08T21:17:42+08:00",
+      "commit_subject": "chore: 从仓库文件清除用户真实服务器信息（IP/域名/主机名/SSH 端口），只留文档占位符",
       "path": "kctl.sh",
-      "bytes": 416182,
-      "sha256": "bd772c375c705ba16c97a33b153eb445142f203c79fe03d4cfa757e12b3675f9",
+      "bytes": 416225,
+      "sha256": "90f2af18cdf8312c5e0fa530bc73472993ee299fdf1a98dd637ca4cae7e334e8",
       "schema": 1
     }
   },
@@ -57,14 +57,14 @@
       {
         "name": "hy2-panel-b.sh",
         "path": "hysteria2/hy2-panel-b.sh",
-        "bytes": 436139,
-        "sha256": "255d31590e8f4b4d3ad605d521140d0fe5f7fb9036dc50954892c4d30b08ec72",
+        "bytes": 436170,
+        "sha256": "2e786fb194407c2e29c76f4393aeab087a8dba129e35fc2303ca970bda58727a",
         "repo": "https://github.com/mi1314cat/hysteria2-core",
         "worktree": "kernel-projects/hysteria2-core",
-        "commit": "e3b5d98344af964f7863518d79ddd923df941231",
-        "commit_short": "e3b5d98",
-        "commit_date": "2026-12-08T17:45:14+08:00",
-        "commit_subject": "fix(kctl): 找面板的候选表去重 + 找不到时给准确路径（RN 报「/root/catmi/hy2/、/root/catmi/hy2/」像 bug）",
+        "commit": "5736454a8b34c853b37730e4e800b26b4c7afd9d",
+        "commit_short": "5736454",
+        "commit_date": "2026-12-08T21:17:42+08:00",
+        "commit_subject": "chore: 从仓库文件清除用户真实服务器信息（IP/域名/主机名/SSH 端口），只留文档占位符",
         "requires_marker": "__HY2_JSON__",
         "schema": 1
       }

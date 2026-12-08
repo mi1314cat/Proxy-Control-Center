@@ -72,7 +72,7 @@ SUB_UNIT = (
 
 
 class _Base(unittest.TestCase):
-    LAN_IP = "192.0.2.178"
+    LAN_IP = "192.0.2.20"
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pcc-lantun-")
@@ -186,7 +186,7 @@ class TunTests(_Base):
         os.environ["PCC_KERNEL_MIHOMO_DIR"] = os.path.join(self.tmp, "mihomo")
         e = lan.entry("mihomo")
         # 代理口照旧
-        self.assertIn("socks5://192.0.2.178:7890", e["lan_urls"])
+        self.assertIn("socks5://192.0.2.20:7890", e["lan_urls"])
         # TUN 段是虚拟网卡：出现在 tun 里，不进 inbounds
         self.assertTrue(e["has_tun"])
         self.assertEqual([r["kind"] for r in e["tun"]["entries"]], ["tun"])
@@ -236,8 +236,8 @@ class BothTests(_Base):
         e = lan.entry("sing-box")
         self.assertTrue(e["lan_open"])
         self.assertTrue(e["has_tun"])
-        self.assertEqual(e["lan_urls"], ["http://192.0.2.178:2080",
-                                         "socks5://192.0.2.178:2080"])
+        self.assertEqual(e["lan_urls"], ["http://192.0.2.20:2080",
+                                         "socks5://192.0.2.20:2080"])
         self.assertEqual([i["scheme"] for i in e["inbounds"]], ["mixed"])
         self.assertEqual(e["entries_by_kind"], {"proxy": 1, "tun": 1, "control": 0})
         # 两类互不污染：TUN 没有 URL，代理口不是虚拟网卡

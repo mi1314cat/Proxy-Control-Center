@@ -365,13 +365,13 @@ def singbox_fixture() -> FakeShell:
     f.files[f"{d}/conf/90-outbounds.json"] = (36318, out_text)
     subs = json.dumps({"subs": [
         {"id": "e5218e4e2730", "name": "ccs", "prefix": "ccs",
-         "url": "http://[2001:db8::2]:9443/share/e1f2031425364758697a8b9c0d1e2f30",
+         "url": "http://[2001:db8::c22]:9443/share/e1f2031425364758697a8b9c0d1e2f30",
          "kind": "self", "nodes": 16, "added_at": "2026-10-24T20:09:57+08:00"},
         {"id": "ed3c190cbee8", "name": "SB", "prefix": "SB",
-         "url": "http://[2001:db8::3]:9443/share/f102132435465768798a9b0c1d",
+         "url": "http://[2001:db8::2]:9443/share/f102132435465768798a9b0c1d",
          "kind": "self", "nodes": 32, "added_at": "2026-11-27T22:57:17+08:00"},
         {"id": "5d15446ee2f2", "name": "ds", "prefix": "ds",
-         "url": "http://[2001:db8::1]:9444/share/c1d2e3f405162738a9b7c5d3e1f2",
+         "url": "http://[2001:db8::128]:9444/share/c1d2e3f405162738a9b7c5d3e1f2",
          "kind": "self", "nodes": 48, "added_at": "2026-11-27T23:03:14+08:00"},
     ]}, ensure_ascii=False)
     f.files[f"{d}/subscriptions.json"] = (len(subs), subs)

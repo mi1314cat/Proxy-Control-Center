@@ -111,12 +111,12 @@ class TestSummaryEntry(unittest.TestCase):
         self.assertIn("ssh -N -L 8788:127.0.0.1:8788", out)
 
     def test_specific_lan_ip_is_used_verbatim(self):
-        out = self._summary("192.0.2.20",
+        out = self._summary("10.11.12.13",
                             env={"PCC_PUBLIC_IP": "203.0.113.9"})
         self.assertEqual(entry_line(out),
-                         "Web 入口 : http://192.0.2.20:8788（局域网可访问）")
+                         "Web 入口 : http://10.11.12.13:8788（局域网可访问）")
         self.assertEqual(listen_line(out),
-                         "监听地址 : 192.0.2.20:8788（局域网可访问）")
+                         "监听地址 : 10.11.12.13:8788（局域网可访问）")
 
     def test_specific_public_ip_is_used_verbatim(self):
         out = self._summary("203.0.113.7", allow_public=1,

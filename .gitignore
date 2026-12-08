@@ -32,5 +32,8 @@ agent.secret
 
 # note: web/dist IS committed on purpose so `install.sh` works without node.
 
-# 本地交接文档（含服务器信息，不上传）
+# --- 本地 / 私用文档（含服务器真实信息，一律不进仓库）---
+# 交接材料放仓库外，例如 /root/deepseek/handoff/HANDOFF.md；红线见 docs/00-repo-hygiene.md
 docs/HANDOFF.md
+**/*.local.md
+docs/local/

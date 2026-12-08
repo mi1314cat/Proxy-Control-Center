@@ -334,8 +334,8 @@ class TestAccessReport(Base):
         self.assertIn("仅本机", out)
 
     def test_lan_gives_lan_ip(self):
-        out = self._report(bind="192.0.2.10", scope="lan")
-        self.assertIn("http://192.0.2.10:8788", out)
+        out = self._report(bind="10.0.0.10", scope="lan")
+        self.assertIn("http://10.0.0.10:8788", out)
         self.assertIn("局域网", out)
         self.assertNotIn("ssh -N -L", out)
 
@@ -359,9 +359,9 @@ class TestAccessReport(Base):
         self.assertIn("Web 入口 : http://203.0.113.9:8788", p.stdout)
 
     def test_scope_from_env_wins(self):
-        out = self._report(bind="192.0.2.10", scope="public")
+        out = self._report(bind="10.0.0.10", scope="public")
         self.assertIn("公网地址", out)
-        self.assertIn("http://192.0.2.10:8788", out)
+        self.assertIn("http://10.0.0.10:8788", out)
 
     def test_access_host_override(self):
         out = self._report(bind="127.0.0.1", scope="loopback")

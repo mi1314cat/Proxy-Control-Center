@@ -475,7 +475,7 @@ def _empty_extras() -> dict:
 # 诚实回答：以前是 —— 而且因此错了两次（CC 实测证据见 docs/15-operation-log-...md）：
 #   * xray：`xrayls.service`（catmi 的包装单元，此时并没在跑）的 `-confdir` 把配置
 #     路径解析到 /root/catmi/xray/conf —— 那是个**空目录**，于是"没有找到 xray 配置"，
-#     可真实的 `xray-client` 正监听 192.0.2.178:1080/10809。配置兜底害的。
+#     可真实的 `xray-client` 正监听 192.0.2.20:1080/10809。配置兜底害的。
 #   * HY2：/root/catmi/hy2_client 不存在（客户端根本没装），但机器上有 hysteria
 #     二进制 → 老逻辑判成"已安装"，页面既没端口也没说"没装"。
 #

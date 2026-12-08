@@ -92,7 +92,7 @@ hysteria2 从 `listen`/`tls`/`obfs`/`auth`。
 
 ### 3.1 真的能走 CDN 的 4 条（依据：端口在回环上 + nginx 有回源 + 路径不 502）
 
-| 内核 | 节点 | 回环端口 | nginx 回源路径 | 实测 `https://example.com<path>` |
+| 内核 | 节点 | 回环端口 | nginx 回源路径 | 实测 `https://node-b.example.com<path>` |
 |---|---|---|---|---|
 | xray | `vless-xhttp-tls-25504` | 127.0.0.1:25504 | `/2375aa80957a`（`grpc_pass`） | 404（xhttp 对非 xhttp 请求的正常应答，**不是 502**） |
 | sing-box | `vless01-TLS-CDN` | 127.0.0.1:30029 | `/3c9a31bb`（ws） | 400（缺 Upgrade 头，正常） |
@@ -111,7 +111,7 @@ hysteria2 从 `listen`/`tls`/`obfs`/`auth`。
 | `/cdn-reality-31831` | `grpc://127.0.0.1:31831` | ❌ | 502 |
 | `/reality-cdn-31833` | `grpc://127.0.0.1:31833` | ❌ | 502 |
 
-证据链：nginx 配置里这四段是 `# >>> xray-core BEGIN/END example.com|<path> >>>` 自动生成块；
+证据链：nginx 配置里这四段是 `# >>> xray-core BEGIN/END node-b.example.com|<path> >>>` 自动生成块；
 而 xray 现在的 `conf/*.json` 里**没有任何 inbound 用 31827/31830/31831/31833**；
 `/root/catmi/xray/out/` 里却还留着这四条的**客户端配置**
 （`vless-xhttp-tls-31827.yaml`、`vless-xhttp-tls-31830-cdn-cdn.yaml`、
@@ -141,7 +141,7 @@ hysteria2 从 `listen`/`tls`/`obfs`/`auth`。
 level=error msg="Listener 🇺🇸 M-TUIC01-TLS listen err: parse certificate failed, maybe format error:
   tls: failed to find any PEM data in certificate input, or path error:
   path is not subpath of home directory or SAFE_PATHS:
-  /var/lib/proxy-control-center/certs/example.com/cert-example.com.crt
+  /var/lib/proxy-control-center/certs/node-b.example.com/cert-node-b.example.com.crt
   allowed paths: [/root/catmi/mihomo/conf]"
 ```
 

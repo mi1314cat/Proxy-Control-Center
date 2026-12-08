@@ -57,10 +57,10 @@ class TestNonInteractiveGate(unittest.TestCase):
 
     def test_pcc_bind_env_overrides(self):
         p = run_bash('parse_args --mode client --yes\nresolve_bind\n' + RESULT,
-                     env={"PCC_BIND": "192.0.2.20"})
+                     env={"PCC_BIND": "10.11.12.13"})
         self.assertEqual(p.returncode, 0, p.stderr)
         r = _result(p)
-        self.assertEqual(r["bind"], "192.0.2.20")
+        self.assertEqual(r["bind"], "10.11.12.13")
         self.assertEqual(r["scope"], "lan")
         self.assertIn("局域网内其它设备", p.stdout)
 
@@ -180,26 +180,26 @@ class TestInteractiveChoices(unittest.TestCase):
 
     def test_choice_2_lists_nics_and_binds_selected(self):
         override = ('detect_lan_addrs() { printf "%s\\n" '
-                    '"eth0 192.0.2.20" "ens3 10.0.0.7"; }\n')
+                    '"eth0 10.11.12.13" "ens3 10.0.0.7"; }\n')
         p = run_bash(override + "resolve_bind\n" + RESULT, stdin="2\n2\n", env=self.INTERACTIVE)
         self.assertEqual(p.returncode, 0, p.stderr)
         r = _result(p)
         self.assertEqual(r["bind"], "10.0.0.7")
         self.assertEqual(r["scope"], "lan")
         self.assertIn("检测到本机这些网卡地址", p.stdout)
-        self.assertIn("eth0  192.0.2.20", p.stdout)
+        self.assertIn("eth0  10.11.12.13", p.stdout)
         self.assertIn("ens3  10.0.0.7", p.stdout)
         self.assertIn("局域网内其它设备", p.stdout)
 
     def test_choice_2_default_is_first_address(self):
         override = ('detect_lan_addrs() { printf "%s\\n" '
-                    '"eth0 192.0.2.20" "ens3 10.0.0.7"; }\n')
+                    '"eth0 10.11.12.13" "ens3 10.0.0.7"; }\n')
         p = run_bash(override + "resolve_bind\n" + RESULT, stdin="2\n\n", env=self.INTERACTIVE)
-        self.assertEqual(_result(p)["bind"], "192.0.2.20")
+        self.assertEqual(_result(p)["bind"], "10.11.12.13")
 
     def test_choice_2_manual_entry(self):
         override = ('detect_lan_addrs() { printf "%s\\n" '
-                    '"eth0 192.0.2.20" "ens3 10.0.0.7"; }\n')
+                    '"eth0 10.11.12.13" "ens3 10.0.0.7"; }\n')
         p = run_bash(override + "resolve_bind\n" + RESULT,
                      stdin="2\n0\n172.20.5.5\n", env=self.INTERACTIVE)
         r = _result(p)
@@ -273,11 +273,11 @@ class TestInteractiveChoices(unittest.TestCase):
         self.assertEqual(_result(p)["scope"], "loopback")
 
     def test_explicit_lan_ip_does_not_ask_for_confirmation(self):
-        p = run_bash("parse_args --bind 192.0.2.20\nresolve_bind\n" + RESULT,
+        p = run_bash("parse_args --bind 10.11.12.13\nresolve_bind\n" + RESULT,
                      stdin="y\n", env=self.INTERACTIVE)
         self.assertEqual(p.returncode, 0, p.stderr)
         r = _result(p)
-        self.assertEqual(r["bind"], "192.0.2.20")
+        self.assertEqual(r["bind"], "10.11.12.13")
         self.assertEqual(r["scope"], "lan")
         self.assertIn("局域网内其它设备", p.stdout)
 
@@ -308,8 +308,8 @@ ROLE_LABEL="服务端 Web（Server）"; WANT_TLS=off; TLS_CERT=""
         self.assertIn("Nginx 反代或 SSH 隧道", out)
 
     def test_lan_entry_says_lan_reachable(self):
-        out = self._summary("192.0.2.20")
-        self.assertIn("Web 入口 : http://192.0.2.20:8788（局域网可访问）", out)
+        out = self._summary("10.11.12.13")
+        self.assertIn("Web 入口 : http://10.11.12.13:8788（局域网可访问）", out)
         self.assertIn("局域网内其它设备可直接访问", out)
         self.assertNotIn("（仅本机）", out)
 

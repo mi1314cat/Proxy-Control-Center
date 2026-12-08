@@ -1487,7 +1487,7 @@ _SS_TTL = 5.0
 
 
 def _split_endpoint(value: str) -> tuple[str, int]:
-    """``192.0.2.178:10809`` / ``*:7890`` / ``[::]:443`` / ``127.0.0.53%lo:53``。"""
+    """``192.0.2.20:10809`` / ``*:7890`` / ``[::]:443`` / ``127.0.0.53%lo:53``。"""
     text = (value or "").strip()
     if text.startswith("["):
         host, _, port = text.rpartition("]:")

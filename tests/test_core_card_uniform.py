@@ -97,7 +97,7 @@ CC_ROWS = """
       engine_version: 'v2.12.3', service_name: 'hysteria-client.service',
       service_status: 'active', node_count: 2, protocols: ['hysteria2'],
       unit: 'hysteria-client.service', enabled: true,
-      listen: 'socks5=192.0.2.178:26542;http=192.0.2.178:26543' },
+      listen: 'socks5=192.0.2.20:26542;http=192.0.2.20:26543' },
   ]
 """
 

@@ -50,7 +50,7 @@ def _fn_body(src: str, header: str) -> str:
 
 
 class _LanBase(unittest.TestCase):
-    LAN_IP = "192.0.2.178"
+    LAN_IP = "192.0.2.20"
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pcc-hy2lan-")
@@ -88,8 +88,8 @@ class OpenToLanGreenContract(_LanBase):
     def _open(self, payload=None, caps=None):
         payload = payload or {
             "ok": True, "code": "OK", "message": "已写入并确认生效: socks5=…",
-            "listen": {"socks5": "192.0.2.178:26542", "http": "192.0.2.178:26543"},
-            "lan_urls": ["http://192.0.2.178:26543", "socks5://192.0.2.178:26542"],
+            "listen": {"socks5": "192.0.2.20:26542", "http": "192.0.2.20:26543"},
+            "lan_urls": ["http://192.0.2.20:26543", "socks5://192.0.2.20:26542"],
             "changed": True, "restarted": True, "warning": "", "close_command": "…",
         }
         with mock.patch.object(lan.kernelcli, "capabilities",
@@ -103,15 +103,15 @@ class OpenToLanGreenContract(_LanBase):
         res, called = self._open()
         self.assertTrue(res["ok"])
         called.assert_called_once_with(
-            "hysteria2", "client", "lan", "--listen", "192.0.2.178:26542",
+            "hysteria2", "client", "lan", "--listen", "192.0.2.20:26542",
             "--proto", "both", timeout=180.0)
 
     def test_green_payload_has_what_the_ui_shows(self):
         res, _ = self._open()
         self.assertEqual(res["code"], "OK")
-        self.assertEqual(res["listen"]["socks5"], "192.0.2.178:26542")
-        self.assertEqual(res["primary"], "socks5://192.0.2.178:26542")
-        self.assertIn("http://192.0.2.178:26543", res["urls"])
+        self.assertEqual(res["listen"]["socks5"], "192.0.2.20:26542")
+        self.assertEqual(res["primary"], "socks5://192.0.2.20:26542")
+        self.assertIn("http://192.0.2.20:26543", res["urls"])
         self.assertTrue(res["restarted"])
         self.assertTrue(res["changed"])
         # 成功时**不许**再带"缺能力/请给命令"的字段（那正是黄色告警的来源）
@@ -120,7 +120,7 @@ class OpenToLanGreenContract(_LanBase):
 
     def test_default_target_is_lan_ip_plus_existing_socks_port(self):
         res, called = self._open()
-        self.assertEqual(res["target"], "192.0.2.178:26542")
+        self.assertEqual(res["target"], "192.0.2.20:26542")
         # 默认写具体局域网 IP（比 0.0.0.0 窄）→ 不需要 --allow-lan
         self.assertNotIn("--allow-lan", called.call_args[0])
 
@@ -135,7 +135,7 @@ class OpenToLanGreenContract(_LanBase):
 
     def test_wildcard_warning_is_passed_through(self):
         payload = {"ok": True, "code": "OK", "listen": {"socks5": "0.0.0.0:26542"},
-                   "lan_urls": ["socks5://192.0.2.178:26542"],
+                   "lan_urls": ["socks5://192.0.2.20:26542"],
                    "warning": "监听 0.0.0.0 = 代理暴露到整个局域网", "changed": True,
                    "restarted": True}
         res, _ = self._open(payload=payload)

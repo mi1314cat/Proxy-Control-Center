@@ -188,7 +188,7 @@ xray-client MainPID cmdline: bash /opt/xray-browser-dialer/scripts/run-xray.sh
 由 `run-xray.sh` 里的 `exec xray run -config "$OUT"` 决定），于是轮到 **`xrayls.service`
 的 `-confdir /root/catmi/xray/conf`** —— 那是个**空目录**；`_conf_files()` 返回空列表后，
 更后面的"xbd runtime 目录"兜底根本没机会执行，页面就显示「没有找到 xray 配置」。
-实际 `ss` 上 xray 正在 `192.0.2.178:1080/10809` 上监听。
+实际 `ss` 上 xray 正在 `192.0.2.20:1080/10809` 上监听。
 
 顺带发现两个口径问题（都已修）：只凭目录存在就把内核判成"已安装"（HY2 在 CC 上
 `/root/catmi/hy2_client` 不存在，却因为机器有 hysteria 二进制被判"已安装"）；
@@ -223,9 +223,9 @@ CC（客户端，`/tmp/oplog/cc_lan_final.txt`）：
 
 | 内核 | 主单元 | 排除的非代理口 | 页面显示 | 局域网 URL |
 | --- | --- | --- | --- | --- |
-| mihomo | mihomo-client.service | dns 1053；忽略 9090/27231/27232 | `*:7890 mixed` | `http/socks5://192.0.2.178:7890` |
-| sing-box | sb-client.service | clash_api 19090 | `0.0.0.0:2080 mixed` | `http/socks5://192.0.2.178:2080` |
-| xray | xray-client.service | api 18085；忽略 10889/10890/10998/10999 | `192.0.2.178:1080 socks5`、`192.0.2.178:10809 http`、`127.0.0.1:10808 http` | `socks5://192.0.2.178:1080`、`http://192.0.2.178:10809` |
+| mihomo | mihomo-client.service | dns 1053；忽略 9090/27231/27232 | `*:7890 mixed` | `http/socks5://192.0.2.20:7890` |
+| sing-box | sb-client.service | clash_api 19090 | `0.0.0.0:2080 mixed` | `http/socks5://192.0.2.20:2080` |
+| xray | xray-client.service | api 18085；忽略 10889/10890/10998/10999 | `192.0.2.20:1080 socks5`、`192.0.2.20:10809 http`、`127.0.0.1:10808 http` | `socks5://192.0.2.20:1080`、`http://192.0.2.20:10809` |
 | hysteria2 | （无单元/无目录/无监听） | — | 空 | 空（`installed=false`） |
 
 RN（服务端，`/tmp/oplog/rn_lan_api.txt`）：`GET /api/kernels/lan` 返回

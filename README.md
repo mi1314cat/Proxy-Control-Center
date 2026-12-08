@@ -76,7 +76,7 @@ bash install.sh --mode server --yes --port 8788 \
   --admin-user admin --admin-pass '你的强密码'
 
 # 绑定某块内网网卡（显式地址，不需要额外开关）
-PCC_BIND=192.0.2.10 bash install.sh --mode server --yes
+PCC_BIND=10.0.0.10 bash install.sh --mode server --yes
 
 # 公网监听：对外地址（0.0.0.0 / :: / 公网 IP）必须显式 --allow-public，
 # 否则安装器在写任何文件之前就拒绝

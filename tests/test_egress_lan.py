@@ -36,7 +36,7 @@ def _sha(path: str) -> str:
 
 
 class _Base(unittest.TestCase):
-    LAN_IP = "192.0.2.178"
+    LAN_IP = "192.0.2.20"
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pcc-lan-")
@@ -121,8 +121,8 @@ class Hysteria2Tests(_Base):
         self.kernel_dir("hysteria2", {"current.yaml": HY2_WILDCARD})
         e = lan.entry("hysteria2")
         self.assertTrue(e["lan_open"])
-        self.assertIn("socks5://192.0.2.178:26542", e["lan_urls"])
-        self.assertIn("http://192.0.2.178:26543", e["lan_urls"])
+        self.assertIn("socks5://192.0.2.20:26542", e["lan_urls"])
+        self.assertIn("http://192.0.2.20:26543", e["lan_urls"])
         self.assertTrue(all(e["lan_reachable"].values()))
         self.assertTrue(e["action"]["already_open"])
 
@@ -173,8 +173,8 @@ class Hysteria2Tests(_Base):
         self.assertTrue(act["available"])
         self.assertTrue(act["supported_by_kernel"])
         self.assertFalse(act["needs_kernel_support"])
-        self.assertEqual(act["listen_target"], "192.0.2.178:26542")
-        self.assertIn("client lan --listen 192.0.2.178:26542", act["kctl_command"])
+        self.assertEqual(act["listen_target"], "192.0.2.20:26542")
+        self.assertIn("client lan --listen 192.0.2.20:26542", act["kctl_command"])
         self.assertTrue(any("127.0.0.1:26542" in c for c in act["suggested_commands"]),
                         "必须给出怎么改回仅本机")
 
@@ -192,7 +192,7 @@ class Hysteria2Tests(_Base):
         self.kernel_dir("hysteria2", {"current.yaml": "http:\n  listen: 0.0.0.0:8443\n"})
         e = lan.entry("hysteria2")
         self.assertEqual([i["scheme"] for i in e["inbounds"]], ["http"])
-        self.assertEqual(e["lan_urls"], ["http://192.0.2.178:8443"])
+        self.assertEqual(e["lan_urls"], ["http://192.0.2.20:8443"])
 
     def test_config_without_inbound_says_so(self):
         self.kernel_dir("hysteria2", {"current.yaml": "server: example.com:443\n"})
@@ -208,8 +208,8 @@ class MihomoTests(_Base):
             "mixed-port: 7890\nallow-lan: true\nbind-address: '*'\n")})
         e = lan.entry("mihomo")
         self.assertTrue(e["lan_open"])
-        self.assertIn("http://192.0.2.178:7890", e["lan_urls"])
-        self.assertIn("socks5://192.0.2.178:7890", e["lan_urls"])
+        self.assertIn("http://192.0.2.20:7890", e["lan_urls"])
+        self.assertIn("socks5://192.0.2.20:7890", e["lan_urls"])
 
     def test_allow_lan_false_is_loopback(self):
         self.kernel_dir("mihomo", {"conf/config.yaml": (
@@ -232,7 +232,7 @@ class SingBoxTests(_Base):
         os.environ["PCC_SINGBOX_CONF_DIR"] = os.path.join(d, "conf")
         e = lan.entry("sing-box")
         self.assertTrue(e["lan_open"])
-        self.assertIn("socks5://192.0.2.178:2080", e["lan_urls"])
+        self.assertIn("socks5://192.0.2.20:2080", e["lan_urls"])
 
     def test_omitted_listen_means_all_interfaces(self):
         d = self.kernel_dir("sing-box", {"conf/00-mixed.json": json.dumps(
@@ -261,7 +261,7 @@ class XrayTests(_Base):
         scopes = {i["bind_port"]: i["scope"] for i in e["inbounds"]}
         self.assertEqual(scopes[1080], "wildcard")
         self.assertEqual(scopes[10808], "loopback")
-        self.assertEqual(e["lan_urls"], ["socks5://192.0.2.178:1080"])
+        self.assertEqual(e["lan_urls"], ["socks5://192.0.2.20:1080"])
 
 
 # ---------------------------------------------------------------- 4) 开放动作
@@ -294,10 +294,10 @@ class OpenToLanTests(_Base):
         self.kernel_dir("hysteria2", {"current.yaml": HY2_LOOPBACK})
         caps = {"commands": {"client.lan": {"supported": True, "options": ["--listen"]}}}
         payload = {"ok": True, "code": "OK", "message": "已写入并确认生效",
-                   "listen": {"socks5": "192.0.2.178:26542",
-                              "http": "192.0.2.178:26543"},
-                   "lan_urls": ["http://192.0.2.178:26543",
-                                "socks5://192.0.2.178:26542"],
+                   "listen": {"socks5": "192.0.2.20:26542",
+                              "http": "192.0.2.20:26543"},
+                   "lan_urls": ["http://192.0.2.20:26543",
+                                "socks5://192.0.2.20:26542"],
                    "changed": True, "restarted": True}
         with mock.patch.object(lan.kernelcli, "capabilities", return_value=caps), \
              mock.patch.object(lan.kernelcli, "call",
@@ -306,7 +306,7 @@ class OpenToLanTests(_Base):
             res = lan.open_to_lan("hysteria2")
         self.assertTrue(res["ok"])
         called.assert_called_once_with(
-            "hysteria2", "client", "lan", "--listen", "192.0.2.178:26542",
+            "hysteria2", "client", "lan", "--listen", "192.0.2.20:26542",
             "--proto", "both", timeout=180.0)
 
     def test_already_open_short_circuits(self):
