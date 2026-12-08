@@ -151,11 +151,11 @@ class LiteralBoldTests(unittest.TestCase):
         self.assertEqual(hard, {}, "硬门禁不能被欠账带偏")
         self.assertEqual(sum(len(v) for v in debt.values()), n)
 
-    def test_main_exit_codes_follow_strict_flag(self):
-        """默认只报欠账（退出 0）；`--strict` 时欠账也算失败。"""
+    def test_literal_bold_never_fails_the_gate(self):
+        """`**强调**` 由 ui.tsx 的 RichText 渲染成粗体，不再是缺陷：
+        无论有没有 `--strict`，只要硬违规为 0 就退出 0（只打印提醒）。"""
         self.assertEqual(self.mod.main(["prog"]), 0)
-        if self.mod.counts(self.mod.scan([WEB])).get("literal-bold", 0):
-            self.assertEqual(self.mod.main(["prog", "--strict"]), 1)
+        self.assertEqual(self.mod.main(["prog", "--strict"]), 0)
 
 
 

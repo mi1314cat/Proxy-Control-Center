@@ -104,9 +104,29 @@ class DensityScannerTests(unittest.TestCase):
         self.assertIsInstance(report["total"], int)
         self.assertLessEqual(len(report["files"]), 3)
         for row in report["files"]:
-            self.assertEqual(set(row), {"path", "hints", "small", "samples"})
+            self.assertEqual(set(row), {"path", "hints", "small", "kept", "samples"})
             self.assertTrue(row["path"].startswith("web" + os.sep + "src"))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeepMarkerTests(unittest.TestCase):
+    """关键告知可以常驻，但必须显式标出来（data-keep）。"""
+
+    def setUp(self):
+        import check_ui_density
+        self.mod = check_ui_density
+
+    def test_data_keep_is_not_counted_as_explanation(self):
+        fd, path = tempfile.mkstemp(suffix=".tsx")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write('<div data-keep className="text-[11px] text-faint">会断开当前连接，请确认后再继续操作。</div>\n')
+                fh.write('<p className="text-[11px] text-faint">这一段是解释性说明文字，应该收进标题旁的问号。</p>\n')
+            r = self.mod.scan_file(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(r["kept"], 1)
+        self.assertEqual(r["small"], 1)

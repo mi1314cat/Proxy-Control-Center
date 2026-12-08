@@ -24,7 +24,7 @@ import {
   MASK_PRESETS_FALLBACK, type AppearanceFull, type MaskPreset, type MaskPresetInfo,
 } from '../lib/theme'
 import { withBase } from '../lib/base'
-import { Badge, Card, CardHeader, Field, Spinner, Toggle, useToast } from './ui'
+import { Badge, Card, CardHeader, Field, Help, Spinner, Toggle, useToast } from './ui'
 
 const MODE_LABEL: Record<ThemeMode, string> = {
   light: '浅色',
@@ -294,8 +294,9 @@ export function AppearanceCard() {
             ))}
             {busy === 'mode' && <Spinner className="ml-1 mt-2" />}
           </div>
-          <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
-            这里是站点默认值；侧栏的月亮/太阳开关只覆盖当前浏览器（设备级）。
+          <div className="mt-1 flex items-center gap-1 text-[10.5px] text-faint">
+            站点默认值
+            <Help what="这里是站点默认主题。侧栏的月亮/太阳开关只覆盖当前浏览器这一台设备。" />
           </div>
         </div>
 
@@ -329,9 +330,9 @@ export function AppearanceCard() {
               <div className="flex items-center gap-1.5 text-[12px] font-medium">
                 <Eye size={12} className="text-accent" /> 登录页伪装
               </div>
-              <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
-                选一套预设就替换下面三段文案。目的是让**没登录的人**只看到一个普通内部
-                管理后台；管理页内部的术语不受影响。
+              <div className="mt-0.5 flex items-center gap-1 text-[10.5px] text-muted">
+                改的是没登录的人看到的那三句话
+                <Help what="选一套预设会替换下面三段文案，让**没登录的人**只看到一个普通内部管理后台；管理页内部的术语不受影响。" />
               </div>
             </div>
             <div className="flex items-center gap-2">

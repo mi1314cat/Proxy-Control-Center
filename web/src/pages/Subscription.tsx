@@ -6,7 +6,7 @@ import {
 import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL, type ChannelStatus, type SubscriptionRow } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Modal, PageHeader, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, Modal, PageHeader, Spinner, useToast } from '../components/ui'
 import ClientSubPanel from './ClientSubPanel'
 
 const STATE_LABEL: Record<string, string> = {
@@ -80,7 +80,7 @@ export default function Subscription() {
       <Modal open={!!rotated} onClose={() => setRotated(null)} title="新的订阅链接"
         footer={<button className="btn-primary btn-sm" onClick={() => setRotated(null)}>我已保存</button>}>
         <div className="space-y-2">
-          <div className="text-[11.5px] text-muted">
+          <div data-keep className="text-[11.5px] text-muted">
             这个链接只会显示这一次（服务端只存哈希）。请立刻复制到客户端。
           </div>
           <code className="block break-all rounded-lg border border-line bg-elevated px-3 py-2 font-mono text-[11.5px]">
@@ -92,10 +92,7 @@ export default function Subscription() {
       {publicBase && (
         <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
           当前对外地址：<code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10.5px]">{publicBase}</code>
-          <span className="ml-2 text-faint">
-            订阅链接应以它开头；若旧链接里是内网主机名（如 server-host），
-            请在「系统设置 → 对外地址」改好后新建订阅。
-          </span>
+          <Help what="订阅链接应以它开头。旧链接里若是内网主机名，先在「系统设置 → 对外地址」改好，再新建订阅。" />
         </div>
       )}
       <PageHeader
@@ -214,7 +211,7 @@ export default function Subscription() {
 
       <Modal open={!!justCreated} onClose={() => setJustCreated(null)} title="订阅已创建">
         <div className="space-y-3">
-          <div className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11.5px]">
+          <div data-keep className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11.5px]">
             完整链接只显示这一次。服务端只保存令牌哈希，无法再次还原。
           </div>
           <div className="code-block rounded-lg p-3">

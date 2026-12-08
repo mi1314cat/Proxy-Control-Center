@@ -40,6 +40,10 @@ SCAN_EXT = (".tsx",)
 #: 小字容器（class 里出现这些之一）
 SMALL_CLASS = re.compile(r"text-faint|text-\[10\.5px\]|text-\[11px\]|text-\[11\.5px\]")
 #: hint 属性
+#: 允许常驻的"关键告知"标记：装机时写一句"会断开当前连接"这种必须当场看见的提示，
+#: 用一个属性标出来，就不算"解释性小字堆砌"（用户偏好 #5：关键信息必须主动告知）。
+KEEP_ATTR = re.compile(r"data-keep\b")
+
 HINT_ATTR = re.compile(r'\bhint="([^"]{12,})"|hint=\{"([^"]{12,})"\}')
 #: 解释性文案：至少 12 个汉字，或含中文句末标点
 ZH = re.compile(r"[\u4e00-\u9fff]")
@@ -100,6 +104,22 @@ def _continuation(lines: list[str], start: int) -> tuple[str, list[int]]:
     return " ".join(buf), used
 
 
+def _kept(lines: list[str], lineno: int) -> bool:
+    """这一处小字是不是"关键告知"。
+
+    只认「同一个元素的起始行」：本行，或上一行且该行是尚未闭合的起始标签
+    （``<div`` / ``className=...`` 这种），避免把上一个元素的标记算到下一个元素上。
+    """
+    idx = lineno - 1
+    if 0 <= idx < len(lines) and KEEP_ATTR.search(lines[idx]):
+        return True
+    if idx - 1 >= 0 and KEEP_ATTR.search(lines[idx - 1]):
+        prev = lines[idx - 1]
+        if "</" not in prev:
+            return True
+    return False
+
+
 def scan_file(path: str) -> dict:
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -110,6 +130,7 @@ def scan_file(path: str) -> dict:
     help_from, help_to = _help_span(lines)
     hints = 0
     small = 0
+    kept = 0
     samples: list[str] = []
     seen: set[str] = set()      # 同一文件内同一段文字只计一次（不重复计数）
     consumed: set[int] = set()  # 已被上一段小字容器计入的续行（1 基）
@@ -134,8 +155,12 @@ def scan_file(path: str) -> dict:
             key = " ".join(tail.split())
             if key not in seen:
                 seen.add(key)
-                small += 1
-                samples.append(f"{i}: small · {key[:70]}")
+                if _kept(lines, i):
+                    kept += 1
+                    samples.append(f"{i}: keep · {key[:70]}")
+                else:
+                    small += 1
+                    samples.append(f"{i}: small · {key[:70]}")
             continue
         # 说明写在下一行（JSX 的常态）：跟着看最多 3 行
         extra, used = _continuation(lines, i - 1)
@@ -144,10 +169,14 @@ def scan_file(path: str) -> dict:
             key = " ".join(combined.split())
             if key not in seen:
                 seen.add(key)
-                small += 1
                 consumed.update(used)
-                samples.append(f"{i}: small · {key[:70]}")
-    return {"hints": hints, "small": small, "samples": samples}
+                if _kept(lines, i):
+                    kept += 1
+                    samples.append(f"{i}: keep · {key[:70]}")
+                else:
+                    small += 1
+                    samples.append(f"{i}: small · {key[:70]}")
+    return {"hints": hints, "small": small, "kept": kept, "samples": samples}
 
 
 def walk(roots: list[str]) -> list[str]:
@@ -174,10 +203,11 @@ def build_report(top: int = 0) -> dict:
         # hint= 已改为渲染成标题旁的「?」（点开才看），不再驻留占版面：
         # 它不计入"常驻小字"，单独报出来，避免把已经收好的也算成欠账。
         "total": sum(r["small"] for _, r in rows),
+        "kept": sum(r.get("kept", 0) for _, r in rows),
         "hints_hidden": sum(r["hints"] for _, r in rows),
         "files": [
             {"path": rel, "hints": r["hints"], "small": r["small"],
-             "samples": r["samples"][:6]}
+             "kept": r.get("kept", 0), "samples": r["samples"][:6]}
             for rel, r in rows
         ],
     }
@@ -187,7 +217,13 @@ def main(argv: list[str]) -> int:
     top = 0
     if "--top" in argv:
         top = int(argv[argv.index("--top") + 1])
+    # 每个文件最多列几条样例（整改时用 --samples 999 可以看全）
+    n_samples = 6
+    if "--samples" in argv:
+        n_samples = int(argv[argv.index("--samples") + 1])
     report = build_report(top)
+    for row in report["files"]:
+        row["samples"] = row["samples"][:n_samples]
     if "--json" in argv:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
@@ -196,8 +232,9 @@ def main(argv: list[str]) -> int:
         print(f"{n:>4}  {row['path']}  （小字 {row['small']} / 另有 hint {row['hints']} 已收进问号）")
         for s in row["samples"]:
             print(f"        {s}")
-    print(f"\n合计**常驻**小字 {report['total']} 条 / {len(report['files'])} 个文件"
-          f"；另有 {report['hints_hidden']} 条 hint 已收进问号（不计入常驻）。")
+    print(f"\n解释性常驻小字 {report['total']} 条 / {len(report['files'])} 个文件"
+          f"（欠账口径）；关键告知 {report['kept']} 条（data-keep，允许常驻）；"
+          f"另有 {report['hints_hidden']} 条 hint 已收进问号。")
     return 0
 
 

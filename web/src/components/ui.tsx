@@ -249,6 +249,26 @@ export interface HelpSpec {
   source?: string
 }
 
+/** 把文案里的 `**强调**` 渲染成真正的粗体。
+ *
+ *  历史包袱：大量说明文字是照内核文档抄来的，里面带着 Markdown 的 `**xxx**`。
+ *  以前这些字符串被直接塞进 <p>，用户看到的是字面星号。这里做一个最小渲染器，
+ *  只认 `**…**` 一种记号——够用、不用引入 Markdown 依赖、也不会把用户数据当 HTML。
+ */
+export function RichText({ text, className }: { text?: string; className?: string }) {
+  if (!text) return null
+  const parts = String(text).split(/(\*\*[^*]+\*\*)/g)
+  return (
+    <span className={className}>
+      {parts.map((part, i) =>
+        part.length > 4 && part.startsWith('**') && part.endsWith('**')
+          ? <b key={i} className="font-semibold text-ink">{part.slice(2, -2)}</b>
+          : <React.Fragment key={i}>{part}</React.Fragment>,
+      )}
+    </span>
+  )
+}
+
 export function Help({ name, what, when, risk, source }: HelpSpec) {
   const [open, setOpen] = useState(false)
   const label = name || '说明'
@@ -269,17 +289,17 @@ export function Help({ name, what, when, risk, source }: HelpSpec) {
           <span className="flex items-center gap-2"><Info size={13} className="text-accent" /> {label}</span>
         } footer={<button className="btn-primary btn-sm" onClick={() => setOpen(false)}>知道了</button>}>
           <div className="space-y-3 text-[12px] leading-relaxed">
-            <p className="text-muted">{what}</p>
+            <p className="text-muted"><RichText text={what} /></p>
             {when && (
               <section>
                 <div className="mb-1 text-[11px] font-semibold text-warn">注意</div>
-                <p className="text-muted">{when}</p>
+                <p className="text-muted"><RichText text={when} /></p>
               </section>
             )}
             {risk && (
               <section className="rounded-lg border border-danger/25 bg-danger-soft/40 px-2.5 py-2">
                 <div className="mb-1 text-[11px] font-semibold text-danger">风险</div>
-                <p className="text-muted">{risk}</p>
+                <p className="text-muted"><RichText text={risk} /></p>
               </section>
             )}
             {source && (
