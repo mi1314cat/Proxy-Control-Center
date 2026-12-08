@@ -104,8 +104,9 @@ class ThreeBlocksTest(unittest.TestCase):
         self.assertIn("更新 PCC", b)
         self.assertIn("不影响内核", b)
         self.assertIn("PCC 控制台", b)
-        # 三块互不替代这句话要有
-        self.assertIn("这三块互不替代", b)
+        # 「三块互不替代」的常驻说明已按文案整改撤掉：口径改由三块各自的定位 + ③ 明说「与上面两者完全分开」
+        for scope in ("内核本体（", "PCC 调用内核的适配层", "与上面两者完全分开"):
+            self.assertIn(scope, b, scope)
 
     def test_redistribute_and_pcc_update_are_command_specs(self):
         """②③ 在网页里没有写入口 → 不装假按钮，给"要在机器上执行"的命令说明。"""
@@ -234,7 +235,11 @@ class DedupeTest(unittest.TestCase):
         svc = _block(self.src, "function ServiceTab(")
         self.assertIn("excludeQuickVerbs(actions)", svc, )
         self.assertNotIn("const svc = actions\n", svc)
-        self.assertIn("这里不再重复", svc)
+        # 旧版那句「这里不再重复」的说明框已按文案整改撤掉；口径改由代码本身钉住：
+        # 这一页渲染的必须是**过滤后**的列表（渲染 actions 就等于把顶部条的动作又摆一遍）
+        self.assertIn("svc.map(", svc)
+        self.assertNotIn("actions.map(", svc)
+        self.assertIn("不再重复", svc)
 
     def test_overview_no_longer_has_a_service_action_card(self):
         ov = _block(self.src, "function OverviewTab(")

@@ -522,7 +522,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
                   </button>
                 </div>
               ) : (
-                <span className="flex items-center gap-1 text-[11px] text-faint"
+                <span data-keep className="flex items-center gap-1 text-[11px] text-faint"
                   title="未安装，且清单里没有登记该角色的安装动作；只能用内核自己的脚本/菜单装">
                   <CircleSlash size={12} /> 未安装 · 无网页安装入口
                 </span>

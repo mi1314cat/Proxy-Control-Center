@@ -16,7 +16,7 @@ import {
 } from '../lib/coreCards'
 import { consoleUrl } from '../lib/consoleNav'
 import {
-  Badge, Card, CardHeader, EmptyState, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
+  Badge, Card, CardHeader, EmptyState, Help, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
 } from '../components/ui'
 
 /** 「内核管理」页。
@@ -226,6 +226,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
       {/* 状态条：四核全景一句话（全部已安装时明确说"全部已安装"，不留白） */}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px]">
         <span className="text-muted">本机内核</span>
+        <Help what="卡片上的「服务状态：」一律是本机 systemd 的读数（运行中（正常）/ 未运行），只是读数、不需要处理。" />
         <Badge tone={missing.length ? 'warn' : 'ok'} dot>{summary}</Badge>
         {missing.length > 0 && (
           <Link to="/setup" className="ml-auto flex items-center gap-1 font-medium text-accent-ink">
@@ -234,11 +235,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
         )}
       </div>
 
-      {/* 读数口径：四核通用的一句话，不再只挂在某一张卡上（见 tests/test_core_card_uniform.py） */}
-      <div className="text-[10.5px] leading-relaxed text-faint">
-        卡片上的「服务状态：」一律是本机 systemd 的读数（运行中（正常）/ 未运行），
-        只是读数、不需要处理；四张卡用同一套模板，内核之间的差异只体现在语义徽标上。
-      </div>
+
 
       {/* 四个内核：**不按 installed 过滤**，一张都不能少；
           四张卡**同一个模板**（字段由 CORE_CARD_FIELDS 决定，差异只走语义徽标）。 */}
@@ -276,7 +273,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
               </div>
 
               {c.needsAttention && (
-                <div className="mt-2 rounded-md border border-danger/30 bg-danger-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-danger"
+                <div data-keep className="mt-2 rounded-md border border-danger/30 bg-danger-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-danger"
                   title={c.healthReason || '安装不完整：缺单元/二进制/安装目录中的至少一件'}>
                   <AlertTriangle size={11} className="mr-1 inline" />
                   {c.healthReason || (c.stateHealth === 'failed'
@@ -314,9 +311,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[3]]}</div>
                   {/* 状态读数的口径说明在**页面级**只写一次（见上面那句），
                       卡片里只把这个读数放到 hover 上，不逐卡重复同一段话。 */}
-                  <div className={clsx(c.needsAttention
-                    ? 'text-danger'
-                    : (c.installed ? (c.running ? 'text-ok' : 'text-warn') : 'text-faint'))}
+                  <div data-keep className={clsx(c.needsAttention ? 'text-danger' : (c.installed ? (c.running ? 'text-ok' : 'text-warn') : 'text-faint'))}
                     title={c.needsAttention
                       ? (c.healthReason || '这套安装不完整/失败：需要清理残留或重新安装')
                       : (c.installed

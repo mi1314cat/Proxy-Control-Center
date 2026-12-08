@@ -837,9 +837,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
               onClick={() => void generateClientConfig(revealCreds)}>
               {genBusy ? <Spinner /> : <Wand2 size={12} />} 生成
             </button>
-            <span className="text-[10.5px] leading-relaxed text-faint">
-              「生成」只读：不写任何文件、不重启任何服务（真正下发到本机在下面的「高级」里）。
-            </span>
+            <Help name="「生成」只做预览"
+              what="只生成这份 client-relay.yaml 供复制/下载：不写任何文件、不重启任何服务。真正下发到本机在「高级 → 3. 应用」里。" />
             {pickNodeInfo && (
               <span className="flex flex-wrap items-center gap-1">
                 <Badge tone={pickNodeInfo.active ? 'ok' : 'neutral'}>
@@ -861,8 +860,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
 
           {/* 「认识这三点」：默认折叠，3 行内回答用户的三个疑问 */}
           <details className="rounded-lg border border-accent/25 bg-accent-soft/20 px-2.5 py-2">
-            <summary className="cursor-pointer text-[11.5px] font-medium">
-              认识这三点（默认折叠）：生成什么 / 要不要新增节点 / 两套密码
+            <summary className="cursor-pointer font-medium">
+              认识这三点：生成什么 / 要不要新增节点 / 两套密码
             </summary>
             <ol className="mt-1 space-y-1 text-[11px] leading-relaxed text-muted">
               <li>
@@ -922,7 +921,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated/40 px-2.5 py-1.5">
-              <span className="text-[11px] font-medium">凭据</span>
+              <span className="font-medium">凭据</span>
               {client.contains_credentials
                 ? <Badge tone="warn" dot>含完整凭据（auth / obfs），别外发</Badge>
                 : <Badge tone="neutral" dot>已脱敏（只显示前缀）</Badge>}
@@ -984,11 +983,9 @@ export function Hy2RelayWizard({ view, onChanged }: {
           手动改中继服务端 / 多映射 / UDP / 端口跳跃 / 直接下发到本机（唯一会重启的一步）。
           首屏不展开：用户第一次用只需要上面那三件事。 */}
       <details className="rounded-xl border border-line bg-elevated/30 px-3 py-2">
-        <summary className="cursor-pointer text-[11.5px] font-medium">
-          高级（默认折叠）：手动改中继服务端 / 多映射 / UDP / 端口跳跃 / 直接下发到本机
-          <span className="ml-1 font-normal text-faint">
-            这一步才会写文件、重启中继客户端；平时不用展开
-          </span>
+        <summary className="cursor-pointer font-medium">
+          高级：手动改中继服务端 / 多映射 / UDP / 端口跳跃 / 直接下发到本机
+          <span data-keep className="ml-1 font-normal text-warn">这一步才会写文件、重启中继客户端</span>
         </summary>
         <div className="mt-2 space-y-3">
       {/* ------------------------------ 拓扑图（最容易搞错的那件事先讲） */}
@@ -1032,8 +1029,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
 
         {/* 「这是什么」——默认折叠：不占版面，但用户一问"两套密码怎么填"就能在这里看到答案 */}
         <details className="mt-2 rounded-lg border border-line bg-surface px-2.5 py-2">
-          <summary className="cursor-pointer text-[11.5px] font-medium">
-            这是什么？（默认折叠：两套认证，但客户端只在最外层填一次）
+          <summary className="cursor-pointer font-medium">
+            这是什么？两套认证，但客户端只在最外层填一次
           </summary>
           <div className="mt-1 space-y-1 text-[11px] leading-relaxed text-muted">
             <div>
@@ -1112,10 +1109,9 @@ export function Hy2RelayWizard({ view, onChanged }: {
               </div>
             )}
             {((srvResult || srv)?.fallback?.used ?? false) && (
-              <div className="rounded-lg border border-line bg-elevated/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+              <div className="rounded-lg border border-line bg-elevated/50 px-2.5 py-2 leading-relaxed text-muted">
                 现在没有 relay-server.conf，展示的是<b>回退值</b>（本机 default 节点）：
                 <span className="ml-1 font-mono">{(srvResult || srv)?.fallback?.source || '—'}</span>
-                —— 这正是以前第 1 步"一片空白"的根因（内核那时没有写 relay-server.conf 的命令）。
               </div>
             )}
 
@@ -1141,7 +1137,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
                     onChange={(e) => setFAddr(e.target.value)} />
                 </Field>
                 <Field label="认证密码" hint="留空 = 不改（内核会保留原值）">
-                  <input className="input h-8 w-full font-mono text-[11.5px]" value={fAuth}
+                  <input className="input h-8 w-full font-mono" value={fAuth}
                     type="password" autoComplete="new-password"
                     placeholder={((srvResult || srv)?.auth_set) ? '已设置：留空保持不变' : 'Hysteria2 节点的 auth 密码'}
                     onChange={(e) => setFAuth(e.target.value)} />
@@ -1214,9 +1210,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
                       写前备份：<span className="font-mono">{srvResult.backup}</span>
                     </div>
                   )}
-                  <div className="mt-1 text-[11px] text-warn">
-                    ⚠ 只改了文件，<b>还没生效</b>：必须去第 3 步点「应用」重新生成 client-relay.yaml
-                    并重启中继客户端（{srvResult.service?.unit || 'hysteria-relayclient.service'}）。
+                  <div data-keep className="mt-1 text-[11px] leading-relaxed text-warn">
+                    ⚠ 只改了文件，<b>还没生效</b>：必须去第 3 步点「应用」重新生成 client-relay.yaml 并重启中继客户端（{srvResult.service?.unit || 'hysteria-relayclient.service'}）。
                   </div>
                 </div>
               )}
@@ -1241,9 +1236,6 @@ export function Hy2RelayWizard({ view, onChanged }: {
                     </button>
                   </div>
                 </Field>
-                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
-                  服务端走 UDP（QUIC），所以这里只能证明「去程包已发出」，不代表一定通。
-                </div>
               </div>
             </div>
 
@@ -1281,10 +1273,6 @@ export function Hy2RelayWizard({ view, onChanged }: {
                     </>
                   )}
                 </div>
-                <div className="mt-1 text-[10.5px] leading-relaxed text-faint">
-                  摘要来自 kctl server nodes（只报"有没有设"，不显示密码）；生成配置时
-                  obfs / ECH / 端口跳跃都会从这个节点的 yaml 抄进 client-relay.yaml。
-                </div>
               </div>
             )}
 
@@ -1320,9 +1308,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
               <div className="flex flex-wrap items-center gap-1.5">
                 <Lightbulb size={12} className="text-accent" />
                 <span className="text-[11.5px] font-semibold">用我的场景生成配置</span>
-                <span className="text-[10.5px] text-faint">
-                  回答 3 个问题，直接得到「客户端上该填的本地端口 + 远端地址」
-                </span>
+                <span className="text-[10.5px] text-faint">3 个问题 → 该填的值</span>
                 <button className="btn-ghost btn-sm ml-auto" onClick={() => setScOpen((v) => !v)}>
                   {scOpen ? '收起' : '展开'}
                 </button>
@@ -1485,7 +1471,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
               <div className="mb-2 flex items-center gap-1.5">
                 <Plus size={12} className="text-accent" />
                 <span className="text-[11.5px] font-medium">添加一行</span>
-                <span className="text-[10.5px] text-faint">只写 relay.conf，不重启；写完记得点「应用」</span>
+                <span className="text-[10.5px] text-faint">只写 relay.conf，不重启</span>
               </div>
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <Field label={<span className="flex items-center gap-1">
@@ -1526,9 +1512,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
                 </div>
               </div>
               {!canAdd && (
-                <div className="mt-1.5 text-[10.5px] leading-relaxed text-warn">
-                  添加已置灰：{ops?.reason || '这台机器上的 kctl 没有 mapping add'}
-                </div>
+                <div data-keep className="mt-1.5 text-[10.5px] leading-relaxed text-warn">添加已置灰：{ops?.reason || '这台机器上的 kctl 没有 mapping add'}</div>
               )}
               {formErr && (
                 <div className="mt-1.5 rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-1.5 text-[11px] leading-relaxed text-danger">
@@ -1543,7 +1527,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
             </div>
 
             <div className="flex items-center justify-between">
-              <div className="text-[11px] text-faint">
+              <div className="text-muted">
                 共 {mappings.length} 条 · 已写入配置 {data.applied_count ?? 0} 条
                 {data.pending_apply ? ` · 还有 ${data.pending_count ?? 0} 条没应用` : ''}
               </div>
@@ -1575,9 +1559,8 @@ export function Hy2RelayWizard({ view, onChanged }: {
             </div>
 
             {mappings.length === 0 && (
-              <div className="rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11.5px] leading-relaxed text-muted">
-                现在 <b>0 条映射</b>：点「应用」= 停止并 disable 中继客户端（删完最后一条时的正确终态，
-                不是错误）。
+              <div data-keep className="rounded-lg border border-line bg-elevated px-2.5 py-2 text-[11.5px] leading-relaxed text-muted">
+                现在 <b>0 条映射</b>：点「应用」= 停止并 disable 中继客户端（删完最后一条时的正确终态，不是错误）。
               </div>
             )}
 
@@ -1589,15 +1572,11 @@ export function Hy2RelayWizard({ view, onChanged }: {
                 onClick={() => void applyNow()}>
                 {busy === 'apply' ? <Spinner /> : <Zap size={12} />} 应用
               </button>
-              <span className="text-[10.5px] leading-relaxed text-faint">
-                成功判据不是 systemctl 返回码：要轮询到 active + running + MainPID≠0 并稳定 1.5s。
-              </span>
+              <Help name="应用成功是怎么判定的"
+                what="不看 systemctl 返回码：要轮询到 active + running + MainPID≠0 并稳定 1.5s 才算成功。" />
             </div>
             {!canApply && (
-              <div className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-2 text-[11px] leading-relaxed text-warn">
-                应用已置灰：{wizard?.apply_blocked_reason || ops?.reason
-                  || '条件不满足（看向导第 1/2 步）'}
-              </div>
+              <div data-keep className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-2 text-[11px] leading-relaxed text-warn">应用已置灰：{wizard?.apply_blocked_reason || ops?.reason || '条件不满足（看向导第 1/2 步）'}</div>
             )}
             {applyErr && (
               <div className="rounded-lg border border-danger/25 bg-danger-soft px-2.5 py-2 text-[11px] text-danger">
@@ -1609,9 +1588,10 @@ export function Hy2RelayWizard({ view, onChanged }: {
 
             <div className="flex items-center justify-between">
               <button className="btn-outline btn-sm" onClick={() => goStep(2)}>上一步</button>
-              <span className="text-[10.5px] text-faint">
-                想改中继服务端（连哪台 Hysteria2）？回到第 1 步在表单里改并保存，再点「应用」生效
-                （也可在控制台面板 2 → 9 → 5 操作）
+              <span className="flex items-center gap-1 text-muted">
+                改服务端：第 1 步改 → 「应用」
+                <Help name="想改中继服务端"
+                  what="回到第 1 步在表单里改并保存，再点「应用」生效（也可在控制台面板 2 → 9 → 5 操作）。" />
               </span>
             </div>
           </div>
@@ -1741,7 +1721,7 @@ function ApplyOutcome({ outcome }: { outcome: RelayApplyResult }) {
         : tone === 'warn' ? 'border-warn/25 bg-warn-soft' : 'border-danger/25 bg-danger-soft')}>
       <div className="flex flex-wrap items-center gap-1.5">
         <Badge tone={tone} dot>{outcome.state_label}</Badge>
-        <span className="font-mono text-[10.5px] opacity-70">{outcome.code}</span>
+        <span className="font-mono opacity-70">{outcome.code}</span>
         {outcome.applied && <Badge tone="ok">已下发</Badge>}
         {outcome.restarted && <Badge tone="ok">已重启</Badge>}
         {outcome.stopped && <Badge tone="warn">已停止（0 条映射）</Badge>}

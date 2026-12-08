@@ -37,7 +37,7 @@ const DOT: Record<string, string> = {
 /** 详情里的一行：`键：值`（长值自动换行，不撑破布局）。 */
 function EvidenceList({ ev }: { ev: Record<string, unknown> }) {
   const rows = evidenceRows(ev)
-  if (!rows.length) return <div className="text-[11px] text-faint">内核没有给出原始证据。</div>
+  if (!rows.length) return <div data-keep className="text-[11px] text-faint">内核没有给出原始证据。</div>
   return (
     <div className="grid gap-x-3 gap-y-0.5 rounded-lg border border-line bg-elevated/60 px-2 py-1.5 font-mono text-[10.5px] leading-relaxed">
       {rows.map((r) => (
@@ -80,8 +80,7 @@ function FixBlock({ check, onDone }: { check: DoctorCheck; onDone: () => void })
   if (check.level === 'unknown') {
     // 防呆硬约束：unknown 不给修复按钮，只给"先去这里看"
     return (
-      <div className="rounded-lg border border-line bg-elevated/50 px-2 py-1.5 text-[11px] leading-relaxed text-muted">
-        这一项**读不到状态**，所以 PCC 不提供修复按钮（乱修比不修更糟）。
+      <div data-keep className="rounded-lg border border-line bg-elevated/50 px-2 py-1.5 text-[11px] leading-relaxed text-muted">这一项**读不到状态**，所以 PCC 不提供修复按钮（乱修比不修更糟）。
         {fix?.hint ? <div className="mt-0.5">先确认：{fix.hint}</div> : null}
         <div className="mt-0.5">
           先去这里看：<span className="font-mono text-[10.5px] text-info">{fix?.look_at || check.docs}</span>
@@ -91,8 +90,7 @@ function FixBlock({ check, onDone }: { check: DoctorCheck; onDone: () => void })
   }
   if (!canRun && !canCopy) {
     return (
-      <div className="rounded-lg border border-line bg-elevated/50 px-2 py-1.5 text-[11px] leading-relaxed text-muted">
-        这一项没有可自动执行的修复：{fix?.hint || '按上面的说明手工处理。'}
+      <div data-keep className="rounded-lg border border-line bg-elevated/50 px-2 py-1.5 text-[11px] leading-relaxed text-muted">这一项没有可自动执行的修复：{fix?.hint || '按上面的说明手工处理。'}
         {fix?.look_at ? (
           <div className="mt-0.5">先去这里看：<span className="font-mono text-[10.5px] text-info">{fix.look_at}</span></div>
         ) : null}
@@ -112,7 +110,6 @@ function FixBlock({ check, onDone }: { check: DoctorCheck; onDone: () => void })
             <Wrench size={11} /> 查看修复命令
           </button>
         ) : null}
-        <span className="text-[10.5px] text-faint">不会自动执行；点开先看影响预览</span>
       </div>
       <div className="mt-1 text-[11px] leading-relaxed text-muted">影响：{fix.impact || '—'}</div>
       {fix.why_no_dispatch ? (
@@ -135,12 +132,11 @@ function FixBlock({ check, onDone }: { check: DoctorCheck; onDone: () => void })
         </>}>
         <div className="space-y-2 text-[12px] leading-relaxed">
           <div className="rounded-lg border border-line bg-elevated px-2.5 py-2">
-            <div className="text-[11px] text-faint">会执行什么（就这一条，不做别的）</div>
-            <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-[10.5px] text-ink">
+            <div data-keep className="text-[11px] text-faint">会执行什么（就这一条，不做别的）</div>
+            <pre data-keep className="mt-1 whitespace-pre-wrap break-all font-mono text-[10.5px] text-ink">以下是内核返回的等价命令：
               {canRun && fix.dispatch
                 ? `${fix.dispatch.method} ${fix.dispatch.path}\n${JSON.stringify(fix.dispatch.body)}\n# 等价的命令行：${fix.command || '（内核没给命令文本）'}`
-                : fix.command || '（没有命令）'}
-            </pre>
+                : fix.command || '（没有命令）'}</pre>
           </div>
           <div className="rounded-lg border border-line bg-elevated px-2.5 py-2">
             <div className="text-[11px] text-faint">影响预览</div>
@@ -247,14 +243,13 @@ export function Hy2Doctor() {
           <Stethoscope size={12} /> 体检
         </button>
         {/* 体检范围：让"这次到底查的是哪个节点"一眼可见（点击可展开换节点） */}
-        <span className="text-[11px] text-muted" title="体检范围跟着「节点」Tab 里选中的节点走">
+        <span data-keep className="text-[11px] text-muted" title="体检范围跟着「节点」Tab 里选中的节点走">
           当前体检范围：<b className="text-ink">{focus || (scopeText || '整机（自动取首个运行中的节点）')}</b>
         </span>
         {loading ? <span className="flex items-center gap-1 text-[11.5px] text-muted"><Spinner /> 正在体检…</span>
           : error ? <span className="text-[11.5px] text-danger">体检失败：{error}</span>
             : view ? (
-              <span className="flex items-center gap-1.5 text-[11.5px]"
-                title={view.all_ok ? `${total} 项全部正常` : '点「体检」看是哪几项'}>
+              <span data-keep className="flex items-center gap-1.5 text-[11.5px]" title={view.all_ok ? `${total} 项全部正常` : '点「体检」看是哪几项'}>
                 <span className={clsx('h-1.5 w-1.5 rounded-full', DOT[tone])} />
                 <span className={tone === 'bad' ? 'text-danger' : tone === 'warn' ? 'text-warn'
                   : tone === 'ok' ? 'text-ok' : 'text-muted'}>
@@ -262,7 +257,7 @@ export function Hy2Doctor() {
                 </span>
               </span>
             ) : (
-              <span className="text-[11.5px] text-faint">点一下就知道这台机器哪里不对（只读，不会自动修）</span>
+              <span data-keep className="text-[11.5px] text-faint">点一下就知道这台机器哪里不对（只读，不会自动修）</span>
             )}
         <span className="ml-auto text-[10.5px] text-faint">体检只读 · 未知≠正常</span>
       </div>
@@ -275,8 +270,7 @@ export function Hy2Doctor() {
         <Stethoscope size={14} className="text-muted" />
         <span className="text-[12.5px] font-semibold">Hysteria2 体检</span>
         {/* 体检范围单独一行、字号够大：这是"结论到底是针对谁的"的前提 */}
-        <span className="rounded border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[11px] text-accent-ink"
-          title="范围 = 你在「节点」Tab 选中的节点；没选时后端取首个运行中的节点">
+        <span data-keep className="rounded border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[11px] text-accent-ink" title="范围 = 你在「节点」Tab 选中的节点；没选时后端取首个运行中的节点">
           当前体检范围：<b>{scopeText || '（还没体检）'}</b>
         </span>
         {focus ? (
@@ -316,22 +310,18 @@ export function Hy2Doctor() {
           <div className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] leading-relaxed text-warn">
             <div className="font-medium">这台机器上没法做体检（不是"一切正常"）</div>
             <div className="mt-0.5">{view.reason || 'kctl 不可用或版本旧。'}</div>
-            <div className="mt-1 text-[10.5px] text-muted">
-              PCC 不会自己去读 systemd / ss / /etc/hysteria 顶替内核做检查：那会变成第二套真相。
-            </div>
+
           </div>
         ) : null}
         {view?.available && view.partial && !view.checks.length ? (
-          <div className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] text-warn">
-            {view.reason || '内核返回的体检数据不完整，这次什么也不能断言。'}
+          <div data-keep className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] text-warn">{view.reason || '内核返回的体检数据不完整，这次什么也不能断言。'}
           </div>
         ) : null}
 
         {view?.scope?.note ? <div className="text-[10.5px] text-faint">{view.scope.note}</div> : null}
 
         {view?.available && view.can_fix === false ? (
-          <div className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-1.5 text-[11px] text-warn">
-            {view.fix_blocked_reason || '当前角色只能看，不能修'}（体检结果照常显示，命令可复制）
+          <div data-keep className="rounded-lg border border-warn/25 bg-warn-soft px-2.5 py-1.5 text-[11px] text-warn">{view.fix_blocked_reason || '当前角色只能看，不能修'}（体检结果照常显示，命令可复制）
           </div>
         ) : null}
 
@@ -379,7 +369,7 @@ export function Hy2DoctorChip() {
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-[11.5px]">
         <Stethoscope size={12} className="text-muted" />
-        <span className="text-faint">还没体检：点一下就知道这台机器哪里不对</span>
+        <span data-keep className="text-faint">还没体检：点一下就知道这台机器哪里不对</span>
         <button className="btn-outline btn-sm ml-auto" disabled={loading} onClick={openDoctorPanel}>
           <Stethoscope size={11} /> {loading ? '体检中…' : '体检'}
         </button>

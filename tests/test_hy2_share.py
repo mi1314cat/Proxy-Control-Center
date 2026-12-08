@@ -1087,7 +1087,9 @@ class ShareDrawerNoTypingTest(unittest.TestCase):
         self.assertIn("setNodeName(node)", self.src)        # 当前节点自动选中
         self.assertIn("const effNode = nodeName || node", self.src)
         self.assertIn("/api/client/hysteria2/overview", self.src)   # 下拉数据源 = kctl server nodes
-        self.assertIn("不用手输名字 / ID", self.src)
+        # 节点只能在下拉里选：标签写明"下拉选择"（不再给人一个要背名字 / ID 的输入框）
+        self.assertIn("节点（下拉选择）", self.src)
+        self.assertIn('disabled={!nodeOpts.length}', self.src)   # 没读到节点列表时整个下拉禁用
 
     def test_result_area_has_the_three_things_and_no_inputs(self):
         begin = self.src.index('data-screen="share-result"')
@@ -1101,7 +1103,7 @@ class ShareDrawerNoTypingTest(unittest.TestCase):
         self.assertNotIn("<textarea", result)
 
     def test_advanced_options_hold_reveal_ttl_uses_and_are_collapsed(self):
-        adv = self.src[self.src.index("高级选项（默认隐藏"):]
+        adv = self.src[self.src.index("高级选项（不填也能用）"):]
         self.assertIn("显示完整凭据", adv)
         self.assertIn("有效期", adv)
         self.assertIn("最多领取", adv)

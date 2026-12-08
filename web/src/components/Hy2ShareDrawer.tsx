@@ -378,9 +378,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
       )}
 
       {err && view && (
-        <div className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] text-warn">
-          这次重新导出失败了（仍在显示上一次成功的结果）：{err}
-        </div>
+        <div data-keep className="rounded-lg border border-warn/30 bg-warn-soft px-2.5 py-2 text-[11.5px] text-warn">这次重新导出失败了（仍在显示上一次成功的结果）：{err}</div>
       )}
 
       {/* ============================== 第 1 步：只问两件事 */}
@@ -390,7 +388,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
           <div data-screen="share-first" className="rounded-xl border border-line bg-elevated/40 p-3">
             <div data-choice="1" className="flex flex-wrap items-center gap-2">
               <span className="text-[12px] font-semibold">① 分享给谁</span>
-              <span className="text-[10.5px] text-faint">可多选；只给选中的客户端生成内容</span>
+              <span className="text-[10.5px] text-faint">可多选 · 只给选中的客户端</span>
             </div>
             <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
               {CARD_IDS.map((id) => {
@@ -438,15 +436,15 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
 
             {/* ---------- 高级选项：默认折叠，全部有合理默认值 ---------- */}
             <details className="mt-3 rounded-lg border border-line bg-surface px-2.5 py-2">
-              <summary className="cursor-pointer text-[11.5px] font-medium">
-                高级选项（默认隐藏 · 不填也能用）
-                <span className="ml-1 font-normal text-faint">
+              <summary className="cursor-pointer font-medium">
+                高级选项（不填也能用）
+                <span className="ml-1 font-normal text-muted">
                   默认：地址自动 / 脱敏 / {ttl.label} / 最多 {uses.label}
                 </span>
               </summary>
               <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="block">
-                  <span className="text-[10.5px] text-faint">节点（下拉选择，不用手输名字 / ID）</span>
+                  <span className="text-[10.5px] text-faint">节点（下拉选择）</span>
                   <select className="input mt-0.5 h-8 w-full text-[11.5px]" value={effNode}
                     disabled={!nodeOpts.length}
                     onChange={(e) => {
@@ -498,18 +496,14 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                   </label>
                 </div>
               </div>
-              <div className="mt-1.5 text-[10.5px] leading-relaxed text-faint">
-                对外地址：<b className="text-muted">自动</b>（内核挑：节点地址 → 出口源地址 → hostname -I）
-                —— 这一项不需要你填，也就没有输入框。
-                默认脱敏：四份配置与 <code className="font-mono">hysteria2://</code> 链接里的口令都只显示前缀。
-                要明文必须管理员操作（非管理员点这里会收到 403，脱敏视图保持不变）。
-                PCC 不提供「不过期 / 无限次」：<code className="font-mono">/share/&lt;token&gt;</code> 无认证，
-                所以有效期与次数只能是上面的预设值。
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted">
+                对外地址自动 · 默认脱敏
+                <Help name="默认值与脱敏"
+                  what="对外地址由内核自动挑（节点地址 → 出口源地址 → hostname -I），不用你填，所以没有输入框。默认脱敏：四份配置与 hysteria2:// 链接里的口令都只显示前缀，要明文必须管理员操作（会记录审计）。"
+                  when="PCC 不提供「不过期 / 无限次」：/share/<token> 无认证，有效期与次数只能选上面的预设值。" />
               </div>
               {revealErr && (
-                <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">
-                  没能显示完整凭据：{revealErr}（当前显示的仍是脱敏值）
-                </div>
+                <div data-keep className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">没能显示完整凭据：{revealErr}（当前显示的仍是脱敏值）</div>
               )}
             </details>
 
@@ -519,9 +513,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                 {subBusy ? <Spinner /> : <Link2 size={12} />}
                 生成分享内容（{chosen.length} 种客户端 · {scope === 'all' ? '全节点' : '单节点'}）
               </button>
-              <span className="text-[10.5px] text-faint">
-                其余选项都用了默认值；要改就展开「高级选项」。
-              </span>
+              <span className="text-[10.5px] text-faint">要改就展开「高级选项」</span>
             </div>
           </div>
 
@@ -545,9 +537,6 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             {chosen.map(id => <Badge key={id} tone={formats.get(id)?.supported ? 'ok' : 'neutral'}>
               {CARD_META[id].short}
             </Badge>)}
-            <span className="text-[11px] font-medium text-warn">
-              这串包含凭据，别外发。
-            </span>
             <div className="ml-auto">
               <button className="btn-ghost btn-sm" onClick={() => void load(reveal)} disabled={loading}>
                 {loading ? <Spinner /> : <RefreshCw size={12} />} 重新导出
@@ -556,9 +545,10 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
           </div>
 
           {scope === 'all' && (
-            <div className="rounded-lg border border-line bg-elevated/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
-              全节点范围只影响<b>订阅链接</b>（把本机全部节点聚合进一份 mihomo / sing-box 订阅）；
-              下面的配置片段仍然是<b>当前这个节点</b>的（一份片段里塞多个节点不是合法配置）。
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-elevated/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+              全节点只影响订阅链接
+              <Help name="全节点范围"
+                what="全节点范围只把本机全部节点聚合进一份 mihomo / sing-box 订阅；下面的配置片段仍然是当前这个节点的（一份片段里塞多个节点不是合法配置）。" />
             </div>
           )}
 
@@ -567,7 +557,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
               <span className="text-[11.5px] font-semibold">订阅链接</span>
               <span className="text-[10.5px] text-faint">
-                客户端拉取用；内容来自你的分享服务（PCC 不托管 /share/）
+                客户端拉取用
               </span>
             </div>
             {subBusy && <div className="flex items-center gap-1.5 text-[11px] text-muted">
@@ -579,11 +569,10 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
               </div>
             )}
             {!subBusy && !subs && !subErr && (
-              <div className="text-[11px] leading-relaxed text-muted">
+              <div className="leading-relaxed text-muted">
                 还没生成：{subCapable.length
                   ? '点上面的「生成分享内容」'
-                  : '这次没选 mihomo / sing-box —— hysteria 原生没有订阅机制、xray 核心也没有，'
-                    + '它们只给下面的配置片段'}。
+                  : '这次没选 mihomo / sing-box —— 它们只有下面的配置片段'}。
               </div>
             )}
             {subs && (
@@ -689,10 +678,14 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                       </div>
                       <div className="mt-1">
                         <CodeBlock text={configText} />
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-faint">
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-muted">
                           {f?.credentials_masked
-                            ? <span className="text-warn">凭据已脱敏（只显示前缀）；要能直接用请勾选「显示完整凭据」（管理员，会记录审计）</span>
+                            ? <span className="text-warn">凭据已脱敏（只显示前缀）</span>
                             : <span>含完整凭据，可直接粘贴使用</span>}
+                          {f?.credentials_masked && (
+                            <Help name="怎么拿能直接用的配置"
+                              what="勾选「显示完整凭据」（管理员操作，会记录审计）后重新导出，配置里的口令才是明文。" />
+                          )}
                           {f?.ech?.field && echEnabled
                             ? <span className="ml-1 font-mono">ECH 字段：{f.ech.field}</span> : null}
                         </div>
@@ -719,26 +712,22 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
                             <div className="mt-1 break-all rounded border border-line bg-ink/[0.03] p-1.5 font-mono text-[10.5px]">
                               {shareUrl}
                             </div>
-                            <div className="mt-1 text-[10.5px] text-warn">
-                              {shareUrlMasked
-                                ? <>脱敏模式：这条 URL 里的授权密码与 obfs 口令也已换成前缀（
-                                  <b>复制后需替换真实凭据</b>）；要能直接用的完整链接请勾选
-                                  「显示完整凭据」（管理员，会记录审计）。</>
-                                : <>这条链接里含完整授权密码与 obfs 口令，发给别人等于把节点给出去了。</>}
-                            </div>
+                            <div data-keep className="mt-1 text-[10.5px] text-warn">{shareUrlMasked
+                              ? '脱敏模式：口令已换成前缀，复制后需替换真实凭据（要能直接用的完整链接请勾选「显示完整凭据」，管理员操作、会记录审计）。'
+                              : '这条链接里含完整授权密码与 obfs 口令，发给别人等于把节点给出去了。'}</div>
                           </div>
                         )}
                         {id === 'xray' && (
-                          <div className="mt-1 text-[10.5px] text-faint">
-                            xray 核心本身没有订阅/URL 拉取机制（那是 v2rayN / v2rayA 这类客户端的事），
-                            所以这张卡只有「节点配置」——配置是<b>整份</b>的，存成 json 直接
-                            <code className="mx-0.5 font-mono">xray run -c</code> 就能跑。
-                            xray 只吃 ≥26.x（协议名 hysteria）。
+                          <div className="mt-1 flex items-center gap-1 text-muted">
+                            <Help name="xray 为什么只有配置片段"
+                              what="xray 核心本身没有订阅/URL 拉取机制（订阅是 v2rayN / v2rayA 这类客户端的事），所以这张卡只有节点配置。配置是整份 json，存成 json 直接 xray run -c 就能跑。"
+                              when="xray 只吃 ≥26.x，协议名是 hysteria。" />
                           </div>
                         )}
                         {id === 'hysteria' && (
-                          <div className="mt-1 text-[10.5px] text-faint">
-                            hysteria 原生客户端没有订阅机制（只认配置文件/链接），所以只有「节点配置」。
+                          <div className="mt-1 flex items-center gap-1 text-muted">
+                            <Help name="hysteria 为什么只有配置片段"
+                              what="hysteria 原生客户端没有订阅机制（只认配置文件/链接），所以这张卡只有节点配置。" />
                           </div>
                         )}
                       </div>
@@ -750,8 +739,8 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
           </div>
 
           <details className="rounded-lg border border-line bg-elevated/30 px-2.5 py-2">
-            <summary className="cursor-pointer text-[11.5px] font-medium">
-              说明与提醒（默认折叠）：ECH / 警告 / 备注
+            <summary className="cursor-pointer font-medium">
+              说明与提醒：ECH / 警告 / 备注
             </summary>
             <div className="mt-1.5 space-y-1.5">
           {echEnabled && (
@@ -787,10 +776,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
             <div className="flex items-center gap-1.5 text-[12px] font-medium text-bad">
               <Lock size={13} /> 分享链接与订阅链接含凭据，请勿公开发布
             </div>
-            <div className="mt-0.5 text-[10.5px] leading-relaxed text-muted">
-              这串包含凭据，别外发。这些 URL 里带的是节点的完整授权密码（等价于把这个节点给出去）；
-              只发给你信任的人，发错了就去分享服务里单独撤销那一条，再重新生成一条新的。
-            </div>
+            <div data-keep className="mt-0.5 text-[10.5px] leading-relaxed text-muted">这串包含凭据，别外发。URL 里带的是节点的完整授权密码（等价于把这个节点给出去）；只发给你信任的人，发错了就去分享服务里单独撤销那一条，再重新生成一条新的。</div>
           </div>
         </div>
       )}
@@ -804,9 +790,7 @@ export function Hy2ShareDrawer({ node, open, onClose }: {
               {view.tls.cert_mode ? <> · 证书 <span className="tag">{view.tls.cert_mode}</span></> : null}
             </div>
             {revealErr && (
-              <div className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">
-                没能显示完整凭据：{revealErr}（当前显示的仍是脱敏值）
-              </div>
+              <div data-keep className="mt-1 rounded-lg border border-warn/30 bg-warn-soft px-2 py-1 text-[10.5px] text-warn">没能显示完整凭据：{revealErr}（当前显示的仍是脱敏值）</div>
             )}
           </div>
           <div className="flex items-center gap-1.5">

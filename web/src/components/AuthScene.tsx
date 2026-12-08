@@ -252,7 +252,7 @@ export function AuthScene({ children, wide = false, hint }: {
             setOff(next)
             setAmbientDisabledLocally(next)
           }}
-          className="absolute bottom-2.5 right-2.5 z-20 inline-flex items-center gap-1 rounded-md
+          data-keep className="absolute bottom-2.5 right-2.5 z-20 inline-flex items-center gap-1 rounded-md
             px-2 py-1 text-[10.5px] text-muted transition-colors hover:bg-elevated hover:text-ink"
           title="只影响这台设备，可在系统设置里改站点默认">
           <Sparkles size={11} /> {off ? '打开背景' : '关掉背景'}

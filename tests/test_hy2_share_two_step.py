@@ -377,11 +377,11 @@ class ShareDrawerTwoStepTest(unittest.TestCase):
                          self.src.index("第 2 步：结果")]
         for word in ("显示完整凭据", "有效期", "最多领取", "对外地址"):
             self.assertIn(word, step1)          # ……它们都在「高级选项」折叠区里
-        self.assertIn("高级选项（默认隐藏 · 不填也能用）", step1)
+        self.assertIn("高级选项（不填也能用）", step1)   # 标题不再写"默认隐藏"：折叠由 <details> 本身表达
 
     def test_advanced_options_are_collapsed_by_default(self):
         self.assertIn("<details", self.src)
-        self.assertIn("高级选项（默认隐藏", self.src)
+        self.assertIn("高级选项（不填也能用", self.src)
         # 没有 defaultOpen / open 属性（原生 details 默认折叠）
         self.assertNotIn("<details open", self.src)
         self.assertNotIn("open={advOpen}", self.src)
