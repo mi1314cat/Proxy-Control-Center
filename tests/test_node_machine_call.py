@@ -25,15 +25,16 @@ class MachineCreateArgsTests(unittest.TestCase):
         kernelcli.capabilities = self._caps
 
     def test_args_when_kernel_supports(self):
+        # 真实形状：{"commands": {"server.node.create": {...}}}
         kernelcli.capabilities = lambda k: {
-            "server.node.create": {"supported": True}}
+            "commands": {"server.node.create": {"supported": True}}}
         args = node_run.machine_create_args("mihomo", "vless-ws", 30001, "a.example.com")
         self.assertEqual(args, ["server", "node", "create", "--proto", "vless-ws",
                                 "--port", "30001", "--domain", "a.example.com"])
 
     def test_empty_when_unsupported(self):
         kernelcli.capabilities = lambda k: {
-            "server.node.create": {"supported": False, "reason": "交互式"}}
+            "commands": {"server.node.create": {"supported": False, "reason": "交互式"}}}
         self.assertEqual(node_run.machine_create_args("xray", "vless", 30001), [])
 
     def test_empty_when_capabilities_unreadable(self):
@@ -43,11 +44,11 @@ class MachineCreateArgsTests(unittest.TestCase):
         self.assertEqual(node_run.machine_create_args("sing-box", "vless", None), [])
 
     def test_hysteria2_keeps_its_own_path(self):
-        kernelcli.capabilities = lambda k: {"server.node.create": {"supported": True}}
+        kernelcli.capabilities = lambda k: {"commands": {"server.node.create": {"supported": True}}}
         self.assertEqual(node_run.machine_create_args("hysteria2", "hysteria2", 10000), [])
 
     def test_port_optional(self):
-        kernelcli.capabilities = lambda k: {"server.node.create": {"supported": True}}
+        kernelcli.capabilities = lambda k: {"commands": {"server.node.create": {"supported": True}}}
         self.assertEqual(node_run.machine_create_args("mihomo", "reality", None),
                          ["server", "node", "create", "--proto", "reality"])
 

@@ -365,7 +365,11 @@ def machine_create_args(kernel: str, protocol: str, port: int | None,
         caps = kernelcli.capabilities(kernel)
     except Exception:             # noqa: BLE001 —— 读不到能力表就当不支持
         return []
-    spec = (caps.get("server.node.create") or {}) if isinstance(caps, dict) else {}
+    # 能力文档的真实形状是 {"commands": {"server.node.create": {...}}}
+    # （与 serviceops._supports 同一口径）；早期也见过直接平铺的版本，两种都认。
+    cmds = (caps.get("commands") or {}) if isinstance(caps, dict) else {}
+    spec = cmds.get("server.node.create") or (
+        caps.get("server.node.create") if isinstance(caps, dict) else None) or {}
     if not spec.get("supported"):
         return []
     args = ["server", "node", "create", "--proto", protocol]

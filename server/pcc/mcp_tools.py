@@ -337,7 +337,9 @@ def node_delete(ctx, args, token_row) -> dict:
             caps = kernelcli.capabilities(project)
         except Exception:  # noqa: BLE001
             caps = {}
-        spec = (caps.get("server.node.remove") or {}) if isinstance(caps, dict) else {}
+        cmds = (caps.get("commands") or {}) if isinstance(caps, dict) else {}
+        spec = cmds.get("server.node.remove") or (
+            caps.get("server.node.remove") if isinstance(caps, dict) else None) or {}
         if not spec.get("supported"):
             raise util.ApiError(
                 409, "unsupported",
