@@ -135,6 +135,10 @@ class KernelPlan:
     cert_domain: str = ""
     #: HY2 专用：自动生成的默认节点名（`kctl server node create --name`）
     node_name: str = ""
+    #: 非交互建节点（内核能力 `server.node.create` 支持时）：
+    #: 形如 ["server","node","create","--proto","vless","--port","30001"]，
+    #: 由 PCC 直接调 `kctl.sh ... --json`，**不再**往交互菜单里灌 stdin。
+    machine_call: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     #: 原生入口门控（`detect()["gate"]`）：能点 / 不能点 + **具体原因**。
     #: 前端拿它决定复选框是否可点、灰的时候该写什么字。

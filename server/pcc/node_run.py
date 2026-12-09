@@ -351,6 +351,31 @@ def _auto_base(kernels: list[str], need_cert: bool) -> tuple[int, list[str]]:
     return BASE_PORT_START, notes
 
 
+def machine_create_args(kernel: str, protocol: str, port: int | None,
+                        domain: str = "") -> list[str]:
+    """内核声明支持 `server.node.create` 时，返回 kctl 的 argv；否则空列表。
+
+    能力表由内核自己维护（`kctl.sh capabilities --json`）。PCC 不猜"这个内核能不能
+    非交互建节点"：不支持就返回 []，调用方仍然走原来的入口/门控，并在日志里如实说明。
+    """
+    if kernel == "hysteria2":      # HY2 有自己的 create 路径，不用这条
+        return []
+    try:
+        from . import kernelcli
+        caps = kernelcli.capabilities(kernel)
+    except Exception:             # noqa: BLE001 —— 读不到能力表就当不支持
+        return []
+    spec = (caps.get("server.node.create") or {}) if isinstance(caps, dict) else {}
+    if not spec.get("supported"):
+        return []
+    args = ["server", "node", "create", "--proto", protocol]
+    if port:
+        args += ["--port", str(port)]
+    if domain:
+        args += ["--domain", domain]
+    return args
+
+
 def plan(params: dict) -> dict:
     """生成每核的建节点计划（纯计算 + 只读探测，不改任何状态）。
 
@@ -445,6 +470,8 @@ def plan(params: dict) -> dict:
             "port_start": kp.port_start, "port_end": kp.port_end,
             "entry": COMBOS[kp.kernel]["entry"], "combo": list(COMBOS[kp.kernel]["combo"]),
             "argv": list(kp.argv), "env": dict(kp.env),
+            "machine_call": machine_create_args(
+                kp.kernel, proto, kp.port_start, out.get("cert_domain") or ""),
             # 与 `batch.execute()` 同一口径：cwd 是脚本所在目录（脚本自己用
             # XRAY_BASE / SRV_ROOT / SB_ROOT 定位安装目录，cwd 只是兜底）
             "cwd": os.path.dirname(kp.script or "") or kp.install_dir,
@@ -736,6 +763,27 @@ class NodeRun:
                        duration=round(time.time() - t0, 1))
         self.add_log(kernel, msg, stream="meta")
 
+    def _execute_machine(self, kernel: str, call: list[str]) -> dict:
+        """走内核的非交互入口：`kctl.sh <args> --json`。"""
+        from . import kernelcli
+        self.add_log(kernel, "$ kctl.sh " + " ".join(call), stream="meta")
+        try:
+            doc = kernelcli.call(kernel, *call, timeout=float(
+                os.environ.get("PCC_NODE_TIMEOUT", DEFAULT_TIMEOUT)))
+        except kernelcli.CliError as e:
+            return {"ok": False, "message": f"内核拒绝：{e.code} {e.message}",
+                    "stdout": str(getattr(e, "data", "") or "")}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "message": f"调用内核入口失败：{type(e).__name__}: {e}"}
+        data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+        ok = bool(doc.get("ok"))
+        msg = str(doc.get("message") or ("created" if ok else "创建失败"))
+        if data.get("node"):
+            msg += f"（{data.get('node')} {data.get('protocol') or ''} {data.get('port') or '?'}）"
+        return {"ok": ok, "code": doc.get("code"), "message": msg,
+                "stdout": util.dumps(doc)[:2000],
+                "data": data}
+
     def _execute(self, kernel: str, item: dict) -> dict:
         """跑内核自己的入口（逐行流进日志；失败把内核原文带回来）。
 
@@ -743,6 +791,9 @@ class NodeRun:
         时定期醒来看超时（否则一个等 stdin 的内核会把整轮任务挂死，见
         `DEFAULT_IDLE` 的注释）。
         """
+        call = list(item.get("machine_call") or [])
+        if call:
+            return self._execute_machine(kernel, call)
         argv = list(item.get("argv") or [])
         if not argv:
             return {"ok": False, "message": "没有可执行的入口命令（探测结果为空）"}
