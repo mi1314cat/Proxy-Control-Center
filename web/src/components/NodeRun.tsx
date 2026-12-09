@@ -257,7 +257,7 @@ export function NodeRunPanel() {
     try {
       // 手动点「读取字段表」就强制重探：装完/升级完 kctl 立刻能看到真实字段表
       const doc = await api.get<NodeSchemaDoc>(
-        `/api/nodes/schema?project=${encodeURIComponent(customProject)}`
+        `/api/node-schema?project=${encodeURIComponent(customProject)}`
         + `&proto=${encodeURIComponent(customProto)}&refresh=1`)
       setCustomSchema(doc)
     } catch (e) {

@@ -101,6 +101,9 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
       setResult(res)
       push('ok', `已创建 ${res.node || '节点'}${res.port ? ` · 端口 ${res.port}` : ''}`)
       onCreated?.(res)
+      // 建完立刻清点一次：否则面板上的「节点 N」还是旧数字，用户会以为没建成
+      // （用户视角走查 P1：kctl 已 9 条、页面仍显示 8 条）。
+      void api.post('/api/hosts/local/scan').catch(() => { /* 清点失败不影响创建结果 */ })
     } catch (e) {
       if (e instanceof ApiError) {
         const detail = (e.detail ?? {}) as { errors?: FieldIssue[] }
