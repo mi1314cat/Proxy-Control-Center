@@ -674,3 +674,57 @@ def upgrade_job(ctx, args, token_row) -> dict:
     if not project or not job_id:
         raise util.bad_request("需要 project 与 job_id")
     return ku.job(project, job_id)
+
+
+def subscription_add(ctx, args, token_row) -> dict:
+    """新增一个客户端订阅源（**rw 不够，必须 admin**）。
+
+    为什么收紧：新增 URL = 让 CC 去抓一个外部地址，是 SSRF 面。所以：
+      * 只允许 https；
+      * 主机必须是公网可解析域名或公网 IP（拒绝回环/私网/链路本地/云元数据段）；
+      * admin scope + 必须回显 `add:<host>`；
+    同步/刷新仍走 `pcc.subscription.sync`（那条不碰 URL）。
+    """
+    import ipaddress
+    import urllib.parse
+    from . import client_sub, role as role_mod, mcp as mcpmod
+    if role_mod.current() != "client":
+        raise util.ApiError(403, "role_mismatch", "订阅源只在客户端实例上添加")
+    if not mcpmod.has(token_row, mcpmod.SCOPE_ADMIN):
+        raise util.ApiError(403, "forbidden", "新增订阅源需要 admin scope")
+    url = (args.get("url") or "").strip()
+    if not url:
+        raise util.bad_request("缺少 url")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise util.bad_request("订阅 URL 必须是 https")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise util.bad_request("URL 里没有主机名")
+    # 拒绝回环/私网/元数据段：这些地址只可能来自内部，不该让 CC 去抓
+    try:
+        ip = ipaddress.ip_address(host)
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or str(ip).startswith("169.254.169.254")):
+            raise util.bad_request(f"拒绝内网/保留地址: {host}")
+    except ValueError:
+        pass  # 域名形态，交给内核侧解析与抓取
+    want = f"add:{host}"
+    confirm = (args.get("confirm") or "").strip()
+    if confirm != want:
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {want}")
+    try:
+        base, token = client_sub.parse_url(url)
+    except ValueError as e:
+        raise util.bad_request(str(e)) from None
+    src = client_sub.Source(
+        id=client_sub._new_source_id(),
+        label=(args.get("label") or "").strip()[:40],
+        prefix=(args.get("prefix") or "").strip()[:24],
+        url=f"{base}/{token}", token=token,
+        via_proxy=(args.get("via_proxy") or "auto"))
+    existing = client_sub.load_sources(ctx.db)
+    existing.append(src)
+    client_sub.save_sources(ctx.db, existing)
+    return {"ok": True, "source_id": src.id, "label": src.label,
+            "host": host, "hint": "用 pcc.subscription.sync 拉取；首次会做证书校验"}

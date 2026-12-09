@@ -513,3 +513,55 @@ class ConfigToolsTests(unittest.TestCase):
             self.assertFalse(out["secrets_included"])
         finally:
             kernelcli.capabilities, kernelcli.call = old_c, old_call
+
+
+class SubscriptionAddTests(unittest.TestCase):
+    """MCP 新增订阅源：admin + 回显 + SSRF 防线（只 https、拒内网）。"""
+
+    def setUp(self):
+        from pcc import db as dbmod, mcp as mcpmod, role as role_mod
+        import tempfile, types
+        self.tmp = tempfile.mkdtemp(prefix="pcc-sub-")
+        self.db = dbmod.Database(os.path.join(self.tmp, "pcc.db")); self.db.init()
+        self.ctx = types.SimpleNamespace(db=self.db)
+        self.admin, _ = mcpmod.create(self.ctx, "boss", "admin")
+        self.rw, _ = mcpmod.create(self.ctx, "ops", "rw")
+        self._role = role_mod.current
+        role_mod.current = lambda: "client"
+
+    def tearDown(self):
+        from pcc import role as role_mod
+        import shutil
+        role_mod.current = self._role
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_requires_admin(self):
+        from pcc import mcp_tools
+        with self.assertRaises(util.ApiError) as cm:
+            mcp_tools.subscription_add(self.ctx, {"url": "https://a.example.com/s/x",
+                                                  "confirm": "add:a.example.com"}, self.rw)
+        self.assertIn("admin", str(cm.exception))
+
+    def test_requires_confirm_echo(self):
+        from pcc import mcp_tools
+        with self.assertRaises(util.ApiError):
+            mcp_tools.subscription_add(self.ctx, {"url": "https://a.example.com/s/x",
+                                                  "confirm": "wrong"}, self.admin)
+
+    def test_rejects_private_and_plain_http(self):
+        from pcc import mcp_tools
+        for u, why in (("http://a.example.com/s/x", "https"),
+                       ("https://10.0.0.5/s/x", "内网"),
+                       ("https://127.0.0.1/s/x", "内网"),
+                       ("https://169.254.169.254/latest", "内网")):
+            with self.assertRaises(util.ApiError) as cm:
+                mcp_tools.subscription_add(self.ctx, {"url": u, "confirm": "x"}, self.admin)
+            self.assertIn(why, str(cm.exception))
+
+    def test_rejects_server_role(self):
+        from pcc import mcp_tools, role as role_mod
+        role_mod.current = lambda: "server"
+        with self.assertRaises(util.ApiError) as cm:
+            mcp_tools.subscription_add(self.ctx, {"url": "https://a.example.com/s/x",
+                                                  "confirm": "add:a.example.com"}, self.admin)
+        self.assertIn("客户端", str(cm.exception))

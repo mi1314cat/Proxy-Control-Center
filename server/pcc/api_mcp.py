@@ -294,6 +294,14 @@ def _register_read_only_tools() -> None:
                           "project": {"type": "string"}, "proto": {"type": "string"},
                           "params": {"type": "object"}, "confirm": {"type": "string"}},
                           "required": ["project", "proto", "confirm"]})
+    if "pcc.subscription.add" not in TOOLS:
+        register_tool("pcc.subscription.add", fn=T.subscription_add,
+                      scope=mcp.SCOPE_ADMIN, risk="high", roles=("client",), confirm=True,
+                      desc="新增客户端订阅源（admin+回显 add:<host>；只允许 https 且拒绝内网地址）",
+                      schema={"type": "object", "properties": {
+                          "url": {"type": "string"}, "label": {"type": "string"},
+                          "prefix": {"type": "string"}, "confirm": {"type": "string"}},
+                          "required": ["url", "confirm"]})
     if "pcc.subscription.sync" not in TOOLS:
         register_tool("pcc.subscription.sync", fn=T.subscription_sync,
                       scope=mcp.SCOPE_RW, risk="medium", roles=("client",),

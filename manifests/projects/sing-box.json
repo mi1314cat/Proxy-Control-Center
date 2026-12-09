@@ -839,8 +839,71 @@
       }
     },
     {
+      "id": "node.create.machine",
+      "title": "创建节点（无终端）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "medium",
+      "description": "直接调用内核的非交互入口（kctl server node create --json）创建**一个**节点，不需要打开网页终端。协议 id 见参数列表；端口留空则由内核自动分配。",
+      "params": {
+        "proto": {
+          "kind": "enum",
+          "default": "vless",
+          "values": [
+            "vless"
+          ],
+          "hint": "内核的协议 id（不是显示名）"
+        },
+        "port": {
+          "kind": "port",
+          "default": "",
+          "hint": "留空 = 内核自动分配（推荐）"
+        },
+        "domain": {
+          "kind": "string",
+          "default": "",
+          "hint": "可选：用于 Reality SNI / 自签 CN / CDN 域名"
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "node.create.machine",
+        "args": [],
+        "env": {}
+      },
+      "requires_confirm": false,
+      "scope": "project",
+      "timeout": 600,
+      "supports_progress": true
+    },
+    {
+      "id": "node.delete.machine",
+      "title": "删除节点（无终端）",
+      "role": "server",
+      "group": "nodes",
+      "risk": "high",
+      "description": "调用内核的非交互入口（kctl server node remove --json）删除一个节点；内核不支持时会如实报错，不会假装删除。",
+      "params": {
+        "name": {
+          "kind": "name",
+          "default": "",
+          "hint": "片段名 / listener 名"
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "node.delete.machine",
+        "args": [],
+        "env": {}
+      },
+      "requires_confirm": true,
+      "scope": "project",
+      "timeout": 600,
+      "supports_progress": true
+    },
+    {
       "id": "node.create",
-      "title": "创建 Sing-box 节点（交互菜单）",
+      "title": "创建节点（原生菜单·应急）",
       "role": "server",
       "group": "nodes",
       "risk": "medium",
@@ -897,7 +960,7 @@
     },
     {
       "id": "node.delete",
-      "title": "删除节点（交互菜单）",
+      "title": "删除节点（原生菜单·应急）",
       "role": "server",
       "group": "nodes",
       "risk": "high",
@@ -928,7 +991,7 @@
     },
     {
       "id": "node.batch_create",
-      "title": "一键全协议生成（交互菜单）",
+      "title": "一键全协议（原生菜单·应急）",
       "role": "server",
       "group": "nodes",
       "risk": "high",
@@ -1149,69 +1212,6 @@
       "confidence": "verified",
       "timeout": 900,
       "scope": "share",
-      "supports_progress": true
-    },
-    {
-      "id": "node.create.machine",
-      "title": "创建节点（无终端）",
-      "role": "server",
-      "group": "nodes",
-      "risk": "medium",
-      "description": "直接调用内核的非交互入口（kctl server node create --json）创建**一个**节点，不需要打开网页终端。协议 id 见参数列表；端口留空则由内核自动分配。",
-      "params": {
-        "proto": {
-          "kind": "enum",
-          "default": "vless",
-          "values": [
-            "vless"
-          ],
-          "hint": "内核的协议 id（不是显示名）"
-        },
-        "port": {
-          "kind": "port",
-          "default": "",
-          "hint": "留空 = 内核自动分配（推荐）"
-        },
-        "domain": {
-          "kind": "string",
-          "default": "",
-          "hint": "可选：用于 Reality SNI / 自签 CN / CDN 域名"
-        }
-      },
-      "exec": {
-        "kind": "builtin",
-        "name": "node.create.machine",
-        "args": [],
-        "env": {}
-      },
-      "requires_confirm": false,
-      "scope": "project",
-      "timeout": 600,
-      "supports_progress": true
-    },
-    {
-      "id": "node.delete.machine",
-      "title": "删除节点（无终端）",
-      "role": "server",
-      "group": "nodes",
-      "risk": "high",
-      "description": "调用内核的非交互入口（kctl server node remove --json）删除一个节点；内核不支持时会如实报错，不会假装删除。",
-      "params": {
-        "name": {
-          "kind": "name",
-          "default": "",
-          "hint": "片段名 / listener 名"
-        }
-      },
-      "exec": {
-        "kind": "builtin",
-        "name": "node.delete.machine",
-        "args": [],
-        "env": {}
-      },
-      "requires_confirm": true,
-      "scope": "project",
-      "timeout": 600,
       "supports_progress": true
     }
   ]
