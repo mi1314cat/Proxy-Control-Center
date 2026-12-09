@@ -1,18 +1,18 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-09T09:39:55Z",
+  "generated_at": "2026-12-09T10:28:50Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "1b8ce5ca208ee4799facbbcb52440ce081f2ed3f",
-      "commit_short": "1b8ce5c",
-      "commit_date": "2026-12-09T17:39:22+08:00",
-      "commit_subject": "fix(kctl): UDP 协议名单漏 hysteria(v1)，会让 xray 升级永远假回滚",
+      "commit": "b4a8c5cfa7178f935a0bb6ca31d4b298ce8b6a21",
+      "commit_short": "b4a8c5c",
+      "commit_date": "2026-12-09T18:08:40+08:00",
+      "commit_subject": "feat(kctl): server node schema + create --params（自定义建节点）",
       "path": "kctl.sh",
-      "bytes": 102976,
-      "sha256": "5672a90c1355d9f04b21b62103072006e892d9a8d66a49763df4f7a52e2c24e7",
+      "bytes": 137623,
+      "sha256": "776123c46e18163ca144f21ce5c1680d74d58ff08998cc588d2a8b771c6456fb",
       "schema": 1
     },
     "mihomo": {
@@ -30,13 +30,13 @@
     "sing-box": {
       "repo": "https://github.com/mi1314cat/sing-box-core",
       "worktree": "kernel-projects/sing-box-core",
-      "commit": "d6269bb35fbb54a8edac0ded0e6169b8c3e4686e",
-      "commit_short": "d6269bb",
-      "commit_date": "2026-12-09T16:45:54+08:00",
-      "commit_subject": "feat(kctl): server upgrade（备份→升级→验证→失败自动回滚→JSONL 流水）",
+      "commit": "c36951ffa7977b9ff43e02d2bc855de8c26438dc",
+      "commit_short": "c36951f",
+      "commit_date": "2026-12-09T18:08:44+08:00",
+      "commit_subject": "feat(kctl): server node schema + create --params（自定义建节点）",
       "path": "kctl.sh",
-      "bytes": 78708,
-      "sha256": "0275b8e7bc05885c397fbfc347e29f3207e67fd9ff93d47fb6c4772a4ff08cc9",
+      "bytes": 116551,
+      "sha256": "ed8ce1a71cf8431553b073334ac6856fc0cdd591a4d3768d37b8af9b7d39c16d",
       "schema": 1
     },
     "hysteria2": {
