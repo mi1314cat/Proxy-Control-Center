@@ -1184,9 +1184,8 @@ def _node_delete_machine(params, log_cb, progress_cb):
         spec = {}
     if not spec.get("supported"):
         raise RuntimeError(
-            "该内核没有非交互删除入口（缺 conf/node.sh）"
-            f"：{pid} 没有声明 server.node.remove"
-            + (f"（{spec.get('reason')}）" if spec.get("reason") else ""))
+            "这套内核没有提供「非交互删节点」的入口，只能在原生菜单里删"
+            + (f"（内核说明：{spec.get('reason')}）" if spec.get("reason") else ""))
     log_cb("meta", f"$ kctl.sh server node remove --name {name} --json")
     progress_cb(20)
     doc = kernelcli.call(pid, "server", "node", "remove", "--name", name, timeout=300)

@@ -192,11 +192,30 @@ def capability_gate(project_id: str, capability: str) -> tuple[bool, str]:
     return False, str(spec.get("reason") or "").strip()
 
 
+#: 能力 → 用户能看懂的一句话（说的是"能做什么/为什么不能"，不是说的字段名）
+_CAP_HUMAN = {
+    "server.node.remove": "这套内核没有提供「非交互删节点」的入口，只能在原生菜单里删",
+    "server.node.create": "这套内核没有提供「非交互建节点」的入口，只能在原生菜单里建",
+    "server.node.set-endpoint": "这套内核不支持把节点地址改成隧道域名",
+    "server.upgrade": "这套内核不支持在面板里升级",
+    "server.config.validate": "这套内核不支持在面板里校验配置",
+    "server.node.export": "这套内核不支持在面板里导出节点",
+}
+
+
 def capability_reason_text(project_id: str, capability: str, reason: str = "") -> str:
-    """给 Web 的一句中文化原因（不出现内核名以外的前端判断）。"""
-    text = f"{project_id} 的内核能力表未声明 {capability}（supported != true）"
+    """给 Web 的一句中文化原因。
+
+    **面向用户**：先说"这套内核不能做什么"，再（如果有）补一句内核给的技术原因；
+    不要出现 `supported != true` 这种字段口径——用户看不懂，也帮不上忙。
+    """
+    human = _CAP_HUMAN.get(capability or "")
+    if human:
+        text = human
+    else:
+        text = f"这套内核（{project_id}）没有提供「{capability}」这个能力"
     if reason:
-        text += f"：{reason}"
+        text += f"（内核说明：{reason}）"
     return text
 
 
@@ -209,7 +228,7 @@ def capability_denied_message(project_id: str, action, capability: str,
         head = "该内核没有非交互删除入口（缺 conf/node.sh）"
     else:
         head = f"「{title}」需要内核能力 {capability}，但当前内核没有声明它"
-    detail = f"{project_id} 的内核能力表未声明 {capability}（supported != true）"
+    detail = capability_reason_text(project_id, capability, "")
     if reason and "node.sh" not in reason:
         detail += f"（内核原因：{reason}）"
     if "delete" in str(getattr(action, "id", "")) and not interactive:

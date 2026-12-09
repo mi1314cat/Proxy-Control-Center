@@ -92,7 +92,7 @@ class MachineBuiltinTests(unittest.TestCase):
             "server.node.remove": {"supported": False, "reason": "缺 node.sh"}}}
         with self.assertRaises(RuntimeError) as cm:
             self._run("node.delete.machine", {"project_id": "xray", "name": "n1"})
-        self.assertIn("server.node.remove", str(cm.exception))
+        self.assertIn("非交互删节点", str(cm.exception))
         self.assertIn("node.sh", str(cm.exception))
 
     def test_delete_runs_when_supported(self):
@@ -152,7 +152,7 @@ class DeleteCapabilityDeclarationTests(unittest.TestCase):
         pub = self.reg.project("xray").action("node.delete.machine").to_public()
         self.assertEqual(pub["requires_capability"], "server.node.remove")
         self.assertIs(pub["supported"], False)
-        self.assertIn("server.node.remove", pub["unsupported_reason"])
+        self.assertIn("非交互删节点", pub["unsupported_reason"])
         self.assertIn("node.sh", pub["unsupported_reason"])
 
     def test_public_output_exposes_satisfied_capability(self):
@@ -276,7 +276,7 @@ class DeleteDispatchCapabilityGateTests(unittest.TestCase):
             self.assertEqual(body.get("code"), "capability_missing", body)
             msg = body.get("message") or ""
             self.assertIn("该内核没有非交互删除入口（缺 conf/node.sh）", msg)
-            self.assertIn("server.node.remove", msg)
+            self.assertIn("非交互删节点", msg)
             self.assertEqual((body.get("detail") or {}).get("capability"),
                              "server.node.remove")
             self.assertEqual((body.get("detail") or {}).get("project_id"), pid)
