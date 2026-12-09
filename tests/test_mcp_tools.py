@@ -1,0 +1,151 @@
+"""MCP 只读工具（阶段 1）：字段白名单 / 上限 / 权限裁剪。
+
+安全设计要点：
+  * 节点/内核只回白名单字段，不回安装路径、配置原文、证书私钥；
+  * limit 有硬上限（<=200）；
+  * 审计查询默认只看自己这个 token，全量要 admin scope；
+  * 工具对 scope 的可见性由注册表裁剪（ro token 看不到写工具）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import types
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+
+from pcc import api_mcp, auth, db as dbmod, mcp, mcp_tools, util, web  # noqa: E402
+
+
+class McpToolsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-mcp-tools-")
+        self.db = dbmod.Database(os.path.join(self.tmp, "pcc.db"))
+        self.db.init()
+        self.ctx = types.SimpleNamespace(db=self.db)
+        now = time.time()
+        self.db.insert("hosts", {"id": "local", "name": "本机", "kind": "local",
+                                 "address": "127.0.0.1", "enabled": 1,
+                                 "created_at": now, "updated_at": now})
+        self.db.insert("cores", {"host_id": "local", "project_id": "hysteria2",
+                                 "role": "server", "installed": 1, "service_name":
+                                 "hysteria-server@n1.service", "service_status": "active",
+                                 "install_dir": "/secret/path/should/not/leak",
+                                 "config_path": "/secret/conf.yaml",
+                                 "engine_version": "v2.14.0", "enabled": 1,
+                                 "node_count": 1, "state_health": "ok",
+                                 "last_check": now})
+        self.db.insert("nodes", {"id": "n1", "host_id": "local", "project_id": "hysteria2",
+                                 "role": "server", "node_key": "hysteria2/n1",
+                                 "name": "n1", "protocol": "hysteria2",
+                                 "transport": "quic", "security": "tls",
+                                 "address": "192.0.2.10", "port": 10000,
+                                 "status": "running", "extra": json.dumps({"secret": "x"}),
+                                 "created_at": now, "updated_at": now})
+        self.db.insert("tasks", {"id": "t1", "action": "nodes.create", "title": "建节点",
+                                 "state": "succeeded", "result": "x" * 5000,
+                                 "created_at": now})
+        self.db.insert("audit", {"ts": now, "actor": "mcp:agent", "action": "mcp.tool",
+                                 "target": "node:hysteria2/n1", "result": "ok"})
+        self.ro, self.ro_token = mcp.create(self.ctx, "agent", "ro")
+        self.admin, self.admin_token = mcp.create(self.ctx, "boss", "admin")
+
+    def tearDown(self):
+        api_mcp.TOOLS.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ------------------------------------------------------------ helpers
+    def call(self, fn, args=None):
+        return fn(self.ctx, args or {}, self.ro)
+
+    # ------------------------------------------------------------ tests
+    def test_registry_has_read_only_tools_and_hides_them_from_nobody(self):
+        api_mcp._register_read_only_tools()
+        names = {n for n, s in api_mcp.TOOLS.items()}
+        self.assertIn("pcc.core.status", names)
+        self.assertIn("pcc.node.list", names)
+        self.assertTrue(all(s["scope"] == mcp.SCOPE_RO for s in api_mcp.TOOLS.values()))
+
+    def test_node_list_whitelists_fields(self):
+        out = mcp_tools.node_list(self.ctx, {}, self.ro)
+        node = out["nodes"][0]
+        self.assertEqual(node["name"], "n1")
+        self.assertNotIn("extra", node)
+        self.assertNotIn("config", node)
+        # 地址/端口是节点标识，允许；安装路径不允许出现在任何字段里
+        blob = json.dumps(out, ensure_ascii=False)
+        self.assertNotIn("/secret", blob)
+
+    def test_core_status_hides_paths(self):
+        out = mcp_tools.core_status(self.ctx, {}, self.ro)
+        blob = json.dumps(out, ensure_ascii=False)
+        self.assertNotIn("/secret/path", blob)
+        self.assertNotIn("install_dir", blob)
+        self.assertEqual(out["cores"][0]["service_status"], "active")
+
+    def test_limit_is_capped(self):
+        for i in range(250):
+            self.db.insert("nodes", {"id": f"x{i}", "host_id": "local",
+                                     "project_id": "xray", "role": "server",
+                                     "node_key": f"xray/x{i}", "name": f"x{i}",
+                                     "created_at": time.time(), "updated_at": time.time()})
+        out = mcp_tools.node_list(self.ctx, {"limit": 9999}, self.ro)
+        self.assertLessEqual(out["count"], 200)
+
+    def test_audit_defaults_to_own_records(self):
+        out = mcp_tools.audit_query(self.ctx, {}, self.ro)
+        self.assertTrue(all(r["actor"] == "mcp:agent" for r in out["audit"]))
+
+    def test_audit_all_requires_admin(self):
+        with self.assertRaises(util.ApiError):
+            mcp_tools.audit_query(self.ctx, {"all": True}, self.ro)
+        out = mcp_tools.audit_query(self.ctx, {"all": True}, self.admin)
+        self.assertEqual(out["count"], 1)
+
+    def test_task_get_truncates_result(self):
+        out = mcp_tools.task_get(self.ctx, {"task_id": "t1"}, self.ro)
+        self.assertLessEqual(len(out["result"]), 2001)
+
+    def test_unknown_node_raises_404(self):
+        with self.assertRaises(util.ApiError):
+            mcp_tools.node_get(self.ctx, {"node_id": "nope"}, self.ro)
+
+    def test_endpoint_lists_tools_for_ro_token_only(self):
+        router = web.Router()
+        api_mcp.register(router, self.ctx)
+        app = web.App(router, auth.AuthManager(self.db), ws_routes=[])
+
+        def rpc(token, method, params=None):
+            from pcc.web import Request, error_response
+            req = Request()
+            req.method = "POST"
+            req.path = req.raw_path = "/api/mcp"
+            req.query = {}
+            req.headers = {"authorization": f"Bearer {token}",
+                           "content-type": "application/json"}
+            req.client_ip = "203.0.113.5"
+            req.body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                   "params": params or {}}).encode()
+            try:
+                resp = app.handle(req)
+            except util.ApiError as e:
+                resp = error_response(e.status, e.code, e.message, e.detail)
+            body = resp.body
+            return json.loads(body.decode()) if isinstance(body, bytes) else body
+
+        body = rpc(self.ro_token, "tools/list")
+        names = [t["name"] for t in body["result"]["tools"]]
+        self.assertIn("pcc.node.list", names)
+
+        # 调一个只读工具：内容以 text 返回，且确实用了白名单
+        body = rpc(self.ro_token, "tools/call",
+                   {"name": "pcc.core.status", "arguments": {}})
+        text = body["result"]["content"][0]["text"]
+        self.assertIn("hysteria2", text)
+        self.assertNotIn("/secret", text)

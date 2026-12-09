@@ -177,7 +177,49 @@ def _handle_rpc(ctx, body: dict, token_row, req) -> dict:
                                  "isError": False})
 
 
+def _register_read_only_tools() -> None:
+    """注册阶段 1 的只读工具（重复调用幂等）。"""
+    from . import mcp_tools as T
+
+    def add(name, fn, desc, schema=None, risk="low"):
+        if name not in TOOLS:
+            register_tool(name, fn=fn, scope=mcp.SCOPE_RO, risk=risk,
+                          desc=desc, schema=schema)
+
+    add("pcc.host.status", T.host_status,
+        "本机与已纳管主机的概况（负载/内存/磁盘/角色/在线）；不含路径与环境变量")
+    add("pcc.core.status", T.core_status,
+        "四个内核的安装/运行/开机自启/版本/健康度；可按 project_id、role 过滤",
+        schema={"type": "object", "properties": {
+            "project_id": {"type": "string"}, "role": {"type": "string"}}})
+    add("pcc.node.list", T.node_list,
+        "节点列表（名称/协议/传输/安全/地址/端口/状态），limit<=200",
+        schema={"type": "object", "properties": {
+            "project_id": {"type": "string"}, "role": {"type": "string"},
+            "protocol": {"type": "string"}, "host_id": {"type": "string"},
+            "q": {"type": "string"}, "limit": {"type": "integer"}}})
+    add("pcc.node.get", T.node_get, "按 node_id 取单个节点（白名单字段）",
+        schema={"type": "object", "properties": {"node_id": {"type": "string"}},
+                "required": ["node_id"]})
+    add("pcc.node.plan", T.node_plan,
+        "只算不做的建节点计划（端口/节点名/每核入口），供先看清再决定",
+        risk="medium")
+    add("pcc.task.get", T.task_get, "按 task_id 查任务状态与结果（截断 2KB）",
+        schema={"type": "object", "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"]})
+    add("pcc.audit.query", T.audit_query,
+        "查审计：默认只回本 token 的记录；all=true 需要 admin scope",
+        risk="medium", schema={"type": "object", "properties": {
+            "limit": {"type": "integer"}, "all": {"type": "boolean"}}})
+    add("pcc.logs.tail", T.logs_tail,
+        "读某个内核的日志尾部（<=200 行；输出带不可信数据围栏）",
+        risk="medium", schema={"type": "object", "properties": {
+            "kernel": {"type": "string"}, "lines": {"type": "integer"}}})
+
+
 def register(router, ctx) -> None:
+    _register_read_only_tools()
+
     @router.post("/api/mcp", auth="public")
     def mcp_endpoint(req):
         # 1) 默认关闭：没有可用 token 就当这个端点不存在

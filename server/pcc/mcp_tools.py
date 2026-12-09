@@ -1,0 +1,160 @@
+"""MCP 只读工具的实现（阶段 1）。
+
+原则（来自 `handoff/design-2026-12-09/mcp-security.md`）：
+- **零业务复制**：只查询既有表 / 调既有只读函数，不写第二套业务逻辑；
+- **字段白名单**：绝不回传路径、env、证书私钥、原始配置正文；
+- **有上限**：limit ≤ 200，日志行数 ≤ 200；
+- **不做通用派发**：没有"随便调一个路由"的工具。
+
+写工具（node.create / core.service / node.delete…）在后续阶段注册，
+必须带 confirm 与 fail-closed 审计。
+"""
+
+from __future__ import annotations
+
+from . import readers, util
+
+MAX_LIMIT = 200
+
+#: 节点对外只回这些字段（不要 extra / 原始配置引用）
+NODE_FIELDS = ("id", "node_key", "name", "project_id", "role", "protocol",
+               "transport", "security", "address", "port", "status")
+
+#: 内核状态只回"人要看"的判定，不回安装目录/配置路径
+CORE_FIELDS = ("project_id", "role", "installed", "version", "service_status",
+               "enabled", "config_valid", "node_count", "state_health",
+               "health_reason", "status_note")
+
+
+def _limit(args, default=100) -> int:
+    try:
+        n = int(args.get("limit") or default)
+    except Exception:  # noqa: BLE001
+        n = default
+    return max(1, min(n, MAX_LIMIT))
+
+
+def _row(r, fields) -> dict:
+    d = dict(r)
+    return {k: d.get(k) for k in fields if k in d}
+
+
+# ------------------------------------------------------------------ tools
+def host_status(ctx, args, token_row) -> dict:
+    info = readers.system_info()
+    hosts = [dict(r) for r in ctx.db.q("SELECT id,name,role,bind,port,online "
+                                      "FROM hosts ORDER BY name")]
+    return {"system": info, "hosts": hosts[:MAX_LIMIT],
+            "hosts_total": len(hosts)}
+
+
+def core_status(ctx, args, token_row) -> dict:
+    where, params = [], []
+    for field in ("project_id", "role"):
+        v = (args.get(field) or "").strip()
+        if v:
+            where.append(f"{field}=?")
+            params.append(v)
+    sql = "SELECT * FROM cores"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    rows = [dict(r) for r in ctx.db.q(sql + " ORDER BY project_id, role", params)]
+    return {"cores": [_row(r, CORE_FIELDS) for r in rows], "total": len(rows)}
+
+
+def node_list(ctx, args, token_row) -> dict:
+    where, params = [], []
+    for field in ("project_id", "role", "protocol"):
+        v = (args.get(field) or "").strip()
+        if v:
+            where.append(f"n.{field}=?")
+            params.append(v)
+    if (args.get("host_id") or "").strip():
+        where.append("n.host_id=?")
+        params.append(args["host_id"].strip())
+    like = (args.get("q") or "").strip()
+    if like:
+        where.append("(n.name LIKE ? OR n.node_key LIKE ?)")
+        params.extend([f"%{like}%", f"%{like}%"])
+    sql = "SELECT n.*, h.name AS host_name FROM nodes n LEFT JOIN hosts h ON h.id=n.host_id"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY n.project_id, n.role, n.name LIMIT ?"
+    params.append(_limit(args))
+    rows = [dict(r) for r in ctx.db.q(sql, params)]
+    out = []
+    for r in rows:
+        d = _row(r, NODE_FIELDS)
+        d["host_name"] = r.get("host_name")
+        out.append(d)
+    return {"nodes": out, "count": len(out)}
+
+
+def node_get(ctx, args, token_row) -> dict:
+    node_id = (args.get("node_id") or "").strip()
+    if not node_id:
+        raise util.bad_request("缺少 node_id")
+    r = ctx.db.q1("SELECT n.*, h.name AS host_name FROM nodes n "
+                  "LEFT JOIN hosts h ON h.id=n.host_id WHERE n.id=?", (node_id,))
+    if r is None:
+        raise util.ApiError(404, "not_found", "节点不存在")
+    d = _row(r, NODE_FIELDS)
+    d["host_name"] = dict(r).get("host_name")
+    return d
+
+
+def node_plan(ctx, args, token_row) -> dict:
+    """只算不做的建节点计划（端口/节点名/每核入口），供 agent 先看清楚。"""
+    from . import node_run
+    body = dict(args or {})
+    params = node_run.make_params(body)
+    plan = node_run.plan(params)
+    items = []
+    for it in (plan.get("items") or []):
+        items.append({k: it.get(k) for k in ("kernel", "node_name", "port",
+                                             "protocol", "entry") if k in it})
+    return {"params": params, "base_port": plan.get("base_port"), "items": items}
+
+
+def task_get(ctx, args, token_row) -> dict:
+    task_id = (args.get("task_id") or "").strip()
+    if not task_id:
+        raise util.bad_request("缺少 task_id")
+    r = ctx.db.q1("SELECT id,action,title,state,error,result,created_at,ended_at "
+                  "FROM tasks WHERE id=?", (task_id,))
+    if r is None:
+        raise util.ApiError(404, "not_found", "任务不存在")
+    d = dict(r)
+    if d.get("result") and len(str(d["result"])) > 2000:
+        d["result"] = str(d["result"])[:2000] + "…"
+    return d
+
+
+def audit_query(ctx, args, token_row) -> dict:
+    """默认只回**自己这个 token** 的审计；all=true 需要 admin scope。"""
+    limit = _limit(args, 50)
+    want_all = bool(args.get("all"))
+    actor = f"mcp:{(token_row or {}).get('name') or ''}"
+    if want_all:
+        from . import mcp as mcpmod
+        if not mcpmod.has(token_row, mcpmod.SCOPE_ADMIN):
+            raise util.ApiError(403, "forbidden", "查看全量审计需要 admin scope")
+        rows = ctx.db.q("SELECT ts,actor,action,target,result FROM audit "
+                        "ORDER BY id DESC LIMIT ?", (limit,))
+    else:
+        rows = ctx.db.q("SELECT ts,actor,action,target,result FROM audit "
+                        "WHERE actor=? ORDER BY id DESC LIMIT ?", (actor, limit))
+    return {"audit": [dict(r) for r in rows], "count": len(rows)}
+
+
+def logs_tail(ctx, args, token_row) -> dict:
+    from . import oplog
+    kernel = (args.get("kernel") or "").strip()
+    if kernel not in ("xray", "mihomo", "sing-box", "hysteria2"):
+        raise util.bad_request("kernel 只能是 xray/mihomo/sing-box/hysteria2")
+    lines = _limit(args, 100)
+    try:
+        out = oplog.kernel_log_tail(ctx.db, kernel, lines=lines)
+    except Exception as e:  # noqa: BLE001
+        raise util.ApiError(500, "internal", f"读日志失败：{type(e).__name__}: {e}") from None
+    return out if isinstance(out, dict) else {"log": str(out)[:8000]}
