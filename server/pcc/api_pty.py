@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 
+from . import actions as actions_mod
 from . import backup, scripts, transport, util
 from .config import CONFIG
 from .context import Ctx
@@ -46,6 +47,8 @@ def register(router, ctx: Ctx) -> None:
             for act in proj.actions():
                 if (act.exec or {}).get("kind") != "pty":
                     continue
+                cap = str(getattr(act, "requires_capability", "") or "").strip()
+                cap_ok, cap_reason = actions_mod.capability_gate(proj.id, cap)
                 out.append({
                     "project_id": proj.id, "project_name": proj.name,
                     "kind": proj.kind,
@@ -53,6 +56,11 @@ def register(router, ctx: Ctx) -> None:
                     "role": act.role, "risk": act.risk,
                     "requires_confirm": act.requires_confirm,
                     "description": act.description,
+                    "requires_capability": cap,
+                    "supported": cap_ok,
+                    "unsupported_reason": ("" if cap_ok else
+                                           actions_mod.capability_reason_text(
+                                               proj.id, cap, cap_reason)),
                     # 影响预览（会删什么 / 保留什么）：网页终端在开之前也要能看到，
                     # 否则"二次确认"只剩一个复选框，用户根本不知道会删到哪。
                     "impact": {k: list(v) for k, v in (act.impact or {}).items()},
@@ -124,6 +132,24 @@ def register(router, ctx: Ctx) -> None:
                                              side if side in role_mod.VALID else None)
         if cap:
             role_mod.require_capability(cap)
+
+        # 内核能力门控（与 POST /api/actions 同一口径）：清单声明了
+        # requires_capability 的交互式动作，也必须由内核能力表确认。
+        action_cap = str(getattr(act, "requires_capability", "") or "").strip()
+        if action_cap:
+            cap_ok, cap_reason = actions_mod.capability_gate(project_id, action_cap)
+            if not cap_ok:
+                ctx.db.audit(req.ctx["user"]["username"], "pty.denied",
+                             target=f"{host_id}/{project_id}/{action_id}",
+                             ip=req.client_ip, result="denied",
+                             detail={"reason": f"capability_missing {action_cap}",
+                                     "capability": action_cap})
+                raise ApiError(
+                    409, "capability_missing",
+                    actions_mod.capability_denied_message(
+                        project_id, act, action_cap, cap_reason),
+                    {"capability": action_cap, "project_id": project_id,
+                     "reason": cap_reason, "supported": False})
 
         # 高风险动作必须显式确认（与 /api/actions 同一语义，不能从终端绕过）
         confirm = body.get("confirm")

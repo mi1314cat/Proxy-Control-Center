@@ -19,6 +19,9 @@ from .web import Request
 
 KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
 
+#: 可签发的通道 = 四内核 + ``mihomo-all``（聚合通道，需显式勾选）。
+CHANNELS = KERNELS + ("mihomo-all",)
+
 ROLE_HINT = "四合一订阅只能在 Server 角色下管理"
 
 
@@ -104,7 +107,7 @@ def _kernels(raw) -> list[str]:
         val = json.loads(raw) if isinstance(raw, str) else (raw or [])
     except ValueError:
         val = []
-    return [k for k in val if k in KERNELS]
+    return [k for k in val if k in CHANNELS]
 
 
 def _public(row, stats: dict[str, dict] | None = None,
@@ -170,7 +173,7 @@ def register(router, ctx: Ctx) -> None:
         _require_server()
         body = req.json()
         label = (body.get("label") or "").strip()[:80]
-        kernels = [k for k in (body.get("kernels") or list(KERNELS)) if k in KERNELS]
+        kernels = [k for k in (body.get("kernels") or list(KERNELS)) if k in CHANNELS]
         if not kernels:
             raise bad_request("至少选择一个通道")
         ttl_days = body.get("ttl_days")

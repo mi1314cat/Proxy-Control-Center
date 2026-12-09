@@ -10,12 +10,12 @@ import { withBase } from '../lib/base'
 import { useStore } from '../lib/store'
 import {
   Badge, Card, CardHeader, EmptyState, Help, KV, LoadingState, Modal, PageHeader, Progress,
-  ProjectMark, Spinner, StatusPill, Tabs, useToast,
+  ProjectMark, Spinner, Tabs, useToast,
 } from '../components/ui'
-import { TaskDrawer } from '../components/ActionRunner'
+import { TaskDrawer, TaskStateBadge } from '../components/ActionRunner'
 
 const STATES = ['all', 'running', 'succeeded', 'failed', 'queued', 'cancelled']
-const STATE_LABELS: Record<string, string> = { all: '全部', running: '进行中', succeeded: '成功', failed: '失败', queued: '排队', cancelled: '取消' }
+const STATE_LABELS: Record<string, string> = { all: '全部', running: '进行中', succeeded: '成功', failed: '失败', queued: '排队', cancelled: '已取消' }
 
 type TabKey = 'tasks' | 'oplog' | 'installlogs' | 'kernellogs' | 'lan'
 
@@ -182,7 +182,7 @@ function TasksPanel() {
                     </td>
                     <td className="td font-mono text-[10.5px] text-muted">{t.action}</td>
                     <td className="td w-24"><Progress value={t.progress ?? 0} /></td>
-                    <td className="td"><StatusPill state={t.state} /></td>
+                    <td className="td"><TaskStateBadge state={t.state} /></td>
                     <td className="td text-[10.5px] text-muted">
                       {t.started_at ? timeAgo(t.started_at) : timeAgo(t.created_at)}
                     </td>

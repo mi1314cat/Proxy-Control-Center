@@ -35,7 +35,7 @@ class Action:
     __slots__ = ("id", "project_id", "role", "title", "description", "risk", "params",
                  "exec", "requires_backup", "requires_confirm", "supports_progress",
                  "scope", "group", "raw", "confidence", "timeout", "group_order",
-                 "impact")
+                 "impact", "requires_capability")
 
     def __init__(self, project_id: str, raw: dict):
         self.raw = raw
@@ -48,6 +48,12 @@ class Action:
         self.params = raw.get("params") or {}
         self.exec = raw.get("exec") or {}
         self.requires_backup = bool(raw.get("requires_backup", False))
+        # 内核能力门控（可选）：动作依赖 `kctl capabilities` 里的某条命令才算
+        # "能在这里做"。最典型的是一条动作在四个内核共用 id，但只有部分内核
+        # 真的实现了非交互入口（例如 server.node.remove：xray 缺 conf/node.sh）。
+        # 这里只读清单声明；到底满不满足由**内核自己的能力表**回答（见下方
+        # `capability_gate`），PCC 不按内核名写死。
+        self.requires_capability = str(raw.get("requires_capability") or "").strip()
         self.requires_confirm = bool(raw.get("requires_confirm",
                                             RISK_LEVELS.get(self.risk, 1) >= 2))
         self.supports_progress = bool(raw.get("supports_progress", True))
@@ -69,6 +75,11 @@ class Action:
 
     def to_public(self) -> dict:
         """What the web UI is allowed to see (exec details stripped)."""
+        # 能力门控状态是**API 返回值**的一部分：前端据此禁用按钮并显示原因，
+        # 不在前端按内核名写死"xray 不能删"。没有 requires_capability 的动作
+        # 保持 supported=True（兼容所有既有动作）。
+        supported, capability_reason = capability_gate(
+            self.project_id, self.requires_capability)
         return {
             "id": self.id, "project_id": self.project_id, "role": self.role,
             "title": self.title, "description": self.description, "risk": self.risk,
@@ -84,7 +95,13 @@ class Action:
             "exec_kind": str((self.exec or {}).get("kind") or ""),
             "impact": {k: (list(v) if isinstance(v, list) else v)
                        for k, v in self.impact.items()} if self.impact else {},
-            "supported": True,
+            # 可选的能力门控：字段始终存在，前端不用做 undefined 分支。
+            "requires_capability": self.requires_capability,
+            "supported": supported,
+            "unsupported_reason": ("" if supported
+                                   else capability_reason_text(
+                                       self.project_id, self.requires_capability,
+                                       capability_reason)),
         }
 
     def validate_params(self, params: dict) -> dict:
@@ -152,6 +169,54 @@ class Action:
                         raise util.bad_request(f"parameter '{name}' has an invalid format")
             clean[name] = val
         return clean
+
+
+# --------------------------------------------------------------- capability gate
+def capability_gate(project_id: str, capability: str) -> tuple[bool, str]:
+    """动作声明的内核能力满不满足。
+
+    真值只看内核自己维护的 `kctl capabilities`（`commands.<capability>`）；
+    PCC 不按内核名/动作名写死。未声明该字段的动作永远满足（兼容旧清单）。
+    返回 `(satisfied, kernel_reason)`；读不到能力表按"不满足"处理。
+    """
+    cap = str(capability or "").strip()
+    if not cap:
+        return True, ""
+    try:
+        from . import kernelcli
+        spec = kernelcli.command_spec(project_id, cap)
+    except Exception:  # noqa: BLE001 —— 读不到能力表时宁可拒绝，也不假执行
+        spec = {}
+    if spec.get("supported") is True:
+        return True, ""
+    return False, str(spec.get("reason") or "").strip()
+
+
+def capability_reason_text(project_id: str, capability: str, reason: str = "") -> str:
+    """给 Web 的一句中文化原因（不出现内核名以外的前端判断）。"""
+    text = f"{project_id} 的内核能力表未声明 {capability}（supported != true）"
+    if reason:
+        text += f"：{reason}"
+    return text
+
+
+def capability_denied_message(project_id: str, action, capability: str,
+                              reason: str = "") -> str:
+    """派发阶段的 409 文案：说清缺什么、为什么、替代路径在哪。"""
+    interactive = str((getattr(action, "exec", {}) or {}).get("kind") or "") == "pty"
+    title = str(getattr(action, "title", "") or getattr(action, "id", "") or "该动作")
+    if "delete" in str(getattr(action, "id", "")) and not interactive:
+        head = "该内核没有非交互删除入口（缺 conf/node.sh）"
+    else:
+        head = f"「{title}」需要内核能力 {capability}，但当前内核没有声明它"
+    detail = f"{project_id} 的内核能力表未声明 {capability}（supported != true）"
+    if reason and "node.sh" not in reason:
+        detail += f"（内核原因：{reason}）"
+    if "delete" in str(getattr(action, "id", "")) and not interactive:
+        detail += "。请改用「删除节点（原生菜单·应急）」在控制台里执行。"
+    else:
+        detail += "。请改用原生菜单/控制台入口，或先升级内核。"
+    return f"{head}：{detail}"
 
 
 class Project:

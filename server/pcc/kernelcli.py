@@ -239,12 +239,24 @@ def capabilities(project: str, *, refresh: bool = False) -> dict | None:
     return caps
 
 
+def command_spec(project: str, command: str) -> dict:
+    """该内核能力表里 `commands.<command>` 的原始声明（读不到返回空 dict）。
+
+    只做形状归一（`commands.*` 为主，兼容早期平铺版本），不判断业务语义。
+    """
+    caps = capabilities(project)
+    if not isinstance(caps, dict) or not command:
+        return {}
+    cmds = caps.get("commands") or {}
+    spec = cmds.get(command)
+    if spec is None:
+        spec = caps.get(command)
+    return spec if isinstance(spec, dict) else {}
+
+
 def supports(project: str, command: str) -> bool:
     """该内核是否声明支持某命令（如 'client.import'）。"""
-    caps = capabilities(project)
-    if not caps:
-        return False
-    return bool(((caps.get("commands") or {}).get(command) or {}).get("supported"))
+    return bool(command_spec(project, command).get("supported"))
 
 
 def status_all(*, refresh: bool = False) -> dict:

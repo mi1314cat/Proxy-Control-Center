@@ -220,13 +220,16 @@ export function Toggle({ checked, onChange, label }:
   )
 }
 
+/** 进度条：只过渡宽度（300ms，见 index.css 的 `.motion-bar`）。
+ *  以前是 `transition-all 500ms`，进度跳一格整条都在做缓动，看着发飘。 */
 export function Progress({ value, tone = 'accent' }:
   { value: number; tone?: 'accent' | 'ok' | 'warn' | 'bad' }) {
   const color = tone === 'ok' ? 'bg-ok' : tone === 'bad' ? 'bg-danger'
     : tone === 'warn' ? 'bg-warn' : 'bg-accent'
   return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
-      <div className={clsx('h-full rounded-full transition-all duration-500', color)}
+    <div className="h-1.5 w-full overflow-hidden rounded-full bg-line" role="progressbar"
+      aria-valuenow={Math.round(value)} aria-valuemin={0} aria-valuemax={100}>
+      <div className={clsx('motion-bar h-full rounded-full', color)}
         style={{ width: `${Math.max(0, Math.min(100, value))}%` }} />
     </div>
   )

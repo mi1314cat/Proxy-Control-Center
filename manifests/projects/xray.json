@@ -837,6 +837,7 @@
       "group": "nodes",
       "risk": "high",
       "description": "调用内核的非交互入口（kctl server node remove --json）删除一个节点；内核不支持时会如实报错，不会假装删除。",
+      "requires_capability": "server.node.remove",
       "params": {
         "name": {
           "kind": "name",

@@ -1179,14 +1179,14 @@ def _node_delete_machine(params, log_cb, progress_cb):
     if not name:
         raise RuntimeError("参数 name 必填（片段名/listener 名）")
     try:
-        caps = kernelcli.capabilities(pid) or {}
+        spec = kernelcli.command_spec(pid, "server.node.remove")
     except Exception:  # noqa: BLE001
-        caps = {}
-    spec = (caps.get("commands") or {}).get("server.node.remove") or {}
+        spec = {}
     if not spec.get("supported"):
         raise RuntimeError(
-            f"{pid} 没有声明 server.node.remove"
-            + (f"（{spec.get('reason')}）" if spec.get("reason") else "（只能用原生菜单）"))
+            "该内核没有非交互删除入口（缺 conf/node.sh）"
+            f"：{pid} 没有声明 server.node.remove"
+            + (f"（{spec.get('reason')}）" if spec.get("reason") else ""))
     log_cb("meta", f"$ kctl.sh server node remove --name {name} --json")
     progress_cb(20)
     doc = kernelcli.call(pid, "server", "node", "remove", "--name", name, timeout=300)

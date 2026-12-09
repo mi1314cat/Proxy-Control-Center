@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 from . import backup as backup_mod
+from . import actions as actions_mod
 from . import role as role_mod
 from . import util
 from .config import CONFIG
@@ -70,6 +71,22 @@ def register(router, ctx: Ctx) -> None:
                            f"action '{action_id}' requires capability '{_cap}', "
                            f"which role '{role_mod.current()}' does not have",
                            {"capability": _cap, "role": role_mod.current()})
+
+        # 内核能力门控：清单声明了 requires_capability 的动作，必须由**内核自己的**
+        # 能力表回答 supported=true 才允许派发。反例（RN 2026-12-09 实测）：xray /
+        # sing-box 没有 conf/node.sh，`kctl server node remove` 不支持，但四个内核的
+        # 清单都暴露了 node.delete.machine → 用户点了必然失败。这里在入队前 409，
+        # 顺带把"为什么不行、该走哪条路"写进 message，避免再产生一个失败任务。
+        action_cap = str(getattr(action, "requires_capability", "") or "").strip()
+        if action_cap:
+            cap_ok, cap_reason = actions_mod.capability_gate(project_id, action_cap)
+            if not cap_ok:
+                raise ApiError(
+                    409, "capability_missing",
+                    actions_mod.capability_denied_message(
+                        project_id, action, action_cap, cap_reason),
+                    {"capability": action_cap, "project_id": project_id,
+                     "reason": cap_reason, "supported": False})
 
         # 交互式动作不允许走任务队列：在派发阶段就拒绝，而不是入队后执行时才失败。
         from .pty.manager import ensure_runner_action

@@ -798,6 +798,7 @@
       "group": "nodes",
       "risk": "high",
       "description": "打开面板的多节点管理菜单（1) 服务端 → 1) 多节点管理），选 4) 删除节点；原项目要求输入大小写字面量 DEL 二次确认，删前会先备份到 /tmp/hy2-node-del-bak。",
+      "requires_capability": "server.node.remove",
       "params": {},
       "exec": {
         "kind": "pty",

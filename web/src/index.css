@@ -147,7 +147,7 @@
            disabled:opacity-45 whitespace-nowrap select-none;
     height: 36px;
   }
-  .btn-sm { height: 30px; @apply px-2.5 text-[12px] rounded-md; }
+  .btn-sm { @apply px-2.5 text-[12px] rounded-lg; }
   .btn-primary {
     @apply btn bg-accent text-white hover:bg-accent/90 active:bg-accent/95;
     box-shadow: 0 1px 2px rgb(var(--accent) / 0.25);
@@ -164,6 +164,28 @@
     @apply btn border border-danger/45 bg-surface text-danger hover:bg-danger-soft
            hover:border-danger/70;
   }
+  /* 危险动作的"轻"版：透明底 + 红字，hover 才浮出淡红底。
+     工作区日志「清空」、运维中心、设置页都在用这个类名，但一直没定义过
+     （等于三个裸按钮，一个页面一种长相）。 */
+  .btn-danger-ghost {
+    @apply btn text-danger hover:bg-danger-soft hover:text-danger;
+  }
+  /* 动作卡片里的按钮：与卡片同一行高，h-8 / 圆角 8px / 图标 14px。
+     三档（日常 / 高级 / 应急）只换边框与文字色，**不换尺寸**，否则一屏里
+     会出现三种高度、三种圆角。用 `.btn.btn-action` 的复合选择器压过
+     `.btn` 的 36px，这样 btn-outline / btn-danger-outline / btn-ghost 都能用。 */
+  .btn.btn-action {
+    height: 32px;
+    border-radius: 8px;
+    padding-left: 0.625rem;
+    padding-right: 0.625rem;
+    font-size: 12.5px;
+  }
+  /* 尺寸档放在**所有配色变体之后**才生效：`.btn-outline` 这类变体里 @apply 了
+     `.btn` 的 36px，而它们在同层里排在后面 —— 之前 `.btn-sm` 写在该组最前面，
+     于是"小按钮"其实一直是 36px（全站只有一档高度）。现在：
+     `.btn` / 变体 = 36px（h-9），`.btn-sm` = 32px（h-8），只有这两档。 */
+  .btn-sm { height: 32px; border-radius: 8px; }
 
   .focus-ring {
     @apply outline-none focus-visible:ring-2 focus-visible:ring-accent/35
@@ -199,12 +221,79 @@
 
 @layer utilities {
   .scroll-thin { scrollbar-width: thin; }
+
+  /* =========================================================================
+     克制动效（2026-12 工作区整改）
+     口径：单次动效 ≤200ms；只动 transform / opacity / 宽度；
+     不做视差、不做长过渡；`prefers-reduced-motion: reduce` 时全部关闭。
+     ========================================================================= */
+
+  /* tab / 页面切换：fade + 3px 上滑，150ms（内容重挂载时播放一次） */
+  .motion-tab { animation: pcc-tab-in 150ms ease-out both; }
+
+  /* 列表项 / 动作卡 hover：抬 1px + 极浅投影，120ms */
+  .motion-card {
+    transition: transform 120ms ease-out, box-shadow 120ms ease-out,
+                border-color 120ms ease-out, background-color 120ms ease-out;
+  }
+  .motion-card:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 2px 10px rgb(var(--ink) / 0.07);
+  }
+  .motion-card:active { transform: none; }
+
+  /* 进度条：只过渡宽度，300ms（任务运行中持续前进，不做来回动画） */
+  .motion-bar { transition: width 300ms cubic-bezier(.4, 0, .2, 1); }
+
+  /* 运行态图标：呼吸，不转圈 */
+  .motion-pulse { animation: pcc-pulse 1.6s ease-in-out infinite; }
+
+  /* details 展开：grid-template-rows 0fr → 1fr，180ms。
+     收起保持即时（原生 details 收起时子节点不渲染，硬做反向动画会把内容
+     挂在 DOM 里），所以折叠的方向感由 summary 的箭头承担。 */
+  .motion-rows {
+    display: grid;
+    grid-template-rows: 1fr;
+    transition: grid-template-rows 180ms ease-out;
+  }
+  .motion-rows > * { min-height: 0; overflow: hidden; }
+  .motion-fold[open] > .motion-rows { animation: pcc-rows-in 180ms ease-out both; }
+
+  /* 折叠箭头：跟随展开旋转 180ms */
+  .motion-chevron { transition: transform 180ms ease-out; }
+  .motion-fold[open] .motion-chevron { transform: rotate(90deg); }
+
+  /* 高级档的「不可逆 · 需确认」：只在 hover / 键盘聚焦时才出现，平时不占版面
+     （display 切换，所以不会留空位）。
+     绑定用**自己的** `.chip-host`，不复用 Tailwind 的 `group`：工作区里多个
+     `<details>` 也挂了 `group`，用它会让整块区域里所有 chip 一起显形。 */
+  .motion-chip { display: none; }
+  .chip-host:hover .motion-chip,
+  .chip-host:focus-within .motion-chip {
+    display: inline-flex;
+    animation: pcc-chip-in 150ms ease-out both;
+  }
 }
 
 @keyframes pcc-fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .animate-in { animation: pcc-fade .18s ease-out both; }
 @keyframes pcc-pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
 .live-dot { animation: pcc-pulse 1.8s ease-in-out infinite; }
+
+/* 工作区克制动效的关键帧（类名见 @layer utilities 的 .motion-*） */
+@keyframes pcc-tab-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+/* details 展开：真正在动的是 grid-template-rows（0fr → 1fr），高度自然推开 */
+@keyframes pcc-rows-in {
+  from { grid-template-rows: 0fr; opacity: 0; }
+  to { grid-template-rows: 1fr; opacity: 1; }
+}
+@keyframes pcc-chip-in {
+  from { opacity: 0; transform: translateX(-2px); }
+  to { opacity: 1; transform: none; }
+}
 
 /* ---------------------------------------------------------------- 交互终端工作区 */
 /* 整页工作区：页面本身不滚动，只有 xterm 自己的缓冲区在滚动。 */
@@ -347,6 +436,13 @@
   .login-dust circle, .login-card, .animate-in, .live-dot,
   .pcc-route-progress { animation: none !important; }
   .login-card { opacity: 1; transform: none; }
+  /* 工作区动效：动画与过渡一起关掉，界面回到"只变色"的老行为 */
+  .motion-tab, .motion-pulse, .motion-chevron,
+  .motion-fold[open] > .motion-rows,
+  .chip-host:hover .motion-chip, .chip-host:focus-within .motion-chip { animation: none !important; }
+  .motion-card, .motion-bar, .motion-rows, .motion-chevron { transition: none !important; }
+  .motion-card:hover { transform: none; box-shadow: none; }
+  .motion-fold[open] .motion-chevron { transform: rotate(90deg); }
 }
 
 /* ------------------------------------------------ 路由级 loading（Task 3.2） */

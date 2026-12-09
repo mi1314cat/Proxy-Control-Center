@@ -1,13 +1,61 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
-import { AlertTriangle, CheckCircle2, Play, Terminal, Trash2, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, CircleSlash, Play, Terminal, Trash2, X } from 'lucide-react'
 import {
   api, fmtTime, type ActionDef, type Host, type ParamDef, type TaskRow,
 } from '../lib/api'
 import {
-  Badge, ConfidenceBadge, Field, Help, Modal, Progress, RiskBadge, Spinner, StatusPill,
+  Badge, ConfidenceBadge, Field, Help, Modal, Progress, RiskBadge, Spinner,
   Toggle, useToast,
 } from './ui'
+
+/* ================================================================ shared states */
+/** 任务 state → 中文/色调的**唯一**映射（`/api/tasks` 的 state 字段）。
+ *
+ *  事故（RN 2026-12-09）：`succeeded` 被通用 StatusPill 归到 active/running/
+ *  succeeded 一组，活动与日志页把 30 个成功任务全画成「运行中」，和顶部
+ *  「成功 30 / 进行中 0」直接打架。任务状态与服务状态语义不同，不能共用一组
+ *  判断；这里按后端真实值逐个列出，未知值原样显示而不是猜。 */
+type TaskStateTone = 'neutral' | 'ok' | 'warn' | 'bad' | 'info' | 'accent'
+const TASK_STATE_META: Record<string, { label: string; tone: TaskStateTone }> = {
+  queued: { label: '排队中', tone: 'info' },
+  dispatched: { label: '已下发', tone: 'info' },
+  running: { label: '进行中', tone: 'info' },
+  pending: { label: '进行中', tone: 'info' },
+  succeeded: { label: '成功', tone: 'ok' },
+  failed: { label: '失败', tone: 'bad' },
+  timeout: { label: '超时', tone: 'warn' },
+  cancelled: { label: '已取消', tone: 'neutral' },
+  canceled: { label: '已取消', tone: 'neutral' },
+}
+export function TaskStateBadge({ state }: { state: string | null | undefined }) {
+  const key = String(state ?? '').toLowerCase()
+  const meta = TASK_STATE_META[key] ?? { label: state || '未知', tone: 'neutral' as const }
+  return <Badge tone={meta.tone} dot>{meta.label}</Badge>
+}
+
+/** 动作的能力门控状态 —— 全部来自 API 的 action 输出，前端不认内核名。
+ *
+ *  后端 `Action.to_public()` 带三个字段：
+ *    `requires_capability`（清单声明，如 server.node.remove）
+ *    `supported`（内核 `kctl capabilities` 的真实结果）
+ *    `unsupported_reason`（不满足时的人话原因）
+ *  列表/弹窗都用这一份判断，避免"xray 不能删"这种硬编码。 */
+export type CapabilityAction = ActionDef & {
+  requires_capability?: string
+  supported?: boolean
+  unsupported_reason?: string
+}
+export function actionCapabilityState(action: ActionDef | null | undefined) {
+  const a = action as CapabilityAction | null | undefined
+  const capability = String(a?.requires_capability ?? '').trim()
+  const missing = Boolean(capability) && a?.supported === false
+  return {
+    missing,
+    capability,
+    reason: String(a?.unsupported_reason ?? '').trim(),
+  }
+}
 
 /* ================================================================ task drawer */
 export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose: () => void }) {
@@ -59,7 +107,7 @@ export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose
             <div className="flex items-center gap-2">
               <Terminal size={15} className="text-muted" />
               <div className="truncate text-sm font-semibold">{task?.title ?? '任务'}</div>
-              {task && <StatusPill state={task.state} />}
+              {task && <TaskStateBadge state={task.state} />}
             </div>
             <div className="mt-1 truncate font-mono text-[11px] text-muted">
               {task?.action} · {task?.host_name ?? task?.host_id ?? '—'}
@@ -107,13 +155,14 @@ export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose
               {l.line}
             </div>
           ))}
-          {running && <div className="mt-1 text-code-ok">▌</div>}
+          {running && <div className="motion-pulse mt-1 text-code-ok">▌</div>}
         </div>
 
         {err && <div className="tone-danger border-t border-line px-4 py-2 text-[11px]">{err}</div>}
 
         <div className="flex items-center justify-between border-t border-line px-4 py-2.5">
-          <div className="text-[11px] text-muted">
+          <div className="flex items-center gap-1.5 text-[11px] text-muted">
+            {running && <span className="motion-pulse h-1.5 w-1.5 rounded-full bg-info" />}
             {running ? '实时输出中 — 关闭窗口不会中断任务' : '任务已结束'}
           </div>
           <div className="flex gap-2">
@@ -172,9 +221,16 @@ export function ActionRunner({
 
   const params = Object.entries(action.params ?? {})
   const needsConfirm = action.requires_confirm
-  const canRun = hostId && (!needsConfirm || confirmed) && !busy
+  const capState = actionCapabilityState(action)
+  const canRun = Boolean(hostId) && (!needsConfirm || confirmed) && !busy && !capState.missing
 
   const run = async () => {
+    if (capState.missing) {
+      const msg = capState.reason || `缺少内核能力 ${capState.capability}`
+      setErr(msg)
+      push('err', msg)
+      return
+    }
     setBusy(true)
     setErr('')
     try {
@@ -229,6 +285,22 @@ export function ActionRunner({
         {action.description && (
           <div className="rounded-lg border border-line bg-elevated/60 px-3 py-2.5 text-[12px] leading-relaxed text-muted">
             {action.description}
+          </div>
+        )}
+
+        {capState.missing && (
+          <div className="tone-warn tone-panel flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[12px] leading-relaxed">
+            <CircleSlash size={14} className="mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-medium text-ink">此动作在当前内核上不可用，按钮已禁用</div>
+              <div className="mt-0.5 text-muted">
+                缺少内核能力 <code className="font-mono">{capState.capability}</code>。
+                {capState.reason ? ` ${capState.reason}` : ''}
+              </div>
+              <div className="mt-0.5 text-faint">
+                这是后端按内核自己的能力表判定的；请改用「原生菜单」在控制台里执行，或先升级内核。
+              </div>
+            </div>
           </div>
         )}
 

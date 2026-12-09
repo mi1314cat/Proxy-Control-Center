@@ -4,10 +4,17 @@ import {
   Ban, PlayCircle, ListChecks, Plus,
 } from 'lucide-react'
 import clsx from 'clsx'
-import { api, fmtTime, KERNELS, KERNEL_LABEL, type ChannelStatus, type SubscriptionRow } from '../lib/api'
+import { api, fmtTime, KERNEL_LABEL, MIHOMO_ALL, SUB_CHANNELS, type ChannelStatus, type SubscriptionRow } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, LoadingState, Modal, PageHeader, Spinner, useToast } from '../components/ui'
 import ClientSubPanel from './ClientSubPanel'
+
+/** 通道显示名：四内核沿用 KERNEL_LABEL，聚合通道单独给一个名字。
+ *  聚合**不是内核**（没有安装目录/服务单元），所以不写进 coreCards 的 KERNEL_NAMES。 */
+const CHANNEL_LABEL: Record<string, string> = {
+  ...KERNEL_LABEL,
+  [MIHOMO_ALL]: 'Mihomo 聚合（四核合一）',
+}
 
 const STATE_LABEL: Record<string, string> = {
   active: '生效中', disabled: '已禁用', revoked: '已撤销',
@@ -97,7 +104,7 @@ export default function Subscription() {
       )}
       <PageHeader
         title="统一订阅"
-        subtitle="一条主链接分发四个通道；PCC 只打包原项目产物，不生成代理配置"
+        subtitle="一条主链接分发四内核产物，外加一份 mihomo 聚合配置；PCC 只打包原项目产物，不生成节点"
         badge={<Badge tone="accent">Server</Badge>}
         actions={
           <button className="btn-primary btn-sm" onClick={() => setCreating(true)}>
@@ -111,16 +118,16 @@ export default function Subscription() {
 
       {/* 通道状态 */}
       <Card>
-        <CardHeader title="四通道内容状态" icon={<ListChecks size={14} />}
+        <CardHeader title="通道内容状态" icon={<ListChecks size={14} />}
           subtitle="内容来自原项目产物，PCC 不生成任何代理配置" />
-        <div className="grid gap-2 p-4 sm:grid-cols-2 lg:grid-cols-4">
-          {KERNELS.map((k) => {
+        <div className="grid gap-2 p-4 sm:grid-cols-2 lg:grid-cols-5">
+          {SUB_CHANNELS.map((k) => {
             const c = channels[k]
             return (
               <div key={k} className={clsx('rounded-lg border p-3',
                 c?.available ? 'tone-ok tone-panel' : 'border-line')}>
                 <div className="flex items-center justify-between">
-                  <span className="text-[12.5px] font-medium">{KERNEL_LABEL[k]}</span>
+                  <span className="text-[12.5px] font-medium">{CHANNEL_LABEL[k]}</span>
                   {c?.available
                     ? <CheckCircle2 size={14} className="tone-ok" />
                     : <AlertTriangle size={14} className="tone-warn" />}
@@ -148,7 +155,7 @@ export default function Subscription() {
               <thead>
                 <tr>
                   <th>标签</th><th>通道</th><th>状态</th><th>已用 / 上限</th>
-                  <th>到期</th><th>四通道拉取</th><th className="text-right">操作</th>
+                  <th>到期</th><th>通道拉取</th><th className="text-right">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -157,16 +164,16 @@ export default function Subscription() {
                     <td className="font-medium">{r.label || r.id}</td>
                     <td>
                       <div className="flex flex-wrap gap-1">
-                        {r.kernels.map((k) => <Badge key={k}>{KERNEL_LABEL[k] ?? k}</Badge>)}
+                        {r.kernels.map((k) => <Badge key={k}>{CHANNEL_LABEL[k] ?? k}</Badge>)}
                       </div>
                     </td>
                     <td><Badge tone={STATE_TONE[r.state] ?? 'neutral'}>{STATE_LABEL[r.state] ?? r.state}</Badge></td>
                     <td className="tabular-nums">{r.sync_count} / {r.max_syncs || '∞'}</td>
                     <td className="text-[11.5px] text-muted">{r.expires_at ? fmtTime(r.expires_at) : '永久'}</td>
                     <td className="text-[11px] text-muted">
-                      {KERNELS.map((k) => {
+                      {SUB_CHANNELS.map((k) => {
                         const n = r.kernel_stats?.[k]?.fetch_count ?? 0
-                        return <span key={k} className="mr-1.5">{KERNEL_LABEL[k]}:{n}</span>
+                        return <span key={k} className="mr-1.5">{CHANNEL_LABEL[k]}:{n}</span>
                       })}
                     </td>
                     <td className="text-right">
@@ -241,7 +248,7 @@ function CreateModal({ open, onClose, channels, onCreated }: {
 }) {
   const { push } = useToast()
   const [label, setLabel] = useState('')
-  const [kernels, setKernels] = useState<string[]>([...KERNELS])
+  const [kernels, setKernels] = useState<string[]>([...SUB_CHANNELS])
   const [ttlDays, setTtlDays] = useState('30')
   const [maxSyncs, setMaxSyncs] = useState('0')
   const [busy, setBusy] = useState(false)
@@ -268,7 +275,7 @@ function CreateModal({ open, onClose, channels, onCreated }: {
   }
 
   return (
-    <Modal open={open} onClose={onClose} title="新建四合一订阅"
+    <Modal open={open} onClose={onClose} title="新建订阅"
       footer={<>
         <button className="btn-ghost btn-sm" onClick={onClose}>取消</button>
         <button className="btn-primary btn-sm" onClick={() => void submit()} disabled={busy}>
@@ -282,14 +289,14 @@ function CreateModal({ open, onClose, channels, onCreated }: {
         </Field>
         <Field label="通道">
           <div className="grid grid-cols-2 gap-1.5">
-            {KERNELS.map((k) => {
+            {SUB_CHANNELS.map((k) => {
               const c = channels[k]
               return (
                 <label key={k} className={clsx(
                   'flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 text-[12px]',
                   kernels.includes(k) ? 'border-accent/50 bg-accent/8' : 'border-line')}>
                   <input type="checkbox" checked={kernels.includes(k)} onChange={() => toggle(k)} />
-                  <span className="flex-1">{KERNEL_LABEL[k]}</span>
+                  <span className="flex-1">{CHANNEL_LABEL[k]}</span>
                   {c?.available
                     ? <span className="tone-ok text-[10px]">可用</span>
                     : <span className="tone-warn text-[10px]">缺产物</span>}
@@ -333,11 +340,11 @@ function LogsModal({ row, onClose }: { row: SubscriptionRow | null; onClose: () 
       {loading ? <div className="flex h-24 items-center justify-center"><Spinner /></div> : (
         <div className="space-y-3">
           <div className="grid grid-cols-4 gap-2">
-            {KERNELS.map((k) => {
+            {SUB_CHANNELS.map((k) => {
               const s = data?.kernel_stats?.find((x) => x.kernel === k)
               return (
                 <div key={k} className="rounded-lg border border-line p-2 text-center">
-                  <div className="text-[10.5px] text-muted">{KERNEL_LABEL[k]}</div>
+                  <div className="text-[10.5px] text-muted">{CHANNEL_LABEL[k]}</div>
                   <div className="text-[15px] font-semibold tabular-nums">{s?.fetch_count ?? 0}</div>
                 </div>
               )

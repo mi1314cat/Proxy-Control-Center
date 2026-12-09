@@ -10,6 +10,7 @@ import {
   type Dashboard as DashboardData, type DashboardCore, type TunnelStatus,
 } from '../lib/api'
 import { consoleUrl, menuTarget } from '../lib/consoleNav'
+import { shortVersion } from '../lib/coreCards'
 import { useStore } from '../lib/store'
 import {
   Badge, BlankState, Card, CardHeader, LoadingState, PageHeader, ProjectMark, SectionTitle,
@@ -506,6 +507,10 @@ function KernelStatusCard({ kernel, core }: { kernel: string; core?: DashboardCo
   const installed = Boolean(core?.installed)
   const status = core?.service_status ?? ''
   const running = ['active', 'running', 'enabled'].includes(status.toLowerCase())
+  // 与 /cores 页**同一口径**（coreCards.buildCoreCards 的 version）：
+  // 内核二进制版本优先，没有才退回项目版本。旧写法只看 project_version，
+  // 于是三核显示「版本未知」、mihomo 把项目提交哈希当内核版本。
+  const version = shortVersion(core?.engine_version) || core?.project_version || ''
   return (
     <Link to={`/cores/${kernel}`}
       className="card card-hover group flex flex-col p-4 transition-colors">
@@ -513,8 +518,9 @@ function KernelStatusCard({ kernel, core }: { kernel: string; core?: DashboardCo
         <ProjectMark projectId={kernel} name={KERNEL_LABEL[kernel]} size="md" />
         <div className="min-w-0 flex-1">
           <div className="truncate text-[13px] font-semibold">{KERNEL_LABEL[kernel] ?? kernel}</div>
-          <div data-keep className="mt-0.5 truncate text-[10.5px] text-faint">
-            {core?.project_version || (installed ? '版本未知' : '这台机器没有安装它')}
+          <div data-keep className="mt-0.5 truncate text-[10.5px] text-faint"
+            title={core?.engine_version || core?.project_version || undefined}>
+            {version || (installed ? '版本未知' : '这台机器没有安装它')}
           </div>
         </div>
         {installed ? <StatusPill state={status} /> : <Badge tone="neutral" dot>未安装</Badge>}
@@ -540,6 +546,8 @@ function SingleProtocolKernelCard({ core }: { core?: DashboardCore }) {
   const status = (core?.service_status ?? '').toLowerCase()
   const known = Boolean(core?.installed) && Boolean(status) && status !== 'n/a'
   const running = ['active', 'running'].includes(status)
+  // HY2 只有 engine_version（`v2.14.0`）；与 /cores 页同口径去 v 前缀。
+  const version = shortVersion(core?.engine_version) || core?.project_version || ''
   return (
     <div className="card flex flex-col p-4">
       <div className="flex items-start gap-2.5">
@@ -549,8 +557,9 @@ function SingleProtocolKernelCard({ core }: { core?: DashboardCore }) {
             <span className="truncate text-[13px] font-semibold">Hysteria2</span>
             <Badge tone="accent" title="只有一个协议，没有客户端订阅/导入">单协议</Badge>
           </div>
-          <div className="mt-0.5 truncate text-[10.5px] text-faint">
-            {known ? (core?.project_version || '版本未知') : '状态未知'}
+          <div className="mt-0.5 truncate text-[10.5px] text-faint"
+            title={core?.engine_version || core?.project_version || undefined}>
+            {known ? (version || '版本未知') : '状态未知'}
           </div>
         </div>
         {known

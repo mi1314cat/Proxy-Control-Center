@@ -237,6 +237,12 @@ export interface PullLogEntry {
   bytes: number | null; result: string; detail: string | null
 }
 export const KERNELS = ['xray', 'mihomo', 'sing-box', 'hysteria2'] as const
+/** 聚合通道：把四个内核**各自已经写好的** mihomo 兼容产物合并成一份客户端配置。
+ *  它不是内核（没有安装目录、没有服务单元），所以**不进 `KERNELS`** ——
+ *  内核管理 / 客户端应用那些页面只认真正的四个内核。 */
+export const MIHOMO_ALL = 'mihomo-all'
+/** 订阅页可签发的通道 = 四内核 + 聚合。`Subscriptions` 的通道勾选/统计一律用它。 */
+export const SUB_CHANNELS = [...KERNELS, MIHOMO_ALL] as const
 /** 四内核的显示名：**真源在 `coreCards.ts`**（零依赖模块，测试用 node 直接 import）。
  *  这里只是 re-export，保持 `KERNEL_LABEL` 这个既有名字不被各页面改一遍。 */
 export { KERNEL_NAMES as KERNEL_LABEL, KERNEL_PRODUCT, kernelFullName } from './coreCards'

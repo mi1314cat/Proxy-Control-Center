@@ -105,3 +105,191 @@ class MachineBuiltinTests(unittest.TestCase):
         kernelcli.call = fake
         out, _ = self._run("node.delete.machine", {"project_id": "mihomo", "name": "vless-01"})
         self.assertEqual(got["args"][:5], ["mihomo", "server", "node", "remove", "--name"])
+
+
+# --------------------------------------------------------------------- 能力门控
+class DeleteCapabilityDeclarationTests(unittest.TestCase):
+    """删除动作必须声明 `requires_capability`，且状态透出给 Web。
+
+    RN 2026-12-09：xray / sing-box 的「删除节点（无终端）」必失败，但四个内核的
+    清单都暴露了 node.delete.machine。修复分两层：
+      1. 清单声明依赖 `server.node.remove`；
+      2. API action 输出带上 supported / unsupported_reason（真值来自内核）。
+    """
+
+    DELETE_ACTIONS = {
+        "xray": "node.delete.machine",
+        "mihomo": "node.delete.machine",
+        "sing-box": "node.delete.machine",
+        "hysteria2": "node.delete",
+    }
+
+    def setUp(self):
+        self._caps = kernelcli.capabilities
+        self.reg = actions.Registry(os.path.join(ROOT, "manifests"))
+        self.assertEqual(self.reg.errors, [])
+
+    def tearDown(self):
+        kernelcli.capabilities = self._caps
+
+    def test_every_delete_action_declares_server_node_remove(self):
+        for pid, aid in self.DELETE_ACTIONS.items():
+            act = self.reg.project(pid).action(aid)
+            self.assertIsNotNone(act, f"{pid}/{aid} 缺失")
+            self.assertEqual(act.requires_capability, "server.node.remove",
+                             f"{pid}/{aid} 未声明 requires_capability")
+
+    def test_action_spec_reads_the_field(self):
+        from pcc import spec as ex
+        act = self.reg.project("xray").action("node.delete.machine")
+        sp = ex.ActionSpec("xray", act.raw)
+        self.assertEqual(sp.requires_capability, "server.node.remove")
+
+    def test_public_output_exposes_missing_capability(self):
+        kernelcli.capabilities = lambda p, **kw: {"commands": {
+            "server.node.remove": {"supported": False,
+                                   "reason": "缺少 conf/node.sh（删除入口）"}}}
+        pub = self.reg.project("xray").action("node.delete.machine").to_public()
+        self.assertEqual(pub["requires_capability"], "server.node.remove")
+        self.assertIs(pub["supported"], False)
+        self.assertIn("server.node.remove", pub["unsupported_reason"])
+        self.assertIn("node.sh", pub["unsupported_reason"])
+
+    def test_public_output_exposes_satisfied_capability(self):
+        kernelcli.capabilities = lambda p, **kw: {"commands": {
+            "server.node.remove": {"supported": True}}}
+        pub = self.reg.project("mihomo").action("node.delete.machine").to_public()
+        self.assertEqual(pub["requires_capability"], "server.node.remove")
+        self.assertIs(pub["supported"], True)
+        self.assertEqual(pub["unsupported_reason"], "")
+
+
+# --------------------------------------------------------------- dispatch gate
+class _Auth:
+    def authenticate_user(self, req):
+        req.ctx["user"] = {"id": 1, "username": "tester", "role": "admin"}
+        return req.ctx["user"]
+
+    def require_admin(self, req):
+        return None
+
+    def check_csrf(self, req):
+        return None
+
+
+class _Ctx:
+    def __init__(self, db, hub, reg):
+        from pcc.db import to_dict
+        from pcc.util import not_found
+        self.db, self.hub, self.reg = db, hub, reg
+        self.cfg = None
+        self.pty = None
+        self.probes = {}
+        self._to_dict = to_dict
+        self._not_found = not_found
+
+    def host_or_404(self, host_id):
+        row = self.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
+        if row is None:
+            raise self._not_found("unknown host")
+        return self._to_dict(row)
+
+    def project_or_404(self, project_id):
+        proj = self.reg.project(project_id) if project_id else None
+        if proj is None:
+            raise self._not_found(f"unknown project '{project_id}'")
+        return proj
+
+
+class DeleteDispatchCapabilityGateTests(unittest.TestCase):
+    """`POST /api/actions`：能力不满足 → 409 capability_missing 且**不建任务**。
+
+    真实 Router + App + 临时 DB；只把 kernelcli 的能力读替换成桩，不碰真内核。
+    """
+
+    MISSING = {"commands": {"server.node.remove": {
+        "supported": False, "reason": "缺少 conf/node.sh（删除入口）"}}}
+    PRESENT = {"commands": {"server.node.remove": {"supported": True}}}
+
+    def setUp(self):
+        import tempfile
+        from pcc.config import CONFIG
+        from pcc.db import Database
+        from pcc.hub import Hub
+        self._old_caps = kernelcli.capabilities
+        self._old_role = CONFIG.role
+        CONFIG.role = "server"
+        self.tmp = tempfile.mkdtemp(prefix="pcc-capgate-")
+        self.db = Database(os.path.join(self.tmp, "pcc.db"))
+        self.db.init()
+        self.db.insert("hosts", {
+            "id": "local", "name": "local", "address": "127.0.0.1", "kind": "local",
+            "transport": "local", "notes": "", "enabled": 1,
+            "created_at": 1, "updated_at": 1,
+        })
+        self.reg = actions.Registry(os.path.join(ROOT, "manifests"))
+        self.hub = Hub(self.db)
+
+    def tearDown(self):
+        from pcc.config import CONFIG
+        kernelcli.capabilities = self._old_caps
+        CONFIG.role = self._old_role
+
+    def _dispatch(self, project_id="xray", action_id="node.delete.machine",
+                  name="x-vless01"):
+        from pcc import api_tasks
+        from pcc.util import ApiError
+        from pcc.web import App, Request, Router
+        router = Router()
+        api_tasks.register(router, _Ctx(self.db, self.hub, self.reg))
+        app = App(router, None)
+        app.auth = _Auth()
+        req = Request()
+        req.method = "POST"
+        req.path = "/api/actions"
+        req.body = json.dumps({
+            "host_id": "local", "project_id": project_id,
+            "action_id": action_id, "params": {"name": name},
+            "role": "server", "confirm": action_id,
+        }).encode()
+        req.headers = {"content-type": "application/json"}
+        req.ctx = {"user": {"username": "tester"}, "csrf": True}
+        req.client_ip = "127.0.0.1"
+        try:
+            resp = app.handle(req)
+        except ApiError as e:
+            return e.status, {"code": e.code, "message": e.message,
+                              "detail": getattr(e, "detail", None)}
+        payload = getattr(resp, "body", b"") or {}
+        data = payload if isinstance(payload, dict) else json.loads(
+            payload.decode() or "{}")
+        return getattr(resp, "status", 200), data
+
+    def _tasks(self):
+        return [dict(r) for r in self.db.q("SELECT * FROM tasks")]
+
+    def test_missing_capability_returns_409_and_creates_no_task(self):
+        kernelcli.capabilities = lambda p, **kw: self.MISSING
+        for pid in ("xray", "sing-box"):
+            status, body = self._dispatch(project_id=pid)
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get("code"), "capability_missing", body)
+            msg = body.get("message") or ""
+            self.assertIn("该内核没有非交互删除入口（缺 conf/node.sh）", msg)
+            self.assertIn("server.node.remove", msg)
+            self.assertEqual((body.get("detail") or {}).get("capability"),
+                             "server.node.remove")
+            self.assertEqual((body.get("detail") or {}).get("project_id"), pid)
+        self.assertEqual(self._tasks(), [], "能力不满足时不应该产生失败任务")
+
+    def test_satisfied_capability_dispatches_normally(self):
+        kernelcli.capabilities = lambda p, **kw: self.PRESENT
+        status, body = self._dispatch(project_id="mihomo")
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body.get("ok"), body)
+        self.assertTrue(body.get("task_id"), body)
+        rows = self._tasks()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["action"], "node.delete.machine")
+        self.assertEqual(rows[0]["project_id"], "mihomo")
+        self.assertEqual(rows[0]["state"], "queued")

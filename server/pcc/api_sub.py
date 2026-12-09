@@ -7,6 +7,9 @@ from .web import Request, Response
 
 KERNELS = ["xray", "mihomo", "sing-box", "hysteria2"]
 
+#: 可下发的通道 = 四内核 + ``mihomo-all``（四核 mihomo 产物的聚合配置）。
+CHANNELS = KERNELS + ["mihomo-all"]
+
 _content_provider_global = None
 
 
@@ -75,7 +78,7 @@ def register(router, ctx) -> None:
 
     @router.get("/sub/{token}/{kernel}", auth="public")
     def channel(req, token: str, kernel: str):
-        if kernel not in KERNELS:
+        if kernel not in CHANNELS:
             raise not_found(f"unknown kernel '{kernel}'")
         ip = req.client_ip
         ua = (req.header("user-agent") or "")[:200]

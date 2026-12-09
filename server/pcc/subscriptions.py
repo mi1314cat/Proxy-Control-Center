@@ -21,6 +21,12 @@ from .util import ApiError, bad_request, not_found, forbidden, unauthorized
 
 KERNELS = ["xray", "mihomo", "sing-box", "hysteria2"]
 
+#: 可签发的通道 = 四内核 + ``mihomo-all``（把四核的 mihomo 兼容产物聚合成一份配置）。
+#: **默认集合仍是四内核**（``kernels=None`` 时），聚合通道必须显式勾选 ——
+#: 这样既有订阅的清单不会凭空多出一路。
+AGG_KERNEL = "mihomo-all"
+CHANNELS = KERNELS + [AGG_KERNEL]
+
 ContentProvider = Callable[[str], dict]
 
 _TICKET_TTL = 60.0
@@ -73,9 +79,9 @@ class SubscriptionManager:
             kernels = list(KERNELS)
         if not isinstance(kernels, (list, tuple)):
             kernels = [kernels]
-        kernels = [k for k in kernels if k in KERNELS]
+        kernels = [k for k in kernels if k in CHANNELS]
         if not kernels:
-            raise bad_request(f"kernels must contain at least one of {KERNELS}")
+            raise bad_request(f"kernels must contain at least one of {CHANNELS}")
 
         if token is None:
             token = util.new_token(32)
@@ -515,6 +521,8 @@ def _content_type(fmt: str | None) -> str:
         "uri": "text/plain; charset=utf-8",
         "text": "text/plain; charset=utf-8",
         "plain": "text/plain; charset=utf-8",
+        # 聚合通道：拉下来就是一份完整 mihomo 客户端配置，按 YAML 下发。
+        "mihomo-config-yaml": "text/yaml; charset=utf-8",
     }
     return mapping.get(fmt, "text/plain; charset=utf-8")
 

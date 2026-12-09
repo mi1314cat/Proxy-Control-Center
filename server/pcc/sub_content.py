@@ -7,12 +7,20 @@
       - mihomo     : ``mihomo-proxies-yaml``—— Clash 订阅的原生形态（proxies 列表）
       - sing-box   : ``sing-box-outbounds-json`` —— 原生节点来源
       - hysteria2  : ``hy2-client-yaml``    —— **完整**客户端 YAML（含 TLS/ECH/obfs/端口跳跃）
+      - mihomo-all : ``mihomo-config-yaml`` —— **聚合**通道：把四个内核**各自已经写好的**
+        mihomo 兼容产物（xray ``*-client-*.yaml``、mihomo ``*_client-*.yaml``、
+        sing-box ``sb_client-*.yaml``、hysteria2 ``nodes/*/client.yaml`` 里的 proxies 段）
+        解析后合并成**一份可直接用的 mihomo 客户端配置**（proxies + proxy-groups + rules）。
+        这一路**只做聚合，不做任何协议转换**：不重新推导 uuid/密码/REALITY，
+        内核产物是唯一真源。
   * 找不到产物时返回 ``available=False + reason``，绝不静默返回旧内容。
+  * 解析不了的产物/节点进 ``skipped[{kernel,file,node,reason}]``，绝不静默丢弃。
 
 按 mtime 缓存，避免每次同步都重读全量文件（RN 只有 1 核）。
 """
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import os
@@ -21,7 +29,23 @@ import threading
 import time
 from typing import Callable
 
+try:                      # PCC 允许不带 PyYAML 运行（聚合通道届时如实报不可用）
+    import yaml as _yaml  # type: ignore
+except Exception:         # noqa: BLE001
+    _yaml = None          # type: ignore
+
 KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
+
+#: 聚合通道：与四个内核通道**并列**，但在订阅里是独立的一项。
+#: 它不消费任何新产物 —— 只把四个内核已经生成的 mihomo 兼容 YAML 合到一起。
+AGG_KERNEL = "mihomo-all"
+AGG_FORMAT = "mihomo-config-yaml"
+AGG_GROUP = "🚀 节点选择"
+AGG_SOURCES = KERNELS
+
+#: 全部可签发/可查询的通道（四内核 + 聚合）。
+#: 订阅的**默认**通道集合仍是四内核，聚合要显式勾选（不改变既有订阅的行为）。
+CHANNELS = KERNELS + (AGG_KERNEL,)
 
 #: 各内核安装目录的候选列表（按优先级）。真实环境里 /root/catmi 是既有布局，
 #: 同时保留 /opt 下的标准安装位置，便于以后迁移。
@@ -352,12 +376,204 @@ def _collect_hy2() -> dict:
     return _ok("hysteria2", "hy2-client-yaml", content, len(docs), used)
 
 
+# --------------------------------------------------------------- mihomo-all 聚合
+# ★ 这一路**不做协议转换**。四个内核在生成节点时就已经各写了一份 mihomo 兼容的
+#   客户端 YAML（这是唯一真源），聚合通道只负责：读文件 → 取 proxies 列表 → 合并。
+#   所以这里没有 uuid/密码/REALITY 的任何推导逻辑，也不会"修好"内核写坏的节点。
+_AGG_PATTERNS = ("*_client-*.yaml", "*-client-*.yaml",
+                 "*_client-*.yml", "*-client-*.yml")
+
+
+def _agg_files_for(kernel: str) -> list[str]:
+    """该内核**已经写好的** mihomo 兼容 YAML 产物（只找，不生成）。"""
+    if kernel == "hysteria2":
+        files: list[str] = []
+        for base in _hy2_node_dirs():
+            files += _glob_sorted(os.path.join(base, "*", "client.yaml"))
+            files += _glob_sorted(os.path.join(base, "*", "client.yml"))
+        if not files:
+            for cand in ("/root/catmi/hy2/out/hy2_client.yaml",
+                         "/root/catmi/hy2_client/current.yaml"):
+                if os.path.isfile(cand):
+                    files = [cand]
+                    break
+        return files
+    d = _root_for(kernel)
+    if not d:
+        return []
+    out = os.path.join(d, "out")
+    found: list[str] = []
+    for pat in _AGG_PATTERNS:
+        found += _glob_sorted(os.path.join(out, pat))
+    res: list[str] = []
+    seen: set[str] = set()
+    for f in found:
+        if "subscribe" in os.path.basename(f).lower():
+            # 分享模板：`- name:` 是空值、还混着 URI 行 —— 不是客户端产物。
+            continue
+        if f in seen:
+            continue
+        seen.add(f)
+        res.append(f)
+    return res
+
+
+def _agg_proxies_from_text(text: str) -> tuple[list, str]:
+    """YAML 文本 → (proxies 列表, 不可用原因)。**只解析，不改写。**"""
+    if _yaml is None:
+        return [], "服务器上没有 PyYAML，无法解析内核的 YAML 产物"
+    if not (text or "").strip():
+        return [], "文件为空"
+    try:
+        doc = _yaml.safe_load(text)
+    except Exception as e:  # noqa: BLE001
+        return [], f"YAML 解析失败: {type(e).__name__}: {str(e)[:160]}"
+    if not isinstance(doc, dict):
+        return [], "顶层不是 YAML 映射（没有 proxies 段）"
+    proxies = doc.get("proxies")
+    if proxies is None:
+        return [], "没有 proxies 段（不是 mihomo 兼容产物）"
+    if not isinstance(proxies, list):
+        return [], "proxies 不是列表"
+    if not proxies:
+        return [], "proxies 为空（文件里没有节点）"
+    return list(proxies), ""
+
+
+def _agg_entries_for(kernel: str, path: str) -> tuple[list, str]:
+    text = _read(path)
+    if kernel == "hysteria2":
+        # HY2 的 client.yaml 是「mihomo 段 + hysteria 原生段」混合，先复用
+        # _split_hy2_client 拆出 mihomo 段，避免原生顶格键干扰解析。
+        mihomo_doc, _native = _split_hy2_client(text)
+        if not mihomo_doc.strip():
+            return [], "只有 hysteria 原生配置，没有 proxies 段（mihomo 用不了）"
+        return _agg_proxies_from_text(mihomo_doc)
+    return _agg_proxies_from_text(text)
+
+
+def _agg_label(kernel: str, path: str) -> str:
+    """产物在 skipped/renamed/files 里的可读标识。
+
+    HY2 是每个节点一份 ``nodes/<node>/client.yaml`` —— 只写 basename 会得到
+    一堆同名 ``client.yaml``，用户没法判断是哪一份，所以带上节点目录。
+    """
+    base = os.path.basename(path)
+    if kernel == "hysteria2":
+        node = os.path.basename(os.path.dirname(path))
+        return f"{node}/{base}" if node else base
+    return base
+
+
+def _build_mihomo_all(files_by_kernel: dict[str, list[str]]) -> dict:
+    merged: list[dict] = []
+    seen: set[str] = set()
+    node_sources: list[dict] = []
+    skipped: list[dict] = []
+    renamed: list[dict] = []
+    used_kernels: list[str] = []
+    used_files: list[str] = []
+
+    for kernel in AGG_SOURCES:
+        files = files_by_kernel.get(kernel) or []
+        kernel_used = False
+        for f in files:
+            fname = _agg_label(kernel, f)
+            entries, why = _agg_entries_for(kernel, f)
+            if why:
+                skipped.append({"kernel": kernel, "file": fname, "node": "", "reason": why})
+                continue
+            added = 0
+            for item in entries:
+                if not isinstance(item, dict):
+                    skipped.append({"kernel": kernel, "file": fname, "node": "",
+                                    "reason": "proxies 条目不是映射（应形如 - name: …）"})
+                    continue
+                raw_name = str(item.get("name") or "").strip()
+                if not raw_name:
+                    skipped.append({"kernel": kernel, "file": fname, "node": "",
+                                    "reason": "节点缺少 name（mihomo 会拒收整份配置）"})
+                    continue
+                node = copy.deepcopy(item)
+                name = raw_name
+                if name in seen:
+                    # 保留原 name；只在**重名**时加来源后缀，保证合并后唯一。
+                    name = f"{raw_name} ({kernel})"
+                    n = 2
+                    while name in seen:
+                        name = f"{raw_name} ({kernel} {n})"
+                        n += 1
+                    renamed.append({"kernel": kernel, "file": fname, "node": raw_name,
+                                    "name": name,
+                                    "reason": f"与已合并的节点重名，已改名：{name}"})
+                node["name"] = name
+                seen.add(name)
+                merged.append(node)
+                node_sources.append({"name": name, "kernel": kernel, "file": fname})
+                added += 1
+            if added:
+                used_files.append(fname)
+                kernel_used = True
+        if kernel_used:
+            used_kernels.append(kernel)
+
+    if not merged:
+        reasons: list[str] = []
+        for kernel in AGG_SOURCES:
+            files = files_by_kernel.get(kernel) or []
+            if not files:
+                reasons.append(f"{kernel}: 没有找到 mihomo 兼容产物")
+                continue
+            first = next((s["reason"] for s in skipped if s["kernel"] == kernel),
+                         "产物里没有可用节点")
+            reasons.append(f"{kernel}: {first}")
+        res = _unavailable(AGG_KERNEL,
+                           "四个内核都没有可聚合的 mihomo 产物（" + "；".join(reasons) + "）")
+        res["skipped"] = skipped
+        res["sources"] = []
+        return res
+
+    doc = {
+        "proxies": merged,
+        "proxy-groups": [{"name": AGG_GROUP, "type": "select",
+                          "proxies": [p["name"] for p in merged]}],
+        "rules": [f"MATCH,{AGG_GROUP}"],
+    }
+    body = _yaml.safe_dump(doc, allow_unicode=True, sort_keys=False,
+                           default_flow_style=False, width=4096)
+    header = ("# PCC mihomo 聚合订阅（通道 mihomo-all）\n"
+              "# 只聚合内核产物，不重新生成节点；来源：" + "、".join(used_kernels) + "\n")
+    res = _ok(AGG_KERNEL, AGG_FORMAT, header + body, len(merged), list(used_kernels))
+    res.update({"skipped": skipped, "renamed": renamed,
+                "files": used_files, "node_sources": node_sources})
+    return res
+
+
+def _collect_mihomo_all() -> dict:
+    """把四个内核的 mihomo 产物聚合成一份完整客户端配置（按文件指纹缓存）。"""
+    if _yaml is None:
+        return _unavailable(AGG_KERNEL, "服务器上没有 PyYAML，无法解析内核的 YAML 产物")
+    files_by_kernel = {k: _agg_files_for(k) for k in AGG_SOURCES}
+    all_files = [f for k in AGG_SOURCES for f in files_by_kernel[k]]
+    key = "agg:" + "\x00".join(all_files)
+    fp = _fingerprint(all_files)
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None and hit[0] == fp:
+            return copy.deepcopy(hit[1])
+    res = _build_mihomo_all(files_by_kernel)
+    with _cache_lock:
+        _cache[key] = (fp, copy.deepcopy(res))
+    return res
+
+
 # --------------------------------------------------------------------------- api
 _COLLECTORS: dict[str, Callable[[], dict]] = {
     "xray": _collect_xray,
     "mihomo": _collect_mihomo,
     "sing-box": _collect_singbox,
     "hysteria2": _collect_hy2,
+    AGG_KERNEL: _collect_mihomo_all,
 }
 
 
@@ -372,13 +588,13 @@ def content_for(kernel: str, *, use_cache: bool = True) -> dict:
 
 
 def all_available() -> list[str]:
-    return [k for k in KERNELS if content_for(k).get("available")]
+    return [k for k in CHANNELS if content_for(k).get("available")]
 
 
 def dump_status() -> dict:
     """诊断用：给出每个通道是否可用及原因。"""
     out = {}
-    for k in KERNELS:
+    for k in CHANNELS:
         c = content_for(k)
         out[k] = {"available": c["available"], "format": c.get("format", ""),
                   "bytes": c.get("bytes", 0), "count": c.get("count", 0),

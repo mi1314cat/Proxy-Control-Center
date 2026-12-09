@@ -23,7 +23,7 @@ FORBIDDEN_PROGRAMS: set[str] = set()
 
 class ActionSpec:
     __slots__ = ("id", "project_id", "role", "title", "risk", "params", "exec",
-                 "timeout", "requires_confirm")
+                 "timeout", "requires_confirm", "requires_capability")
 
     def __init__(self, project_id: str, raw: dict):
         self.project_id = project_id
@@ -35,6 +35,9 @@ class ActionSpec:
         self.exec = raw.get("exec") or {}
         self.timeout = int(raw.get("timeout") or 900)
         self.requires_confirm = bool(raw.get("requires_confirm", False))
+        # 可选：动作依赖的内核能力（如 "server.node.remove"）。执行侧也保留
+        # 这一位，与 API 层（actions.Action）共用同一份清单语义。
+        self.requires_capability = str(raw.get("requires_capability") or "").strip()
 
 
 class Manifests:
