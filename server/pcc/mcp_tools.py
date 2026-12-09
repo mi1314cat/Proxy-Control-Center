@@ -148,15 +148,16 @@ def node_plan(ctx, args, token_row) -> dict:
     params = node_run.make_params(body)
     plan = node_run.plan(params)
     items = []
-    for it in (plan.get("items") or []):
-        items.append({k: it.get(k) for k in ("kernel", "node_name", "port",
-                                             "protocol", "entry") if k in it})
+    for it in (plan.get("kernels") or []):
+        items.append({k: it.get(k) for k in
+                      ("kernel", "node_name", "port_start", "port_end",
+                       "protocol", "ok", "reason") if k in it})
 
     def _fingerprint() -> str:
         got = [it for it in items if it.get("node_name")]
         if not got:
             return ""
-        return ",".join(f"{i['kernel']}:{i['node_name']}:{i.get('port')}"
+        return ",".join(f"{i['kernel']}:{i['node_name']}:{i.get('port_start')}"
                         for i in got)
 
     plan_id = "plan_" + secrets.token_hex(8)

@@ -83,10 +83,9 @@ class McpToolsTests(unittest.TestCase):
         old_start = node_run.start
         old_is_server = role_mod.is_server
         started = {}
-        node_run.plan = lambda params: {"base_port": 10000, "kernels": [],
-                                        "items": [{"kernel": "hysteria2",
-                                                   "node_name": "vfy-hy2",
-                                                   "port": 10000}]}
+        node_run.plan = lambda params: {"base_port": 10000, "kernels": [
+            {"kernel": "hysteria2", "node_name": "vfy-hy2", "port_start": 10000,
+             "port_end": 10000, "protocol": "hysteria2", "ok": True}]}
         def fake_start(ctx, params, actor):
             started["actor"] = actor
             started["params"] = params
@@ -117,8 +116,9 @@ class McpToolsTests(unittest.TestCase):
     def test_plan_belongs_to_token(self):
         from pcc import node_run, role as role_mod
         old_plan, old_is_server = node_run.plan, role_mod.is_server
-        node_run.plan = lambda params: {"base_port": 10000, "items": [
-            {"kernel": "hysteria2", "node_name": "n1", "port": 10000}]}
+        node_run.plan = lambda params: {"base_port": 10000, "kernels": [
+            {"kernel": "hysteria2", "node_name": "n1", "port_start": 10000,
+             "ok": True}]}
         role_mod.is_server = lambda: True
         try:
             plan = mcp_tools.node_plan(self.ctx, {"kernels": ["hysteria2"]}, self.ro)
