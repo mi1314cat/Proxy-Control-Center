@@ -120,10 +120,21 @@ def _rpc_error(jrpc_id, code: int, message: str, data=None):
 
 
 def _tools_for(token_row) -> list[dict]:
-    """按 token scope 裁剪工具清单（无权限的工具不出现）。"""
+    """按 token scope + 本机角色裁剪工具清单（无权限的工具不出现）。
+
+    角色裁剪也是"不注册"语义：client 实例的 tools/list 里**不该出现**
+    pcc.node.create 这种只属于服务端的能力（而不是让它出现在列表里、点了才 403）。
+    """
+    from . import role as role_mod
+    try:
+        current = role_mod.current()
+    except Exception:  # noqa: BLE001 —— 角色未知时不裁剪，交给运行时闸门兜底
+        current = ""
     out = []
     for spec in TOOLS.values():
         if not mcp.has(token_row, spec["scope"]):
+            continue
+        if current and spec.get("roles") and current not in spec["roles"]:
             continue
         out.append({"name": spec["name"], "description": spec["desc"],
                     "inputSchema": spec["schema"],

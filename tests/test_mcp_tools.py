@@ -190,6 +190,19 @@ class McpToolsTests(unittest.TestCase):
         with self.assertRaises(util.ApiError):
             mcp_tools.node_get(self.ctx, {"node_id": "nope"}, self.ro)
 
+    def test_role_filtering_hides_server_only_tools_on_client(self):
+        """client 角色下 tools/list 不应出现只在服务端的能力。"""
+        from pcc import role as role_mod
+        api_mcp._register_read_only_tools()
+        old = role_mod.current
+        role_mod.current = lambda: "client"
+        try:
+            names = {t["name"] for t in api_mcp._tools_for(self.admin)}
+        finally:
+            role_mod.current = old
+        self.assertNotIn("pcc.node.create", names)
+        self.assertIn("pcc.core.status", names)
+
     def test_write_rate_limit_kicks_in(self):
         """rw 工具默认 10 次/分钟：第 11 次必须被限流（且不是 500）。"""
         api_mcp._BUCKETS.clear()
