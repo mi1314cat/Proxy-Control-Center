@@ -1,30 +1,30 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-09T08:52:40Z",
+  "generated_at": "2026-12-09T09:39:55Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "e61f29f968eaa61b37c18ecec4e35fda018e84f3",
-      "commit_short": "e61f29f",
-      "commit_date": "2026-12-09T16:48:26+08:00",
-      "commit_subject": "feat(kctl): server upgrade（备份→升级→验证→失败自动回滚→JSONL 流水）",
+      "commit": "1b8ce5ca208ee4799facbbcb52440ce081f2ed3f",
+      "commit_short": "1b8ce5c",
+      "commit_date": "2026-12-09T17:39:22+08:00",
+      "commit_subject": "fix(kctl): UDP 协议名单漏 hysteria(v1)，会让 xray 升级永远假回滚",
       "path": "kctl.sh",
-      "bytes": 102526,
-      "sha256": "5a60734b0225bd967df4f99eab028b46d12e9148bb4edd663e13f94de63d97e6",
+      "bytes": 102976,
+      "sha256": "5672a90c1355d9f04b21b62103072006e892d9a8d66a49763df4f7a52e2c24e7",
       "schema": 1
     },
     "mihomo": {
       "repo": "https://github.com/mi1314cat/mihomo--core",
       "worktree": "kernel-projects/mihomo--core",
-      "commit": "be371d8e7c1e34f1da14934046268fd3c507b545",
-      "commit_short": "be371d8",
-      "commit_date": "2026-12-09T16:52:34+08:00",
-      "commit_subject": "chore(version): check_all 重算 src/VERSION（提交后内容哈希变化）",
+      "commit": "03aa705b9e0baff59fc6b0ba16c3e20990cf115b",
+      "commit_short": "03aa705",
+      "commit_date": "2026-12-09T17:39:45+08:00",
+      "commit_subject": "chore(version): check_all 重算 src/VERSION",
       "path": "kctl.sh",
-      "bytes": 111007,
-      "sha256": "f366473062465525bc23e61bf1b3801e81ab4c94ef18b7a59c86527a71c2c364",
+      "bytes": 112357,
+      "sha256": "2573dbd31e87ff2260c80443cc5ed6afba7d6f2654e83b9160ec5a061f0662ad",
       "schema": 1
     },
     "sing-box": {
