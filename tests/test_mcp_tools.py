@@ -365,3 +365,91 @@ class McpToolsTests(unittest.TestCase):
         text = body["result"]["content"][0]["text"]
         self.assertIn("hysteria2", text)
         self.assertNotIn("/secret", text)
+
+
+class ConfigToolsTests(unittest.TestCase):
+    """config.validate / node.export 的处理口径。
+
+    两条铁律：
+      1. 内核没声明就**如实拒绝**，不假装支持；
+      2. 导出**不许带密钥**——内核若说含密钥，PCC 直接拒绝下发。
+    """
+
+    def setUp(self):
+        from pcc import db as dbmod, mcp as mcpmod
+        import tempfile, shutil, types
+        self.tmp = tempfile.mkdtemp(prefix="pcc-cfg-")
+        self.db = dbmod.Database(os.path.join(self.tmp, "pcc.db")); self.db.init()
+        self.ctx = types.SimpleNamespace(db=self.db)
+        self.rw, _ = mcpmod.create(self.ctx, "ops", "rw")
+        self.ro, _ = mcpmod.create(self.ctx, "viewer", "ro")
+        self._shutil = shutil
+
+    def tearDown(self):
+        self._shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_validate_refuses_when_kernel_lacks_capability(self):
+        from pcc import kernelcli, mcp_tools
+        old = kernelcli.capabilities
+        kernelcli.capabilities = lambda k: {"commands": {}}
+        try:
+            with self.assertRaises(util.ApiError) as cm:
+                mcp_tools.config_validate(self.ctx, {"project": "mihomo"}, self.ro)
+            self.assertIn("server.config.validate", str(cm.exception))
+        finally:
+            kernelcli.capabilities = old
+
+    def test_validate_passes_through_kernel_result(self):
+        from pcc import kernelcli, mcp_tools
+        old_c, old_call = kernelcli.capabilities, kernelcli.call
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.config.validate": {"supported": True}}}
+        kernelcli.call = lambda project, *a, **kw: {
+            "ok": True, "data": {"valid": True, "config": "/x/conf",
+                                 "cmd": "xray run -test", "output_tail": "Configuration OK."}}
+        try:
+            out = mcp_tools.config_validate(self.ctx, {"project": "xray"}, self.ro)
+            self.assertTrue(out["valid"])
+            self.assertIn("OK", out["output_tail"])
+        finally:
+            kernelcli.capabilities, kernelcli.call = old_c, old_call
+
+    def test_export_requires_rw_scope(self):
+        from pcc import kernelcli, mcp_tools
+        old = kernelcli.capabilities
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.node.export": {"supported": True}}}
+        try:
+            with self.assertRaises(util.ApiError) as cm:
+                mcp_tools.node_export(self.ctx, {"project": "mihomo"}, self.ro)
+            self.assertIn("rw", str(cm.exception))
+        finally:
+            kernelcli.capabilities = old
+
+    def test_export_rejects_payload_with_secrets(self):
+        from pcc import kernelcli, mcp_tools
+        old_c, old_call = kernelcli.capabilities, kernelcli.call
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.node.export": {"supported": True}}}
+        kernelcli.call = lambda project, *a, **kw: {
+            "ok": True, "data": {"secrets_included": True, "nodes": [{"uuid": "x"}]}}
+        try:
+            with self.assertRaises(util.ApiError):
+                mcp_tools.node_export(self.ctx, {"project": "mihomo"}, self.rw)
+        finally:
+            kernelcli.capabilities, kernelcli.call = old_c, old_call
+
+    def test_export_returns_nodes_without_secrets(self):
+        from pcc import kernelcli, mcp_tools
+        old_c, old_call = kernelcli.capabilities, kernelcli.call
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.node.export": {"supported": True}}}
+        kernelcli.call = lambda project, *a, **kw: {
+            "ok": True, "data": {"secrets_included": False,
+                                 "nodes": [{"name": "vless-01", "port": 443}]}}
+        try:
+            out = mcp_tools.node_export(self.ctx, {"project": "mihomo"}, self.rw)
+            self.assertEqual(out["count"], 1)
+            self.assertFalse(out["secrets_included"])
+        finally:
+            kernelcli.capabilities, kernelcli.call = old_c, old_call

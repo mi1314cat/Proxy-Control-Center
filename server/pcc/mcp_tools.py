@@ -377,3 +377,73 @@ def core_install(ctx, args, token_row) -> dict:
     return {"task_id": task_id, "state": snap.get("state"),
             "kernels": kernels, "role": role,
             "hint": "用 pcc.task.get 跟进"}
+
+
+def config_validate(ctx, args, token_row) -> dict:
+    """校验某个内核的配置（走内核自己的 `kctl server config validate`）。"""
+    from . import kernelcli
+    project = (args.get("project") or "").strip()
+    if project not in ("xray", "mihomo", "sing-box", "hysteria2"):
+        raise util.bad_request("project 只能是 xray/mihomo/sing-box/hysteria2")
+    try:
+        caps = kernelcli.capabilities(project) or {}
+    except Exception:  # noqa: BLE001
+        caps = {}
+    cmds = caps.get("commands") or {}
+    spec = cmds.get("server.config.validate") or {}
+    if not spec.get("supported"):
+        raise util.ApiError(
+            409, "unsupported",
+            f"{project} 没有声明 server.config.validate"
+            + (f"（{spec.get('reason')}）" if spec.get("reason") else "（只能用原生菜单）"))
+    try:
+        doc = kernelcli.call(project, "server", "config", "validate", timeout=120)
+    except kernelcli.CliError as e:
+        return {"ok": False, "kernel": project, "code": e.code,
+                "message": e.message, "valid": False,
+                "detail": (str(getattr(e, "data", "") or ""))[:600]}
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    return {"ok": bool(doc.get("ok")), "kernel": project,
+            "valid": bool(data.get("valid")), "config": data.get("config"),
+            "cmd": data.get("cmd"),
+            "output_tail": (data.get("output_tail") or "")[-600:],
+            "failures": data.get("failures")}
+
+
+def node_export(ctx, args, token_row) -> dict:
+    """导出节点清单（**不含任何密钥**；内核不声明就如实拒绝）。"""
+    from . import kernelcli, mcp as mcpmod
+    project = (args.get("project") or "").strip()
+    if project not in ("xray", "mihomo", "sing-box", "hysteria2"):
+        raise util.bad_request("project 只能是 xray/mihomo/sing-box/hysteria2")
+    if not mcpmod.has(token_row, mcpmod.SCOPE_RW):
+        # 导出含"有哪些节点、什么端口"，属运维信息；ro 不放开，避免只读 token 被
+        # 用来做端口扫描清单。
+        raise util.ApiError(403, "forbidden", "导出节点清单需要 rw scope")
+    try:
+        caps = kernelcli.capabilities(project) or {}
+    except Exception:  # noqa: BLE001
+        caps = {}
+    spec = ((caps.get("commands") or {}).get("server.node.export") or {})
+    if not spec.get("supported"):
+        raise util.ApiError(
+            409, "unsupported",
+            f"{project} 没有声明 server.node.export"
+            + (f"（{spec.get('reason')}）" if spec.get("reason") else "（只能用原生菜单）"))
+    call = ["server", "node", "export"]
+    name = (args.get("name") or "").strip()
+    if name:
+        call += ["--name", name]
+    try:
+        doc = kernelcli.call(project, *call, timeout=120)
+    except kernelcli.CliError as e:
+        raise util.ApiError(409, "kernel_refused",
+                            f"内核拒绝导出：{e.code} {e.message}") from None
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    nodes = data.get("nodes") or []
+    if data.get("secrets_included"):
+        # 内核说了含密钥：不把它回给 Agent（避免把凭据塞进对话/日志）
+        raise util.ApiError(500, "internal",
+                            "内核返回了含密钥的导出，已拒绝下发给 Agent")
+    return {"kernel": project, "secrets_included": False,
+            "count": len(nodes), "nodes": nodes[:200]}

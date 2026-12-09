@@ -315,6 +315,18 @@ def _register_read_only_tools() -> None:
             "proxy": {"type": "string"}, "target": {"type": "string"}}})
     add("pcc.proxy.list", T.proxy_list, "mihomo 的 proxy 清单（名字/类型/可用）")
 
+    add("pcc.config.validate", T.config_validate,
+        "校验某个内核的配置（走内核自己的 validate；不支持就如实拒绝）",
+        risk="medium", schema={"type": "object", "properties": {
+            "project": {"type": "string"}}, "required": ["project"]})
+    if "pcc.node.export" not in TOOLS:
+        register_tool("pcc.node.export", fn=T.node_export, scope=mcp.SCOPE_RW,
+                      risk="medium", roles=("server", "client"),
+                      desc="导出节点清单（不含密钥；需要 rw scope；内核不支持就拒绝）",
+                      schema={"type": "object", "properties": {
+                          "project": {"type": "string"}, "name": {"type": "string"}},
+                          "required": ["project"]})
+
     add("pcc.logs.tail", T.logs_tail,
         "读某个内核的日志尾部（<=200 行；输出带不可信数据围栏）",
         risk="medium", schema={"type": "object", "properties": {
