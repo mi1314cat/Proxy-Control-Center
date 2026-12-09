@@ -47,6 +47,12 @@ class MachineCreateArgsTests(unittest.TestCase):
         kernelcli.capabilities = lambda k: {"commands": {"server.node.create": {"supported": True}}}
         self.assertEqual(node_run.machine_create_args("hysteria2", "hysteria2", 10000), [])
 
+    def test_default_protocol_maps_to_concrete_id(self):
+        """表单默认是 "default"，但 kctl 只认具体协议 id。"""
+        kernelcli.capabilities = lambda k: {"commands": {"server.node.create": {"supported": True}}}
+        self.assertIn("vless-ws", node_run.machine_create_args("mihomo", "default", 30000))
+        self.assertIn("vless", node_run.machine_create_args("xray", "default", 30000))
+
     def test_port_optional(self):
         kernelcli.capabilities = lambda k: {"commands": {"server.node.create": {"supported": True}}}
         self.assertEqual(node_run.machine_create_args("mihomo", "reality", None),

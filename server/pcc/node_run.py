@@ -351,6 +351,16 @@ def _auto_base(kernels: list[str], need_cert: bool) -> tuple[int, list[str]]:
     return BASE_PORT_START, notes
 
 
+#: 内核支持非交互 create、但调用方只给了 "default" 时，用一个**具体协议**兜底。
+#: 为什么需要它：`kctl server node create` 只认协议 id（vless-ws / vless / …），
+#: 传 "default" 会被内核按 INVALID_ARGUMENT 拒掉；而表单默认就是 default。
+MACHINE_DEFAULT_PROTO = {
+    "xray": "vless",
+    "mihomo": "vless-ws",
+    "sing-box": "vless",
+}
+
+
 def machine_create_args(kernel: str, protocol: str, port: int | None,
                         domain: str = "") -> list[str]:
     """内核声明支持 `server.node.create` 时，返回 kctl 的 argv；否则空列表。
@@ -372,7 +382,12 @@ def machine_create_args(kernel: str, protocol: str, port: int | None,
         caps.get("server.node.create") if isinstance(caps, dict) else None) or {}
     if not spec.get("supported"):
         return []
-    args = ["server", "node", "create", "--proto", protocol]
+    proto = (protocol or "").strip()
+    if not proto or proto == "default":
+        proto = MACHINE_DEFAULT_PROTO.get(kernel, "")
+        if not proto:
+            return []
+    args = ["server", "node", "create", "--proto", proto]
     if port:
         args += ["--port", str(port)]
     if domain:
