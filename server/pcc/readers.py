@@ -137,6 +137,47 @@ def systemd_enabled(unit: str) -> bool | None:
     code, out = run([_systemctl_cmd(), "is-enabled", unit], timeout=4)
     return parse_enabled(code, out)
 
+def hy2_node_instances() -> list[dict]:
+    """HY2 的节点实例单元（`hysteria-server@<节点>.service`）及各自真实状态。
+
+    为什么必须单独列：HY2 是"一个节点一个单元"——主单元 `hysteria-server.service`
+    不跑任何流量，节点流量全在 `@<节点>` 实例上。只看主单元的 `is-enabled`，
+    页面就会在"节点其实已经开着"时显示"开机自启：未启用"（RN 现场实测：
+    实例 enabled+active、主单元 disabled，页面报"未启用"，用户以为没装好）。
+    """
+    code, out = run([_systemctl_cmd(), "list-units", "hysteria-server@*.service",
+                     "--all", "--no-legend", "--no-pager"], timeout=6)
+    if code != 0:
+        return []
+    rows: list[dict] = []
+    for raw in (out or "").splitlines():
+        # systemctl 的 `--no-legend` 输出仍然**带行首缩进**，必须先 strip：
+        # 直接 split(" ") 会拿到空串，导致"实例一个都识别不到"（本函数初版就是这样）。
+        line = raw.strip()
+        name = line.split()[0] if line else ""
+        if not (name.startswith("hysteria-server@") and name.endswith(".service")):
+            continue
+        inst = name[len("hysteria-server@"):-len(".service")]
+        if not inst:                       # 模板本身（`@.service`）不算实例
+            continue
+        rows.append({"name": inst, "unit": name,
+                     "active": systemd_state(name),
+                     "enabled": systemd_enabled(name)})
+    return rows
+
+
+def hy2_instances_summary(rows: list[dict]) -> str:
+    """把实例状态压成一句给人看的话（写进 `status_note`，不是错误）。"""
+    if not rows:
+        return "HY2 一个节点一个单元：当前没有节点实例（先建节点，实例才会出现）。"
+    running = sum(1 for r in rows if r.get("active") == "active")
+    enabled_n = sum(1 for r in rows if r.get("enabled"))
+    names = "、".join(str(r.get("name") or "") for r in rows[:6])
+    more = " 等" if len(rows) > 6 else ""
+    return (f"HY2 一个节点一个单元：节点实例 {len(rows)} 个（{names}{more}），"
+            f"运行 {running} 个、开机自启 {enabled_n} 个；"
+            "主单元 hysteria-server.service 不跑流量，它 inactive/disabled 属正常。")
+
 
 #: 内核健康度的四个取值（与前端 `CoreCard.stateHealth` 同源）。
 #:   ok             四件套齐全（单元文件 / ExecStart 指向的二进制 / 安装目录 / 配置），
@@ -921,6 +962,36 @@ def hy2_fleet_note(default_state: str, active_count: int, first_node: str = "") 
     )
 
 
+
+def _hy2_port_listening(port: int | None) -> bool | None:
+    """只读检查 HY2 节点的 UDP 端口是否在监听（ss -lunp）。
+
+    判不了（没有 ss / 命令失败）时返回 None，**不猜** True/False。
+    """
+    if not port:
+        return None
+    cmd = os.environ.get("PCC_SS_UDP_CMD", "ss")
+    cmd = (cmd or "").strip()
+    if not cmd or cmd.lower() in ("none", "off", "0"):
+        return None
+    argv = cmd.split() if " " in cmd else [cmd]
+    code, out = run(argv + ["-lunp"], timeout=5)
+    if code not in (0, 1) and not (out or "").strip():
+        return None
+    text = out or ""
+    for line in text.splitlines():
+        # ss 输出形如 "UNCONN 0 0 0.0.0.0:443 0.0.0.0:*"
+        for tok in line.split():
+            if tok.rsplit(":", 1)[-1].isdigit() and int(tok.rsplit(":", 1)[-1]) == int(port):
+                # 确保是本地地址那一列，避免把远端端口误判成监听
+                if ":" in tok:
+                    return True
+    # 命令跑了但没找到 → 没监听
+    if code == 0:
+        return False
+    return None
+
+
 def probe_hysteria2(role: str) -> CoreReport:
     rep = CoreReport("hysteria2", role)
     if role == "server":
@@ -972,21 +1043,37 @@ def probe_hysteria2(role: str) -> CoreReport:
         for base, path in names:
             listen, port = _hy2_listen(path)
             nunit = f"hysteria-server@{base}.service"
-            st = systemd_state(nunit) if systemd_exists(nunit) else ""
+            exists = systemd_exists(nunit)
+            st = systemd_state(nunit) if exists else ""
             if st:
                 any_unit = True
+            nen = systemd_enabled(nunit) if exists else None
+            # 节点端口是否真的在监听（UDP/QUIC）：只读 ss -lunp
+            listening = _hy2_port_listening(port) if port else None
             rep.nodes.append(_node("hysteria2", role, base, name=base,
                                    protocol="hysteria2", transport="quic",
                                    security="tls", address=listen, port=port,
                                    status=st, source=path,
-                                   extra={"unit": nunit}))
+                                   extra={"unit": nunit,
+                                          "enabled": nen,
+                                          "port_listening": listening,
+                                          "listening": listening,
+                                          "port_open": listening}))
         if default_present:
             listen, port = _hy2_listen(cfg)
+            dunit = "hysteria-server.service"
+            dexists = systemd_exists(dunit)
+            den = systemd_enabled(dunit) if dexists else rep.enabled
+            dlisten = _hy2_port_listening(port) if port else None
             rep.nodes.append(_node("hysteria2", role, "default", name="default",
                                    protocol="hysteria2", transport="quic",
                                    security="tls", address=listen, port=port,
                                    status=rep.service_status, source=cfg,
-                                   extra={"unit": "hysteria-server.service"}))
+                                   extra={"unit": dunit,
+                                          "enabled": den,
+                                          "port_listening": dlisten,
+                                          "listening": dlisten,
+                                          "port_open": dlisten}))
         # the fleet runs nodes as hysteria-server@<name>: report an aggregate state
         active_nodes = [n for n in rep.nodes
                         if n.get("status") == "active" and n.get("node_key") != "default"]
@@ -1332,6 +1419,13 @@ def detect_all(only_role: str | None = None) -> dict:
         # `systemctl is-enabled`（一处实现，四个内核口径一致；读不到就保持 None）。
         if rep.enabled is None and rep.service_name:
             rep.enabled = systemd_enabled(rep.service_name)
+        # HY2 例外：主单元不跑流量，节点在 @实例上。按实例汇总，别拿主单元当答案。
+        if pid == "hysteria2" and role == "server":
+            inst = hy2_node_instances()
+            if inst:
+                rep.enabled = any(bool(i.get("enabled")) for i in inst)
+                summary = hy2_instances_summary(inst)
+                rep.note = (rep.note + "；" + summary) if rep.note else summary
         cores.append(rep.to_dict())
         enumerated.append({"project_id": pid, "role": role})
         nodes.extend(rep.nodes)

@@ -502,6 +502,11 @@ export function NodeRunPanel() {
             {previewing ? <Spinner /> : null} 预览（不改任何东西）
           </button>
         </div>
+        <div className="text-[11px] leading-relaxed text-faint">
+          这一步**只建节点**。Hysteria2 建完由内核自己 <code className="font-mono">enable --now</code> 启动，
+          结果里会回读实例的真实状态；其余三个内核跑的是它们各自的原生全协议入口，
+          启动与端口放行以内核自己的输出为准。本机没有防火墙时会明确显示"无需放行"。
+        </div>
 
         {/* 预览：端口 / 节点名 / 协议 / 每核入口 */}
         {preview && (

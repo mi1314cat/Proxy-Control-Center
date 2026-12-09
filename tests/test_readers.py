@@ -299,3 +299,72 @@ listeners:
         rep = self._probe(d)
         self.assertNotIn("broken", [n.get("name") for n in rep.nodes])
         self.assertEqual(len(rep.nodes), 3)
+
+
+class Hy2InstanceDisplayTests(unittest.TestCase):
+    """HY2 是"一个节点一个单元"：页面上的"开机自启"必须按节点实例算。
+
+    现场 bug（RN）：`hysteria-server@rn-hy2` 已 enabled+active，主单元
+    `hysteria-server.service` 是 disabled，页面却显示"开机自启：未启用"。
+    """
+
+    def setUp(self):
+        self.r = readers
+
+    def test_summary_counts_instances(self):
+        rows = [
+            {"name": "n1", "unit": "u1", "active": "active", "enabled": True},
+            {"name": "n2", "unit": "u2", "active": "inactive", "enabled": False},
+        ]
+        text = self.r.hy2_instances_summary(rows)
+        self.assertIn("节点实例 2 个", text)
+        self.assertIn("运行 1 个", text)
+        self.assertIn("开机自启 1 个", text)
+        self.assertIn("主单元", text)
+
+    def test_summary_without_instances_says_so(self):
+        text = self.r.hy2_instances_summary([])
+        self.assertIn("没有节点实例", text)
+
+    def test_instances_parsed_from_systemctl(self):
+        calls = []
+
+        def fake_run(argv, timeout=5, **kw):
+            calls.append(argv)
+            if "list-units" in argv:
+                # 真实 systemctl 输出带行首缩进，测试必须照抄这个形状
+                return 0, ("  hysteria-server@n1.service loaded active running Hysteria2\n"
+                           "  hysteria-server@n2.service loaded inactive dead Hysteria2\n")
+            if "is-active" in argv:
+                return 0, "active\n" if argv[-1].endswith("@n1.service") else "inactive\n"
+            if "is-enabled" in argv:
+                return 0, "enabled\n" if argv[-1].endswith("@n1.service") else "disabled\n"
+            return 0, ""
+
+        old_run = self.r.run
+        self.r.run = fake_run
+        try:
+            rows = self.r.hy2_node_instances()
+        finally:
+            self.r.run = old_run
+        self.assertEqual([x["name"] for x in rows], ["n1", "n2"])
+        self.assertEqual(rows[0]["enabled"], True)
+        self.assertEqual(rows[1]["active"], "inactive")
+
+    def test_enabled_follows_instances_not_main_unit(self):
+        """主单元 disabled + 实例 enabled ⇒ 展示应为"已启用"。"""
+        old_run, old_state, old_enabled = self.r.run, self.r.systemd_state, self.r.systemd_enabled
+
+        def fake_run(argv, timeout=5, **kw):
+            if "list-units" in argv:
+                return 0, "hysteria-server@n1.service loaded active running x\n"
+            return 0, ""
+
+        self.r.run = fake_run
+        self.r.systemd_state = lambda unit: "active"
+        self.r.systemd_enabled = lambda unit: True if "@" in unit else False
+        try:
+            rows = self.r.hy2_node_instances()
+        finally:
+            self.r.run, self.r.systemd_state, self.r.systemd_enabled = old_run, old_state, old_enabled
+        self.assertTrue(any(r["enabled"] for r in rows))

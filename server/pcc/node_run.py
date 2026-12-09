@@ -661,12 +661,18 @@ class NodeRun:
             # 后面什么都没有（校验器缺面板时 detail 是空串），用户无法判断要修什么。
             # 这里再兜一层：就算 batch 那边漏了，也要把命令与内核原文摆出来。
             reason = str(val.get("detail") or "").strip()
+            cmd = str(val.get("cmd") or "").strip()
+            node_name = str(item.get("node_name") or "").strip()
+            where = f"节点 {node_name}" if node_name else "节点名未知"
             if not reason:
-                cmd = str(val.get("cmd") or "").strip()
                 reason = ("内核校验器没有给出原因" + (f"（命令：{cmd}）" if cmd else
                                                   "（且没有可用的校验命令）"))
+            if cmd and cmd not in reason:
+                reason = f"{reason}（命令：{cmd}）"
+            # 校验对象必须一起打印：RN 现场就是"只报失败、不说是哪个节点"，
+            # 用户拿不到任何可执行的信息。
             self.set_state(kernel, state="failed", progress=100,
-                           message="节点已生成但配置校验失败：" + reason[:300],
+                           message=f"节点已生成但配置校验失败（{where}）：" + reason[:300],
                            duration=round(time.time() - t0, 1))
             self.add_log(kernel, f"校验失败：{reason}", stream="stderr")
             return
@@ -684,6 +690,18 @@ class NodeRun:
             names = "、".join(f"{n['name']}({n.get('port') or '?'} "
                               f"{n.get('protocol') or '?'})" for n in new_nodes[:8])
             msg = f"已创建 {len(new_nodes)} 个节点：{names}"
+            if kernel == "hysteria2":
+                # HY2 的节点由内核 `kctl server node create` 自己 enable --now，
+                # 但"发了命令"不等于"真的在跑"：这里回读实例状态再报告。
+                inst = readers.hy2_node_instances()
+                if inst:
+                    running = [i for i in inst if i.get("active") == "active"]
+                    enabled_n = [i for i in inst if i.get("enabled")]
+                    self.set_state(kernel, instances=inst)
+                    msg += (f"；实例状态：运行 {len(running)}/{len(inst)}、"
+                            f"开机自启 {len(enabled_n)}/{len(inst)}")
+                    if not running:
+                        msg += "（实例未起来，去看节点日志）"
         else:
             msg = ("执行完成（内核没有新增节点：可能整组已存在，见日志与节点列表）")
         self.set_state(kernel, state="succeeded", progress=100, message=msg,
