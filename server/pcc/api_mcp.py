@@ -250,9 +250,10 @@ def _register_read_only_tools() -> None:
     add("pcc.node.get", T.node_get, "按 node_id 取单个节点（白名单字段）",
         schema={"type": "object", "properties": {"node_id": {"type": "string"}},
                 "required": ["node_id"]})
-    add("pcc.node.plan", T.node_plan,
-        "只算不做的建节点计划（端口/节点名/每核入口），供先看清再决定",
-        risk="medium")
+    if "pcc.node.plan" not in TOOLS:
+        register_tool("pcc.node.plan", fn=T.node_plan, scope=mcp.SCOPE_RO,
+                      risk="medium", roles=("server",),
+                      desc="只算不做的建节点计划（端口/节点名/每核入口），供先看清再决定")
     add("pcc.task.get", T.task_get, "按 task_id 查任务状态与结果（截断 2KB）",
         schema={"type": "object", "properties": {"task_id": {"type": "string"}},
                 "required": ["task_id"]})
