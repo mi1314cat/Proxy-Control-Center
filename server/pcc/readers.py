@@ -1424,8 +1424,10 @@ def detect_all(only_role: str | None = None) -> dict:
             inst = hy2_node_instances()
             if inst:
                 rep.enabled = any(bool(i.get("enabled")) for i in inst)
-                summary = hy2_instances_summary(inst)
-                rep.note = (rep.note + "；" + summary) if rep.note else summary
+                # probe 可能已经讲过"实例 vs 默认单元"这件事，别把同一句话说两遍。
+                if "节点实例" not in (rep.note or ""):
+                    summary = hy2_instances_summary(inst)
+                    rep.note = (rep.note + "；" + summary) if rep.note else summary
         cores.append(rep.to_dict())
         enumerated.append({"project_id": pid, "role": role})
         nodes.extend(rep.nodes)
