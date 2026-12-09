@@ -757,6 +757,16 @@ mcp_cmd() {
   need_root
   local sub="${1:-}"; shift 2>/dev/null || true
   [[ -n "$sub" ]] || die "用法: proxyctl mcp token create|list|revoke [--name X] [--scope ro|rw|admin] [--id ID]"
+  # 只调子命令时 ROOT/DATA 尚未被角色检测填上（set -u 下会 unbound）。
+  # 按"哪个角色装了就用哪个"补齐，与服务/日志等子命令同一口径。
+  if [[ ! -f "/etc/systemd/system/pcc-server.service" && ! -f "/etc/systemd/system/pcc-client.service" ]]; then
+    die "这台机器上没有安装 PCC"
+  fi
+  if [[ -f "/etc/systemd/system/pcc-server.service" ]]; then
+    role_paths server
+  else
+    role_paths client
+  fi
   local helper="$ROOT/server/pcc/mcp.py"
   [[ -f "$helper" ]] || die "找不到 $helper（这台机器上的 PCC 版本太旧？先 proxyctl update）"
   ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" PYTHONPATH="$ROOT/server" \
