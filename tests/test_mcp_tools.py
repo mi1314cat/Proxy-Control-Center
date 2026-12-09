@@ -426,6 +426,39 @@ class ConfigToolsTests(unittest.TestCase):
         finally:
             kernelcli.capabilities = old
 
+    def test_export_without_node_list_is_not_forwarded(self):
+        """内核导出的是分享链接（含凭据）时，一律不下发。"""
+        from pcc import kernelcli, mcp_tools
+        old_c, old_call = kernelcli.capabilities, kernelcli.call
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.node.export": {"supported": True}}}
+        kernelcli.call = lambda project, *a, **kw: {
+            "ok": True, "data": {"links": ["hysteria2://secret@host:443"]}}
+        try:
+            out = mcp_tools.node_export(self.ctx, {"project": "hysteria2"}, self.rw)
+            self.assertEqual(out["count"], 0)
+            self.assertEqual(out["nodes"], [])
+            self.assertIn("未下发", out["note"])
+        finally:
+            kernelcli.capabilities, kernelcli.call = old_c, old_call
+
+    def test_validate_passes_name_when_given(self):
+        from pcc import kernelcli, mcp_tools
+        old_c, old_call = kernelcli.capabilities, kernelcli.call
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.config.validate": {"supported": True}}}
+        got = {}
+        def fake_call(project, *a, **kw):
+            got["args"] = list(a)
+            return {"ok": True, "data": {"valid": True}}
+        kernelcli.call = fake_call
+        try:
+            mcp_tools.config_validate(self.ctx, {"project": "hysteria2", "name": "n1"}, self.ro)
+            self.assertIn("--name", got["args"])
+            self.assertIn("n1", got["args"])
+        finally:
+            kernelcli.capabilities, kernelcli.call = old_c, old_call
+
     def test_export_rejects_payload_with_secrets(self):
         from pcc import kernelcli, mcp_tools
         old_c, old_call = kernelcli.capabilities, kernelcli.call

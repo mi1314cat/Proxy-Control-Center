@@ -396,8 +396,12 @@ def config_validate(ctx, args, token_row) -> dict:
             409, "unsupported",
             f"{project} 没有声明 server.config.validate"
             + (f"（{spec.get('reason')}）" if spec.get("reason") else "（只能用原生菜单）"))
+    call_args = ["server", "config", "validate"]
+    name = (args.get("name") or "").strip()
+    if name:
+        call_args += ["--name", name]
     try:
-        doc = kernelcli.call(project, "server", "config", "validate", timeout=120)
+        doc = kernelcli.call(project, *call_args, timeout=120)
     except kernelcli.CliError as e:
         return {"ok": False, "kernel": project, "code": e.code,
                 "message": e.message, "valid": False,
@@ -441,6 +445,12 @@ def node_export(ctx, args, token_row) -> dict:
                             f"内核拒绝导出：{e.code} {e.message}") from None
     data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
     nodes = data.get("nodes") or []
+    if not nodes and data:
+        # 内核导出的不是"节点清单"格式（例如 HY2 导出的是分享链接，含凭据）：
+        # **一律不下发**，如实说清楚，避免把密钥塞进对话/日志。
+        return {"kernel": project, "secrets_included": False, "count": 0,
+                "nodes": [],
+                "note": f"{project} 的导出不是节点白名单格式（可能含凭据），PCC 未下发任何内容"}
     if data.get("secrets_included"):
         # 内核说了含密钥：不把它回给 Agent（避免把凭据塞进对话/日志）
         raise util.ApiError(500, "internal",
