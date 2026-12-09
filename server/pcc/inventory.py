@@ -99,11 +99,26 @@ def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
         role = str(c.get("role") or "")
         if not pid or role not in ("server", "client"):
             continue
+        # 版本号"擦除保护"：探测偶尔会读不到内核版本（1 核小机器上 `xray version`
+        # 超时、二进制正在被替换等），旧实现会把已经知道的版本覆盖成 NULL，
+        # 页面于是从"26.11.9"变成"—"（RN 现场：进页面时刚好在清点，三张卡都没版本）。
+        # 规则：本次探测为空、但内核仍然装着、库里已有值时，保留旧值。
+        prev_row = ctx.db.q1("SELECT engine_version, project_version, installed FROM cores "
+                             "WHERE host_id=? AND project_id=? AND role=?",
+                             (hid, pid, role))
+        prev = dict(prev_row) if prev_row is not None else None
+        new_engine = (c.get("engine_version") or "")[:120] or None
+        new_project = (c.get("project_version") or "")[:80] or None
+        if prev is not None and c.get("installed"):
+            if not new_engine and prev.get("engine_version"):
+                new_engine = prev.get("engine_version")
+            if not new_project and prev.get("project_version"):
+                new_project = prev.get("project_version")
         row = {
             "host_id": hid, "project_id": pid, "role": role,
             "installed": 1 if c.get("installed") else 0,
-            "project_version": (c.get("project_version") or "")[:80] or None,
-            "engine_version": (c.get("engine_version") or "")[:120] or None,
+            "project_version": new_project,
+            "engine_version": new_engine,
             "service_name": (c.get("service_name") or "")[:120] or None,
             "service_status": (c.get("service_status") or "")[:40] or None,
             "install_dir": (c.get("install_dir") or "")[:500] or None,

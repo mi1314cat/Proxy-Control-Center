@@ -75,8 +75,15 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
 
   useEffect(() => { void load() }, [load])
 
-  /** **四个内核，永远四个**——`buildCoreCards` 不看"装没装"，只看常量顺序。 */
-  const cards = useMemo(() => buildCoreCards(cores, currentRole), [cores, currentRole])
+  /** **四个内核，永远四个**——`buildCoreCards` 不看"装没装"，只看常量顺序。
+   *
+   *  ⚠️ 必须把**本机 host_id** 传下去：`/api/cores` 返回库里**所有 host** 的行
+   *  （`ORDER BY host_id, project_id, role`），历史 host 的行会按 host_id 排序先到，
+   *  于是「内核版本」画的是那台离线老主机的空行（HY2 只在 local 上有行 → 看起来正常）。
+   *  这正是 3a2ee04 那次"内核管理只看本机"修过、重构时又丢掉的口径。 */
+  const cards = useMemo(
+    () => buildCoreCards(cores, currentRole, { hostId: localHost?.id }),
+    [cores, currentRole, localHost])
   const missing = useMemo(() => missingCores(cards), [cards])
   const summary = useMemo(() => installSummary(cards), [cards])
 
@@ -291,8 +298,18 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                 </div>
                 <div>
                   <div className="text-faint">{CORE_CARD_LABELS[CORE_CARD_FIELDS[1]]}</div>
-                  <div className="truncate tabular-nums" title={c.engineVersion || c.version}>
-                    {c.version || '—'}
+                  {/* 这一格**永远有字**，而且要说清"为什么现在没有"：
+                      有版本 → 显示版本；
+                      正在清点 → 显示「清点中…」（刚进页面时会先看到上一次的快照，
+                      清点完成后自动刷新，不该让用户以为是"内核坏了"）；
+                      真没有 → 「—」+ 悬停说明。 */}
+                  <div className={clsx('truncate tabular-nums', !c.version && 'text-faint')}
+                    title={c.version
+                      ? (c.engineVersion || c.version)
+                      : (scanning
+                        ? '正在清点本机，完成后会自动刷新'
+                        : `${c.name} 没有上报内核版本：可能是没装、或还没「扫描本机」`)}>
+                    {c.version || (scanning ? '清点中…' : '—')}
                   </div>
                   {/* 项目版本与内核版本**分开显示**：mihomo 的项目版本是提交哈希
                       （52f8a1b…）、xray 的 dialer 是 2.8.17，混在一起会被当成内核版本。

@@ -240,14 +240,48 @@ export const CORE_CARD_LABELS: Record<CoreCardField, string> = {
   lan: '局域网接入',
 }
 
+/** 「这行有多可信」：同一内核出现多行时用来挑出一行。
+ *
+ *  为什么需要它：`GET /api/cores` 返回的是**库里所有 host** 的行
+ *  （`ORDER BY host_id, project_id, role`，见 `server/pcc/api_system.py`），
+ *  而本页只画本机。旧版二号机 / 历史 host（`selfhost.merge_legacy_hosts()` 只在
+ *  扫描**之后**才合并）留下的行，其 `engine_version/project_version` 往往是空的 ——
+ *  一旦它按 host_id 排序先到，卡片就会显示某个离线主机的空行：
+ *  「内核版本」空、安装状态也不对。 */
+function rowScore(c: CoreState): number {
+  const apiVersion = String((c as { version?: string | null }).version ?? '').trim()
+  let s = 0
+  if (c.installed) s += 4
+  if (shortVersion(c.engine_version)) s += 2
+  else if (apiVersion) s += 1
+  return s
+}
+
 /** 把后端 `/api/cores` 的行按**当前角色**索引成 `{内核id: 行}`。
  *  没有对应行的内核不在 map 里 —— 调用方必须用 `buildCoreCards` 拿到四个。
- *  同一内核重复行（多主机）时以先到的为准：内核管理页只画本机。 */
-export function indexCores(cores: CoreState[] | null | undefined, role: Role): Map<string, CoreState> {
+ *
+ *  同一内核重复行（多主机 / 历史 host）时的挑法，**由好到差**：
+ *    1. `hostId`（本机）的行优先 —— 与「内核管理只看本机」的口径一致；
+ *    2. 都有数据时，`installed` + 有版本号的那行优先（`rowScore`）；
+ *    3. 仍然打平就用先到的。
+ */
+export function indexCores(cores: CoreState[] | null | undefined, role: Role,
+                           hostId?: string | null): Map<string, CoreState> {
   const m = new Map<string, CoreState>()
+  const host = String(hostId ?? '').trim()
   for (const c of cores ?? []) {
     if (!c || c.role !== role) continue
-    if (!m.has(c.project_id)) m.set(c.project_id, c)
+    const prev = m.get(c.project_id)
+    if (!prev) { m.set(c.project_id, c); continue }
+    if (host) {
+      const prevLocal = prev.host_id === host
+      const curLocal = c.host_id === host
+      if (prevLocal !== curLocal) {
+        if (curLocal) m.set(c.project_id, c)
+        continue
+      }
+    }
+    if (rowScore(c) > rowScore(prev)) m.set(c.project_id, c)
   }
   return m
 }
@@ -316,9 +350,11 @@ export function shouldAutoScan(lastScanAt: number | null | undefined,
 export function buildCoreCards(
   cores: CoreState[] | null | undefined,
   role: Role,
-  opts: { versionFallback?: boolean; traits?: Record<string, KernelTraits> } = {},
+  opts: { versionFallback?: boolean; traits?: Record<string, KernelTraits>
+          /** 本机 host_id：同一内核有多行时优先用它（离开它就可能画到别的主机的行） */
+          hostId?: string | null } = {},
 ): CoreCard[] {
-  const byKernel = indexCores(cores, role)
+  const byKernel = indexCores(cores, role, opts.hostId)
   const traitsOf = (id: string): KernelTraits =>
     (opts.traits ?? KERNEL_TRAITS)[id] ?? { singleProtocol: false, clientSubscription: true }
   return KERNEL_ORDER.map((id) => {
@@ -329,10 +365,16 @@ export function buildCoreCards(
     const serviceStatus = core?.service_status ?? ''
     const engineVersion = core?.engine_version || ''
     const projectVersion = core?.project_version || ''
+    // 后端 `_core_public()` 已经替前端算好了一份 `version`
+    // （`short_version(engine_version or project_version)`，
+    //  见 `server/pcc/api_system.py` 的 `_core_public`）。它必须参与兜底：
+    // 以前只读 `engine_version`，行里只有 project_version（或引擎版本探测失败、
+    // 只回了预算好的 version）时卡片就整格空白 —— 接口明明有值，页面却看不见。
+    const apiVersion = String((core as { version?: string | null } | undefined)?.version ?? '')
     // 口径：内核版本 = 二进制版本（短化后）；没有二进制版本才退回项目版本
     const version = opts.versionFallback === false
-      ? projectVersion
-      : (shortVersion(engineVersion) || projectVersion)
+      ? (shortVersion(apiVersion) || shortVersion(projectVersion))
+      : (shortVersion(engineVersion) || shortVersion(apiVersion) || shortVersion(projectVersion))
     const enabled = core?.enabled === undefined ? null : core.enabled
     const stateHealth = parseHealth((core as { state_health?: string | null } | undefined)?.state_health)
     const healthReason = String((core as { health_reason?: string | null } | undefined)?.health_reason ?? '')
