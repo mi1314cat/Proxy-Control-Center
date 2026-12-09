@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 from . import readers, util
@@ -197,6 +198,64 @@ def node_create(ctx, args, token_row) -> dict:
     return {"task_id": task_id, "state": plan_doc.get("state"),
             "kernels": [k.get("kernel") for k in (plan_doc.get("kernels") or [])],
             "hint": "用 pcc.task.get 跟进任务；完成后用 pcc.core.status?refresh=true 复核"}
+
+
+def node_schema_get(ctx, args, token_row) -> dict:
+    """内核自报的建节点字段表（只读；内核没实现就如实 supported=false）。
+
+    字段/枚举/默认值/联动条件全部来自内核的 `server node schema`；PCC 不编字段、
+    不维护第二份默认值 —— 所以这里**原样透传**，不做任何"补全"。
+    """
+    from . import node_schema
+    project = (args.get("project") or "").strip()
+    proto = (args.get("proto") or "").strip()
+    if not project or not proto:
+        raise util.bad_request("需要 project 与 proto")
+    refresh = bool(args.get("refresh"))
+    return node_schema.get(project, proto, refresh=refresh)
+
+
+def node_create_params(ctx, args, token_row) -> dict:
+    """按内核对字段表**带参数**建一个节点（rw；必须回显 create:<project>:<proto>）。"""
+    from . import kernelcli, node_schema, role as role_mod
+    if not role_mod.is_server():
+        raise util.ApiError(403, "role_mismatch", "建节点只在 Server 实例上执行")
+    project = (args.get("project") or "").strip()
+    proto = (args.get("proto") or "").strip()
+    if not project or not proto:
+        raise util.bad_request("需要 project 与 proto")
+    params = args.get("params")
+    if params is None:
+        params = {}
+    if isinstance(params, str):
+        # Agent 直接给 JSON 文本也认；解析失败就是用户填错了，不当成空参数
+        try:
+            params = json.loads(params)
+        except ValueError:
+            raise util.bad_request("params 不是合法 JSON 文本") from None
+    if not isinstance(params, dict):
+        raise util.bad_request("params 必须是 JSON 对象（{字段: 值}）")
+    confirm = (args.get("confirm") or "").strip()
+    want = f"create:{project}:{proto}"
+    if confirm != want:
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {want}")
+    doc = node_schema.get(project, proto)
+    actor = f"mcp:{(token_row or {}).get('name') or ''}"
+    try:
+        with node_schema.exclusive(project=project, proto=proto, actor=actor):
+            return node_schema.create(project, proto, params, schema=doc)
+    except node_schema.Unsupported as e:
+        raise util.ApiError(409, "unsupported",
+                            f"{project} 不能按字段表建节点：{e.reason}",
+                            {"project": project, "proto": proto,
+                             "code": e.code}) from None
+    except node_schema.ParamsError as e:
+        raise util.ApiError(400, "invalid_argument", str(e),
+                            {"errors": e.errors}) from None
+    except kernelcli.CliError as e:
+        status = node_schema.KCTL_STATUS.get(e.code, 500)
+        raise util.ApiError(status, (e.code or "internal").lower(),
+                            f"内核拒绝建节点（{e.code}）：{e.message}") from None
 
 
 def core_service(ctx, args, token_row) -> dict:

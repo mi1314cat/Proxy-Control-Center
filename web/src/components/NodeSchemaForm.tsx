@@ -1,0 +1,325 @@
+import React, { useEffect, useMemo, useState } from 'react'
+import clsx from 'clsx'
+import { AlertTriangle, CheckCircle2, Play, XCircle } from 'lucide-react'
+import { api, ApiError } from '../lib/api'
+import { Field, Help, Spinner, useToast } from './ui'
+import {
+  applyPreset, fieldLabel, isRequired, issuesByField, localValidate, presetsOf,
+  toParams, toText, initialValues, visibleGroups,
+  type FieldIssue, type FormValues, type NodeSchemaDoc, type NodeSchemaField,
+  type NodeSchemaPreset,
+} from '../lib/nodeSchema'
+
+/** 自定义建节点：按**内核自报的字段表**画一张动态表单。
+ *
+ *  只做四件事，一件都不多做：
+ *    1. 按 `group` 分卡片、`advanced:true` 折进「高级」、`show_if` 联动显隐；
+ *    2. `enum` 画下拉（选项来自内核）、`bool` 画勾选、`port/int` 只收数字；
+ *    3. `secret` 字段用密码框且**不回显默认值**：留空 = 由内核自动生成；
+ *    4. 提交前本地拦一次（必填 / 类型 / 端口范围），提交后把内核回执照实展示
+ *       （节点名 / 端口 / `used_defaults` 告诉用户哪些是内核自动决定的）。
+ *
+ *  预设是"字段集的一个子集"：点一下只预填，不提交（用户能继续改）。
+ */
+
+export interface NodeCreateResult {
+  ok: boolean
+  supported?: boolean
+  project?: string
+  proto?: string
+  node?: string | null
+  protocol?: string
+  port?: number | null
+  transport?: string | null
+  security?: string | null
+  flow?: string | null
+  /** 内核回执里的服务动作（如 restarted）；不同内核可能没有这个字段 */
+  service?: string | null
+  used_defaults?: string[]
+  effective?: Record<string, unknown>
+  submitted?: string[]
+  message?: string
+}
+
+export function NodeSchemaForm({ project, proto, schema, onCreated }: {
+  project: string
+  proto: string
+  schema: NodeSchemaDoc
+  onCreated?: (res: NodeCreateResult) => void
+}) {
+  const { push } = useToast()
+  const [values, setValues] = useState<FormValues>(() => initialValues(schema))
+  const [activePreset, setActivePreset] = useState('')
+  const [issues, setIssues] = useState<FieldIssue[]>([])
+  const [serverError, setServerError] = useState('')
+  const [result, setResult] = useState<NodeCreateResult | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  // 换内核 / 换协议：整表按新 schema 重铺，**不保留**上一份的值（避免"看起来填了"）
+  useEffect(() => {
+    setValues(initialValues(schema))
+    setActivePreset('')
+    setIssues([])
+    setServerError('')
+    setResult(null)
+  }, [schema])
+
+  const groups = useMemo(() => visibleGroups(schema, values), [schema, values])
+  const presets = presetsOf(schema)
+  const advanced = groups.find((g) => g.group === 'advanced') ?? null
+  const normal = groups.filter((g) => g.group !== 'advanced')
+  const byField = useMemo(() => issuesByField(issues), [issues])
+
+  const setValue = (name: string, value: string) => {
+    setValues((prev) => ({ ...prev, [name]: value }))
+    setIssues((prev) => prev.filter((i) => i.field !== name))
+    setServerError('')
+  }
+
+  const pickPreset = (p: NodeSchemaPreset) => {
+    setValues((prev) => applyPreset(schema, prev, p))
+    setActivePreset(p.id)
+    setIssues([])
+    setServerError('')
+  }
+
+  const submit = async () => {
+    if (!schema.supported || busy) return
+    const found = localValidate(schema, values)
+    if (found.length) {
+      setIssues(found)
+      push('err', found[0].message)
+      return
+    }
+    setBusy(true)
+    setServerError('')
+    setResult(null)
+    try {
+      const params = toParams(schema, values)
+      const res = await api.post<NodeCreateResult>('/api/nodes/create',
+        { project, proto, params })
+      setResult(res)
+      push('ok', `已创建 ${res.node || '节点'}${res.port ? ` · 端口 ${res.port}` : ''}`)
+      onCreated?.(res)
+    } catch (e) {
+      if (e instanceof ApiError) {
+        const detail = (e.detail ?? {}) as { errors?: FieldIssue[] }
+        if (Array.isArray(detail.errors)) setIssues(detail.errors)
+        setServerError(e.message)
+      } else {
+        setServerError(e instanceof Error ? e.message : String(e))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!schema.supported) {
+    return (
+      <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+        <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
+        <span>{schema.reason || '内核没有给出这个协议的字段表，所以这里不能自定义。'}</span>
+      </div>
+    )
+  }
+
+  // 预设区与自定义表单**并排**（宽屏）；窄屏自动叠成上下，不藏功能
+  const presetColumn = presets.length > 0 ? (
+    <div className="space-y-1.5">
+      <div className="text-[11.5px] font-medium text-muted">
+        预置档（点一下只预填，不会直接提交）
+      </div>
+      <div className="flex flex-wrap gap-1.5 lg:flex-col lg:items-stretch">
+        {presets.map((p) => (
+          <button key={p.id} type="button" title={p.note || ''}
+            onClick={() => pickPreset(p)}
+            className={clsx('btn-sm lg:w-full lg:justify-start',
+              activePreset === p.id ? 'btn-primary' : 'btn-outline')}>
+            {p.label || p.id}
+          </button>
+        ))}
+      </div>
+    </div>
+  ) : null
+
+  const formColumn = (
+    <div className="space-y-3">
+      {normal.map((g) => (
+        <div key={g.group} className="rounded-lg border border-line">
+          <div className="border-b border-line px-3 py-1.5 text-[11.5px] font-medium text-muted">
+            {g.label}
+          </div>
+          <div className="grid gap-3 p-3 sm:grid-cols-2">
+            {g.fields.map((f) => (
+              <Row key={f.name} field={f} values={values} error={byField[f.name]}
+                onChange={(v) => setValue(f.name, v)} />
+            ))}
+          </div>
+        </div>
+      ))}
+
+      {advanced && advanced.fields.length > 0 && (
+        <details className="rounded-lg border border-line">
+          <summary className="cursor-pointer px-3 py-1.5 text-[11.5px] font-medium text-muted">
+            高级（{advanced.fields.length} 项，留空就走内核默认）
+          </summary>
+          <div className="grid gap-3 border-t border-line p-3 sm:grid-cols-2">
+            {advanced.fields.map((f) => (
+              <Row key={f.name} field={f} values={values} error={byField[f.name]}
+                onChange={(v) => setValue(f.name, v)} />
+            ))}
+          </div>
+        </details>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button className="btn-primary btn-sm" onClick={() => void submit()} disabled={busy}>
+          {busy ? <Spinner /> : <Play size={13} />}
+          {busy ? ' 创建中…' : ' 创建这个节点'}
+        </button>
+        <span className="text-[10.5px] leading-relaxed text-faint">
+          没填的项由内核用自己的默认值补；建完要不要重载服务，以内核回执为准。
+        </span>
+      </div>
+
+      {serverError && (
+        <div className="flex items-start gap-1.5 rounded-lg border border-line tone-danger px-3 py-2 text-[11.5px] leading-relaxed">
+          <XCircle size={12} className="mt-0.5 shrink-0" />
+          <span>{serverError}</span>
+        </div>
+      )}
+
+      {result && (
+        <div className="rounded-lg border border-line bg-ok-soft/20 px-3 py-2 text-[11.5px] leading-relaxed">
+          <div className="flex flex-wrap items-center gap-2">
+            <CheckCircle2 size={13} className="text-ok" />
+            <b className="text-ink">{result.node || '已创建'}</b>
+            {result.port ? <span className="text-muted">端口 {result.port}</span> : null}
+            {result.protocol
+              ? <span className="font-mono text-[10.5px] text-muted">{result.protocol}</span>
+              : null}
+            {result.transport ? <span className="text-muted">传输 {result.transport}</span> : null}
+            {result.service
+              ? <span className="text-muted">服务 {result.service}</span> : null}
+          </div>
+          {(result.used_defaults ?? []).length > 0 && (
+            <div className="mt-1 text-muted">
+              这些是内核替你决定的：{(result.used_defaults ?? []).join('、')}
+              {' '}（想固定就填上再建，或直接用预置档）
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+
+  return (
+    <div className={clsx('grid gap-3',
+      presets.length > 0 && 'lg:grid-cols-[minmax(0,210px)_minmax(0,1fr)]')}>
+      {presetColumn}
+      {formColumn}
+    </div>
+  )
+}
+
+/** 一个字段 → 一个控件（类型决定画什么；`derived` 只读）。 */
+function Row({ field, values, error, onChange }: {
+  field: NodeSchemaField
+  values: FormValues
+  error?: string
+  onChange: (value: string) => void
+}) {
+  const value = values[field.name] ?? ''
+  const label = fieldLabel(field)
+  const required = isRequired(field, values)
+  const help = (field.help || '').trim()
+  const hint = help || undefined
+
+  if (field.derived) {
+    const shown = toText(field.default)
+    return (
+      <div>
+        <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
+          {label}
+          {hint && <Help what={hint} />}
+        </div>
+        <div className="rounded-lg border border-line bg-elevated/40 px-3 py-2 font-mono text-[12px] text-muted">
+          {shown || '由预置决定'}
+          <span className="ml-2 text-[10px] text-faint">只读</span>
+        </div>
+      </div>
+    )
+  }
+
+  const secret = !!field.secret || field.type === 'secret'
+  if (secret) {
+    return (
+      <div className="min-w-0">
+        <Field label={label} required={required}
+          hint={help || '留空 = 由内核自动生成；PCC 不回显、也不写进日志。'}>
+          <input className="input" type="password" autoComplete="new-password"
+            value={value} placeholder="留空自动生成"
+            onChange={(e) => onChange(e.target.value)} />
+        </Field>
+        {error && <ErrLine text={error} />}
+      </div>
+    )
+  }
+
+  if (field.type === 'bool') {
+    return (
+      <div>
+        <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
+          {label}
+          {hint && <Help what={hint} />}
+        </div>
+        <label className="flex cursor-pointer items-center gap-2 text-[12.5px]">
+          <input type="checkbox" checked={value === 'true'}
+            onChange={(e) => onChange(e.target.checked ? 'true' : 'false')} />
+          <span>开启</span>
+        </label>
+        {error && <ErrLine text={error} />}
+      </div>
+    )
+  }
+
+  if (field.type === 'enum') {
+    const options = (field.values ?? []).map((v) => String(v))
+    const labels = field.value_labels ?? {}
+    const extra = value && !options.includes(value) ? [value] : []
+    return (
+      <div className="min-w-0">
+        <Field label={label} required={required} hint={hint}>
+          <select className="input" value={value}
+            onChange={(e) => onChange(e.target.value)}>
+            <option value="">（用内核默认）</option>
+            {[...options, ...extra].map((v) => (
+              <option key={v} value={v}>{labels[v] ?? v}</option>
+            ))}
+          </select>
+        </Field>
+        {error && <ErrLine text={error} />}
+      </div>
+    )
+  }
+
+  const numeric = field.type === 'port' || field.type === 'int'
+  return (
+    <div className="min-w-0">
+      <Field label={label} required={required} hint={hint}>
+        <input className="input" value={value}
+          inputMode={numeric ? 'numeric' : undefined}
+          placeholder={numeric ? '留空 = 内核自动挑' : (field.default === null || field.default === undefined
+            ? '留空 = 内核自动' : `默认 ${toText(field.default)}`)}
+          onChange={(e) => onChange(numeric ? e.target.value.replace(/[^\d]/g, '') : e.target.value)} />
+      </Field>
+      {error && <ErrLine text={error} />}
+    </div>
+  )
+}
+
+function ErrLine({ text }: { text: string }) {
+  return <div className="mt-1 text-[11px] leading-relaxed text-danger">{text}</div>
+}
+
+export default NodeSchemaForm

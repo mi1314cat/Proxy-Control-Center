@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from . import kernel_install as ki, node_run, role as role_mod
+from . import kernel_install as ki, kernelcli, node_run, node_schema, role as role_mod
 from .context import Ctx
 from .util import ApiError, bad_request
 from .web import Request
@@ -18,6 +18,11 @@ from .web import Request
 def _require_admin(req: Request) -> None:
     if req.ctx.get("user", {}).get("role") != "admin":
         raise ApiError(403, "admin_required", "需要管理员账户")
+
+
+def _mask_params(doc: dict | None, params: dict | None) -> dict:
+    """审计里的参数：密钥类字段只记"填没填"，不记值（真源同 node_schema）。"""
+    return node_schema.mask_params(doc if isinstance(doc, dict) else {}, params)
 
 
 def register(router, ctx: Ctx) -> None:
@@ -130,3 +135,77 @@ def register(router, ctx: Ctx) -> None:
         snap = node_run.snapshot(ctx, run_id)
         return {"run_id": run_id, "kernel": kernel, "state": snap.get("state"),
                 "log": node_run.log_text(ctx, run_id, kernel)}
+
+    # ============================================================ 自定义建节点
+    # 预设照旧，这一组给"单独建一个特殊配置的节点"用：
+    #   ① 字段表由内核自己报（PCC 不编字段、不给默认值）；
+    #   ② 创建走 `kctl server node create --params`，内核仍是唯一权威。
+    @router.get("/api/nodes/schema")
+    def node_schema_get(req: Request):
+        """内核自报的建节点字段表（只读；登录用户可读，不改任何状态）。"""
+        project = (req.q("project") or "").strip()
+        proto = (req.q("proto") or "").strip()
+        refresh = (req.q("refresh") or "").lower() in ("1", "true", "yes")
+        return node_schema.get(project, proto, refresh=refresh)
+
+    @router.post("/api/nodes/create", auth="admin")
+    def node_create_with_params(req: Request):
+        """按内核字段表建一个节点（admin；写审计；同主机同时只允许 1 个任务）。
+
+        参数：project / proto / params（params 是内核 schema 里的字段名 → 值）。
+        没给的值由内核用自己的默认值补，回执里的 `used_defaults` 告诉用户哪些是自动的。
+        """
+        _require_admin(req)
+        if not role_mod.is_server():
+            raise ApiError(403, "role_mismatch", "建节点只在 Server 角色下执行")
+        body = req.json() or {}
+        if not isinstance(body, dict):
+            raise bad_request("请求体必须是 JSON 对象")
+        project = (body.get("project") or "").strip()
+        proto = (body.get("proto") or "").strip()
+        params = body.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise bad_request("params 必须是 JSON 对象（{字段: 值}）")
+        actor = req.ctx["user"]["username"]
+        target = f"{project}/{proto}"
+
+        def _audit(result: str, detail: dict) -> None:
+            ctx.db.audit(actor, "nodes.custom.create", target=target,
+                         result=result, ip=req.client_ip, detail=detail)
+
+        # 先取字段表（有缓存）：同源校验 + 审计脱敏都用同一份，不再各写一套规则
+        doc = node_schema.get(project, proto)
+        try:
+            with node_schema.exclusive(project=project, proto=proto, actor=actor):
+                res = node_schema.create(project, proto, params, schema=doc)
+        except node_schema.Unsupported as e:
+            _audit("unsupported", {"project": project, "proto": proto,
+                                   "params": _mask_params(doc, params),
+                                   "reason": e.reason, "code": e.code})
+            raise ApiError(409, "unsupported",
+                           f"{project} 不能按字段表建节点：{e.reason}",
+                           {"project": project, "proto": proto,
+                            "reason": e.reason, "code": e.code}) from None
+        except node_schema.ParamsError as e:
+            _audit("error", {"project": project, "proto": proto,
+                             "params": _mask_params(doc, params),
+                             "errors": e.errors})
+            raise ApiError(400, "invalid_argument", str(e),
+                           {"errors": e.errors}) from None
+        except kernelcli.CliError as e:
+            status = node_schema.KCTL_STATUS.get(e.code, 500)
+            _audit("error", {"project": project, "proto": proto,
+                             "params": _mask_params(doc, params),
+                             "code": e.code, "message": e.message})
+            raise ApiError(status, (e.code or "internal").lower(),
+                           f"内核拒绝建节点（{e.code}）：{e.message or '没有给出原因'}",
+                           {"kctl_code": e.code,
+                            "kctl_message": e.message}) from None
+        _audit("ok", {"project": project, "proto": proto,
+                      "params": _mask_params(doc, params),
+                      "node": res.get("node"), "port": res.get("port"),
+                      "used_defaults": res.get("used_defaults")})
+        return res
+

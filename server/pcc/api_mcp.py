@@ -275,6 +275,25 @@ def _register_read_only_tools() -> None:
         register_tool("pcc.node.create", fn=T.node_create, scope=mcp.SCOPE_RW,
                       risk="high", roles=("server",), confirm=True,
                       desc="按 pcc.node.plan 签发的 plan_id 真正建节点；必须回显 confirm")
+    if "pcc.node.schema" not in TOOLS:
+        register_tool("pcc.node.schema", fn=T.node_schema_get, scope=mcp.SCOPE_RO,
+                      risk="low", roles=("server",),
+                      desc="内核自报的建节点字段表（字段/枚举/默认值/联动条件）；"
+                           "内核没实现就如实 supported=false，PCC 不编字段",
+                      schema={"type": "object", "properties": {
+                          "project": {"type": "string"}, "proto": {"type": "string"},
+                          "refresh": {"type": "boolean"}},
+                          "required": ["project", "proto"]})
+    if "pcc.node.create.params" not in TOOLS:
+        register_tool("pcc.node.create.params", fn=T.node_create_params,
+                      scope=mcp.SCOPE_RW, risk="high", roles=("server",),
+                      confirm=True,
+                      desc="按内核对字段表带参数建一个节点（rw；必须回显 "
+                           "create:<project>:<proto>；同一时间只允许 1 个建节点任务）",
+                      schema={"type": "object", "properties": {
+                          "project": {"type": "string"}, "proto": {"type": "string"},
+                          "params": {"type": "object"}, "confirm": {"type": "string"}},
+                          "required": ["project", "proto", "confirm"]})
     if "pcc.subscription.sync" not in TOOLS:
         register_tool("pcc.subscription.sync", fn=T.subscription_sync,
                       scope=mcp.SCOPE_RW, risk="medium", roles=("client",),

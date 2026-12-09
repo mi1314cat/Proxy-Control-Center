@@ -4,7 +4,9 @@ import {
   AlertTriangle, CheckCircle2, CircleSlash, Layers, Play, RefreshCw, XCircle,
 } from 'lucide-react'
 import { api, KERNEL_LABEL, kernelFullName } from '../lib/api'
+import { protocolsOf, type NodeSchemaDoc } from '../lib/nodeSchema'
 import { Badge, Card, CardHeader, Field, Help, Spinner, useToast } from './ui'
+import { NodeSchemaForm, type NodeCreateResult } from './NodeSchemaForm'
 
 /** 四核「一键建节点」：填一张有默认值的表 → 逐核创建 → 只看「已完成」。
  *
@@ -162,6 +164,13 @@ export function NodeRunPanel() {
   const [openLog, setOpenLog] = useState<Set<string>>(new Set())
   const [stepBusy, setStepBusy] = useState('')
   const finishedRef = useRef('')
+  // 自定义建节点（单个节点）：字段表由内核自己报，PCC 不编字段
+  const [customOpen, setCustomOpen] = useState(false)
+  const [customProject, setCustomProject] = useState('')
+  const [customProto, setCustomProto] = useState('')
+  const [customSchema, setCustomSchema] = useState<NodeSchemaDoc | null>(null)
+  const [schemaBusy, setSchemaBusy] = useState(false)
+  const [schemaError, setSchemaError] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -211,6 +220,56 @@ export function NodeRunPanel() {
     timer = setInterval(() => { void tick() }, 1500)
     return () => { stopped = true; if (timer) clearInterval(timer) }
   }, [runId, push])
+
+  // 自定义区的默认值：内核取第一个，协议取该内核声明列表里的第一个
+  useEffect(() => {
+    if (!def) return
+    setCustomProject((prev) => prev || def.kernels[0] || '')
+  }, [def])
+
+  const customProtoOptions = useMemo(() => {
+    // 读了字段表就以内核的协议清单为准（`proto` 字段的 values / 顶层 protocols）；
+    // 还没读时先用建节点默认值里那份（同一个内核声明，只为了有个初始选项）
+    const fromKernel = protocolsOf(customSchema)
+    const base = fromKernel.length
+      ? fromKernel
+      : (def?.kernels_meta[customProject]?.protocols ?? [])
+    return base.filter((p) => p !== 'default')
+  }, [def, customProject, customSchema])
+
+  useEffect(() => {
+    setCustomProto((prev) => (customProtoOptions.includes(prev) ? prev
+      : (customProtoOptions[0] ?? '')))
+  }, [customProtoOptions])
+
+  // 换内核/换协议：上一份字段表立刻作废（不能拿 A 协议的字段去建 B 协议的节点）
+  useEffect(() => {
+    setCustomSchema(null)
+    setSchemaError('')
+  }, [customProject, customProto])
+
+  const loadSchema = async () => {
+    if (!customProject || !customProto) {
+      push('err', '先选内核与协议，再读字段表')
+      return
+    }
+    setSchemaBusy(true)
+    setSchemaError('')
+    try {
+      // 手动点「读取字段表」就强制重探：装完/升级完 kctl 立刻能看到真实字段表
+      const doc = await api.get<NodeSchemaDoc>(
+        `/api/nodes/schema?project=${encodeURIComponent(customProject)}`
+        + `&proto=${encodeURIComponent(customProto)}&refresh=1`)
+      setCustomSchema(doc)
+    } catch (e) {
+      setCustomSchema(null)
+      const msg = e instanceof Error ? e.message : String(e)
+      setSchemaError(msg)
+      push('err', `读取字段表失败：${msg}`)
+    } finally {
+      setSchemaBusy(false)
+    }
+  }
 
   const toggleKernel = (k: string) => {
     setKernels((v) => (v.includes(k) ? v.filter((x) => x !== k) : [...v, k]))
@@ -551,6 +610,86 @@ export function NodeRunPanel() {
               </div>
             )}
           </div>
+        )}
+      </div>
+
+      {/* 自定义建节点：预设照旧，这里单独建一个特殊配置的节点（字段表来自内核） */}
+      <div className="space-y-3 border-t border-line px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-semibold text-ink">自定义建节点</span>
+          <span className="text-[11px] text-muted">
+            按内核自报的字段表填一张表，单独建一个节点
+          </span>
+          <button className="btn-ghost btn-sm ml-auto"
+            onClick={() => setCustomOpen((v) => !v)}>
+            {customOpen ? '收起' : '展开'}
+          </button>
+        </div>
+
+        {customOpen && (
+          <>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="内核">
+                <select className="input" value={customProject}
+                  onChange={(e) => setCustomProject(e.target.value)}>
+                  {def.kernels.map((k) => (
+                    <option key={k} value={k}>{KERNEL_LABEL[k] ?? k}</option>
+                  ))}
+                </select>
+              </Field>
+              <Field label={<>协议
+                <Help name="协议"
+                  what="协议 id 由内核的建节点入口定义（例如 vless / trojan / vless-ws）；下面只列内核声明的几个。"
+                  when="字段表、枚举与默认值全部来自内核；内核没实现字段表时这里会如实显示原因，而不是画一张空表。" /></>}>
+                {customProtoOptions.length > 0 ? (
+                  <select className="input" value={customProto}
+                    onChange={(e) => setCustomProto(e.target.value)}>
+                    {customProtoOptions.map((p) => (
+                      <option key={p} value={p}>{p}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input className="input" value={customProto} placeholder="输入协议 id（例如 vless）"
+                    onChange={(e) => setCustomProto(e.target.value.trim())} />
+                )}
+              </Field>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button className="btn-outline btn-sm" onClick={() => void loadSchema()}
+                disabled={schemaBusy || !customProject || !customProto}>
+                {schemaBusy ? <Spinner /> : null} 读取字段表
+              </button>
+              <span className="text-[10.5px] leading-relaxed text-faint">
+                字段、枚举、默认值都来自内核；PCC 不另存一份，也不替内核编。
+              </span>
+            </div>
+
+            {schemaError && (
+              <div className="flex items-start gap-1.5 rounded-lg border border-line tone-danger px-3 py-2 text-[11.5px] leading-relaxed">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                <span>{schemaError}</span>
+              </div>
+            )}
+
+            {customSchema && customSchema.supported && (
+              <NodeSchemaForm project={customProject} proto={customProto}
+                schema={customSchema}
+                onCreated={(res: NodeCreateResult) => {
+                  push('ok', `已创建 ${res.node || '节点'}${res.port ? ` · 端口 ${res.port}` : ''}`)
+                }} />
+            )}
+
+            {customSchema && !customSchema.supported && (
+              <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
+                <span>
+                  {KERNEL_LABEL[customProject] ?? customProject} 的 kctl 没有给出
+                  {' '}{customProto} 的字段表，所以这里不能自定义：{customSchema.reason || '内核没有说明原因'}
+                </span>
+              </div>
+            )}
+          </>
         )}
       </div>
 
