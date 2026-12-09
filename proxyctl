@@ -750,6 +750,19 @@ oplog_cmd() {
       python3 -m pcc.oplog "$sub" --data-dir "$DATA" "$@" )
 }
 
+# ---------------------------------------------------------------- MCP 凭据（Agent 接入）
+# 只负责凭据台账：签发/列出/吊销。协议端点由面板进程提供（/api/mcp）。
+# 明文 token 只在 create 时打印一次，不落盘、不进日志。
+mcp_cmd() {
+  need_root
+  local sub="${1:-}"; shift 2>/dev/null || true
+  [[ -n "$sub" ]] || die "用法: proxyctl mcp token create|list|revoke [--name X] [--scope ro|rw|admin] [--id ID]"
+  local helper="$ROOT/server/pcc/mcp.py"
+  [[ -f "$helper" ]] || die "找不到 $helper（这台机器上的 PCC 版本太旧？先 proxyctl update）"
+  ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" PYTHONPATH="$ROOT/server" \
+      python3 -m pcc.mcp --data-dir "$DATA" "$sub" "$@" )
+}
+
 # ---------------------------------------------------------------- kctl（四内核 CLI 适配层）
 # 只读：显示四核 kctl.sh 该在哪、在不在、与发布版（vendor/kctl）对不对得上。
 # 真正的"下发"在 install.sh --mode server|client|update 里，这里**不写文件**。
@@ -1164,6 +1177,7 @@ case "$cmd" in
   egress)      require_role "出口管理"; run_py egress "${1:-status}" "${2:-}" "${3:-}" ;;
   kctl)        kctl_cmd "${@:-status}" ;;
   oplog)       oplog_cmd "${@:-list}" ;;
+  mcp)         mcp_cmd "$@" ;;
   logs)        show_logs "${1:-150}" ;;
   restart)     restart_svc ;;
   backup)      backup_data ;;

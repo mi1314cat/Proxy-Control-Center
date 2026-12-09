@@ -308,6 +308,26 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT
 );
 
+-- ===== MCP token（Agent 接入）============================================
+-- 为什么单独一张表、不复用登录会话：MCP 是给外部 Agent 用的长期凭据，
+-- 必须能单独签发/吊销/限权，且**不能**顺带获得网页会话的权限。
+-- scopes 是 JSON 数组：["ro"] / ["ro","rw"] / ["ro","rw","admin"]。
+-- 只存 sha256，明文只在创建时返回一次（与订阅 token 同口径）。
+CREATE TABLE IF NOT EXISTS mcp_tokens (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,
+  token_hint   TEXT,
+  scopes       TEXT NOT NULL,
+  disabled     INTEGER NOT NULL DEFAULT 0,
+  created_by   TEXT,
+  created_at   REAL NOT NULL,
+  last_used_at REAL,
+  last_ip      TEXT,
+  note         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_tokens_hash ON mcp_tokens(token_hash);
+
 -- ===== 四合一订阅（v3）==================================================
 -- 一个订阅 = 一条主链接；额度单位是「一次同步」，不是一次 HTTP 请求。
 CREATE TABLE IF NOT EXISTS subscriptions (
