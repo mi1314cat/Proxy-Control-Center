@@ -1,18 +1,18 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-09T05:44:36Z",
+  "generated_at": "2026-12-09T05:52:23Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "5fa8c80b89e412ad2829ae9bd624003763931fa6",
-      "commit_short": "5fa8c80",
-      "commit_date": "2026-12-09T13:43:29+08:00",
-      "commit_subject": "fix(kctl): 老安装没有 conf/verify.sh 时直接 systemctl restart 再复核端口",
+      "commit": "ff91968bb7866cb1c40b6de1fc62793d4b9cf218",
+      "commit_short": "ff91968",
+      "commit_date": "2026-12-09T13:52:06+08:00",
+      "commit_subject": "fix(kctl): remove 能力必须以 conf/node.sh 存在为前提（能力表不撒谎）",
       "path": "kctl.sh",
-      "bytes": 43374,
-      "sha256": "140ae02e34a3da6b2c41b3257813f5a54aece96a4b98434408872f4af02eb4b4",
+      "bytes": 43842,
+      "sha256": "a793845e8d99232e3614a6a063df72ca903bede3b2b876743041c4b755eaf8e0",
       "schema": 1
     },
     "mihomo": {
