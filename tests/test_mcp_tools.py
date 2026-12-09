@@ -550,7 +550,7 @@ class SubscriptionAddTests(unittest.TestCase):
 
     def test_rejects_private_and_plain_http(self):
         from pcc import mcp_tools
-        for u, why in (("http://a.example.com/s/x", "https"),
+        for u, why in (("ftp://a.example.com/s/x", "http"),
                        ("https://10.0.0.5/s/x", "内网"),
                        ("https://127.0.0.1/s/x", "内网"),
                        ("https://169.254.169.254/latest", "内网")):

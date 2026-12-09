@@ -680,7 +680,7 @@ def subscription_add(ctx, args, token_row) -> dict:
     """新增一个客户端订阅源（**rw 不够，必须 admin**）。
 
     为什么收紧：新增 URL = 让 CC 去抓一个外部地址，是 SSRF 面。所以：
-      * 只允许 https；
+      * 只允许 http(s)；主机必须是公网地址；
       * 主机必须是公网可解析域名或公网 IP（拒绝回环/私网/链路本地/云元数据段）；
       * admin scope + 必须回显 `add:<host>`；
     同步/刷新仍走 `pcc.subscription.sync`（那条不碰 URL）。
@@ -696,8 +696,10 @@ def subscription_add(ctx, args, token_row) -> dict:
     if not url:
         raise util.bad_request("缺少 url")
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https":
-        raise util.bad_request("订阅 URL 必须是 https")
+    # 允许 http：自建订阅多数是明文（RN 的 PCC 就是 http）。真正的 SSRF 防线不是协议，
+    # 而是"主机必须是公网地址"（下面这段），所以这里只拦 scheme 非 http(s)。
+    if parsed.scheme not in ("http", "https"):
+        raise util.bad_request("订阅 URL 必须是 http(s)")
     host = (parsed.hostname or "").strip()
     if not host:
         raise util.bad_request("URL 里没有主机名")
