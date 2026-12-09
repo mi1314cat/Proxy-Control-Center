@@ -56,3 +56,44 @@ PCC 不是"独立面板"，它和四个内核仓库是一个系统：**内核负
   所以内核只改 `kctl.sh` 不会自动上线——必须 `sync_vendor_kctl.sh` + PCC 发版；
 - **内核脚本不走 vendor**：`conf/*.sh`、`src/conf/lib.sh`、`sing-box.sh` 这类必须由
   **内核自己的安装器**落地（PCC 的「内核安装/更新」就是走它）。
+
+## 6. 第六个项目：Argo（隧道管理，`kind="tunnel"`）
+
+Argo 不是代理内核：它**不生成任何节点/协议**，只负责一条 cloudflared 公网隧道
+（启动/守护/域名获取/域名变更回写）。它和四个内核共用同一套契约：
+
+| 契约点 | argo 的落点 | PCC 侧的落点 |
+|---|---|---|
+| 机器接口 | `kctl.sh version/capabilities/status/tunnel start\|stop\|restart\|domain\|sync/journal` | `server/pcc/tunnel.py`（能力门控派发） |
+| 发布产物 | **整目录**（`kctl.sh` + `lib/` + `panel/`，kctl 自己 `source lib/*.sh`） | `vendor/argo/` + `kctldist.plan_tree()`（逐文件 sha256/`.bak`） |
+| 探测 | `/opt/argo/kctl.sh` 在不在 + `kctl status` 的读数 | `readers.probe_argo`（`PROBES[("argo","server")]`） |
+| 动作面 | `tunnel.start/stop/restart/sync/domain/status/journal/rollback` | `manifests/projects/argo.json`（`exec.kind="argv"`） |
+| 只读接口 | `status`/`domain`/`journal` | `GET /api/tunnel/status`、`GET /api/tunnel/journal` |
+| MCP | （经 PCC 派发） | `pcc.tunnel.status`(ro) / `sync` / `start` / `stop`(rw) |
+
+三条不能忘的边界：
+
+1. **不读 `/var/lib/argo/*`**：域名的唯一真源是 `kctl status`，PCC 只展示 + 触发 `tunnel sync`；
+2. **能力驱动**：`capabilities` 说 `tunnel.start=false`（如没装 cloudflared）就如实拒绝，不伪造成功；
+3. **quick ≠ 稳定**：quick 隧道每次重建都换域名，长期使用请用 named（`docs/PCC-INTEGRATION.md`）。
+
+## 6. Argo（第六个项目：隧道入口层）
+
+仓库：`mi1314cat/argo`（独立项目，自带终端面板与 `kctl.sh`）。
+它把内核的 **本地 ws/http 入站**挂到一个 Cloudflare 域名上，负责保活、状态、journal 与域名回写。
+
+**PCC 对它的支持（写在这里，Argo 仓库只写它自己）**：
+- 探测：`readers.probe_argo`（是否安装 `/opt/argo/kctl.sh`、是否在跑、当前域名、cloudflared 版本）；
+- 动作：`manifests/projects/argo.json`（`tunnel.start/stop/restart/sync/domain`，`exec.kind="argv"` 直调 `/opt/argo/kctl.sh`）；
+- Agent：MCP 工具 `pcc.tunnel.status`（ro）、`pcc.tunnel.sync/start/stop`（rw，按能力表派发）；
+- 分发：`vendor/argo/` **整目录**同步（`kctl.sh` 依赖 `lib/*.sh`，不能只拷单文件）。
+
+**能力边界（物理限制，写进 UI 提示）**：
+| 内核 | 可挂 Argo | 不能挂 |
+|---|---|---|
+| xray | `vless-ws`/`vmess-ws`/`trojan-ws`/`xhttp` | Reality、SS、裸 TCP |
+| mihomo | `vless-ws`/`trojan-ws`/CDN 档 | Reality、Snell、Mieru |
+| sing-box | `vless` + `transport=ws` | UDP 系 |
+| hysteria2 | — | 全部（UDP/QUIC 不能走 CDN） |
+
+回写链路：Argo 拿到域名 → 调内核 `kctl server node set-endpoint`（内核是权威）→ 订阅重生成 → 客户端换链接。
