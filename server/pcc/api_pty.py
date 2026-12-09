@@ -141,6 +141,14 @@ def register(router, ctx: Ctx) -> None:
         except Exception:
             paths = None
         install_dir = getattr(paths, "install_dir", "") or ""
+        if not install_dir:
+            # 探测说"没装"时 install_dir 是空的，但 manifest 可能明确声明了安装根
+            # （argo 的 /opt/argo）：用它兜底，`{_install_dir}` 才会展开成真实路径，
+            # 而不是 "/panel/menu.sh" 这种看起来像 bug 的路径。
+            proj = ctx.reg.project(project_id)
+            if proj is not None:
+                side_role = act.role if act.role != "any" else "server"
+                install_dir = str((proj.role_info(side_role).get("install_dir") or "")).strip()
         exec_desc = _exec_context(host, project_id, install_dir)
 
         # 脚本类动作先解析出**目标机上真实存在**的脚本路径：

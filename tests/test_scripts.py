@@ -483,7 +483,8 @@ class ManifestScriptDeclarationTests(unittest.TestCase):
 
     def test_manifests_parse(self):
         self.assertEqual(self.reg.errors, [])
-        self.assertEqual(len(self.reg.projects()), 5)
+        # 四内核 + 分享服务 + 隧道（argo）
+        self.assertEqual(len(self.reg.projects()), 6)
 
     def test_every_project_declares_script_roots(self):
         for proj in self.reg.projects():

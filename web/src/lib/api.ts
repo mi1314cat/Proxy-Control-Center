@@ -86,6 +86,9 @@ export interface CoreState {
   /** 「局域网接入」监听：`socks5=127.0.0.1:26542;http=127.0.0.1:26543`（HY2 客户端） */
   listen?: string | null
   listen_ports?: Record<string, string> | null
+  /** 当前公网域名：**只有隧道项目（argo）**会填，四个内核恒为 null。
+   *  域名唯一真源是 argo 的 `kctl status`；这里只是最近一次探测的读数。 */
+  domain?: string | null
   /** 健康度四态（后端 readers.health_state）：ok / failed / half_installed / unknown。
    *  `installed` 只说明"进不进工作区"，说不清"这套安装是不是完整"——半安装/失败靠它。 */
   state_health?: 'ok' | 'failed' | 'half_installed' | 'unknown' | string | null
@@ -173,7 +176,9 @@ export interface ParamDef {
   hint?: string
 }
 export interface ProjectDef {
-  id: string; name: string; kind: 'kernel' | 'service'; repository: string; accent: string
+  /** kernel = 代理内核；service = 独立服务（分享服务）；tunnel = 隧道管理（Argo） */
+  id: string; name: string; kind: 'kernel' | 'service' | 'tunnel'
+  repository: string; accent: string
   summary: string; notes: string
   roles: Record<Role, {
     supported: boolean; service_name: string | null; config_path: string | null
@@ -288,9 +293,43 @@ export interface ResourceSnapshot {
 
 export interface DashboardCore {
   project_id: string; role: PccRole; installed: boolean
+  /** 隧道项目（argo）的当前域名；四内核为空串 */
+  domain?: string
   service_status: string; config_valid: boolean | null
   project_version: string; engine_version: string
   node_count: number; last_check: number | null; error: string
+}
+
+/** 隧道（Argo / cloudflared）的只读全景：`GET /api/tunnel/status`。
+ *  字段全部来自 argo 自己的 `kctl status/version/capabilities`，PCC 只转述。
+ *  未安装时 `installed=false` + `reason`，界面必须**如实**显示"没装"，
+ *  而不是画一张全是 `—` 的卡（那会让人以为隧道坏了）。 */
+export interface TunnelStatus {
+  schema: number; project: string; kctl: string
+  installed: boolean
+  running: boolean | null
+  state: 'running' | 'stopped' | 'not-installed' | 'unknown' | string
+  domain: string | null
+  url: string | null
+  mode: string | null
+  stale: boolean | null
+  domain_age_s: number | null
+  uptime_s: number | null
+  reconnects: number | null
+  unit: string
+  unit_state: string | null
+  supervisor: string | null
+  cloudflared: { installed?: boolean; version?: string | null; path?: string | null }
+  last_error: { code?: string; message?: string; ts?: string | null } | null
+  sync: { updated_at?: string; domain?: string | null; target?: string
+    changed?: boolean; path?: string } | null
+  next_retry_in: number | null
+  capabilities: Record<string, unknown>
+  supported: Record<string, { supported: boolean; reason?: string; [k: string]: unknown }>
+  journal: Array<{ ts?: string; event?: string; message?: string; from?: string; to?: string }>
+  reason: string | null
+  subscription?: { target: string; path: string; note: string }
+  version?: string | null
 }
 
 export interface DashboardAlert {

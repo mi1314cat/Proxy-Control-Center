@@ -74,6 +74,22 @@ WRITE_ACTIONS = (ACTION_CREATE, ACTION_UPDATE)
 #: 备份后缀：<dest>.bak-<epoch>（与内核安装器的 kctl.sh.bak-<epoch> 同款，便于一把 ls 找回来）
 BAK_STAMP = ".bak-"
 
+# ---------------------------------------------------------------- 整目录项目
+#: **整目录**分发的项目：`kctl.sh` 自己 `source lib/*.sh`，只拷一个文件过去必然跑不起来。
+#: 与四内核（`vendor/kctl/<id>/kctl.sh` 单文件）刻意分开：
+#:   * 发布版根 = `vendor/<id>/`（不在 `vendor/kctl/` 里，语义不同：一棵树 vs 一个文件）
+#:   * 落点      = manifest `project.roles.<role>.install_dir`（argo: /opt/argo）
+#:   * 粒度      = **逐文件**同一套 create/update/uptodate/skip + `.bak-<epoch>`，
+#:                 sha256 一样就不动（不刷 mtime）；失败只 warn，绝不挡安装。
+#:   * 收哪些    = 只收 kctl 真正依赖的三处（kctl.sh / lib/ / panel/），
+#:                 docs/tests 之类不进发布产物（装上也没用，还会让"sha 变了"莫名其妙）。
+TREE_PROJECTS = ("argo",)
+#: 项目 id → 发布版目录名（`vendor/<dir>/`）。现在只有 argo，留成表是为了将来加隧道项目。
+TREE_VENDOR_DIRS = {"argo": "argo"}
+TREE_PATH_ENTRIES = ("kctl.sh", "lib", "panel")
+TREE_EXCLUDE_DIRS = (".git", "__pycache__", "node_modules", "tests", "docs")
+TREE_SKIP_SUFFIX = (".bak", ".tmp", ".swp", ".orig", "~")
+
 
 # --------------------------------------------------------------------------- 路径
 def repo_root() -> str:
@@ -95,6 +111,37 @@ def default_vendor_dir() -> str:
     return os.environ.get("PCC_KCTL_VENDOR") or os.path.join(repo_root(), "vendor", "kctl")
 
 
+def tree_vendor_root(project: str, vendor_dir: str | None = None) -> str:
+    """整目录项目的发布版根：`<vendor 根的父目录>/<dir>`（默认 `vendor/argo`）。
+
+    为什么从 `--vendor vendor/kctl` 反推：`install.sh` 与 `proxyctl` 只传了一个
+    `--vendor`，而 argo 的发布产物按 argo 的对接文档放在 `vendor/argo/`（整棵树）。
+    用"兄弟目录"推导，两处调用点都不用改参数，目录布局也只有一处约定。
+    """
+    base = os.path.dirname(os.path.abspath(vendor_dir or default_vendor_dir()))
+    return os.path.join(base, TREE_VENDOR_DIRS.get(project, project))
+
+
+def tree_files(root: str) -> list[str]:
+    """发布版树里**该分发**的相对路径（kctl.sh / lib/ / panel/，跳过临时与备份文件）。"""
+    out: list[str] = []
+    for entry in TREE_PATH_ENTRIES:
+        path = os.path.join(root, entry)
+        if os.path.isfile(path):
+            out.append(entry)
+            continue
+        if not os.path.isdir(path):
+            continue
+        for dirpath, dirnames, filenames in os.walk(path):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in TREE_EXCLUDE_DIRS and not d.startswith("."))
+            for fn in sorted(filenames):
+                if fn.startswith(".") or fn.endswith(TREE_SKIP_SUFFIX):
+                    continue
+                out.append(os.path.relpath(os.path.join(dirpath, fn), root))
+    return sorted(out)
+
+
 def sha256_file(path: str) -> str:
     try:
         h = hashlib.sha256()
@@ -107,16 +154,10 @@ def sha256_file(path: str) -> str:
 
 
 # --------------------------------------------------------------------------- manifest
-def load_manifests(manifests_dir: str) -> dict[str, dict]:
-    """读 `manifests/projects/*.json`，返回 {project_id: entry}。
-
-    entry = {"id", "kind", "install_dirs": {role: dir}, "service": {role: unit}}
-    只看 `project.kind == "kernel"`（share-service 之类不是内核，不分发 kctl）。
-    读不动/坏文件一律跳过，绝不抛错（安装器不能因为 manifest 坏就死）。
-    """
-    out: dict[str, dict] = {}
+def _iter_manifests(manifests_dir: str):
+    """逐个 yield `(project_dict, path)`；坏文件/坏 JSON 一律跳过（安装器不能因此死）。"""
     if not os.path.isdir(manifests_dir):
-        return out
+        return
     # 仓库里是 manifests/projects/*.json；也容忍直接把 projects 目录传进来
     scan = os.path.join(manifests_dir, "projects")
     if not os.path.isdir(scan):
@@ -131,27 +172,58 @@ def load_manifests(manifests_dir: str) -> dict[str, dict]:
         except (OSError, ValueError):
             continue
         project = (doc or {}).get("project") or {}
-        pid = str(project.get("id") or "").strip()
-        if not pid:
+        if not isinstance(project, dict) or not str(project.get("id") or "").strip():
             continue
+        yield project, path
+
+
+def _entry(project: dict, path: str, kind: str) -> dict:
+    """manifest → 分发用的紧凑条目（只留落点与单元名，不复制 manifest 其余内容）。"""
+    install_dirs: dict[str, str] = {}
+    services: dict[str, str] = {}
+    for role, spec in (project.get("roles") or {}).items():
+        spec = spec or {}
+        if not spec.get("supported"):
+            continue
+        d = str(spec.get("install_dir") or "").strip()
+        if d:
+            install_dirs[str(role)] = d
+        svc = str(spec.get("service_name") or "").strip()
+        if svc:
+            services[str(role)] = svc
+    return {"id": str(project.get("id") or "").strip(), "kind": kind,
+            "install_dirs": install_dirs, "services": services, "path": path}
+
+
+def load_manifests(manifests_dir: str) -> dict[str, dict]:
+    """读 `manifests/projects/*.json`，返回 {project_id: entry}。
+
+    entry = {"id", "kind", "install_dirs": {role: dir}, "service": {role: unit}}
+    只看 `project.kind == "kernel"`（share-service 之类不是内核，不分发 kctl；
+    argo 是**整目录**项目，走 `load_tree_manifests()`，语义与这里不同）。
+    读不动/坏文件一律跳过，绝不抛错（安装器不能因为 manifest 坏就死）。
+    """
+    out: dict[str, dict] = {}
+    for project, path in _iter_manifests(manifests_dir):
         if str(project.get("kind") or "kernel").strip() != "kernel":
             continue
-        roles = project.get("roles") or {}
-        install_dirs: dict[str, str] = {}
-        services: dict[str, str] = {}
-        for role, spec in roles.items():
-            spec = spec or {}
-            if not spec.get("supported"):
-                continue
-            d = str(spec.get("install_dir") or "").strip()
-            if d:
-                install_dirs[str(role)] = d
-            svc = str(spec.get("service_name") or "").strip()
-            if svc:
-                services[str(role)] = svc
-        out[pid] = {"id": pid, "kind": "kernel",
-                    "install_dirs": install_dirs, "services": services,
-                    "path": path}
+        entry = _entry(project, path, "kernel")
+        out[entry["id"]] = entry
+    return out
+
+
+def load_tree_manifests(manifests_dir: str) -> dict[str, dict]:
+    """整目录分发的项目（`kind == "tunnel"`，目前只有 argo）。
+
+    与 `load_manifests()` **分开**是刻意的：四内核的"单一 kctl.sh 落点"语义不能被
+    整目录项目污染（`plan()` / `status()["projects"]` 的口径不动），两边各自一张表。
+    """
+    out: dict[str, dict] = {}
+    for project, path in _iter_manifests(manifests_dir):
+        if str(project.get("kind") or "").strip() != "tunnel":
+            continue
+        entry = _entry(project, path, "tunnel")
+        out[entry["id"]] = entry
     return out
 
 
@@ -354,16 +426,107 @@ def plan_artifacts(role: str, manifests_dir: str | None = None,
 def plan_all(role: str, manifests_dir: str | None = None,
              vendor_dir: str | None = None, *,
              check_syntax: bool = True) -> list[dict]:
-    """`plan()` + `plan_artifacts()`：一次拿到这一角色要落的**全部**文件。"""
+    """`plan()` + `plan_artifacts()` + `plan_tree()`：这一角色要落的**全部**文件。"""
     return (plan(role, manifests_dir, vendor_dir, check_syntax=check_syntax)
-            + plan_artifacts(role, manifests_dir, vendor_dir, check_syntax=check_syntax))
+            + plan_artifacts(role, manifests_dir, vendor_dir, check_syntax=check_syntax)
+            + plan_tree(role, manifests_dir, vendor_dir, check_syntax=check_syntax))
+
+
+# --------------------------------------------------------------------------- 整目录 plan
+def _plan_tree_file(pid: str, role: str, install_dir: str, root: str, rel: str,
+                    *, check_syntax: bool = True) -> dict:
+    """整目录项目里的**单个文件**该不该落（纯只读；字段与 `_plan_target()` 对齐）。
+
+    状态词表与四内核完全一致（create/update/uptodate/skip-*），这样 `apply()`
+    与 `format_plan()` / `install.sh` 的日志解析都能原样复用。
+    """
+    src = os.path.join(root, rel)
+    dest = os.path.join(install_dir, rel) if install_dir else ""
+    item = {"project": pid, "role": role, "name": rel,
+            "label": f"{pid} {rel}", "install_dir": install_dir,
+            "source": src, "dest": dest, "tree": True,
+            "action": "", "current_sha256": "", "vendor_sha256": "", "reason": ""}
+    if not install_dir:
+        item.update(action=SKIP_NO_INSTALL_DIR,
+                    reason="manifest 没有为该项目声明该角色的 install_dir")
+        return item
+    if not os.path.isfile(src):
+        item.update(action=SKIP_NO_VENDOR, reason=f"发布版缺失：{src}")
+        return item
+    item["vendor_sha256"] = sha256_file(src)
+    state = _dir_state(install_dir)
+    if state == "absent":
+        item.update(action=SKIP_ABSENT,
+                    reason=f"安装目录不存在（该隧道项目未安装）：{install_dir}")
+        return item
+    if state == "empty":
+        item.update(action=SKIP_EMPTY, reason=f"安装目录为空（视为未安装）：{install_dir}")
+        return item
+    parent = os.path.dirname(dest)
+    if parent and os.path.exists(parent) and not os.path.isdir(parent):
+        item.update(action=SKIP_BROKEN, reason=f"目标目录位置被非目录占用：{parent}")
+        return item
+    if os.path.exists(dest) and not os.path.isfile(dest):
+        item.update(action=SKIP_BROKEN, reason=f"目标已存在但不是普通文件：{dest}")
+        return item
+    item["current_sha256"] = sha256_file(dest) if os.path.isfile(dest) else ""
+    if check_syntax and rel.endswith(".sh") and not _syntax_ok(src):
+        item.update(action=SKIP_SYNTAX, reason="发布版过不了 bash -n，拒绝落地")
+        return item
+    if not item["current_sha256"]:
+        item.update(action=ACTION_CREATE, reason=f"安装目录里没有 {rel}，补一份")
+    elif item["current_sha256"] == item["vendor_sha256"]:
+        item.update(action=ACTION_UPTODATE, reason="与发布版一致")
+    else:
+        item.update(action=ACTION_UPDATE, reason="与本发布版不同，覆盖并保留 .bak")
+    return item
+
+
+def plan_tree(role: str, manifests_dir: str | None = None,
+              vendor_dir: str | None = None, *,
+              check_syntax: bool = True) -> list[dict]:
+    """整目录项目（argo）这一角色下**每个文件**该不该落。**纯只读**。
+
+    只往真实存在的安装根放（`/opt/argo` 不存在 = 没装 = 如实跳过，绝不凭空创建）；
+    发布版树缺文件 = 这些文件跳过，其余照常（失败只 warn，绝不挡安装）。
+    """
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    entries = load_tree_manifests(mdir)
+    out: list[dict] = []
+    for pid in TREE_PROJECTS:
+        entry = entries.get(pid) or {}
+        install_dir = (entry.get("install_dirs") or {}).get(role, "")
+        root = tree_vendor_root(pid, vdir)
+        rels = tree_files(root) if os.path.isdir(root) else []
+        if not rels:
+            # 发布版整棵缺失：给一条可见的跳过记录（而不是静默什么都不做）
+            out.append({"project": pid, "role": role, "name": "",
+                        "label": f"{pid}（整目录）", "install_dir": install_dir,
+                        "source": root, "dest": "", "tree": True,
+                        "action": SKIP_NO_VENDOR,
+                        "reason": f"整目录发布版缺失：{root}", "current_sha256": "",
+                        "vendor_sha256": ""})
+            continue
+        for rel in rels:
+            out.append(_plan_tree_file(pid, role, install_dir, root, rel,
+                                       check_syntax=check_syntax))
+    return out
 
 
 # --------------------------------------------------------------------------- apply
 def _atomic_install(src: str, dest: str) -> None:
-    """同目录临时文件 + os.replace，避免半截文件被 PCC 读到。"""
+    """同目录临时文件 + os.replace，避免半截文件被 PCC 读到。
+
+    临时文件名带上目标文件名：整目录项目（argo）会在同一个目录里连落多个文件
+    （kctl.sh + lib/*.sh），共用一个临时名会让后一个覆盖前一个的半成品。
+    `lib/`、`panel/` 这类子目录如果不存在就建 —— 前提是**安装根存在**（由 plan
+    阶段把关：安装根不存在 = 项目没装 = 整批跳过，绝不在这里凭空造安装根）。
+    """
     d = os.path.dirname(dest)
-    tmp = os.path.join(d, f".kctl.sh.tmp-{os.getpid()}")
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, f".{os.path.basename(dest)}.tmp-{os.getpid()}")
     try:
         shutil.copyfile(src, tmp)
         os.chmod(tmp, 0o755)
@@ -538,7 +701,100 @@ def status(manifests_dir: str | None = None, vendor_dir: str | None = None,
             "artifacts": _all_artifact_rows(pid, installs),
             "artifacts_ok": _artifacts_ok(pid, installs, art_sources, vdir),
         }
-    return {"schema": 1, "manifests": mdir, "vendor_dir": vdir, "projects": out}
+    return {"schema": 1, "manifests": mdir, "vendor_dir": vdir, "projects": out,
+            # 整目录项目单独一节：语义不同（一棵树 vs 一个文件），不能混进 projects
+            "trees": tree_status(mdir, vdir)}
+
+
+def read_tree_sources(vendor_dir: str | None = None) -> dict[str, dict]:
+    """读 `sources.json` 的 `trees` 段（整目录发布版的来历：commit + 逐文件 sha）。"""
+    path = os.path.join(vendor_dir or default_vendor_dir(), "sources.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh) or {}
+    except (OSError, ValueError):
+        return {}
+    trees = doc.get("trees")
+    return trees if isinstance(trees, dict) else {}
+
+
+def tree_status(manifests_dir: str | None = None,
+                vendor_dir: str | None = None) -> dict[str, dict]:
+    """整目录项目（argo）的发布版/落地状态（只读）。
+
+    与 `_artifact_rows()` 同一套词表（missing / uptodate / stale / not-installed /
+    no-install-dir），但粒度是**逐文件**：argo 的 `kctl.sh` 依赖 `lib/*.sh`，
+    "只落了 kctl.sh、lib 缺了"必须能看出来（这正是整目录分发要解决的问题）。
+    """
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    entries = load_tree_manifests(mdir)
+    sources = read_tree_sources(vdir)
+    out: dict[str, dict] = {}
+    for pid in TREE_PROJECTS:
+        entry = entries.get(pid) or {}
+        root = tree_vendor_root(pid, vdir)
+        rels = tree_files(root) if os.path.isdir(root) else []
+        vsha = {rel: sha256_file(os.path.join(root, rel)) for rel in rels}
+        meta = sources.get(pid) or {}
+        declared = {str(r.get("path") or ""): str(r.get("sha256") or "")
+                    for r in (meta.get("files") or []) if isinstance(r, dict)}
+        tampered = sorted(rel for rel in rels
+                          if declared.get(rel) and declared[rel] != vsha.get(rel))
+        installs: list[dict] = []
+        for role in ROLES:
+            install_dir = (entry.get("install_dirs") or {}).get(role, "")
+            files: list[dict] = []
+            for rel in rels:
+                dest = os.path.join(install_dir, rel) if install_dir else ""
+                exists = bool(dest) and os.path.isfile(dest)
+                cur = sha256_file(dest) if exists else ""
+                if not install_dir:
+                    state = "no-install-dir"
+                elif _dir_state(install_dir) != "present":
+                    state = "not-installed"
+                elif not exists:
+                    state = "missing"
+                elif cur == vsha[rel]:
+                    state = "uptodate"
+                else:
+                    state = "stale"
+                files.append({"role": role, "name": rel, "path": dest,
+                              "exists": exists, "state": state, "sha256": cur,
+                              "vendor_sha256": vsha[rel],
+                              "bytes": (os.path.getsize(os.path.join(root, rel))
+                                        if os.path.isfile(os.path.join(root, rel)) else 0)})
+            states = [f["state"] for f in files]
+            if not install_dir:
+                role_state = "no-install-dir"
+            elif _dir_state(install_dir) != "present":
+                role_state = "not-installed"
+            elif "missing" in states:
+                role_state = "missing"
+            elif "stale" in states:
+                role_state = "stale"
+            elif states and all(x == "uptodate" for x in states):
+                role_state = "uptodate"
+            else:
+                role_state = "present"
+            installs.append({"role": role, "install_dir": install_dir,
+                             "exists": _dir_state(install_dir) == "present",
+                             "state": role_state, "files": files,
+                             "path": os.path.join(install_dir, "kctl.sh")
+                             if install_dir else ""})
+        out[pid] = {
+            "project": pid, "kind": "tunnel",
+            "distributable": bool(rels),
+            "vendor": {"root": root, "exists": os.path.isdir(root),
+                       "files": rels, "count": len(rels),
+                       "tampered": tampered,
+                       "commit": meta.get("commit") or "",
+                       "commit_short": meta.get("commit_short") or "",
+                       "commit_date": meta.get("commit_date") or "",
+                       "repo": meta.get("repo") or ""},
+            "installs": installs,
+        }
+    return out
 
 
 def _artifact_rows(pid: str, role: str, install_dir: str,
@@ -675,6 +931,28 @@ def format_status(doc: dict, *, probe: bool = False) -> list[str]:
                     anote = "（发布版与 sources.json 不一致）"
                 lines.append(f"      └ {_pad(aname, 20)}{_pad(alabel, 22)}"
                              f"{art.get('path') or '—'}{anote}")
+    trees = doc.get("trees") or {}
+    if trees:
+        lines.append("")
+        lines.append("整目录项目（kctl.sh 依赖 lib/ 与 panel/，必须整棵树一起分发）")
+        for pid, item in trees.items():
+            v = item.get("vendor") or {}
+            if not item["distributable"]:
+                head = f"不可分发（发布版缺失：{v.get('root') or '?'}）"
+            elif v.get("tampered"):
+                head = "可分发（但 vendor 文件与 sources.json 不一致）"
+            else:
+                head = (f"可分发 {v.get('commit_short') or '?'} · "
+                        f"{v.get('count') or 0} 个文件")
+            lines.append(f"  {_pad(pid, 11)}{head}")
+            for row in item.get("installs") or ():
+                label = _STATE_LABEL.get(row["state"], row["state"])
+                lines.append(f"    {_pad(row['role'], 8)}{_pad(label, 22)}"
+                             f"{row.get('install_dir') or '—'}")
+                for f in row.get("files") or ():
+                    flabel = _STATE_LABEL.get(f["state"], f["state"])
+                    lines.append(f"      └ {_pad(f.get('name') or '', 20)}"
+                                 f"{_pad(flabel, 22)}{f.get('path') or '—'}")
     lines.append("")
     lines.append("  说明：install.sh --mode server|client 只会写**本机角色**那一行；"
                  "另一角色的目录存在与否跟这台机器的分发无关（不是故障）。")
@@ -708,7 +986,8 @@ def format_plan(items: list[dict]) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="kctldist",
-        description="四内核 kctl.sh 的分发（install.sh 调用）与状态（proxyctl 调用）")
+        description="kctl.sh 的分发（install.sh 调用）与状态（proxyctl 调用）："
+                    "四内核单文件 + argo 整目录")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     for name in ("dist", "plan"):

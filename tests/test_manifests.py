@@ -33,9 +33,13 @@ class ManifestTests(unittest.TestCase):
     def test_no_load_errors(self):
         self.assertEqual(self.reg.errors, [], f"manifest errors: {self.reg.errors}")
 
-    def test_all_five_projects_present(self):
+    def test_all_projects_present(self):
+        # 项目清单 = 四个代理内核 + 分享服务 + **隧道（argo）**。
+        # argo 不是内核（没有节点/协议），但同样按 manifest 描述命令面，
+        # 所以它在同一张清单里、用 kind="tunnel" 区分。
         ids = {p.id for p in self.reg.projects()}
-        self.assertEqual(ids, {"xray", "mihomo", "sing-box", "hysteria2", "share-service"})
+        self.assertEqual(ids, {"xray", "mihomo", "sing-box", "hysteria2",
+                               "share-service", "argo"})
 
     def test_every_action_has_valid_shape(self):
         for p in self.reg.projects():
@@ -67,8 +71,11 @@ class ManifestTests(unittest.TestCase):
                                     f"{p.id}/{a.id} must require backup")
 
     def test_core_actions_present_per_project(self):
+        # 这套动作面（service.* / config.* / core.update_project / logs.view）
+        # 是**代理内核**的契约：内核有自己的 systemd 单元与配置。非内核项目
+        # （share-service 是独立服务、argo 是隧道）不套用，各自有专属动作面。
         for p in self.reg.projects():
-            if p.id == "share-service":
+            if p.kind != "kernel":
                 continue
             ids = {a.id for a in p.actions()}
             missing = REQUIRED_ACTIONS - ids
@@ -111,11 +118,16 @@ class KernelVsServiceTests(unittest.TestCase):
         self.assertEqual(svc[0].kind, "service")
 
     def test_every_project_declares_kind(self):
+        # kernel = 代理内核 / service = 独立服务 / tunnel = 隧道管理（argo）
         for p in self.reg.projects():
-            self.assertIn(p.kind, ("kernel", "service"), p.id)
+            self.assertIn(p.kind, ("kernel", "service", "tunnel"), p.id)
 
     def test_bundle_build_action_exists(self):
+        # 客户端拉取包只由"能产出客户端配置"的项目拼装；隧道（argo）不产配置，
+        # 它只提供公网入口，所以不在这条契约里。
         for p in self.reg.projects():
+            if p.kind == "tunnel":
+                continue
             act = p.action("bundle.build")
             self.assertIsNotNone(act, f"{p.id} cannot build a pull bundle")
             self.assertEqual(act.exec.get("kind"), "builtin")

@@ -102,6 +102,10 @@ def capability_for_action(action_id: str, action_role: str | None = None) -> str
         return "nginx.integrate"
     if family in ("core", "service", "config"):
         return core_control()
+    if family == "tunnel":
+        # 隧道（Argo）只装在服务端实例上：客户端实例派发 tunnel.* 应当得到
+        # 明确的 403 role_denied（而不是跑到 /opt/argo 找不到文件才失败）。
+        return "cores.server.control"
     if family == "client":
         tail = aid.split(".", 1)[1] if "." in aid else "import"
         return f"client.{tail}"

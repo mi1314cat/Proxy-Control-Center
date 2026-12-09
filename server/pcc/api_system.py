@@ -89,6 +89,9 @@ def register(router, ctx: Ctx) -> None:
                 "project_id": c["project_id"],
                 "role": c["role"],
                 "installed": bool(c["installed"]),
+                # 隧道项目（argo）的当前域名；四内核为空。字段始终存在，
+                # 前端不必为了 argo 再走一次额外的请求。
+                "domain": c["domain"] or "",
                 "service_status": c["service_status"] or "",
                 "config_valid": None if c["config_valid"] is None else bool(c["config_valid"]),
                 "project_version": c["project_version"] or "",
@@ -97,7 +100,14 @@ def register(router, ctx: Ctx) -> None:
                 "last_check": c["last_check"],
                 "error": c["last_error"] or "",
             })
-            if c["installed"] and st and st not in ("active", "running", "enabled", "n/a", "-"):
+            # 只给**内核**报"服务没在跑"：非内核项目（argo 隧道 / share-service）
+            # 的"停着"是合法常态（argo 装完默认就是 intent=stopped，health 定时器
+            # 也不会拉起它），把它们按 critical 报警会天天误报。它们的状态在
+            # `/api/tunnel/status` 与各自的卡片里如实展示。
+            proj = ctx.reg.project(c["project_id"])
+            kernel_project = proj is not None and proj.kind == "kernel"
+            if (kernel_project and c["installed"] and st
+                    and st not in ("active", "running", "enabled", "n/a", "-")):
                 alerts.append({
                     "level": "critical" if st in ("failed", "inactive", "dead") else "warning",
                     "kind": "service", "project_id": c["project_id"], "role": c["role"],

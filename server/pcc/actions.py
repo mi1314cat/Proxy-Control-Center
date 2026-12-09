@@ -160,7 +160,9 @@ class Project:
         self.path = path
         p = raw.get("project", raw)
         self.id = p.get("id") or ""
-        self.kind = p.get("kind") or "kernel"      # kernel | service
+        # kernel = 代理内核（有节点/协议）；service = 独立服务（如分享服务）；
+        # tunnel = 隧道管理（argo：一条公网隧道，无节点/协议，但同样有 kctl 动作面）
+        self.kind = p.get("kind") or "kernel"      # kernel | service | tunnel
         self.name = p.get("name") or self.id
         self.repository = p.get("repository", "")
         self.accent = p.get("accent", "#64748b")

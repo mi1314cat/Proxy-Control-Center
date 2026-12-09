@@ -29,10 +29,12 @@ PLAN_TTL = 300.0
 NODE_FIELDS = ("id", "node_key", "name", "project_id", "role", "protocol",
                "transport", "security", "address", "port", "status")
 
-#: 内核状态只回"人要看"的判定，不回安装目录/配置路径
+#: 内核状态只回"人要看"的判定，不回安装目录/配置路径。
+#: `domain` 只有隧道项目（argo）会填：它和四内核共用同一行模型，所以同构地出现在这里，
+#: 不需要为"看一眼隧道域名"再调一次别的工具。
 CORE_FIELDS = ("project_id", "role", "installed", "version", "service_status",
                "enabled", "config_valid", "node_count", "state_health",
-               "health_reason", "status_note")
+               "health_reason", "status_note", "domain", "last_error")
 
 
 def _limit(args, default=100) -> int:
@@ -256,6 +258,110 @@ def node_create_params(ctx, args, token_row) -> dict:
         status = node_schema.KCTL_STATUS.get(e.code, 500)
         raise util.ApiError(status, (e.code or "internal").lower(),
                             f"内核拒绝建节点（{e.code}）：{e.message}") from None
+
+
+# ---------------------------------------------------------------- 隧道（Argo）
+#: 为什么这四个工具要单独存在：Argo 是**隧道管理**项目，不是代理内核 —— 它没有节点、
+#: 没有协议，`pcc.core.service` 那套 systemctl 口径也不适用（应停走 kctl，才能同时
+#: 处理 nohup 守护、域名回写与订阅同步）。四个工具全部**按 argo 自己的能力表派发**：
+#: `capabilities` 说 supported=false 就如实拒绝（409），绝不"看起来成功"。
+def _tunnel_public(doc: dict) -> dict:
+    """MCP 只回"人要看"的读数：**不**回 kctl / cloudflared / 订阅文件的绝对路径。
+
+    与 `mcp_tools` 顶部的铁律一致（字段白名单、不回路径）；HTTP 接口
+    `/api/tunnel/status` 是给本机界面用的，那边保留路径；MCP 给外部 Agent，去掉。
+    """
+    out = dict(doc or {})
+    out.pop("kctl", None)
+    cf = out.get("cloudflared")
+    if isinstance(cf, dict):
+        out["cloudflared"] = {"installed": bool(cf.get("installed")),
+                              "version": cf.get("version")}
+    sync = out.get("sync")
+    if isinstance(sync, dict):
+        out["sync"] = {k: sync.get(k) for k in
+                       ("synced", "changed", "domain", "target", "updated_at")
+                       if k in sync}
+    sub = out.get("subscription")
+    if isinstance(sub, dict):
+        out["subscription"] = {"target": sub.get("target")}
+    return out
+
+
+def tunnel_status(ctx, args, token_row) -> dict:
+    """隧道全景（只读）：装没装 / 在不在跑 / 域名 / 模式 / 重连 / 订阅同步 / 最近事件。"""
+    from . import tunnel
+    raw = args.get("journal")
+    try:
+        journal = 5 if raw in (None, "") else int(raw)
+    except (TypeError, ValueError):
+        raise util.bad_request("journal 必须是整数（0 = 不取事件；上限 50）")
+    journal = max(0, min(journal, 50))
+    return _tunnel_public(tunnel.status(journal=journal))
+
+
+def tunnel_sync(ctx, args, token_row) -> dict:
+    """把当前域名回写进订阅链路（rw；必须回显 `sync:argo`）。"""
+    from . import tunnel
+    confirm = (args.get("confirm") or "").strip()
+    if confirm != "sync:argo":
+        raise util.bad_request("confirm 不匹配：必须原样回显 sync:argo")
+    try:
+        res = tunnel.run("sync")
+    except tunnel.TunnelError as e:
+        raise util.ApiError(e.status, e.code, str(e), e.detail) from None
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    return {"ok": True, "project": "argo", "op": "sync",
+            "domain": data.get("domain"), "changed": data.get("changed"),
+            "target": data.get("target"),
+            "previous_domain": data.get("previous_domain"),
+            "updated_at": data.get("updated_at"), "message": res.get("message")}
+
+
+def tunnel_start(ctx, args, token_row) -> dict:
+    """启动隧道（rw；必须回显 `start:argo:<mode>`；token 只经环境变量给 kctl）。"""
+    from . import tunnel
+    mode = (args.get("mode") or "quick").strip().lower()
+    if mode not in ("quick", "named"):
+        raise util.bad_request("mode 只能是 quick / named")
+    confirm = (args.get("confirm") or "").strip()
+    want = f"start:argo:{mode}"
+    if confirm != want:
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {want}")
+    try:
+        res = tunnel.run("start", mode=mode, port=args.get("port"),
+                         proto=args.get("proto"), timeout=args.get("timeout"),
+                         domain=args.get("domain"), token=args.get("token"),
+                         creds=args.get("creds"))
+    except tunnel.TunnelError as e:
+        raise util.ApiError(e.status, e.code, str(e), e.detail) from None
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    out = {"ok": True, "project": "argo", "op": "start", "mode": mode,
+           "running": data.get("running"), "supervisor": data.get("supervisor"),
+           "domain": data.get("domain"), "port": data.get("port"),
+           "domain_changed": data.get("domain_changed"),
+           "synced": data.get("synced"), "message": res.get("message")}
+    if not out["domain"]:
+        # 契约里的退出码 6 = 隧道在跑、域名还没出：如实说明，别让调用方以为拿到了域名
+        out["hint"] = ("隧道已拉起但暂时没有域名（quick 隧道常见）；"
+                       "用 pcc.tunnel.status 看 last_error / journal，"
+                       "argo 的 health 定时器会继续重试")
+    return out
+
+
+def tunnel_stop(ctx, args, token_row) -> dict:
+    """停止隧道（rw；幂等：没在跑也算成功）。停止后公网域名立刻失效。"""
+    from . import tunnel
+    try:
+        res = tunnel.run("stop")
+    except tunnel.TunnelError as e:
+        raise util.ApiError(e.status, e.code, str(e), e.detail) from None
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    return {"ok": True, "project": "argo", "op": "stop",
+            "running": data.get("running"), "unit_state": data.get("unit_state"),
+            "previous_pid": data.get("previous_pid"),
+            "message": res.get("message"),
+            "hint": "恢复用 pcc.tunnel.start（quick 隧道重建后域名会变，记得再 sync）"}
 
 
 def core_service(ctx, args, token_row) -> dict:

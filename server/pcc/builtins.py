@@ -137,6 +137,9 @@ def _svc_unit(project_id: str, role: str, extra_name: str = "") -> str:
         ("hysteria2", "server"): ["hysteria-server.service"],
         ("hysteria2", "client"): ["hysteria-client.service"],
         ("share-service", "server"): ["proxy-share-service.service"],
+        # Argo（cloudflared 隧道）：单元名与 argo 自己的 `ARGO_UNIT` 默认值一致。
+        # PCC 的启停走 kctl（tunnel.* 动作），这里只给 `system.diag` 之类的诊断用。
+        ("argo", "server"): ["argo-tunnel.service"],
     }
     if project_id == "hysteria2" and extra_name:
         cand = f"hysteria-server@{extra_name}.service"

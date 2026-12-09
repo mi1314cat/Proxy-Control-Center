@@ -446,8 +446,11 @@ class ArtifactTests(Sandbox):
         raise AssertionError(f"附件 {name} 不在 plan_artifacts({role}) 里")
 
     def test_plan_all_includes_the_panel(self):
+        # 只看**单文件**项目（四内核 + hy2 面板）：整目录项目（argo）在
+        # `plan_tree()`/`trees` 那套语义里，用 `tree=True` 标记，不混进这张清单。
         names = [(i["project"], i["name"]) for i in
-                 kctldist.plan_all("server", self.manifests, self.vendor)]
+                 kctldist.plan_all("server", self.manifests, self.vendor)
+                 if not i.get("tree")]
         self.assertEqual(names, [("xray", "kctl.sh"), ("mihomo", "kctl.sh"),
                                  ("sing-box", "kctl.sh"), ("hysteria2", "kctl.sh"),
                                  ("hysteria2", "hy2-panel-b.sh")],

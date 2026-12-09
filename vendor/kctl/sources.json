@@ -1,42 +1,42 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-09T10:28:50Z",
+  "generated_at": "2026-12-09T12:07:49Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "b4a8c5cfa7178f935a0bb6ca31d4b298ce8b6a21",
-      "commit_short": "b4a8c5c",
-      "commit_date": "2026-12-09T18:08:40+08:00",
-      "commit_subject": "feat(kctl): server node schema + create --params（自定义建节点）",
+      "commit": "4c6941ec3e5f6bd7c17d196c3fcf7a09ab78d2b6",
+      "commit_short": "4c6941e",
+      "commit_date": "2026-12-09T20:07:37+08:00",
+      "commit_subject": "feat/fix(kctl,conf): set-endpoint（Argo 回写）+ 分享 host 修复",
       "path": "kctl.sh",
-      "bytes": 137623,
-      "sha256": "776123c46e18163ca144f21ce5c1680d74d58ff08998cc588d2a8b771c6456fb",
+      "bytes": 176723,
+      "sha256": "9024bd9236f238ecea168493b86138ead6125c35fe5f05fe8211d25765494b54",
       "schema": 1
     },
     "mihomo": {
       "repo": "https://github.com/mi1314cat/mihomo--core",
       "worktree": "kernel-projects/mihomo--core",
-      "commit": "03aa705b9e0baff59fc6b0ba16c3e20990cf115b",
-      "commit_short": "03aa705",
-      "commit_date": "2026-12-09T17:39:45+08:00",
+      "commit": "667f663f1e4ffca07a27581429631e2b3d5e8274",
+      "commit_short": "667f663",
+      "commit_date": "2026-12-09T20:07:06+08:00",
       "commit_subject": "chore(version): check_all 重算 src/VERSION",
       "path": "kctl.sh",
-      "bytes": 112357,
-      "sha256": "2573dbd31e87ff2260c80443cc5ed6afba7d6f2654e83b9160ec5a061f0662ad",
+      "bytes": 149025,
+      "sha256": "a0d707829a8303a2229f41c8aff296adc493240389d585dc43f1fdf3322fd483",
       "schema": 1
     },
     "sing-box": {
       "repo": "https://github.com/mi1314cat/sing-box-core",
       "worktree": "kernel-projects/sing-box-core",
-      "commit": "c36951ffa7977b9ff43e02d2bc855de8c26438dc",
-      "commit_short": "c36951f",
-      "commit_date": "2026-12-09T18:08:44+08:00",
-      "commit_subject": "feat(kctl): server node schema + create --params（自定义建节点）",
+      "commit": "68730fd16eedbf1ff774dd437c3e4154455071ba",
+      "commit_short": "68730fd",
+      "commit_date": "2026-12-09T20:06:55+08:00",
+      "commit_subject": "feat(kctl): server node set-endpoint（Argo 域名回写）",
       "path": "kctl.sh",
-      "bytes": 116551,
-      "sha256": "ed8ce1a71cf8431553b073334ac6856fc0cdd591a4d3768d37b8af9b7d39c16d",
+      "bytes": 152574,
+      "sha256": "61589ef27ada6c02dab6d8262025a559d6a4559aeb6bb7a495cf6c8c2b68a7d7",
       "schema": 1
     },
     "hysteria2": {
@@ -69,5 +69,69 @@
         "schema": 1
       }
     ]
+  },
+  "trees": {
+    "argo": {
+      "repo": "https://github.com/mi1314cat/argo",
+      "worktree": "../argo-project",
+      "commit": "5070929de273a57a79c3a9100f1dfdb6a8707bc8",
+      "commit_short": "5070929",
+      "commit_date": "2026-12-09T19:40:07+08:00",
+      "commit_subject": "docs: README 只讲 argo 自己（去掉跨项目与内部约定内容），并清理文档里的约定式措辞",
+      "path": "vendor/argo/（整目录：kctl.sh + lib/ + panel/）",
+      "files": [
+        {
+          "path": "kctl.sh",
+          "bytes": 17634,
+          "sha256": "8067b6bf4238b26a2cd07cd7bc64638960a7c30485826507c9e563e9f08c9899"
+        },
+        {
+          "path": "lib/common.sh",
+          "bytes": 9656,
+          "sha256": "cdfb04879bf0e028e1d43af12b6ef76c2a2523870892e54142303c9db36faedb"
+        },
+        {
+          "path": "lib/domain.sh",
+          "bytes": 2619,
+          "sha256": "caf25ad242abefcdfaa8df8a0ad7ceb81e9beb18b47da47608eb2da8a3eb81d6"
+        },
+        {
+          "path": "lib/json.sh",
+          "bytes": 4128,
+          "sha256": "a47fd4c719e73c6e9c89943ae1c1dc84f92822a2faccd4d79bb061e83b46c395"
+        },
+        {
+          "path": "lib/kernel.sh",
+          "bytes": 15639,
+          "sha256": "de84249a7c6a0dd40df5a8371ff2bd3dc181fc323109c6ac76f0f73159509ee2"
+        },
+        {
+          "path": "lib/run.sh",
+          "bytes": 3941,
+          "sha256": "cc4e116b7206a4183c31f02297eaee3480189a131e6ec3f74554f2c739678230"
+        },
+        {
+          "path": "lib/state.sh",
+          "bytes": 5525,
+          "sha256": "ce028754fac37320b17d6435e3666ddc91e5e91685277d42a501ed0f1b3716d1"
+        },
+        {
+          "path": "lib/supervise.sh",
+          "bytes": 3007,
+          "sha256": "d416d07d79345e52a38b368a7ad41fa8a1336e615ccded302d81fc7944296257"
+        },
+        {
+          "path": "lib/tunnel.sh",
+          "bytes": 30848,
+          "sha256": "4ef4b5d89b387b858262b2e38ab03899e163448176095a5ebd5587fcb2be3a3b"
+        },
+        {
+          "path": "panel/menu.sh",
+          "bytes": 9836,
+          "sha256": "c4d9a2aa9b848e5721da154ef38e8df25b6d8fe3739efc7c14490560d711934d"
+        }
+      ],
+      "schema": 1
+    }
   }
 }

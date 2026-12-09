@@ -294,6 +294,10 @@ class CoreReport:
     listen: str = ""
     #: `listen` 的结构化形式 `{协议: host:port}`（落库只存紧凑串，这里给调用方用）
     listen_ports: dict = field(default_factory=dict)
+    #: 当前公网域名。**只有隧道类项目（argo）会填**，四个代理内核永远为空 ——
+    #: 字段放在同一行里，`core.status` / `/api/cores` / 落库才是"同构"的一套模型，
+    #: 不必为隧道再编一套平行结构（域名的唯一真源仍是 argo 自己的 `status`）。
+    domain: str = ""
     #: 健康度：ok / failed / half_installed / unknown（见 `health_state()`）。
     #: 与 `installed` **分开**：卸载到一半时 installed 可能仍是 False，但 health 必须是
     #: half_installed —— 否则前端只能显示"未安装"，用户看不出还有残留要清。
@@ -314,6 +318,7 @@ class CoreReport:
             "enabled": self.enabled,
             "listen": self.listen or None,
             "listen_ports": dict(self.listen_ports or {}),
+            "domain": self.domain or None,
             "protocols": self.protocols,
             "config_valid": self.config_valid,
             "last_error": self.last_error or None,
@@ -1245,6 +1250,151 @@ def probe_share_service() -> CoreReport:
     return rep
 
 
+# =========================================================================== ARGO（隧道管理）
+#: Argo 是**隧道管理**项目（cloudflared），不是代理内核：它没有节点、没有协议，
+#: 只有一条公网隧道。但它的机器契约与四内核同构（`kctl.sh` + 单行 JSON 信封 +
+#: `capabilities` 真判据），所以探测也走同一条路 —— **只调 kctl**，绝不读
+#: `/var/lib/argo/*`、绝不猜能力（argo `docs/PCC-INTEGRATION.md` §1 铁律）。
+#:
+#: 安装根：契约固定 `/opt/argo`（`kctl.sh` 落 `/opt/argo/kctl.sh`）。PCC 侧用
+#: `ARGO_ROOT` 覆盖（argo 自己用 `ARGO_PREFIX`，两个都认，顺序见 `argo_root()`）。
+ARGO_DEFAULT_ROOT = "/opt/argo"
+ARGO_KCTL_NAME = "kctl.sh"
+ARGO_DEFAULT_UNIT = "argo-tunnel.service"
+
+
+def argo_root() -> str:
+    """Argo 安装根：`ARGO_ROOT`（PCC 侧覆盖）> `ARGO_PREFIX`（argo 自己的变量）> `/opt/argo`。"""
+    for key in ("ARGO_ROOT", "ARGO_PREFIX"):
+        raw = (os.environ.get(key) or "").strip()
+        if raw:
+            return raw.rstrip("/") or "/"
+    return ARGO_DEFAULT_ROOT
+
+
+def argo_kctl_path() -> str:
+    """`<root>/kctl.sh` —— "装没装"的唯一判据（文件在 = 项目已落盘）。"""
+    return os.path.join(argo_root(), ARGO_KCTL_NAME)
+
+
+def argo_json(args: list[str], timeout: float = 8.0,
+              env: dict | None = None) -> dict:
+    """跑一次 `kctl.sh <args> --json`，返回解析后的**信封**（含 `_rc`）。
+
+    `--json` 由这里统一追加（PCC 永远拿机器格式）。未安装 / 超时 / 跑不起来 /
+    没有 JSON 一律返回 `{"ok": False, "code": ...}` —— **绝不编造**成功。
+    只认 stdout 里最后一个 `{...}` 行：argo 约定 stdout 单行，但容忍日志噪声在前。
+
+    `env` 是**追加**给子进程的环境变量（如 `ARGO_TUNNEL_TOKEN`）：token 因此可以
+    不进 argv（进程列表里看不到凭据）。注意这里**不改** `os.environ`：
+    服务端是多线程的，改全局环境会让别的请求跟着变。
+    """
+    kctl = argo_kctl_path()
+    if not os.path.isfile(kctl):
+        return {"ok": False, "code": "NOT_INSTALLED",
+                "message": f"Argo 未安装：{kctl} 不存在",
+                "_rc": 127, "_argv": [kctl, *args, "--json"]}
+    argv = ["bash", kctl, *[str(a) for a in args], "--json"]
+    child_env = None
+    if env:
+        child_env = os.environ.copy()
+        child_env.update({str(k): str(v) for k, v in env.items()})
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, errors="replace", env=child_env)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "code": "TIMEOUT",
+                "message": f"kctl {' '.join(args)} 超时（{timeout}s）",
+                "_rc": 124, "_argv": argv}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "code": "EXEC_FAILED",
+                "message": f"{type(e).__name__}: {e}", "_rc": 1, "_argv": argv}
+    for line in reversed((p.stdout or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            return {**doc, "_rc": p.returncode, "_argv": argv,
+                    "ok": bool(doc.get("ok", p.returncode == 0))}
+    tail = (p.stderr or p.stdout or "").strip()[-200:]
+    return {"ok": False, "code": "NO_JSON",
+            "message": f"kctl 没有输出 JSON（rc={p.returncode}）: {tail}",
+            "_rc": p.returncode, "_argv": argv}
+
+
+def probe_argo() -> CoreReport:
+    """Argo 隧道：装没装 / 在不在跑 / 当前域名 / cloudflared 版本。
+
+    与四内核 probe **同构**：一次探测把 `installed / service_status / domain /
+    last_error` 都填出来，落进 `cores` 表（`core.status` 与「节点页」因此都能看到
+    一条 "Argo 隧道"）。判定只有一条：`/opt/argo/kctl.sh` 在不在 —— 其余读数全部
+    来自 argo 自己的 `version` / `status`，PCC 不复制它的状态机。
+    """
+    rep = CoreReport("argo", "server")
+    kctl = argo_kctl_path()
+    if not os.path.isfile(kctl):
+        # 没装：installed=False，其余留空。**不猜**"可能在跑"。
+        return rep
+    rep.install_dir = argo_root()
+    rep.service_name = ARGO_DEFAULT_UNIT
+    rep.unit = ARGO_DEFAULT_UNIT
+
+    ver = argo_json(["version"], timeout=8)
+    st = argo_json(["status"], timeout=8)
+    if not (ver.get("ok") or st.get("ok")):
+        # kctl 在、但跑不起来：这是"半安装/损坏"，必须可见，而不是报"已安装正常"。
+        rep.installed = True
+        rep.state_health = HEALTH_HALF
+        rep.health_reason = ("kctl.sh 在，但跑不起来："
+                             + str(ver.get("message") or st.get("message") or "未知原因"))
+        rep.last_error = rep.health_reason
+        return rep
+
+    rep.installed = True
+    vdata = ver.get("data") if isinstance(ver.get("data"), dict) else {}
+    rep.project_version = str(vdata.get("version") or "")
+    unit = str(vdata.get("unit") or "")
+    if unit:
+        rep.service_name = rep.unit = unit
+    cf = vdata.get("cloudflared") if isinstance(vdata.get("cloudflared"), dict) else {}
+    cf_installed = bool(cf.get("installed"))
+    cf_path = str(cf.get("path") or "")
+    if cf.get("version"):
+        rep.engine_version = str(cf.get("version"))
+
+    sdata = st.get("data") if isinstance(st.get("data"), dict) else {}
+    running = sdata.get("running")
+    rep.service_status = "active" if running else "inactive"
+    rep.domain = str(sdata.get("domain") or "")
+    err = sdata.get("last_error")
+    if isinstance(err, dict) and (err.get("message") or err.get("code")):
+        rep.last_error = " ".join(str(x) for x in
+                                  (err.get("code"), err.get("message")) if x)[:400]
+    # 域名过期（quick 隧道重建后旧域名会失效）→ 中性「说明」，不是错误
+    if rep.domain and sdata.get("stale"):
+        age = sdata.get("domain_age_s")
+        rep.note = ("当前域名已过期/可能失效"
+                    + (f"（{int(age)}s 前取得）" if isinstance(age, (int, float)) else "")
+                    + "；quick 隧道重建后域名会变，建议重启并重新同步订阅")
+    elif rep.domain:
+        rep.note = f"当前域名 {rep.domain}（模式 {sdata.get('mode') or '—'}）"
+
+    # 健康度：cloudflared 缺失 = 这套安装不完整（契约：tunnel.start 要如实 false）
+    if not cf_installed:
+        rep.state_health = HEALTH_HALF
+        rep.health_reason = "cloudflared 未安装（argo 的 tunnel.start 会如实拒绝；跑 install.sh）"
+    elif (systemd_state(rep.unit or ARGO_DEFAULT_UNIT) == "failed"):
+        rep.state_health = HEALTH_FAILED
+        rep.health_reason = f"单元 {rep.unit or ARGO_DEFAULT_UNIT} 处于 failed"
+    else:
+        rep.state_health = HEALTH_OK
+    return rep
+
+
 # =========================================================================== system
 def system_info() -> dict:
     info: dict = {}
@@ -1396,6 +1546,9 @@ PROBES = {
     ("hysteria2", "server"): lambda: probe_hysteria2("server"),
     ("hysteria2", "client"): lambda: probe_hysteria2("client"),
     ("share-service", "server"): probe_share_service,
+    # Argo 是隧道管理（非内核），没有节点/协议，但探测口径与四内核同构：
+    # installed / state / domain / last_error 都在这份 CoreReport 里。
+    ("argo", "server"): probe_argo,
 }
 
 

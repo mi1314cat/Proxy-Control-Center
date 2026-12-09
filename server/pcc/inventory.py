@@ -141,6 +141,10 @@ def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
             # 落库而不是只让前端现算：扫描是唯一知道"单元/二进制/目录"三件套的地方。
             "state_health": (c.get("state_health") or "unknown")[:24],
             "health_reason": (c.get("health_reason") or "")[:600] or None,
+            # 隧道项目（argo）的当前域名：唯一真源是 argo 的 `kctl status`，这里只落
+            # 一次探测读数（四内核恒为 None）。落库而不是每次现查，是因为 `/api/cores`
+            # 与 `pcc.core.status` 读的都是库里的快照，且探测一次要起一个 bash。
+            "domain": (c.get("domain") or "")[:253] or None,
         }
         existing = ctx.db.q1(
             "SELECT id FROM cores WHERE host_id=? AND project_id=? AND role=?",

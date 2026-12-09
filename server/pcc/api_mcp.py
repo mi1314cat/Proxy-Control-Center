@@ -245,8 +245,8 @@ def _register_read_only_tools() -> None:
     add("pcc.host.status", T.host_status,
         "本机与已纳管主机的概况（负载/内存/磁盘/角色/在线）；不含路径与环境变量")
     add("pcc.core.status", T.core_status,
-        "四个内核的安装/运行/开机自启/版本/健康度；refresh=true 会先清点一次再回；"
-        "返回带 scanned_at/stale_seconds 表明数据新鲜度",
+        "四个内核 + 隧道项目（argo）的安装/运行/开机自启/版本/健康度/域名；"
+        "refresh=true 会先清点一次再回；返回带 scanned_at/stale_seconds 表明数据新鲜度",
         schema={"type": "object", "properties": {
             "project_id": {"type": "string"}, "role": {"type": "string"},
             "refresh": {"type": "boolean"}}})
@@ -323,6 +323,47 @@ def _register_read_only_tools() -> None:
         register_tool("pcc.core.service", fn=T.core_service, scope=mcp.SCOPE_RW,
                       risk="medium", confirm=False,
                       desc="启停/重启内核（start/stop/restart；HY2 可指定 node）")
+
+    # ---- 隧道（Argo）：能力驱动 ----
+    # 隧道只装在服务端实例上（roles=("server",)）：client 实例的 tools/list 里不该出现
+    # 一组永远 409 的工具。四个工具都**不写死能力**：argo 的 capabilities 说 supported
+    # 就做、说 false 就如实拒绝（例如没装 cloudflared 时 tunnel.start=false）。
+    if "pcc.tunnel.status" not in TOOLS:
+        register_tool("pcc.tunnel.status", fn=T.tunnel_status, scope=mcp.SCOPE_RO,
+                      risk="low", roles=("server",),
+                      desc="Argo 隧道全景（只读）：装没装/在不在跑/当前域名/模式/重连次数/"
+                           "订阅同步/最近事件；argo 未安装就如实 installed=false + reason",
+                      schema={"type": "object", "properties": {
+                          "journal": {"type": "integer", "minimum": 0, "maximum": 50}}})
+    if "pcc.tunnel.sync" not in TOOLS:
+        register_tool("pcc.tunnel.sync", fn=T.tunnel_sync, scope=mcp.SCOPE_RW,
+                      risk="medium", roles=("server",), confirm=True,
+                      desc="把当前域名回写进订阅链路（幂等；必须回显 sync:argo；"
+                           "argo 没装/没声明 tunnel.sync 就如实拒绝）",
+                      schema={"type": "object", "properties": {
+                          "confirm": {"type": "string"}},
+                          "required": ["confirm"]})
+    if "pcc.tunnel.start" not in TOOLS:
+        register_tool("pcc.tunnel.start", fn=T.tunnel_start, scope=mcp.SCOPE_RW,
+                      risk="medium", roles=("server",), confirm=True,
+                      desc="启动隧道 quick|named（必须回显 start:argo:<mode>；"
+                           "token 只经环境变量传给 kctl，不进 argv/进程列表）",
+                      schema={"type": "object", "properties": {
+                          "mode": {"type": "string", "enum": ["quick", "named"]},
+                          "token": {"type": "string"},
+                          "creds": {"type": "string"},
+                          "domain": {"type": "string"},
+                          "port": {"type": "integer"},
+                          "proto": {"type": "string", "enum": ["http2", "quic"]},
+                          "timeout": {"type": "integer"},
+                          "confirm": {"type": "string"}},
+                          "required": ["confirm"]})
+    if "pcc.tunnel.stop" not in TOOLS:
+        register_tool("pcc.tunnel.stop", fn=T.tunnel_stop, scope=mcp.SCOPE_RW,
+                      risk="medium", roles=("server",),
+                      desc="停止隧道（幂等：没在跑也算成功；停止后公网域名立刻失效，"
+                           "可再用 pcc.tunnel.start 恢复）",
+                      schema={"type": "object", "properties": {}})
 
     add("pcc.traffic.snapshot", T.traffic_snapshot,
         "用量总览：mihomo 实时总量/内存/按入口聚合/活跃连接；其余内核如实说明读不到的原因",

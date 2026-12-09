@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Activity, AlertTriangle, ArrowDown, ArrowUp, Boxes, ChevronRight, Cpu,
+  Activity, AlertTriangle, ArrowDown, ArrowUp, Boxes, ChevronRight, Cloud, Cpu,
   HardDrive, Link2, MemoryStick, RefreshCw, Rocket, Share2, Timer, TerminalSquare,
 } from 'lucide-react'
 import {
   api, fmtBytes, fmtDuration, fmtTime, KERNEL_LABEL, STATE_LABEL,
-  type Dashboard as DashboardData, type DashboardCore,
+  type Dashboard as DashboardData, type DashboardCore, type TunnelStatus,
 } from '../lib/api'
+import { consoleUrl, menuTarget } from '../lib/consoleNav'
 import { useStore } from '../lib/store'
 import {
   Badge, Card, CardHeader, PageHeader, ProjectMark, Spinner, StatCard, StatusPill,
@@ -222,6 +223,18 @@ export default function Dashboard() {
         </div>
       </section>
 
+      {/* ---------- 隧道（Argo）：非内核项目，单独一段 ---------- */}
+      <section>
+        <div className="mb-2.5 flex items-center justify-between">
+          <h2>隧道</h2>
+          <Link to={consoleUrl(menuTarget(data?.host.id || 'local', 'argo', 'server'))}
+            className="btn-ghost btn-sm">
+            在控制台里操作 <ChevronRight size={13} />
+          </Link>
+        </div>
+        <TunnelCard hostId={data?.host.id} />
+      </section>
+
       {/* ---------- 快捷操作 ---------- */}
       <section>
         <div className="mb-2.5"><h2>快捷操作</h2></div>
@@ -303,6 +316,162 @@ export default function Dashboard() {
           )}
         </Card>
       </section>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ 隧道（Argo） */
+/** Argo 隧道卡：读 `/api/tunnel/status`（只读）。
+ *
+ *  ⚠️ 三条硬口径（与「能力驱动、不假成功」一致）：
+ *    1. **没装就说没装**：`installed=false` 时显示 argo 给的 reason，不画一张空的
+ *       "运行中/域名 —"卡片（那会让人以为隧道坏了，其实是这台机器没有 Argo）；
+ *    2. **域名只有一处真源**：`domain` 原样来自 `kctl status`；quick 隧道重建就变，
+ *       所以有 `stale` 时明确提示"域名可能已失效、去同步订阅"；
+ *    3. **未运行不是错误**：argo 装完默认 intent=stopped，health 定时器不会拉起它。
+ *       这里用中性徽标（已停止）而不是告警色。 */
+function TunnelCard({ hostId }: { hostId?: string }) {
+  const [t, setT] = useState<TunnelStatus | null>(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    setBusy(true)
+    try {
+      const d = await api.get<TunnelStatus>('/api/tunnel/status?journal=3')
+      setT(d)
+      setErr('')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+  useEffect(() => { void load() }, [load])
+
+  if (err) {
+    return (
+      <div className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[12px] text-danger">
+        读取隧道状态失败：{err}
+      </div>
+    )
+  }
+  if (!t) {
+    return (
+      <div className="card flex h-24 items-center justify-center gap-2 text-[12px] text-muted">
+        <Spinner /> 正在读取隧道状态…
+      </div>
+    )
+  }
+
+  const running = t.running === true
+  const cfVersion = t.cloudflared?.version || ''
+  const synced = t.sync?.updated_at || ''
+  const startSupported = t.supported?.start?.supported
+  const startReason = t.supported?.start?.reason || ''
+
+  return (
+    <div className="card flex flex-col p-4">
+      <div className="flex items-start gap-2.5">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-elevated text-muted">
+          <Cloud size={15} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-[13px] font-semibold">Argo 隧道</span>
+            {t.installed ? (
+              <Badge tone={running ? 'ok' : 'neutral'} dot>
+                {running ? '运行中' : '已停止'}
+              </Badge>
+            ) : (
+              <Badge tone="neutral" dot>未安装</Badge>
+            )}
+            {t.mode ? <Badge tone="info">{t.mode}</Badge> : null}
+            {t.stale ? <Badge tone="warn" dot>域名可能已失效</Badge> : null}
+          </div>
+          <div className="mt-0.5 truncate font-mono text-[10.5px] text-faint">
+            {t.installed ? (t.domain || '域名未出') : '这台机器没有 Argo（未安装）'}
+          </div>
+        </div>
+        <button className="btn-ghost btn-sm" title="重新读取（不会改任何东西）"
+          onClick={() => void load()} disabled={busy}>
+          <RefreshCw size={12} className={busy ? 'animate-spin' : undefined} />
+        </button>
+      </div>
+
+      {!t.installed && (
+        <div className="mt-2 rounded-md border border-line bg-elevated px-2 py-1.5 text-[11px] leading-relaxed text-muted">
+          {t.reason || 'Argo 未安装'}。隧道不是代理内核：装它不会生成任何节点，
+          只提供一条公网入口；装完在「原生菜单 / 控制台」里启动并同步订阅。
+        </div>
+      )}
+
+      {t.installed && (
+        <>
+          <div className="mt-3 grid grid-cols-2 gap-x-2 gap-y-1.5 text-[11px] sm:grid-cols-4">
+            <div>
+              <div className="text-faint">域名</div>
+              <div className="truncate" title={t.domain || '—'}>{t.domain || '—'}</div>
+            </div>
+            <div>
+              <div className="text-faint">cloudflared</div>
+              <div className="truncate">{cfVersion || '未安装'}</div>
+            </div>
+            <div>
+              <div className="text-faint">重连次数</div>
+              <div>{t.reconnects ?? '—'}</div>
+            </div>
+            <div>
+              <div className="text-faint">订阅已同步</div>
+              <div className="truncate" title={synced || '—'}>{synced || '—'}</div>
+            </div>
+          </div>
+
+          {startSupported === false && (
+            <div className="mt-2.5 rounded-md border border-warn/25 bg-warn-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
+              <AlertTriangle size={11} className="mr-1 inline" />
+              argo 声明「启动隧道」当前不可用：{startReason || '能力表未声明'}
+            </div>
+          )}
+
+          {t.last_error?.message && (
+            <div className="mt-2 rounded-md border border-danger/25 bg-danger-soft px-2 py-1.5 text-[10.5px] leading-relaxed text-danger">
+              <AlertTriangle size={11} className="mr-1 inline" />
+              {t.last_error.code ? `${t.last_error.code}：` : ''}{t.last_error.message}
+            </div>
+          )}
+
+          {!running && (
+            <div className="mt-2 text-[10.5px] leading-relaxed text-faint">
+              隧道当前未运行（argo 装完默认就是停止状态，健康定时器不会自动拉起）；
+              在控制台里「启动隧道」并「同步域名到订阅」。
+            </div>
+          )}
+
+          {t.journal.length > 0 && (
+            <div className="mt-2 space-y-0.5 text-[10.5px] text-faint">
+              {t.journal.slice(-2).map((e, i) => (
+                <div key={i} className="truncate">
+                  {e.ts ? `${e.ts} · ` : ''}{e.event || '—'}
+                  {e.message ? ` · ${e.message}` : ''}
+                  {e.to ? ` → ${e.to}` : ''}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      <div className="mt-2.5 flex items-center gap-2 text-[11px]">
+        <Link to={consoleUrl(menuTarget(hostId || 'local', 'argo', 'server'))}
+          className="font-medium text-accent-ink">
+          打开 Argo 原生面板
+        </Link>
+        <span className="text-faint">·</span>
+        <span className="truncate text-faint">
+          {t.installed ? (t.unit || 'argo-tunnel.service') : '未安装'}
+        </span>
+      </div>
     </div>
   )
 }

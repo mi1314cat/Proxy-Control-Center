@@ -2,6 +2,11 @@
 # 把四个内核仓库根的 kctl.sh（以及 hysteria2 的面板 hy2-panel-b.sh）原样复制到
 # vendor/kctl/<project>/，并重写 sources.json。
 #
+# 另外把 **Argo（隧道管理）** 的整棵代码树（kctl.sh + lib/ + panel/）复制到
+# vendor/argo/ —— argo 的 kctl.sh 自己 `source lib/*.sh`，单文件分发必然跑不起来，
+# 所以它的发布产物是"一棵树"而不是"一个文件"（见 argo docs/PCC-INTEGRATION.md §8）。
+# argo 取 **HEAD 的内容**（git archive），不是工作树：未提交的改动不该被发布出去。
+#
 # 设计要点：
 #   * **只复制与算 sha，绝不修改内容** —— vendor 里的是发布产物，改动回内核仓库。
 #   * 内核仓库工作树脏就**拒绝**（否则发布出去的是半成品；上一次真踩过：
@@ -15,6 +20,8 @@ set -uo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$HERE/vendor/kctl"
+#: 整目录项目（argo）的发布版根：与 vendor/kctl 平级，语义不同（一棵树 vs 一个文件）
+OUT_ARGO="$HERE/vendor/argo"
 
 # 内核仓库根：显式 KERNEL_PROJECTS 优先；否则在几个常见相邻位置里找。
 find_kp() {
@@ -28,6 +35,19 @@ find_kp() {
   return 1
 }
 KP="$(find_kp)" || KP="${KERNEL_PROJECTS:-$HERE/../kernel-projects}"
+
+# argo 仓库根：显式 ARGO_PROJECT_DIR 优先；否则在相邻位置找（本机开发树就是 ../argo-project）。
+find_argo() {
+  local c
+  for c in "${ARGO_PROJECT_DIR:-}" \
+           "$HERE/../argo-project" \
+           "$HERE/../../argo-project" \
+           "$HERE/../../../argo-project"; do
+    [[ -n "$c" && -f "$c/kctl.sh" && -d "$c/.git" ]] && { ( cd "$c" && pwd ); return 0; }
+  done
+  return 1
+}
+ARGO="$(find_argo)" || ARGO=""
 
 say()  { printf '%s\n' "$*"; }
 ok()   { printf '[完成] %s\n' "$*"; }
@@ -106,8 +126,34 @@ for pair in "${PAIRS[@]}"; do
   done
 done
 
+# ---------------------------------------------------------------- argo（整目录）
+# argo 的 kctl.sh 依赖 lib/*.sh 与 panel/：只拷 kctl.sh 到 /opt/argo 会得到一个
+# "文件在、跑不起来"的半成品。所以这里同步**整棵树**，且取 HEAD 的内容
+# （git archive）：工作树里有未提交改动时不会把半成品发布出去。
+if [[ -n "$ARGO" ]]; then
+  if [[ -n "$(git -C "$ARGO" status --porcelain 2>/dev/null)" ]]; then
+    warn "argo: 工作树有未提交改动 —— 按 HEAD 发布（vendor 只收已提交的内容）"
+  fi
+  ARGO_COMMIT="$(git -C "$ARGO" rev-parse HEAD)"
+  ARGO_SHORT="$(git -C "$ARGO" rev-parse --short HEAD)"
+  rm -rf "$OUT_ARGO"
+  mkdir -p "$OUT_ARGO"
+  # 只要 kctl 真正依赖的三处；docs/install.sh/tests 不进发布产物
+  if ! git -C "$ARGO" archive HEAD kctl.sh lib panel | tar -x -C "$OUT_ARGO" 2>/dev/null; then
+    warn "argo: git archive 失败（HEAD 里缺 kctl.sh/lib/panel？）—— 跳过 argo 分发"
+    rmdir "$OUT_ARGO" 2>/dev/null || true
+    ARGO=""
+  else
+    chmod 0755 "$OUT_ARGO/kctl.sh" 2>/dev/null || true
+    find "$OUT_ARGO/lib" "$OUT_ARGO/panel" -type f -name '*.sh' -exec chmod 0755 {} + 2>/dev/null || true
+    say "  已复制 vendor/argo/（整目录）$ARGO_SHORT"
+  fi
+else
+  warn "找不到 argo 仓库（可用 ARGO_PROJECT_DIR=... 指定）—— vendor/argo 原样保留"
+fi
+
 # 重写 sources.json（字段与上一版保持一致，只更新值）
-python3 - "$KP" "$OUT" <<'PY'
+python3 - "$KP" "$OUT" "${ARGO:-}" "${OUT_ARGO:-}" <<'PY'
 import hashlib
 import json
 import os
@@ -116,6 +162,8 @@ import sys
 import time
 
 kp, out = sys.argv[1], sys.argv[2]
+argo_repo = sys.argv[3] if len(sys.argv) > 3 else ""
+argo_vendor = sys.argv[4] if len(sys.argv) > 4 else ""
 PAIRS = [("xray", "xray--core"), ("mihomo", "mihomo--core"),
          ("sing-box", "sing-box-core"), ("hysteria2", "hysteria2-core")]
 doc_path = os.path.join(out, "sources.json")
@@ -189,6 +237,43 @@ for pid, dirname, names in ARTIFACT_PAIRS:
     if rows:
         artifacts[pid] = rows
 
+# 整目录项目（argo）：vendor/argo/ 的来历 —— 一棵树的每个文件都记 sha256，
+# kctldist 用它判断"发布版有没有被人改过"（与四内核的 tampered 同一口径）。
+trees = {}
+if argo_repo and argo_vendor and os.path.isdir(argo_vendor):
+    remote = git(argo_repo, "config", "--get", "remote.origin.url").strip()
+    if remote.startswith("git@"):
+        url = "https://github.com/" + remote.split(":", 1)[1]
+    elif remote.startswith("http"):
+        url = remote
+    else:
+        url = "https://github.com/mi1314cat/argo"
+    files = []
+    for base, dirs, names in os.walk(argo_vendor):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if name.startswith(".") or name.endswith((".bak", ".tmp", ".swp", "~")):
+                continue
+            path = os.path.join(base, name)
+            rel = os.path.relpath(path, argo_vendor).replace(os.sep, "/")
+            with open(path, "rb") as fh:
+                blob = fh.read()
+            files.append({"path": rel, "bytes": len(blob),
+                          "sha256": hashlib.sha256(blob).hexdigest()})
+    trees["argo"] = {
+        "repo": url.removesuffix(".git"),
+        # 相对 PCC 仓库根（与本文件里内核的 "kernel-projects/..." 同一口径），
+        # 不把开发机的绝对路径写进发布产物
+        "worktree": "../" + os.path.basename(argo_repo.rstrip("/")),
+        "commit": git(argo_repo, "rev-parse", "HEAD"),
+        "commit_short": git(argo_repo, "rev-parse", "--short", "HEAD"),
+        "commit_date": git(argo_repo, "log", "-1", "--format=%cI"),
+        "commit_subject": git(argo_repo, "log", "-1", "--format=%s"),
+        "path": "vendor/argo/（整目录：kctl.sh + lib/ + panel/）",
+        "files": files,
+        "schema": 1,
+    }
+
 doc = {
     "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。"
                 "由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。"
@@ -197,6 +282,8 @@ doc = {
     "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "projects": projects,
     "artifacts": artifacts,
+    # 整目录项目（argo）：字段与 projects 不同（一个项目 = 一棵树 = 多个文件）
+    "trees": trees,
 }
 with open(doc_path, "w", encoding="utf-8") as fh:
     json.dump(doc, fh, ensure_ascii=False, indent=2)
@@ -207,6 +294,9 @@ for pid, rows in artifacts.items():
     for row in rows:
         print(f'  {pid:<10} {row["commit_short"]}  {row["sha256"][:16]}…  {row["bytes"]}B  '
               f'({row["name"]})')
+for pid, meta in trees.items():
+    print(f'  {pid:<10} {meta["commit_short"]}  {len(meta["files"])} 个文件  '
+          f'(整目录 → vendor/{pid}/)')
 PY
 
 # README 的表不自动改写（人读文档，改表要人确认），只提醒核对

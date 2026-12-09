@@ -1,0 +1,427 @@
+{
+  "manifest_version": 1,
+  "project": {
+    "id": "argo",
+    "kind": "tunnel",
+    "name": "Argo 隧道",
+    "accent": "#f59e0b",
+    "repository": "https://github.com/mi1314cat/argo",
+    "summary": "cloudflared 公网隧道（quick / named）：域名获取、变更回写、订阅同步",
+    "script_roots": [
+      "{_install_dir}",
+      "{_scripts}",
+      "{_scripts_base}"
+    ],
+    "roles": {
+      "server": {
+        "supported": true,
+        "install_dir": "/opt/argo",
+        "config_path": "/etc/argo/argo.conf",
+        "service_name": "argo-tunnel.service",
+        "protocols": [],
+        "notes": "kctl.sh 依赖 lib/*.sh 与 panel/：PCC 的分发是**整目录**（vendor/argo → /opt/argo），不能只拷 kctl.sh。安装根可用 ARGO_ROOT 覆盖（argo 自己用 ARGO_PREFIX）。"
+      },
+      "client": {
+        "supported": false,
+        "protocols": [],
+        "notes": "隧道只有服务端角色；客户端只是消费订阅里的域名"
+      }
+    },
+    "protocols": {
+      "server": [],
+      "client": []
+    },
+    "capabilities": {
+      "install_server": {
+        "status": "supported",
+        "invoke": "bash install.sh --yes（装 cloudflared + 落 argo-tunnel.service）"
+      },
+      "uninstall_server": {
+        "status": "supported",
+        "invoke": "bash install.sh --uninstall（停止并清理云隧进程与单元）"
+      },
+      "update_project_scripts": {
+        "status": "supported",
+        "invoke": "PCC 侧 bash scripts/sync_vendor_kctl.sh（vendor/argo 整目录）"
+      },
+      "service_management": {
+        "status": "supported",
+        "invoke": "kctl.sh tunnel start|stop|restart（PCC 不直接 systemctl 它）"
+      },
+      "tunnel_start": {
+        "status": "supported",
+        "invoke": "kctl.sh tunnel start --tunnel quick|named --json（能力表 true 才可用）"
+      },
+      "tunnel_stop": {
+        "status": "supported",
+        "invoke": "kctl.sh tunnel stop --json（幂等）"
+      },
+      "tunnel_domain": {
+        "status": "supported",
+        "invoke": "kctl.sh tunnel domain --json（域名唯一真源）"
+      },
+      "tunnel_sync": {
+        "status": "supported",
+        "invoke": "kctl.sh tunnel sync --json（幂等；写 /var/lib/argo/subscription/argo-domain.json）"
+      },
+      "tunnel_rollback": {
+        "status": "supported",
+        "invoke": "kctl.sh tunnel rollback --json（回滚到上一份可用域名快照）"
+      },
+      "tunnel_journal": {
+        "status": "supported",
+        "invoke": "kctl.sh journal --limit N --json（保留最近 200 条）"
+      },
+      "node_create": {
+        "status": "absent",
+        "note": "隧道不是节点：它只有一条公网入口，节点仍是四个内核的事"
+      },
+      "node_delete": {
+        "status": "absent"
+      },
+      "node_list_read": {
+        "status": "absent"
+      },
+      "config_validate": {
+        "status": "absent",
+        "invoke": "argo 自己校验单元与 cloudflared；kctl health 供定时器调用"
+      },
+      "share_generate": {
+        "status": "absent"
+      }
+    },
+    "version_detection": {
+      "project_version": "kctl.sh version --json → data.version",
+      "engine_version": "kctl.sh version --json → data.cloudflared.version（cloudflared --version 首行）",
+      "side_effects": "none"
+    },
+    "notes": "唯一契约：单行 JSON（schema 1）+ 退出码 0/1/2/3/6。PCC 只调 kctl.sh，不读 /var/lib/argo、不替 argo 改配置。quick 域名每次重建都会变（官方不保证可用性、约 200 并发后 429），长期使用请用 named。"
+  },
+  "actions": [
+    {
+      "id": "tunnel.start",
+      "title": "启动隧道",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "medium",
+      "description": "kctl tunnel start：quick（临时域名，重建就变）或 named（域名稳定，需 token/creds）。启动会先停旧进程 = 一次重启，会短暂断流，所以要求确认。token 只经环境变量 ARGO_TUNNEL_TOKEN 传给 kctl，不进 argv（进程列表里看不到凭据）。能力表说 tunnel.start 不可用（如未装 cloudflared）时 argo 会如实拒绝，PCC 不伪造成功。",
+      "params": {
+        "mode": {
+          "kind": "enum",
+          "values": [
+            "quick",
+            "named"
+          ],
+          "default": "quick",
+          "hint": "quick=临时隧道（域名每次重建都变，无可用性保证）；named=稳定域名（推荐长期使用）"
+        },
+        "token": {
+          "kind": "string",
+          "default": "",
+          "maxlen": 512,
+          "hint": "named 模式的隧道 token（与 creds 二选一）；只走环境变量，不落 argv"
+        },
+        "creds": {
+          "kind": "path",
+          "default": "",
+          "hint": "named 模式的凭据 JSON 绝对路径（与 token 二选一）"
+        },
+        "domain": {
+          "kind": "string",
+          "default": "",
+          "maxlen": 253,
+          "hint": "named 模式绑定的域名（可选；必须是 Cloudflare 侧已配置 ingress 的域名）"
+        },
+        "port": {
+          "kind": "port",
+          "default": 8080,
+          "hint": "隧道指向的本机端口（默认 8080）"
+        },
+        "proto": {
+          "kind": "enum",
+          "values": [
+            "http2",
+            "quic"
+          ],
+          "default": "http2"
+        },
+        "timeout": {
+          "kind": "int",
+          "min": 10,
+          "max": 600,
+          "default": 45,
+          "hint": "等 quick 隧道出域名的秒数；超时退出码 6（隧道在跑、域名未出）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "start",
+          "--tunnel",
+          "{mode}",
+          "--port",
+          "{port}",
+          "--proto",
+          "{proto}",
+          "--timeout",
+          "{timeout}",
+          "--domain",
+          "{domain}",
+          "--creds",
+          "{creds}",
+          "--json"
+        ],
+        "env": {
+          "ARGO_TUNNEL_TOKEN": "{token}"
+        }
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.stop",
+      "title": "停止隧道",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "low",
+      "description": "kctl tunnel stop：幂等（没在跑也算成功）。停止后公网域名立刻失效，但订阅里的上一个域名不会被 PCC 改写 —— 恢复用 tunnel.start。",
+      "params": {},
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "stop",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.restart",
+      "title": "重启隧道",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "medium",
+      "description": "kctl tunnel restart：接管当前隧道并重新拉起（quick 隧道会换域名并自动 sync）。会短暂断流，且可能改变公网域名，所以要求确认。",
+      "params": {},
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "restart",
+          "--json"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.sync",
+      "title": "同步域名到订阅",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "medium",
+      "description": "kctl tunnel sync：把当前域名原子写进 /var/lib/argo/subscription/argo-domain.json（幂等；同域名不写盘）。失败时 argo 自己回滚到上一份可用快照，不会把订阅写坏，所以不需要确认。",
+      "params": {},
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "sync",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.domain",
+      "title": "查看当前域名",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "low",
+      "description": "kctl tunnel domain：当前公网域名（quick 隧道会变，必须现查；argo 顺带从日志补抓）。",
+      "params": {},
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "domain",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 120,
+      "scope": "core",
+      "supports_progress": false
+    },
+    {
+      "id": "tunnel.status",
+      "title": "查看隧道状态",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "low",
+      "description": "kctl status：运行/域名/守护/重连次数/last_error/sync 读数（只读）。",
+      "params": {},
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "status",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 120,
+      "scope": "core",
+      "supports_progress": false
+    },
+    {
+      "id": "tunnel.journal",
+      "title": "查看隧道事件",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "low",
+      "description": "kctl journal：最近 N 条事件（域名变更/重连/失败原因；保留最近 200 条）。",
+      "params": {
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 200,
+          "default": 20
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "journal",
+          "--limit",
+          "{limit}",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 120,
+      "scope": "core",
+      "supports_progress": false
+    },
+    {
+      "id": "tunnel.rollback",
+      "title": "回滚域名快照",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "high",
+      "description": "kctl tunnel rollback：把域名/订阅回滚到上一份可用快照（新域名上线后客户端连不上时的逃生口）。会改变公网域名，要求确认。",
+      "params": {},
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "rollback",
+          "--json"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "panel.open",
+      "title": "进入 Argo 原生面板",
+      "role": "server",
+      "group": "system",
+      "risk": "low",
+      "description": "打开 argo 仓库自带的终端面板 panel/menu.sh（启动/停止/域名/同步/事件），与 PCC 走的是同一个 kctl 入口。",
+      "params": {},
+      "exec": {
+        "kind": "pty",
+        "path": "{_install_dir}/panel/menu.sh",
+        "steps": [],
+        "args": [],
+        "env": {},
+        "initial_wait": 2.0,
+        "path_candidates": [
+          "panel/menu.sh"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "system.ping",
+      "title": "连通性检查",
+      "role": "any",
+      "group": "system",
+      "risk": "low",
+      "description": "Executor round-trip; proves the host is reachable right now",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "system.ping"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "system",
+      "supports_progress": true
+    },
+    {
+      "id": "system.diag",
+      "title": "主机诊断",
+      "role": "any",
+      "group": "system",
+      "risk": "low",
+      "description": "Collects system, unit and executor state from the host",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "system.diag"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 900,
+      "scope": "system",
+      "supports_progress": true
+    }
+  ]
+}

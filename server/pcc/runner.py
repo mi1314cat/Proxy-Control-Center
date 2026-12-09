@@ -323,14 +323,21 @@ class Runner:
         else:
             base = (host["scripts_base"] or "").strip() or CONFIG.local_scripts_base
         install_dir = ""
+        role = act.role if act.role != "any" else "server"
         try:
-            role = act.role if act.role != "any" else "server"
             probe = self.ctx.probes.get((project_id, role))
             if probe is not None:
                 rep = probe()
                 install_dir = getattr(rep, "install_dir", "") or ""
         except Exception:
             pass
+        if not install_dir:
+            # 探测判"没装"时 install_dir 为空；manifest 里声明的安装根仍是**真实约定**
+            # （argo: /opt/argo）。用它兜底，argv 里的 `{_install_dir}` 才展开成
+            # "/opt/argo/kctl.sh"，而不是一个必然失败的 "/kctl.sh"。
+            proj = self.ctx.reg.project(project_id)
+            if proj is not None:
+                install_dir = str((proj.role_info(role).get("install_dir") or "")).strip()
         return {"_scripts": f"{base.rstrip('/')}/{project_id}",
                 "_scripts_base": base.rstrip("/"),
                 "_install_dir": install_dir,

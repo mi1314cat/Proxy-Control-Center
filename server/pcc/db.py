@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import util
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS cores (
   enabled          INTEGER,                -- 开机自启：1/0；NULL = 本机判不了
   state_health     TEXT,                   -- ok | failed | half_installed | unknown
   health_reason    TEXT,                   -- 为什么是这个健康度（空的 = 正常）
+  domain           TEXT,                   -- 隧道项目的当前公网域名（argo）；四内核恒 NULL
   UNIQUE(host_id, project_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_cores_host ON cores(host_id);
@@ -485,6 +486,14 @@ class Database:
                              "ALTER TABLE cores ADD COLUMN state_health TEXT")
             self._add_column(c, "cores", "health_reason",
                              "ALTER TABLE cores ADD COLUMN health_reason TEXT")
+
+            # --- v9: 隧道项目的公网域名 -------------------------------------------
+            # Argo（cloudflared 隧道）不是内核，但它和四内核共用一份 `cores` 行模型：
+            # `installed/state/last_error` 已经同构，缺的就是"当前域名"。域名唯一真源
+            # 仍在 argo（`kctl status.data.domain`），这里只存一次探测的读数，
+            # 让 `/api/cores`、`pcc.core.status`、仪表盘都能同一条 SQL 拿到。
+            self._add_column(c, "cores", "domain",
+                             "ALTER TABLE cores ADD COLUMN domain TEXT")
 
             # 版本号必须随迁移一起推进；只增不减，且写入真实值。
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()

@@ -21,6 +21,7 @@ from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
                  api_client, api_deploy, api_panels, api_prefs, api_pull, api_share_live,
                  api_sub, api_sub_admin, api_install,
                  api_system, api_tasks, api_hy2, api_kernel_upgrade,
+                 api_tunnel,
                  auth, hub,
                  inventory, role, selfhost, sub_content, util, version, api_configs,
     api_mcp,
@@ -87,7 +88,7 @@ def build_app(ctx: Ctx) -> App:
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
                 api_deploy, api_client, api_panels, api_prefs, api_share_live,
                 api_configs, api_hy2, api_kernel_upgrade, api_install,
-                api_mcp):
+                api_tunnel, api_mcp):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")

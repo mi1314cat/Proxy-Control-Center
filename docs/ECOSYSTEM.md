@@ -57,26 +57,6 @@ PCC 不是"独立面板"，它和四个内核仓库是一个系统：**内核负
 - **内核脚本不走 vendor**：`conf/*.sh`、`src/conf/lib.sh`、`sing-box.sh` 这类必须由
   **内核自己的安装器**落地（PCC 的「内核安装/更新」就是走它）。
 
-## 6. 第六个项目：Argo（隧道管理，`kind="tunnel"`）
-
-Argo 不是代理内核：它**不生成任何节点/协议**，只负责一条 cloudflared 公网隧道
-（启动/守护/域名获取/域名变更回写）。它和四个内核共用同一套契约：
-
-| 契约点 | argo 的落点 | PCC 侧的落点 |
-|---|---|---|
-| 机器接口 | `kctl.sh version/capabilities/status/tunnel start\|stop\|restart\|domain\|sync/journal` | `server/pcc/tunnel.py`（能力门控派发） |
-| 发布产物 | **整目录**（`kctl.sh` + `lib/` + `panel/`，kctl 自己 `source lib/*.sh`） | `vendor/argo/` + `kctldist.plan_tree()`（逐文件 sha256/`.bak`） |
-| 探测 | `/opt/argo/kctl.sh` 在不在 + `kctl status` 的读数 | `readers.probe_argo`（`PROBES[("argo","server")]`） |
-| 动作面 | `tunnel.start/stop/restart/sync/domain/status/journal/rollback` | `manifests/projects/argo.json`（`exec.kind="argv"`） |
-| 只读接口 | `status`/`domain`/`journal` | `GET /api/tunnel/status`、`GET /api/tunnel/journal` |
-| MCP | （经 PCC 派发） | `pcc.tunnel.status`(ro) / `sync` / `start` / `stop`(rw) |
-
-三条不能忘的边界：
-
-1. **不读 `/var/lib/argo/*`**：域名的唯一真源是 `kctl status`，PCC 只展示 + 触发 `tunnel sync`；
-2. **能力驱动**：`capabilities` 说 `tunnel.start=false`（如没装 cloudflared）就如实拒绝，不伪造成功；
-3. **quick ≠ 稳定**：quick 隧道每次重建都换域名，长期使用请用 named（`docs/PCC-INTEGRATION.md`）。
-
 ## 6. Argo（第六个项目：隧道入口层）
 
 仓库：`mi1314cat/argo`（独立项目，自带终端面板与 `kctl.sh`）。
@@ -97,3 +77,19 @@ Argo 不是代理内核：它**不生成任何节点/协议**，只负责一条 
 | hysteria2 | — | 全部（UDP/QUIC 不能走 CDN） |
 
 回写链路：Argo 拿到域名 → 调内核 `kctl server node set-endpoint`（内核是权威）→ 订阅重生成 → 客户端换链接。
+
+### 对接落点（PCC 侧的六个文件）
+
+| 契约点 | argo 的落点 | PCC 侧的落点 |
+|---|---|---|
+| 机器接口 | `kctl.sh version/capabilities/status/tunnel start\|stop\|restart\|domain\|sync/journal/rollback` | `server/pcc/tunnel.py`（能力门控派发） |
+| 探测 | `/opt/argo/kctl.sh` 在不在 + `kctl status` 读数 | `readers.probe_argo`（`PROBES[("argo","server")]`） |
+| 动作面 | `tunnel.*`（argv + `--json`） | `manifests/projects/argo.json`（`exec.kind="argv"`） |
+| 只读接口 | `status`/`domain`/`journal` | `GET /api/tunnel/status`、`GET /api/tunnel/journal` |
+| MCP | （经 PCC 派发，能力表门控） | `pcc.tunnel.status`(ro) / `pcc.tunnel.sync` / `pcc.tunnel.start` / `pcc.tunnel.stop`(rw) |
+| 分发 | `kctl.sh` + `lib/*.sh` + `panel/menu.sh` | `vendor/argo/`（整目录）+ `kctldist.plan_tree()`（逐文件 sha256 / `.bak`） |
+
+三条不能忘的边界：
+1. **不读 `/var/lib/argo/*`**：域名的唯一真源是 `kctl status`，PCC 只展示 + 触发 `tunnel sync`；
+2. **能力驱动**：`capabilities` 说 `tunnel.start=false`（如没装 cloudflared）就如实拒绝，不伪造成功；
+3. **quick ≠ 稳定**：quick 隧道每次重建都换域名，长期使用请用 named。
