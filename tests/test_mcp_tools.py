@@ -89,6 +89,24 @@ class McpToolsTests(unittest.TestCase):
         self.assertNotIn("install_dir", blob)
         self.assertEqual(out["cores"][0]["service_status"], "active")
 
+    def test_core_status_reports_freshness(self):
+        out = mcp_tools.core_status(self.ctx, {}, self.ro)
+        self.assertIn("scanned_at", out)
+        self.assertIn("stale_seconds", out)
+
+    def test_core_status_refresh_calls_scan(self):
+        """refresh=true 必须真的触发一次清点，而不是假装刷新。"""
+        from pcc import inventory
+        calls = []
+        old = getattr(inventory, "scan_host", None)
+        inventory.scan_host = lambda ctx, host, timeout=180: calls.append(host.get("id")) or {}
+        try:
+            mcp_tools.core_status(self.ctx, {"refresh": True}, self.ro)
+        finally:
+            if old is not None:
+                inventory.scan_host = old
+        self.assertEqual(calls, ["local"])
+
     def test_limit_is_capped(self):
         for i in range(250):
             self.db.insert("nodes", {"id": f"x{i}", "host_id": "local",

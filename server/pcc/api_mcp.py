@@ -189,9 +189,11 @@ def _register_read_only_tools() -> None:
     add("pcc.host.status", T.host_status,
         "本机与已纳管主机的概况（负载/内存/磁盘/角色/在线）；不含路径与环境变量")
     add("pcc.core.status", T.core_status,
-        "四个内核的安装/运行/开机自启/版本/健康度；可按 project_id、role 过滤",
+        "四个内核的安装/运行/开机自启/版本/健康度；refresh=true 会先清点一次再回；"
+        "返回带 scanned_at/stale_seconds 表明数据新鲜度",
         schema={"type": "object", "properties": {
-            "project_id": {"type": "string"}, "role": {"type": "string"}}})
+            "project_id": {"type": "string"}, "role": {"type": "string"},
+            "refresh": {"type": "boolean"}}})
     add("pcc.node.list", T.node_list,
         "节点列表（名称/协议/传输/安全/地址/端口/状态），limit<=200",
         schema={"type": "object", "properties": {

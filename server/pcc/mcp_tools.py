@@ -49,6 +49,23 @@ def host_status(ctx, args, token_row) -> dict:
 
 
 def core_status(ctx, args, token_row) -> dict:
+    """内核状态。
+
+    `refresh=true` 会**先做一次本机清点再回**（默认 false，读缓存）。
+    为什么要有 refresh：缓存行可能是几分钟前的（例如内核刚起来但 DB 还是 inactive），
+    Agent 拿旧数据下判断就会"看到与事实不符"。返回里始终带 `scanned_at/stale_seconds`，
+    让调用方自己决定要不要刷新。
+    """
+    if args.get("refresh"):
+        try:
+            from . import inventory
+            host = ctx.db.q1("SELECT * FROM hosts WHERE kind='local' LIMIT 1") \
+                or ctx.db.q1("SELECT * FROM hosts LIMIT 1")
+            if host is not None:
+                inventory.scan_host(ctx, dict(host))
+        except Exception as e:  # noqa: BLE001 —— 刷新失败也要回已有数据，但要说清楚
+            return {"cores": [], "total": 0, "refresh_error":
+                    f"{type(e).__name__}: {e}"}
     where, params = [], []
     for field in ("project_id", "role"):
         v = (args.get(field) or "").strip()
@@ -59,7 +76,12 @@ def core_status(ctx, args, token_row) -> dict:
     if where:
         sql += " WHERE " + " AND ".join(where)
     rows = [dict(r) for r in ctx.db.q(sql + " ORDER BY project_id, role", params)]
-    return {"cores": [_row(r, CORE_FIELDS) for r in rows], "total": len(rows)}
+    out = {"cores": [_row(r, CORE_FIELDS) for r in rows], "total": len(rows)}
+    stamps = [r.get("last_check") for r in rows if r.get("last_check")]
+    if stamps:
+        out["scanned_at"] = max(stamps)
+        out["stale_seconds"] = round(util.now() - max(stamps), 1)
+    return out
 
 
 def node_list(ctx, args, token_row) -> dict:
@@ -83,11 +105,18 @@ def node_list(ctx, args, token_row) -> dict:
     params.append(_limit(args))
     rows = [dict(r) for r in ctx.db.q(sql, params)]
     out = []
+    stamps = []
     for r in rows:
         d = _row(r, NODE_FIELDS)
         d["host_name"] = r.get("host_name")
+        d["updated_at"] = r.get("updated_at")
+        if r.get("updated_at"):
+            stamps.append(r["updated_at"])
         out.append(d)
-    return {"nodes": out, "count": len(out)}
+    res = {"nodes": out, "count": len(out)}
+    if stamps:
+        res["stale_seconds"] = round(util.now() - max(stamps), 1)
+    return res
 
 
 def node_get(ctx, args, token_row) -> dict:
