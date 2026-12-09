@@ -239,21 +239,44 @@ class McpToolsTests(unittest.TestCase):
         second = rpc(self.admin_token)
         self.assertIn("result", second)
 
-    def test_node_delete_requires_confirm_echo_and_is_hy2_only(self):
-        from pcc import role as role_mod
-        old = role_mod.is_server
+    def test_node_delete_requires_confirm_echo_and_reports_unsupported(self):
+        from pcc import kernelcli, role as role_mod
+        old, old_caps = role_mod.is_server, kernelcli.capabilities
         role_mod.is_server = lambda: True
+        kernelcli.capabilities = lambda k: {
+            "server.node.remove": {"supported": False, "reason": "交互式"}}
         try:
             with self.assertRaises(util.ApiError):
                 mcp_tools.node_delete(self.ctx, {"project": "hysteria2",
                                                  "name": "n1", "confirm": "wrong"}, self.admin)
-            # 非 HY2：如实拒绝（不提供假删除）
+            # 内核没声明可删：如实拒绝（不提供假删除）
             with self.assertRaises(util.ApiError) as cm:
                 mcp_tools.node_delete(self.ctx, {"project": "xray", "name": "n1",
                                                  "confirm": "xray:n1"}, self.admin)
             self.assertIn("非交互删除", str(cm.exception))
         finally:
+            role_mod.is_server, kernelcli.capabilities = old, old_caps
+
+    def test_node_delete_uses_kernel_capability_when_supported(self):
+        """内核声明 server.node.remove 时，走 kctl 而不是只认 HY2。"""
+        from pcc import kernelcli, role as role_mod
+        old, old_caps, old_call = role_mod.is_server, kernelcli.capabilities, kernelcli.call
+        role_mod.is_server = lambda: True
+        kernelcli.capabilities = lambda k: {"server.node.remove": {"supported": True}}
+        called = {}
+        def fake_call(project, *args, **kw):
+            called["args"] = [project, *args]
+            return {"ok": True, "data": {"removed": True, "node": "n1"}}
+        kernelcli.call = fake_call
+        try:
+            out = mcp_tools.node_delete(self.ctx, {"project": "mihomo", "name": "n1",
+                                                   "confirm": "mihomo:n1"}, self.admin)
+            self.assertTrue(out["ok"])
+            self.assertEqual(called["args"][:5],
+                             ["mihomo", "server", "node", "remove", "--name"])
+        finally:
             role_mod.is_server = old
+            kernelcli.capabilities, kernelcli.call = old_caps, old_call
 
     def test_core_install_requires_echo_and_armed(self):
         from pcc import kernel_install as ki, role as role_mod

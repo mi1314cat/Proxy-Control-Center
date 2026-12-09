@@ -324,15 +324,33 @@ def node_delete(ctx, args, token_row) -> dict:
         raise util.bad_request("需要 project 与 name")
     if confirm != f"{project}:{name}":
         raise util.bad_request(f"confirm 不匹配：必须原样回显 {project}:{name}")
-    if project != "hysteria2":
-        raise util.ApiError(
-            409, "unsupported",
-            f"{project} 目前没有非交互删除入口（只能用「原生菜单」终端），"
-            "PCC 不提供假删除；HY2 可以直接删")
-    values, errors = hy2.validate_node_delete({"node": name, "confirm": "DELETE"})
-    if errors:
-        raise util.bad_request("；".join(errors))
-    res = hy2.node_delete(values)
+    if project == "hysteria2":
+        values, errors = hy2.validate_node_delete({"node": name, "confirm": "DELETE"})
+        if errors:
+            raise util.bad_request("；".join(errors))
+        res = hy2.node_delete(values)
+    else:
+        # 其余内核：只有它自己在能力表里声明了 `server.node.remove` 才动手，
+        # 否则**如实拒绝**——不做"删了但没删掉"的假动作。
+        from . import kernelcli
+        try:
+            caps = kernelcli.capabilities(project)
+        except Exception:  # noqa: BLE001
+            caps = {}
+        spec = (caps.get("server.node.remove") or {}) if isinstance(caps, dict) else {}
+        if not spec.get("supported"):
+            raise util.ApiError(
+                409, "unsupported",
+                f"{project} 目前没有非交互删除入口（只能用「原生菜单」终端），"
+                "PCC 不提供假删除")
+        try:
+            doc = kernelcli.call(project, "server", "node", "remove",
+                                 "--name", name, timeout=90)
+        except kernelcli.CliError as e:
+            raise util.ApiError(409, "kernel_refused",
+                                f"内核拒绝删除：{e.code} {e.message}") from None
+        res = dict(doc.get("data") or {})
+        res.setdefault("ok", bool(doc.get("ok")))
     return {"ok": bool(res.get("ok")), "project": project, "node": name,
             "removed": res.get("removed"), "already_gone": res.get("already_gone"),
             "backup": res.get("backup"), "unit": res.get("unit"),
