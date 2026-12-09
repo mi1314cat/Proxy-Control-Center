@@ -239,6 +239,22 @@ class McpToolsTests(unittest.TestCase):
         second = rpc(self.admin_token)
         self.assertIn("result", second)
 
+    def test_node_delete_requires_confirm_echo_and_is_hy2_only(self):
+        from pcc import role as role_mod
+        old = role_mod.is_server
+        role_mod.is_server = lambda: True
+        try:
+            with self.assertRaises(util.ApiError):
+                mcp_tools.node_delete(self.ctx, {"project": "hysteria2",
+                                                 "name": "n1", "confirm": "wrong"}, self.admin)
+            # 非 HY2：如实拒绝（不提供假删除）
+            with self.assertRaises(util.ApiError) as cm:
+                mcp_tools.node_delete(self.ctx, {"project": "xray", "name": "n1",
+                                                 "confirm": "xray:n1"}, self.admin)
+            self.assertIn("非交互删除", str(cm.exception))
+        finally:
+            role_mod.is_server = old
+
     def test_write_rate_limit_kicks_in(self):
         """rw 工具默认 10 次/分钟：第 11 次必须被限流（且不是 500）。"""
         api_mcp._BUCKETS.clear()

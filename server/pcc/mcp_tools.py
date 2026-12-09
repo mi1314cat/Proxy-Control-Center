@@ -310,3 +310,30 @@ def subscription_sync(ctx, args, token_row) -> dict:
         raise util.ApiError(502, "network", str(e)) from None
     return {"ok": True, "dry_run": dry, "kernels": kernels,
             "source_id": source_id, "result": out}
+
+
+def node_delete(ctx, args, token_row) -> dict:
+    """删节点（高危）。目前只有 hysteria2 有非交互删除入口，其余如实拒绝。"""
+    from . import hy2, role as role_mod
+    if not role_mod.is_server():
+        raise util.ApiError(403, "role_mismatch", "删节点只在 Server 实例上执行")
+    project = (args.get("project") or "").strip()
+    name = (args.get("name") or "").strip().lower()
+    confirm = (args.get("confirm") or "").strip()
+    if not project or not name:
+        raise util.bad_request("需要 project 与 name")
+    if confirm != f"{project}:{name}":
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {project}:{name}")
+    if project != "hysteria2":
+        raise util.ApiError(
+            409, "unsupported",
+            f"{project} 目前没有非交互删除入口（只能用「原生菜单」终端），"
+            "PCC 不提供假删除；HY2 可以直接删")
+    values, errors = hy2.validate_node_delete({"node": name, "confirm": "DELETE"})
+    if errors:
+        raise util.bad_request("；".join(errors))
+    res = hy2.node_delete(values)
+    return {"ok": bool(res.get("ok")), "project": project, "node": name,
+            "removed": res.get("removed"), "already_gone": res.get("already_gone"),
+            "backup": res.get("backup"), "unit": res.get("unit"),
+            "message": res.get("message")}

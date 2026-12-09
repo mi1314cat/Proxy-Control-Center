@@ -283,6 +283,15 @@ def _register_read_only_tools() -> None:
                           "kernels": {"type": "array", "items": {"type": "string"}},
                           "source_id": {"type": "string"},
                           "dry_run": {"type": "boolean"}}})
+    if "pcc.node.delete" not in TOOLS:
+        register_tool("pcc.node.delete", fn=T.node_delete, scope=mcp.SCOPE_ADMIN,
+                      risk="critical", roles=("server",), confirm=True,
+                      desc="删节点（高危：需先 arm；必须回显 project:name；"
+                           "目前仅 HY2 有非交互入口，其余会如实拒绝）",
+                      schema={"type": "object", "properties": {
+                          "project": {"type": "string"}, "name": {"type": "string"},
+                          "confirm": {"type": "string"}},
+                          "required": ["project", "name", "confirm"]})
     if "pcc.core.service" not in TOOLS:
         register_tool("pcc.core.service", fn=T.core_service, scope=mcp.SCOPE_RW,
                       risk="medium", confirm=False,
