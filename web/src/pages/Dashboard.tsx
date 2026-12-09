@@ -34,6 +34,54 @@ const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
 /** HY2：单协议内核（2026-12-05 解除只读后不再是"只读"，但也没有客户端订阅） */
 const SINGLE_PROTOCOL = 'hysteria2'
 
+/** 用量卡（读 /api/traffic）：有真实数据的内核显示读数，其余显示"为什么读不到"。 */
+type TrafficKernel = {
+  kernel: string; supported: boolean; reason?: string
+  version?: string | null; upload_total?: number; download_total?: number
+  memory_bytes?: number; active_connections?: number; note?: string
+}
+type TrafficResp = { kernels: TrafficKernel[]; note?: string }
+
+function TrafficCard() {
+  const [rows, setRows] = useState<TrafficKernel[]>([])
+  const [err, setErr] = useState('')
+  useEffect(() => {
+    let alive = true
+    api.get<TrafficResp>('/api/traffic')
+      .then((d) => { if (alive) setRows(d.kernels ?? []) })
+      .catch((e) => { if (alive) setErr(e instanceof Error ? e.message : String(e)) })
+    return () => { alive = false }
+  }, [])
+  const ok = rows.filter((r) => r.supported)
+  return (
+    <Card>
+      <CardHeader title="用量" icon={<Activity size={13} />} dense
+        subtitle={ok.length ? `${ok.length} 个内核可读` : '暂无可读内核'} />
+      {err && <div className="px-4 py-3 text-[11.5px] text-danger">{err}</div>}
+      <div className="divide-y divide-line">
+        {rows.map((r) => (
+          <div key={r.kernel} className="flex items-center gap-2 px-4 py-2 text-[11.5px]">
+            <b className="w-20 shrink-0 text-ink">{r.kernel}</b>
+            {r.supported ? (
+              <>
+                <span className="text-muted">↑{fmtBytes(r.upload_total)}</span>
+                <span className="text-muted">↓{fmtBytes(r.download_total)}</span>
+                <span className="text-faint">内存 {fmtBytes(r.memory_bytes)}</span>
+                <span className="ml-auto text-faint">活跃 {r.active_connections ?? 0}</span>
+              </>
+            ) : (
+              <span className="text-faint">未接入：{r.reason}</span>
+            )}
+          </div>
+        ))}
+        {!rows.length && !err && (
+          <div className="px-4 py-4 text-center text-[11.5px] text-faint">正在读取…</div>
+        )}
+      </div>
+    </Card>
+  )
+}
+
 export default function Dashboard() {
   const { role, can } = useStore()
   const [data, setData] = useState<DashboardData | null>(null)
@@ -194,6 +242,11 @@ export default function Dashboard() {
           <QuickAction to="/console" icon={<TerminalSquare size={16} />} title="原生菜单 / 控制台"
             desc="复杂操作用真实命令行" />
         </div>
+      </section>
+
+      {/* ---------- 用量 ---------- */}
+      <section>
+        <TrafficCard />
       </section>
 
       {/* ---------- 告警与异常 ---------- */}
