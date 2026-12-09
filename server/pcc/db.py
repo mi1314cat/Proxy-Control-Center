@@ -328,6 +328,33 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_mcp_tokens_hash ON mcp_tokens(token_hash);
 
+-- ===== MCP 调用审计（每条工具调用一行）=================================
+-- 安全设计（handoff/design-2026-12-09/mcp-security.md §4）要求：
+-- **读工具也要留痕**；写/危/拒绝要同时写 audit 表；写工具的审计落库失败即拒绝执行。
+CREATE TABLE IF NOT EXISTS mcp_calls (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts            REAL NOT NULL,
+  call_id       TEXT,
+  token_id      TEXT,                 -- 允许为空：未认证/被拒的调用也要记
+  token_name    TEXT,
+  tool          TEXT,
+  scope_used    TEXT,
+  target        TEXT,                 -- "kind:key"，例如 "node:hysteria2/rn-hy2"
+  result        TEXT NOT NULL,        -- ok|denied|confirm_required|error|timeout
+  error_code    TEXT,
+  duration_ms   INTEGER,
+  args_hash     TEXT,
+  args_json     TEXT,                 -- 已脱敏、截断 <=1KiB
+  jsonrpc_id    TEXT,
+  ua            TEXT,
+  ip            TEXT,
+  host_id       TEXT,
+  req_bytes     INTEGER,
+  resp_bytes    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_calls_ts ON mcp_calls(ts);
+CREATE INDEX IF NOT EXISTS idx_mcp_calls_token ON mcp_calls(token_id, ts);
+
 -- ===== 四合一订阅（v3）==================================================
 -- 一个订阅 = 一条主链接；额度单位是「一次同步」，不是一次 HTTP 请求。
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -578,6 +605,15 @@ class Database:
             "DELETE FROM login_failures WHERE last_ts < ? AND "
             "COALESCE(locked_until, 0) < ?",
             (util.now() - 7 * 86400, util.now()))
+        # MCP 调用量大（每次工具调用一行），单独给一个较短的保留窗口；
+        # audit 是安全证据，窗口更长但**必须清理**，否则 MCP 上来后无限增长。
+        try:
+            self.execute("DELETE FROM mcp_calls WHERE ts < ?",
+                         (util.now() - 30 * 86400,))
+            self.execute("DELETE FROM audit WHERE ts < ?",
+                         (util.now() - 180 * 86400,))
+        except Exception:  # noqa: BLE001 —— 旧库可能还没有这些表
+            pass
 
 
 class _Tx:

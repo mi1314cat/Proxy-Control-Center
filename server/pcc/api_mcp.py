@@ -1,0 +1,224 @@
+"""MCP 端点（阶段 0：审计底座 + 默认关闭 + 凭据校验；工具随后分批注册）。
+
+安全设计见 `handoff/design-2026-12-09/mcp-security.md`。阶段 0 的硬要求：
+
+1. **默认关闭**：库里没有可用 token 时，端点直接 404（不暴露"这里有个 MCP"）。
+2. **凭据独立**：只认 `Authorization: Bearer pccmcp_…`，**不接受**网页会话 cookie。
+3. **fail-closed 审计**：每次调用先写 `mcp_calls`；写工具（scope 含 rw/admin）若审计
+   落库失败，**拒绝执行**（宁可这次失败，也不留无法追溯的写操作）。
+4. **不做通用派发**：没有 `call_api` 这种"任意路由"工具；工具只能来自显式注册表。
+5. 请求体上限 32 KiB，拒绝 JSON-RPC batch（数组）。
+
+阶段 0 注册表是空的（`tools/list` 返回 []）；ro/rw/admin 工具按设计分批加，
+每个工具在注册时就必须声明 scope / 风险级 / 是否需要 confirm。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+
+from . import mcp, util
+
+#: 单次请求体上限（MCP 的调用都很小；防止拿端点当上传通道）
+MAX_BODY = 32 * 1024
+
+#: JSON-RPC 错误码
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+#: 已注册工具：name -> spec。spec 见 register_tool()。
+TOOLS: dict[str, dict] = {}
+
+
+def register_tool(name: str, *, fn, scope: str, risk: str = "low",
+                  roles=("server", "client"), confirm: bool = False,
+                  schema: dict | None = None, desc: str = "") -> None:
+    """注册一个 MCP 工具（阶段 2 起逐步填充）。
+
+    `scope` 决定"谁能在 tools/list 里看到它"——没有权限的工具**不注册**，
+    而不是注册后靠客户端自觉（3X-UI 的教训）。
+    """
+    if scope not in mcp.SCOPES:
+        raise ValueError(f"unknown scope: {scope}")
+    TOOLS[name] = {"name": name, "fn": fn, "scope": scope, "risk": risk,
+                   "roles": tuple(roles), "confirm": confirm,
+                   "schema": schema or {"type": "object", "properties": {}},
+                   "desc": desc}
+
+
+def _audit_call(ctx, *, token_row, tool, scope_used: str = "", result, target: str = "",
+                error_code="", duration_ms=0, args=None, jrpc_id="", req=None,
+                req_bytes=0, resp_bytes=0) -> bool:
+    """写一行 mcp_calls；返回是否成功（写工具据此 fail-closed）。"""
+    try:
+        args_dump = json.dumps(util.redact(args or {}), ensure_ascii=False)[:1024]
+        ctx.db.insert("mcp_calls", {
+            "ts": util.now(),
+            "call_id": "call_" + hashlib.sha256(
+                f"{time.time()}{tool}".encode()).hexdigest()[:12],
+            "token_id": (token_row or {}).get("id"),
+            "token_name": (token_row or {}).get("name"),
+            "tool": tool,
+            "scope_used": scope_used,
+            "target": (target or "")[:200],
+            "result": result,
+            "error_code": error_code,
+            "duration_ms": int(duration_ms),
+            "args_hash": hashlib.sha256(args_dump.encode()).hexdigest()[:32],
+            "args_json": args_dump,
+            "jsonrpc_id": str(jrpc_id or "")[:64],
+            "ua": ((req.headers.get("user-agent") if req else "") or "")[:200],
+            "ip": ((req.client_ip if req else "") or "")[:64],
+            "req_bytes": int(req_bytes),
+            "resp_bytes": int(resp_bytes),
+        })
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _bearer(req) -> str:
+    raw = (req.headers.get("authorization") or "").strip()
+    if not raw.lower().startswith("bearer "):
+        return ""
+    return raw[7:].strip()
+
+
+def _rpc_result(jrpc_id, payload):
+    return {"jsonrpc": "2.0", "id": jrpc_id, "result": payload}
+
+
+def _rpc_error(jrpc_id, code: int, message: str, data=None):
+    err = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": jrpc_id, "error": err}
+
+
+def _tools_for(token_row) -> list[dict]:
+    """按 token scope 裁剪工具清单（无权限的工具不出现）。"""
+    out = []
+    for spec in TOOLS.values():
+        if not mcp.has(token_row, spec["scope"]):
+            continue
+        out.append({"name": spec["name"], "description": spec["desc"],
+                    "inputSchema": spec["schema"],
+                    "annotations": {"readOnlyHint": spec["scope"] == mcp.SCOPE_RO,
+                                    "destructiveHint": spec["risk"] in
+                                    ("high", "critical")}})
+    return out
+
+
+def _handle_rpc(ctx, body: dict, token_row, req) -> dict:
+    jrpc_id = body.get("id")
+    method = str(body.get("method") or "")
+    params = body.get("params") or {}
+    t0 = time.time()
+
+    if method == "initialize":
+        return _rpc_result(jrpc_id, {
+            "protocolVersion": params.get("protocolVersion") or "2026-07-28",
+            "serverInfo": {"name": "pcc", "version": "1"},
+            "capabilities": {"tools": {"listChanged": False}},
+        })
+    if method in ("notifications/initialized", "ping"):
+        return _rpc_result(jrpc_id, {})
+    if method == "tools/list":
+        _audit_call(ctx, token_row=token_row, tool="tools/list", scope_used="",
+                    result="ok", duration_ms=(time.time() - t0) * 1000,
+                    jrpc_id=jrpc_id, req=req)
+        return _rpc_result(jrpc_id, {"tools": _tools_for(token_row)})
+    if method != "tools/call":
+        return _rpc_error(jrpc_id, METHOD_NOT_FOUND, f"unknown method: {method}")
+
+    name = str(params.get("name") or "")
+    args = params.get("arguments") or {}
+    spec = TOOLS.get(name)
+    if spec is None or not mcp.has(token_row, spec["scope"]):
+        # 没有权限 / 不存在：一律当作"不存在"回，避免探测工具清单
+        _audit_call(ctx, token_row=token_row, tool=name, scope_used="",
+                    result="denied", error_code="tool_not_available",
+                    duration_ms=(time.time() - t0) * 1000, args=args,
+                    jrpc_id=jrpc_id, req=req)
+        return _rpc_error(jrpc_id, INVALID_PARAMS, f"unknown tool: {name}")
+
+    is_write = spec["scope"] != mcp.SCOPE_RO
+    # 写工具：审计先落库，落不进去就不执行（fail-closed）
+    if is_write and not _audit_call(
+            ctx, token_row=token_row, tool=name, scope_used=spec["scope"],
+            result="ok", duration_ms=0, args=args, jrpc_id=jrpc_id, req=req):
+        return _rpc_error(jrpc_id, INTERNAL_ERROR,
+                          "审计写入失败，写操作已拒绝（fail-closed）")
+    try:
+        out = spec["fn"](ctx, args, token_row)
+    except util.ApiError as e:
+        _audit_call(ctx, token_row=token_row, tool=name, scope_used=spec["scope"],
+                    result="error", error_code=str(getattr(e, "code", "error")),
+                    duration_ms=(time.time() - t0) * 1000, args=args,
+                    jrpc_id=jrpc_id, req=req)
+        return _rpc_error(jrpc_id, INTERNAL_ERROR, str(e))
+    except Exception as e:  # noqa: BLE001
+        _audit_call(ctx, token_row=token_row, tool=name, scope_used=spec["scope"],
+                    result="error", error_code=type(e).__name__,
+                    duration_ms=(time.time() - t0) * 1000, args=args,
+                    jrpc_id=jrpc_id, req=req)
+        return _rpc_error(jrpc_id, INTERNAL_ERROR, f"{type(e).__name__}: {e}")
+    if not is_write:
+        _audit_call(ctx, token_row=token_row, tool=name, scope_used=spec["scope"],
+                    result="ok", duration_ms=(time.time() - t0) * 1000,
+                    args=args, jrpc_id=jrpc_id, req=req)
+    text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+    return _rpc_result(jrpc_id, {"content": [{"type": "text", "text": text}],
+                                 "isError": False})
+
+
+def register(router, ctx) -> None:
+    @router.post("/api/mcp", auth="public")
+    def mcp_endpoint(req):
+        # 1) 默认关闭：没有可用 token 就当这个端点不存在
+        try:
+            row = ctx.db.q1("SELECT COUNT(*) AS n FROM mcp_tokens WHERE disabled=0")
+            if not row or int(row["n"]) == 0:
+                raise util.ApiError(404, "not_found", "Not Found")
+        except util.ApiError:
+            raise
+        except Exception:  # noqa: BLE001 —— 旧库没有该表时同样当作不存在
+            raise util.ApiError(404, "not_found", "Not Found") from None
+
+        # 2) 独立凭据（只认 Bearer，不认 cookie）
+        token = _bearer(req)
+        token_row = mcp.verify(ctx, token, ip=req.client_ip) if token else None
+        if token_row is None:
+            _audit_call(ctx, token_row=None, tool="", result="denied",
+                        error_code="unauthorized", req=req)
+            raise util.ApiError(401, "unauthorized", "invalid MCP token")
+
+        # 3) 请求体约束 + JSON-RPC 解析
+        raw = req.body or b""
+        if len(raw) > MAX_BODY:
+            _audit_call(ctx, token_row=token_row, tool="", result="denied",
+                        error_code="body_too_large", req=req, req_bytes=len(raw))
+            raise util.bad_request("请求体过大（<=32KiB）")
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            return _rpc_error(None, PARSE_ERROR, "parse error")
+        if isinstance(body, list):
+            # 批量请求会让"一次调用=一条审计"失真，直接拒绝
+            _audit_call(ctx, token_row=token_row, tool="", result="denied",
+                        error_code="batch_not_supported", req=req)
+            return _rpc_error(None, INVALID_REQUEST, "batch requests not supported")
+        if not isinstance(body, dict):
+            return _rpc_error(None, INVALID_REQUEST, "invalid request")
+
+        return _handle_rpc(ctx, body, token_row, req)
+
+    @router.get("/api/mcp", auth="public")
+    def mcp_probe(req):
+        # 无事件流：按规范返回 405（也让"探活"看不出这是 MCP）
+        raise util.ApiError(405, "method_not_allowed", "POST only")

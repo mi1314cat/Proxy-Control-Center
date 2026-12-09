@@ -22,7 +22,8 @@ from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
                  api_sub, api_sub_admin, api_install,
                  api_system, api_tasks, api_hy2, api_kernel_upgrade,
                  auth, hub,
-                 inventory, role, selfhost, sub_content, util, version, api_configs
+                 inventory, role, selfhost, sub_content, util, version, api_configs,
+    api_mcp,
 )
 from pcc.subscriptions import SubscriptionManager
 from pcc.pty.manager import PtyManager
@@ -85,7 +86,8 @@ def build_app(ctx: Ctx) -> App:
     for mod in (api_auth, api_hosts, api_tasks, api_system, api_pull,
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
                 api_deploy, api_client, api_panels, api_prefs, api_share_live,
-                api_configs, api_hy2, api_kernel_upgrade, api_install):
+                api_configs, api_hy2, api_kernel_upgrade, api_install,
+                api_mcp):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")
