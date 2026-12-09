@@ -255,6 +255,26 @@ class McpToolsTests(unittest.TestCase):
         finally:
             role_mod.is_server = old
 
+    def test_core_install_requires_echo_and_armed(self):
+        from pcc import kernel_install as ki, role as role_mod
+        api_mcp._register_read_only_tools()
+        old_start, old_role = ki.start, role_mod.current
+        called = {}
+        ki.start = lambda ctx, kernels, role, actor: (
+            called.setdefault("actor", actor), ("task_i", {"state": "running"}))[1]
+        role_mod.current = lambda: "server"
+        try:
+            with self.assertRaises(util.ApiError):
+                mcp_tools.core_install(self.ctx, {"kernels": ["xray"],
+                                                  "confirm": "wrong"}, self.admin)
+            out = mcp_tools.core_install(
+                self.ctx, {"kernels": ["xray"], "role": "server",
+                           "confirm": "install:server:xray"}, self.admin)
+            self.assertEqual(out["task_id"], "task_i")
+            self.assertEqual(called["actor"], "mcp:boss")
+        finally:
+            ki.start, role_mod.current = old_start, old_role
+
     def test_write_rate_limit_kicks_in(self):
         """rw 工具默认 10 次/分钟：第 11 次必须被限流（且不是 500）。"""
         api_mcp._BUCKETS.clear()

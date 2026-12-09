@@ -337,3 +337,23 @@ def node_delete(ctx, args, token_row) -> dict:
             "removed": res.get("removed"), "already_gone": res.get("already_gone"),
             "backup": res.get("backup"), "unit": res.get("unit"),
             "message": res.get("message")}
+
+
+def core_install(ctx, args, token_row) -> dict:
+    """安装/更新内核本体（高危：需 armed + 回显）。"""
+    from . import kernel_install as ki, role as role_mod
+    kernels = [k for k in (args.get("kernels") or list(ki.KERNELS)) if k in ki.KERNELS]
+    if not kernels:
+        raise util.bad_request("kernels 里没有合法内核")
+    role = (args.get("role") or "").strip() or role_mod.current()
+    if role not in ("server", "client"):
+        raise util.bad_request("role 只能是 server/client")
+    confirm = (args.get("confirm") or "").strip()
+    want = f"install:{role}:{','.join(kernels)}"
+    if confirm != want:
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {want}")
+    task_id, snap = ki.start(ctx, kernels, role,
+                             f"mcp:{(token_row or {}).get('name')}")
+    return {"task_id": task_id, "state": snap.get("state"),
+            "kernels": kernels, "role": role,
+            "hint": "用 pcc.task.get 跟进"}

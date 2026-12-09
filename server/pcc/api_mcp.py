@@ -292,6 +292,14 @@ def _register_read_only_tools() -> None:
                           "project": {"type": "string"}, "name": {"type": "string"},
                           "confirm": {"type": "string"}},
                           "required": ["project", "name", "confirm"]})
+    if "pcc.core.install" not in TOOLS:
+        register_tool("pcc.core.install", fn=T.core_install, scope=mcp.SCOPE_ADMIN,
+                      risk="critical", roles=("server", "client"), confirm=True,
+                      desc="安装/更新内核本体（高危：需先 arm；回显 install:<role>:<kernels>）",
+                      schema={"type": "object", "properties": {
+                          "kernels": {"type": "array", "items": {"type": "string"}},
+                          "role": {"type": "string"}, "confirm": {"type": "string"}},
+                          "required": ["confirm"]})
     if "pcc.core.service" not in TOOLS:
         register_tool("pcc.core.service", fn=T.core_service, scope=mcp.SCOPE_RW,
                       risk="medium", confirm=False,
