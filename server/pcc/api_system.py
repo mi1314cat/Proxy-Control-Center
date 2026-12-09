@@ -168,6 +168,12 @@ def register(router, ctx: Ctx) -> None:
         return {"items": items, "count": len(items)}
 
     # ================================================================== cores
+    @router.get("/api/traffic", auth="user")
+    def traffic_snapshot(req):
+        """用量总览（当前只有 mihomo 能零改动读到；其余内核如实返回原因）。"""
+        from . import traffic
+        return traffic.snapshot()
+
     @router.get("/api/cores")
     def list_cores(req: Request):
         where, args = [], []
