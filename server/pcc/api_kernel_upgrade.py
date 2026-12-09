@@ -109,6 +109,18 @@ def register(router, ctx: Ctx) -> None:
         out["poll"] = f"/api/kernels/{pid}/upgrade/jobs/{out['job_id']}"
         return out
 
+    # ------------------------------------------------------------------ 升级历史（只读）
+    @router.get("/api/kernels/{project}/upgrade/history")
+    def upgrade_history(req: Request, project: str):
+        """内核的升级流水（真源在 kctl 的 JSONL 日志里）。
+
+        面板用它回答用户最关心的那句话：**"上次更新内核到底怎么了吗？"**
+        没有升级记录 / 内核没声明 --status 都如实返回 supported:false + 原因。
+        """
+        pid = _project(project)
+        role_mod.require_capability("cores.server.read")
+        return ku.history(pid)
+
     # ------------------------------------------------------------------ 轮询
     @router.get("/api/kernels/{project}/upgrade/jobs/{job_id}")
     def upgrade_job(req: Request, project: str, job_id: str):

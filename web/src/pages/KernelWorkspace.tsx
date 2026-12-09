@@ -3192,6 +3192,16 @@ interface UpgradePlanRow {
   verify: { mode?: string; expected_sha256?: string; asset_url?: string; size?: number }
   kernel_code: string; kernel_message: string
 }
+interface UpgradeHistoryRow {
+  ts?: number; from?: string; to?: string; state?: string
+  cause?: string; verify?: Record<string, boolean>; backup?: string
+  actor?: string
+}
+interface UpgradeHistoryResp {
+  project: string; supported: boolean; reason?: string
+  current?: string | null; last?: UpgradeHistoryRow | null
+  journal?: string; history: UpgradeHistoryRow[]
+}
 interface UpgradeJobRow {
   id: string; project: string; state: string; kernel_state: string
   label: string; tone: string; stage: string; pct: number
@@ -3256,6 +3266,9 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
   const [reinstall, setReinstall] = useState(false)
   const [job, setJob] = useState<UpgradeJobRow | null>(null)
   const [starting, setStarting] = useState(false)
+  /** 升级记录：**真源在内核的 upgrade-history.jsonl**，这里只负责画。
+   *  用户要的就是这一句："上次更新内核到底怎么了吗？" */
+  const [hist, setHist] = useState<UpgradeHistoryResp | null>(null)
   const jobId = job?.id ?? ''
   const running = !!job && ['queued', 'running'].includes(job.state)
 
@@ -3268,6 +3281,10 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
     api.get<UpgradePlanRow>(`/api/kernels/${projectId}/upgrade`)
       .then((p) => { if (!stop) setPlan(p) })
       .catch((e) => { if (!stop) setErr(e instanceof Error ? e.message : String(e)) })
+    setHist(null)
+    api.get<UpgradeHistoryResp>(`/api/kernels/${projectId}/upgrade/history`)
+      .then((h) => { if (!stop) setHist(h) })
+      .catch(() => { /* 历史读不到不影响升级本身 */ })
       .finally(() => { if (!stop) setLoading(false) })
     return () => { stop = true }
   }, [open, projectId])
@@ -3382,6 +3399,55 @@ function KernelUpgradeModal({ open, projectId, currentVersion, onClose, onGotoTe
         </div>
       )}
 
+      {/* ---- 上次升级怎么了（用户最关心的一句话）---- */}
+      {hist?.supported && hist.last?.state === 'rolled_back' && (
+        <div className="tone-warn tone-panel mb-3 rounded-lg border px-3 py-2.5 text-[11.5px] leading-relaxed">
+          <div className="mb-1 flex items-center gap-1.5 font-medium">
+            <AlertTriangle size={13} /> 上次升级已自动回退（本次故障由升级导致）
+          </div>
+          <div className="text-muted">
+            {hist.last.from || '?'} → {hist.last.to || '?'}
+            {hist.last.cause ? ` · 原因：${hist.last.cause}` : ''}
+            {hist.last.backup ? ` · 备份：${hist.last.backup}` : ''}
+          </div>
+        </div>
+      )}
+
+      {/* ---- 升级记录（内核的 JSONL 流水，只读）---- */}
+      {hist?.supported && (hist.history?.length ?? 0) > 0 && (
+        <div className="mb-3 rounded-lg border border-line bg-elevated/50">
+          <div className="flex items-center justify-between border-b border-line px-3 py-1.5">
+            <span className="text-[11.5px] font-medium text-ink">升级记录</span>
+            <span className="text-[10.5px] text-faint">
+              {hist.journal ? hist.journal.split('/').pop() : 'upgrade-history.jsonl'}
+            </span>
+          </div>
+          <div className="max-h-40 divide-y divide-line overflow-auto">
+            {hist.history.slice(0, 10).map((h, i) => {
+              const st = (h.state || '').toLowerCase()
+              const tone = st === 'ok' ? 'text-ok' : st === 'rolled_back' ? 'text-warn' : 'text-danger'
+              const label = st === 'ok' ? '成功' : st === 'rolled_back' ? '已回退'
+                : st === 'failed' ? '失败' : (h.state || '未知')
+              return (
+                <div key={i} className="flex items-start gap-2 px-3 py-1.5 text-[11px]">
+                  <span className={clsx('shrink-0 font-medium', tone)}>{label}</span>
+                  <span className="font-mono text-[10.5px] text-faint">
+                    {h.from || '?'}→{h.to || '?'}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-muted" title={h.cause || ''}>
+                    {h.cause || '—'}
+                  </span>
+                  <span className="shrink-0 text-[10px] text-faint">
+                    {h.ts ? new Date(h.ts * 1000).toLocaleString() : ''}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ---- 预览（还没开始） ---- */}
       {/* ---- 预览（还没开始） ---- */}
       {plan?.supported && !job && (
         <div className="space-y-3">

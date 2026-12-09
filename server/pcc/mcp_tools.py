@@ -467,3 +467,45 @@ def node_export(ctx, args, token_row) -> dict:
                             "内核返回了含密钥的导出，已拒绝下发给 Agent")
     return {"kernel": project, "secrets_included": False,
             "count": len(nodes), "nodes": nodes[:200]}
+
+
+def upgrade_status(ctx, args, token_row) -> dict:
+    """看某个内核的升级流水（只读；真源是内核的 upgrade-history.jsonl）。"""
+    from . import kernel_upgrade as ku
+    project = (args.get("project") or "").strip()
+    if project not in ("xray", "mihomo", "sing-box", "hysteria2"):
+        raise util.bad_request("project 只能是 xray/mihomo/sing-box/hysteria2")
+    out = ku.history(project)
+    return {"project": project, "supported": out.get("supported"),
+            "current": out.get("current"), "last": out.get("last"),
+            "reason": out.get("reason") or None,
+            "history": out.get("history") or []}
+
+
+def upgrade_start(ctx, args, token_row) -> dict:
+    """升级内核（admin；失败会自动回退，结果里 cause=upgrade）。"""
+    from . import kernel_upgrade as ku
+    project = (args.get("project") or "").strip()
+    if project not in ("xray", "mihomo", "sing-box", "hysteria2"):
+        raise util.bad_request("project 只能是 xray/mihomo/sing-box/hysteria2")
+    to = (args.get("to") or "").strip()
+    confirm = (args.get("confirm") or "").strip()
+    want = f"upgrade:{project}"
+    if confirm != want:
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {want}")
+    info = ku.require_supported(project)
+    out = ku.start(project, to=to, allow_downgrade=False, reinstall=False,
+                   from_file="", sha256="",
+                   actor=f"mcp:{(token_row or {}).get('name')}", ip="", db=ctx.db)
+    return {"job_id": out.get("job_id"), "state": out.get("state"),
+            "project": project, "supported": info.get("supported"),
+            "hint": "用 pcc.upgrade.job 轮询；失败会自动回滚并在结果里标明由升级导致"}
+
+
+def upgrade_job(ctx, args, token_row) -> dict:
+    from . import kernel_upgrade as ku
+    project = (args.get("project") or "").strip()
+    job_id = (args.get("job_id") or "").strip()
+    if not project or not job_id:
+        raise util.bad_request("需要 project 与 job_id")
+    return ku.job(project, job_id)

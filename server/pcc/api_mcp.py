@@ -327,6 +327,23 @@ def _register_read_only_tools() -> None:
                           "project": {"type": "string"}, "name": {"type": "string"}},
                           "required": ["project"]})
 
+    add("pcc.upgrade.status", T.upgrade_status,
+        "内核升级流水（上次升级怎么了；真源在内核的 upgrade-history.jsonl）",
+        risk="medium", schema={"type": "object", "properties": {
+            "project": {"type": "string"}}, "required": ["project"]})
+    add("pcc.upgrade.job", T.upgrade_job, "轮询升级任务状态",
+        schema={"type": "object", "properties": {
+            "project": {"type": "string"}, "job_id": {"type": "string"}},
+            "required": ["project", "job_id"]})
+    if "pcc.core.upgrade" not in TOOLS:
+        register_tool("pcc.core.upgrade", fn=T.upgrade_start, scope=mcp.SCOPE_ADMIN,
+                      risk="critical", roles=("server", "client"), confirm=True,
+                      desc="升级内核（高危：需先 arm；失败自动回退到旧版本并归因为升级）",
+                      schema={"type": "object", "properties": {
+                          "project": {"type": "string"}, "to": {"type": "string"},
+                          "confirm": {"type": "string"}},
+                          "required": ["project", "confirm"]})
+
     add("pcc.logs.tail", T.logs_tail,
         "读某个内核的日志尾部（<=200 行；输出带不可信数据围栏）",
         risk="medium", schema={"type": "object", "properties": {

@@ -439,6 +439,34 @@ def _tone_of_code(code: str) -> str:
 
 
 # --------------------------------------------------------------------------- 查询
+def history(project: str, *, limit: int = 20) -> dict:
+    """内核的升级流水（`kctl server upgrade --status`）。
+
+    PCC 自己不留升级历史（重启即清），**真源在内核**：每次尝试一行 JSONL。
+    这里只读不写；内核没声明 --status 就如实返回 unsupported + 原因。
+    """
+    project = (project or "").strip()
+    info = support(project)
+    if not info.get("supported"):
+        return {"project": project, "supported": False,
+                "reason": info.get("reason") or "", "history": []}
+    try:
+        doc = kernelcli.call(project, "server", "upgrade", "--status", timeout=60)
+    except kernelcli.CliError as e:
+        return {"project": project, "supported": False,
+                "reason": f"{e.code}: {e.message}", "history": []}
+    except Exception as e:  # noqa: BLE001
+        return {"project": project, "supported": False,
+                "reason": f"{type(e).__name__}: {e}", "history": []}
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    hist = data.get("history") or []
+    return {"project": project, "supported": True,
+            "current": data.get("current"),
+            "last": data.get("last"),
+            "journal": data.get("journal"),
+            "history": hist[:max(1, min(int(limit or 20), 50))]}
+
+
 def job(project: str, job_id: str) -> dict:
     """读一个 job 的当前状态（前端轮询这个；进度来自 kctl 的进度文件）。"""
     with _jobs_lock:
