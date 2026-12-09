@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-09T06:54:41Z",
+  "generated_at": "2026-12-09T07:58:25Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -18,22 +18,22 @@
     "mihomo": {
       "repo": "https://github.com/mi1314cat/mihomo--core",
       "worktree": "kernel-projects/mihomo--core",
-      "commit": "4606c810871c66457857a45ab544fce0507349f5",
-      "commit_short": "4606c81",
-      "commit_date": "2026-12-09T14:54:04+08:00",
-      "commit_subject": "docs: 建 docs/{PROJECT,PCC-INTEGRATION,MAINTAINER}.md + README 索引",
+      "commit": "0e75ab032440dcf61dcb8626bb5b94994cb48e22",
+      "commit_short": "0e75ab0",
+      "commit_date": "2026-12-09T15:57:48+08:00",
+      "commit_subject": "fix(kctl,tools): 服务端节点计数、check_all 管道早退、pre-push 判据",
       "path": "kctl.sh",
-      "bytes": 76393,
-      "sha256": "de30b29c9f4078bfe76ca3b27ef18c52ce5f49f4f422dd8ad937eaa3c9904cf3",
+      "bytes": 78449,
+      "sha256": "5c41ec306d9494617085114d448ba9984931ad47c5bd778154b2d4609f454ebf",
       "schema": 1
     },
     "sing-box": {
       "repo": "https://github.com/mi1314cat/sing-box-core",
       "worktree": "kernel-projects/sing-box-core",
-      "commit": "54f0e4102fb061da0787177f63648773392f4f1c",
-      "commit_short": "54f0e41",
-      "commit_date": "2026-12-09T14:54:05+08:00",
-      "commit_subject": "docs: 建 docs/{PROJECT,PCC-INTEGRATION,MAINTAINER}.md + README 索引",
+      "commit": "a94aa74165815c5168eb2c8f974ad75820802812",
+      "commit_short": "a94aa74",
+      "commit_date": "2026-12-09T15:53:52+08:00",
+      "commit_subject": "fix(install): ARROW 未定义会让首次安装中断（装饰符号不该有能力搞挂安装）",
       "path": "kctl.sh",
       "bytes": 44205,
       "sha256": "b5e46286b7cc9b95539d3c822c5fe15a76fedb3b7d62b5b1f1fdc55e9e530007",
