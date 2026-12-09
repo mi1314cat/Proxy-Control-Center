@@ -12,9 +12,17 @@
 
 from __future__ import annotations
 
+import time
+
 from . import readers, util
 
 MAX_LIMIT = 200
+
+#: 建节点计划缓存：plan_id -> {ts, params, confirm, token_id}
+#: 为什么要有它：写工具必须"先看计划再执行"，plan_id 就是那张凭据；
+#: 300 秒过期 + 绑定 token，避免拿着旧计划建出一个和预期不一样的节点（TOCTOU）。
+PLANS: dict[str, dict] = {}
+PLAN_TTL = 300.0
 
 #: 节点对外只回这些字段（不要 extra / 原始配置引用）
 NODE_FIELDS = ("id", "node_key", "name", "project_id", "role", "protocol",
@@ -133,7 +141,8 @@ def node_get(ctx, args, token_row) -> dict:
 
 
 def node_plan(ctx, args, token_row) -> dict:
-    """只算不做的建节点计划（端口/节点名/每核入口），供 agent 先看清楚。"""
+    """只算不做的建节点计划，并签发一张 300 秒有效、绑定 token 的 plan_id。"""
+    import secrets
     from . import node_run
     body = dict(args or {})
     params = node_run.make_params(body)
@@ -142,7 +151,71 @@ def node_plan(ctx, args, token_row) -> dict:
     for it in (plan.get("items") or []):
         items.append({k: it.get(k) for k in ("kernel", "node_name", "port",
                                              "protocol", "entry") if k in it})
-    return {"params": params, "base_port": plan.get("base_port"), "items": items}
+
+    def _fingerprint() -> str:
+        got = [it for it in items if it.get("node_name")]
+        if not got:
+            return ""
+        return ",".join(f"{i['kernel']}:{i['node_name']}:{i.get('port')}"
+                        for i in got)
+
+    plan_id = "plan_" + secrets.token_hex(8)
+    confirm = _fingerprint()
+    PLANS[plan_id] = {"ts": time.time(), "params": params, "confirm": confirm,
+                      "token_id": (token_row or {}).get("id")}
+    return {"params": params, "base_port": plan.get("base_port"), "items": items,
+            "plan_id": plan_id, "confirm": confirm, "expires_in": PLAN_TTL}
+
+
+def node_create(ctx, args, token_row) -> dict:
+    """按已签发的计划**真正建节点**（写操作，必须回显 confirm）。"""
+    from . import node_run, role as role_mod
+    if not role_mod.is_server():
+        raise util.ApiError(403, "role_mismatch", "建节点只在 Server 实例上执行")
+    plan_id = (args.get("plan_id") or "").strip()
+    confirm = (args.get("confirm") or "").strip()
+    entry = PLANS.get(plan_id)
+    if not entry:
+        raise util.bad_request("plan_id 不存在：请先调 pcc.node.plan")
+    if (token_row or {}).get("id") != entry.get("token_id"):
+        raise util.ApiError(403, "forbidden", "plan_id 不属于当前 token")
+    if time.time() - float(entry.get("ts") or 0) > PLAN_TTL:
+        PLANS.pop(plan_id, None)
+        raise util.bad_request("plan_id 已过期：请重新调 pcc.node.plan")
+    if not confirm or confirm != entry.get("confirm"):
+        raise util.bad_request(
+            "confirm 不匹配：请回显计划里的 confirm（形如 kernel:name:port,…）")
+    params = dict(entry["params"])
+    # 高危参数（指定端口）不在 rw 档：只有 admin 才能用 fixed_port
+    if params.get("port_mode") == "fixed":
+        from . import mcp as mcpmod
+        if not mcpmod.has(token_row, mcpmod.SCOPE_ADMIN):
+            raise util.ApiError(403, "forbidden", "指定固定端口需要 admin scope")
+    task_id, plan_doc = node_run.start(ctx, params, f"mcp:{(token_row or {}).get('name')}")
+    PLANS.pop(plan_id, None)          # 一次性凭据
+    return {"task_id": task_id, "state": plan_doc.get("state"),
+            "kernels": [k.get("kernel") for k in (plan_doc.get("kernels") or [])],
+            "hint": "用 pcc.task.get 跟进任务；完成后用 pcc.core.status?refresh=true 复核"}
+
+
+def core_service(ctx, args, token_row) -> dict:
+    """启停/重启某个内核（默认内核级；HY2 支持节点级）。"""
+    from . import role as role_mod, serviceops
+    project = (args.get("project") or "").strip()
+    op = (args.get("op") or "").strip().lower()
+    if project not in ("xray", "mihomo", "sing-box", "hysteria2"):
+        raise util.bad_request("project 只能是 xray/mihomo/sing-box/hysteria2")
+    if op not in ("start", "stop", "restart"):
+        raise util.bad_request("op 只能是 start/stop/restart")
+    role = (args.get("role") or "").strip() or role_mod.current()
+    node = (args.get("node") or "").strip()
+    res = serviceops.run(project, role, op, node=node)
+    return {"ok": bool(res.get("ok")), "project": project, "role": role,
+            "op": op, "node": node or None, "unit": res.get("unit"),
+            "state": res.get("state"), "enabled": res.get("enabled"),
+            "route": res.get("route"), "reason": res.get("reason"),
+            "command": res.get("command"),
+            "journal_tail": (res.get("journal_tail") or [])[-5:]}
 
 
 def task_get(ctx, args, token_row) -> dict:

@@ -25,6 +25,9 @@ import time
 
 from . import util
 
+#: 速率限制：按 scope 分档（安全设计 §4-D）
+RATE_LIMIT = {"ro": (60, 60.0), "rw": (10, 60.0), "admin": (3, 3600.0)}
+
 #: token 明文前缀：便于在日志/配置里一眼认出"这是 MCP 凭据"，也便于泄漏扫描
 TOKEN_PREFIX = "pccmcp_"
 

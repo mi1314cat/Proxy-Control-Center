@@ -65,12 +65,68 @@ class McpToolsTests(unittest.TestCase):
         return fn(self.ctx, args or {}, self.ro)
 
     # ------------------------------------------------------------ tests
-    def test_registry_has_read_only_tools_and_hides_them_from_nobody(self):
+    def test_registry_scopes(self):
         api_mcp._register_read_only_tools()
-        names = {n for n, s in api_mcp.TOOLS.items()}
-        self.assertIn("pcc.core.status", names)
-        self.assertIn("pcc.node.list", names)
-        self.assertTrue(all(s["scope"] == mcp.SCOPE_RO for s in api_mcp.TOOLS.values()))
+        ro = {n for n, s in api_mcp.TOOLS.items() if s["scope"] == mcp.SCOPE_RO}
+        rw = {n for n, s in api_mcp.TOOLS.items() if s["scope"] == mcp.SCOPE_RW}
+        self.assertIn("pcc.core.status", ro)
+        self.assertIn("pcc.node.list", ro)
+        self.assertIn("pcc.node.create", rw)
+        self.assertIn("pcc.core.service", rw)
+        # 高危写工具必须标 confirm
+        self.assertTrue(api_mcp.TOOLS["pcc.node.create"]["confirm"])
+
+    def test_node_create_requires_plan_and_echoed_confirm(self):
+        from pcc import node_run, role as role_mod
+        api_mcp._register_read_only_tools()
+        old_plan = node_run.plan
+        old_start = node_run.start
+        old_is_server = role_mod.is_server
+        started = {}
+        node_run.plan = lambda params: {"base_port": 10000, "kernels": [],
+                                        "items": [{"kernel": "hysteria2",
+                                                   "node_name": "vfy-hy2",
+                                                   "port": 10000}]}
+        def fake_start(ctx, params, actor):
+            started["actor"] = actor
+            started["params"] = params
+            return "task_x", {"state": "running", "kernels": [{"kernel": "hysteria2"}]}
+        node_run.start = fake_start
+        role_mod.is_server = lambda: True
+        try:
+            plan = mcp_tools.node_plan(self.ctx, {"kernels": ["hysteria2"]}, self.ro)
+            self.assertEqual(plan["confirm"], "hysteria2:vfy-hy2:10000")
+            # 少了 confirm / 回显错 → 拒绝
+            with self.assertRaises(util.ApiError):
+                mcp_tools.node_create(self.ctx, {"plan_id": plan["plan_id"]}, self.ro)
+            with self.assertRaises(util.ApiError):
+                mcp_tools.node_create(self.ctx, {"plan_id": plan["plan_id"],
+                                                 "confirm": "wrong"}, self.ro)
+            ok = mcp_tools.node_create(self.ctx, {"plan_id": plan["plan_id"],
+                                                  "confirm": plan["confirm"]}, self.ro)
+            self.assertEqual(ok["task_id"], "task_x")
+            self.assertEqual(started["actor"], "mcp:agent")
+            # 一次性凭据：再用同一个 plan_id 必须失败
+            with self.assertRaises(util.ApiError):
+                mcp_tools.node_create(self.ctx, {"plan_id": plan["plan_id"],
+                                                 "confirm": plan["confirm"]}, self.ro)
+        finally:
+            node_run.plan, node_run.start = old_plan, old_start
+            role_mod.is_server = old_is_server
+
+    def test_plan_belongs_to_token(self):
+        from pcc import node_run, role as role_mod
+        old_plan, old_is_server = node_run.plan, role_mod.is_server
+        node_run.plan = lambda params: {"base_port": 10000, "items": [
+            {"kernel": "hysteria2", "node_name": "n1", "port": 10000}]}
+        role_mod.is_server = lambda: True
+        try:
+            plan = mcp_tools.node_plan(self.ctx, {"kernels": ["hysteria2"]}, self.ro)
+            with self.assertRaises(util.ApiError):
+                mcp_tools.node_create(self.ctx, {"plan_id": plan["plan_id"],
+                                                 "confirm": plan["confirm"]}, self.admin)
+        finally:
+            node_run.plan, role_mod.is_server = old_plan, old_is_server
 
     def test_node_list_whitelists_fields(self):
         out = mcp_tools.node_list(self.ctx, {}, self.ro)
@@ -133,6 +189,40 @@ class McpToolsTests(unittest.TestCase):
     def test_unknown_node_raises_404(self):
         with self.assertRaises(util.ApiError):
             mcp_tools.node_get(self.ctx, {"node_id": "nope"}, self.ro)
+
+    def test_write_rate_limit_kicks_in(self):
+        """rw 工具默认 10 次/分钟：第 11 次必须被限流（且不是 500）。"""
+        api_mcp._BUCKETS.clear()
+        api_mcp.register_tool("pcc.demo.write2", fn=lambda ctx, a, t: {"ok": True},
+                              scope=mcp.SCOPE_RW, risk="medium")
+        router = web.Router()
+        api_mcp.register(router, self.ctx)
+        app = web.App(router, auth.AuthManager(self.db), ws_routes=[])
+        _, rw_token = mcp.create(self.ctx, "writer", "rw")
+
+        def rpc(token, name):
+            from pcc.web import Request, error_response
+            req = Request()
+            req.method = "POST"
+            req.path = req.raw_path = "/api/mcp"
+            req.query = {}
+            req.headers = {"authorization": f"Bearer {token}",
+                           "content-type": "application/json"}
+            req.client_ip = "203.0.113.5"
+            req.body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": name, "arguments": {}}}).encode()
+            try:
+                resp = app.handle(req)
+            except util.ApiError as e:
+                resp = error_response(e.status, e.code, e.message, e.detail)
+            body = resp.body
+            return json.loads(body.decode()) if isinstance(body, bytes) else body
+
+        results = [rpc(rw_token, "pcc.demo.write2") for _ in range(11)]
+        self.assertTrue(all("result" in r for r in results[:10]), results[:2])
+        self.assertIn("error", results[10])
+        self.assertIn("速率", results[10]["error"]["message"])
+        api_mcp._BUCKETS.clear()
 
     def test_endpoint_lists_tools_for_ro_token_only(self):
         router = web.Router()

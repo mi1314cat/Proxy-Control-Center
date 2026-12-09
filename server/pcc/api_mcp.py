@@ -34,6 +34,25 @@ INTERNAL_ERROR = -32603
 #: 已注册工具：name -> spec。spec 见 register_tool()。
 TOOLS: dict[str, dict] = {}
 
+#: 速率桶：(token_id, tier) -> deque[时间戳]。进程内即可，重启清零无妨。
+_BUCKETS: dict[tuple, "deque"] = {}
+
+
+
+def _rate_limit(token_row: dict, tier: str) -> None:
+    """按 scope 档位限流（ro/rw/admin 三档）。超限抛 429，不执行。"""
+    import collections
+    limit, window = mcp.RATE_LIMIT.get(tier) or mcp.RATE_LIMIT["ro"]
+    now = time.time()
+    key = ((token_row or {}).get("id"), tier)
+    bucket = _BUCKETS.setdefault(key, collections.deque())
+    while bucket and now - bucket[0] > window:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        raise util.ApiError(429, "rate_limited",
+                            f"超过速率限制：{tier} {limit} 次/{int(window)}s")
+    bucket.append(now)
+
 
 def register_tool(name: str, *, fn, scope: str, risk: str = "low",
                   roles=("server", "client"), confirm: bool = False,
@@ -129,6 +148,13 @@ def _handle_rpc(ctx, body: dict, token_row, req) -> dict:
     if method in ("notifications/initialized", "ping"):
         return _rpc_result(jrpc_id, {})
     if method == "tools/list":
+        try:
+            _rate_limit(token_row, mcp.SCOPE_RO)
+        except util.ApiError as e:
+            _audit_call(ctx, token_row=token_row, tool="tools/list", scope_used="",
+                        result="denied", error_code="rate_limited",
+                        jrpc_id=jrpc_id, req=req)
+            return _rpc_error(jrpc_id, -32000, str(e))
         _audit_call(ctx, token_row=token_row, tool="tools/list", scope_used="",
                     result="ok", duration_ms=(time.time() - t0) * 1000,
                     jrpc_id=jrpc_id, req=req)
@@ -146,6 +172,16 @@ def _handle_rpc(ctx, body: dict, token_row, req) -> dict:
                     duration_ms=(time.time() - t0) * 1000, args=args,
                     jrpc_id=jrpc_id, req=req)
         return _rpc_error(jrpc_id, INVALID_PARAMS, f"unknown tool: {name}")
+
+    # 速率限制按工具档位：只读 60/min、可写 10/min、高危 3/h
+    try:
+        _rate_limit(token_row, spec["scope"])
+    except util.ApiError as e:
+        _audit_call(ctx, token_row=token_row, tool=name, scope_used=spec["scope"],
+                    result="denied", error_code="rate_limited",
+                    duration_ms=(time.time() - t0) * 1000, args=args,
+                    jrpc_id=jrpc_id, req=req)
+        return _rpc_error(jrpc_id, -32000, str(e))
 
     is_write = spec["scope"] != mcp.SCOPE_RO
     # 写工具：审计先落库，落不进去就不执行（fail-closed）
@@ -213,6 +249,16 @@ def _register_read_only_tools() -> None:
         "查审计：默认只回本 token 的记录；all=true 需要 admin scope",
         risk="medium", schema={"type": "object", "properties": {
             "limit": {"type": "integer"}, "all": {"type": "boolean"}}})
+    # ---- 可逆写（rw）：能改但能改回来 ----
+    if "pcc.node.create" not in TOOLS:
+        register_tool("pcc.node.create", fn=T.node_create, scope=mcp.SCOPE_RW,
+                      risk="high", roles=("server",), confirm=True,
+                      desc="按 pcc.node.plan 签发的 plan_id 真正建节点；必须回显 confirm")
+    if "pcc.core.service" not in TOOLS:
+        register_tool("pcc.core.service", fn=T.core_service, scope=mcp.SCOPE_RW,
+                      risk="medium", confirm=False,
+                      desc="启停/重启内核（start/stop/restart；HY2 可指定 node）")
+
     add("pcc.logs.tail", T.logs_tail,
         "读某个内核的日志尾部（<=200 行；输出带不可信数据围栏）",
         risk="medium", schema={"type": "object", "properties": {
