@@ -194,6 +194,15 @@ def _handle_rpc(ctx, body: dict, token_row, req) -> dict:
                     jrpc_id=jrpc_id, req=req)
         return _rpc_error(jrpc_id, -32000, str(e))
 
+    # 高危（admin）：必须由人先 arm 一个时间窗，否则拒绝（防"签发即长期全权"）
+    if spec["scope"] == mcp.SCOPE_ADMIN and not mcp.is_armed(token_row):
+        _audit_call(ctx, token_row=token_row, tool=name, scope_used=spec["scope"],
+                    result="denied", error_code="not_armed",
+                    duration_ms=(time.time() - t0) * 1000, args=args,
+                    jrpc_id=jrpc_id, req=req)
+        return _rpc_error(jrpc_id, -32000,
+                          "高危操作需要先由人在命令行执行 proxyctl mcp token arm --id <id>")
+
     is_write = spec["scope"] != mcp.SCOPE_RO
     # 写工具：审计先落库，落不进去就不执行（fail-closed）
     if is_write and not _audit_call(
@@ -266,6 +275,14 @@ def _register_read_only_tools() -> None:
         register_tool("pcc.node.create", fn=T.node_create, scope=mcp.SCOPE_RW,
                       risk="high", roles=("server",), confirm=True,
                       desc="按 pcc.node.plan 签发的 plan_id 真正建节点；必须回显 confirm")
+    if "pcc.subscription.sync" not in TOOLS:
+        register_tool("pcc.subscription.sync", fn=T.subscription_sync,
+                      scope=mcp.SCOPE_RW, risk="medium", roles=("client",),
+                      desc="同步已存在的客户端订阅源（不能新增 URL；dry_run 只预览）",
+                      schema={"type": "object", "properties": {
+                          "kernels": {"type": "array", "items": {"type": "string"}},
+                          "source_id": {"type": "string"},
+                          "dry_run": {"type": "boolean"}}})
     if "pcc.core.service" not in TOOLS:
         register_tool("pcc.core.service", fn=T.core_service, scope=mcp.SCOPE_RW,
                       risk="medium", confirm=False,

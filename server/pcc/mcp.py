@@ -123,6 +123,28 @@ def revoke(ctx, token_id: str) -> bool:
     return True
 
 
+def arm(ctx, token_id: str, minutes: int = 15) -> dict:
+    """给某个 token 开一个高危时间窗（默认 15 分钟）。**由人在 CLI 上执行**。
+
+    为什么不做成 MCP 工具：如果 Agent 能自己续期，这个闸门就等于没有。
+    """
+    row = ctx.db.q1("SELECT id,name FROM mcp_tokens WHERE id=?", (token_id,))
+    if not row:
+        raise util.bad_request(f"没有这个 token: {token_id}")
+    minutes = max(1, min(int(minutes or 15), 60))
+    until = time.time() + minutes * 60
+    ctx.db.update("mcp_tokens", "id", token_id, {"armed_until": until})
+    return {"ok": True, "id": token_id, "name": dict(row).get("name"),
+            "armed_until": until, "minutes": minutes}
+
+
+def is_armed(row: dict) -> bool:
+    try:
+        return float((row or {}).get("armed_until") or 0) > time.time()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def verify(ctx, token: str, ip: str = "") -> dict | None:
     """校验 Bearer token：存在、未禁用 → 记一次使用时间/IP。"""
     token = (token or "").strip()
@@ -159,6 +181,9 @@ def _cli(argv: list[str]) -> int:  # pragma: no cover - 命令行入口
     tok_sub.add_parser("list", help="列出 token（不显示明文）")
     t_rev = tok_sub.add_parser("revoke", help="吊销 token")
     t_rev.add_argument("--id", required=True)
+    t_arm = tok_sub.add_parser("arm", help="给 token 开高危时间窗（默认 15 分钟）")
+    t_arm.add_argument("--id", required=True)
+    t_arm.add_argument("--minutes", type=int, default=15)
 
     args = ap.parse_args(argv)
 
@@ -184,6 +209,9 @@ def _cli(argv: list[str]) -> int:  # pragma: no cover - 命令行入口
     if args.cmd == "token" and args.tok_cmd == "list":
         print(json.dumps({"ok": True, "tokens": list_tokens(ctx)},
                          ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "token" and args.tok_cmd == "arm":
+        print(json.dumps(arm(ctx, args.id, args.minutes), ensure_ascii=False))
         return 0
     if args.cmd == "token" and args.tok_cmd == "revoke":
         ok = revoke(ctx, args.id)

@@ -324,7 +324,10 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   created_at   REAL NOT NULL,
   last_used_at REAL,
   last_ip      TEXT,
-  note         TEXT
+  note         TEXT,
+  -- 高危能力的时间窗：只有在这个时刻之前，admin 工具才允许执行（"armed" 语义）。
+  -- 由人在命令行显式 arm（`proxyctl mcp arm`），**不**给 Agent 自己续期的工具。
+  armed_until  REAL
 );
 CREATE INDEX IF NOT EXISTS idx_mcp_tokens_hash ON mcp_tokens(token_hash);
 
@@ -449,6 +452,10 @@ class Database:
             ):
                 if name not in cols:
                     c.execute(ddl)
+
+            # --- v9: MCP 高危时间窗（armed）------------------------------------
+            self._add_column(c, "mcp_tokens", "armed_until",
+                             "ALTER TABLE mcp_tokens ADD COLUMN armed_until REAL")
 
             # --- v2: 强制改密标记 -------------------------------------------------
             self._add_column(c, "users", "must_change_password",

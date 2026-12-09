@@ -203,6 +203,42 @@ class McpToolsTests(unittest.TestCase):
         self.assertNotIn("pcc.node.create", names)
         self.assertIn("pcc.core.status", names)
 
+    def test_admin_tool_requires_armed_window(self):
+        """高危工具必须由人先 arm；未 arm 时拒绝，arm 后放行。"""
+        api_mcp._BUCKETS.clear()
+        api_mcp.register_tool("pcc.demo.danger", fn=lambda ctx, a, t: {"ok": True},
+                              scope=mcp.SCOPE_ADMIN, risk="critical")
+        router = web.Router()
+        api_mcp.register(router, self.ctx)
+        app = web.App(router, auth.AuthManager(self.db), ws_routes=[])
+
+        def rpc(token):
+            from pcc.web import Request, error_response
+            req = Request()
+            req.method = "POST"
+            req.path = req.raw_path = "/api/mcp"
+            req.query = {}
+            req.headers = {"authorization": f"Bearer {token}",
+                           "content-type": "application/json"}
+            req.client_ip = "203.0.113.5"
+            req.body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": "pcc.demo.danger",
+                                              "arguments": {}}}).encode()
+            try:
+                resp = app.handle(req)
+            except util.ApiError as e:
+                resp = error_response(e.status, e.code, e.message, e.detail)
+            body = resp.body
+            return json.loads(body.decode()) if isinstance(body, bytes) else body
+
+        first = rpc(self.admin_token)
+        self.assertIn("error", first)
+        self.assertIn("arm", first["error"]["message"])
+
+        mcp.arm(self.ctx, self.admin["id"], 5)
+        second = rpc(self.admin_token)
+        self.assertIn("result", second)
+
     def test_write_rate_limit_kicks_in(self):
         """rw 工具默认 10 次/分钟：第 11 次必须被限流（且不是 500）。"""
         api_mcp._BUCKETS.clear()

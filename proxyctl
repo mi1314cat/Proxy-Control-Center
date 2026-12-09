@@ -756,7 +756,7 @@ oplog_cmd() {
 mcp_cmd() {
   need_root
   local sub="${1:-}"; shift 2>/dev/null || true
-  [[ -n "$sub" ]] || die "用法: proxyctl mcp token create|list|revoke [--name X] [--scope ro|rw|admin] [--id ID]"
+  [[ -n "$sub" ]] || die "用法: proxyctl mcp token create|list|revoke|arm [--name X] [--scope ro|rw|admin] [--id ID] [--minutes N]"
   # 只调子命令时 ROOT/DATA 尚未被角色检测填上（set -u 下会 unbound）。
   # 按"哪个角色装了就用哪个"补齐，与服务/日志等子命令同一口径。
   if [[ ! -f "/etc/systemd/system/pcc-server.service" && ! -f "/etc/systemd/system/pcc-client.service" ]]; then

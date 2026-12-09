@@ -288,3 +288,25 @@ def latency_probe(ctx, args, token_row) -> dict:
 def proxy_list(ctx, args, token_row) -> dict:
     from . import traffic
     return {"kernel": "mihomo", "proxies": traffic.proxies()}
+
+
+def subscription_sync(ctx, args, token_row) -> dict:
+    """同步**已存在**的客户端订阅源（不允许通过本工具新增 URL）。"""
+    from . import client_sub, role as role_mod
+    if role_mod.current() != "client":
+        raise util.ApiError(403, "role_mismatch", "订阅同步只在客户端实例上执行")
+    kernels = [k for k in (args.get("kernels") or list(client_sub.KERNELS))
+               if k in client_sub.KERNELS]
+    if not kernels:
+        raise util.bad_request("kernels 里没有合法内核")
+    source_id = (args.get("source_id") or "").strip() or None
+    dry = bool(args.get("dry_run"))
+    try:
+        out = client_sub.sync(ctx.db, kernels, dry_run=dry, source_id=source_id)
+    except client_sub.CertUntrusted as e:
+        raise util.ApiError(409, "untrusted_cert", str(e),
+                            {"fingerprint": e.fingerprint, "subject": e.subject}) from None
+    except client_sub.NetworkError as e:
+        raise util.ApiError(502, "network", str(e)) from None
+    return {"ok": True, "dry_run": dry, "kernels": kernels,
+            "source_id": source_id, "result": out}

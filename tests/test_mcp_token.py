@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,6 +73,23 @@ class McpTokenTests(unittest.TestCase):
         row2, token2 = mcp.create(self.ctx, "tmp2", "ro")
         self.ctx.db.update("mcp_tokens", "id", row2["id"], {"disabled": 1})
         self.assertIsNone(mcp.verify(self.ctx, token2))
+
+    def test_arm_sets_window_and_expires(self):
+        row, _ = mcp.create(self.ctx, "danger", "admin")
+        self.assertFalse(mcp.is_armed(row))
+        out = mcp.arm(self.ctx, row["id"], 5)
+        self.assertTrue(out["ok"])
+        fresh = dict(self.ctx.db.q1("SELECT * FROM mcp_tokens WHERE id=?", (row["id"],)))
+        self.assertTrue(mcp.is_armed(fresh))
+        # 手动把窗口改到过去 → 立即失活
+        self.ctx.db.update("mcp_tokens", "id", row["id"],
+                           {"armed_until": time.time() - 1})
+        gone = dict(self.ctx.db.q1("SELECT * FROM mcp_tokens WHERE id=?", (row["id"],)))
+        self.assertFalse(mcp.is_armed(gone))
+
+    def test_arm_rejects_unknown_token(self):
+        with self.assertRaises(util.ApiError):
+            mcp.arm(self.ctx, "mcp_nope", 5)
 
     def test_list_never_exposes_plaintext(self):
         mcp.create(self.ctx, "x", "ro")
