@@ -426,6 +426,33 @@ class ConfigToolsTests(unittest.TestCase):
         finally:
             kernelcli.capabilities = old
 
+    def test_hy2_export_is_refused(self):
+        """HY2 导出的是分享链接（含凭据），MCP 一律不下发。"""
+        from pcc import kernelcli, mcp_tools
+        old = kernelcli.capabilities
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.node.export": {"supported": True}}}
+        try:
+            with self.assertRaises(util.ApiError) as cm:
+                mcp_tools.node_export(self.ctx, {"project": "hysteria2"}, self.rw)
+            self.assertIn("凭据", str(cm.exception))
+        finally:
+            kernelcli.capabilities = old
+
+    def test_validate_maps_ok_to_valid_when_kernel_has_no_valid_field(self):
+        from pcc import kernelcli, mcp_tools
+        old_c, old_call = kernelcli.capabilities, kernelcli.call
+        kernelcli.capabilities = lambda k: {"commands": {
+            "server.config.validate": {"supported": True}}}
+        kernelcli.call = lambda project, *a, **kw: {
+            "ok": True, "data": {"output": "all good"}}
+        try:
+            out = mcp_tools.config_validate(self.ctx, {"project": "hysteria2"}, self.ro)
+            self.assertTrue(out["valid"])
+            self.assertIn("all good", out["output_tail"])
+        finally:
+            kernelcli.capabilities, kernelcli.call = old_c, old_call
+
     def test_export_without_node_list_is_not_forwarded(self):
         """内核导出的是分享链接（含凭据）时，一律不下发。"""
         from pcc import kernelcli, mcp_tools
@@ -435,7 +462,7 @@ class ConfigToolsTests(unittest.TestCase):
         kernelcli.call = lambda project, *a, **kw: {
             "ok": True, "data": {"links": ["hysteria2://secret@host:443"]}}
         try:
-            out = mcp_tools.node_export(self.ctx, {"project": "hysteria2"}, self.rw)
+            out = mcp_tools.node_export(self.ctx, {"project": "mihomo"}, self.rw)
             self.assertEqual(out["count"], 0)
             self.assertEqual(out["nodes"], [])
             self.assertIn("未下发", out["note"])

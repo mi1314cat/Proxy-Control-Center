@@ -407,10 +407,14 @@ def config_validate(ctx, args, token_row) -> dict:
                 "message": e.message, "valid": False,
                 "detail": (str(getattr(e, "data", "") or ""))[:600]}
     data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
-    return {"ok": bool(doc.get("ok")), "kernel": project,
-            "valid": bool(data.get("valid")), "config": data.get("config"),
+    # 各内核的 data 字段名不完全一致（xray/mihomo/sing-box 用 valid/cmd，
+    # HY2 用 ok/output）。**valid 取"内核算出来的结论"**，没有 valid 字段就用 ok。
+    valid = bool(data["valid"]) if "valid" in data else bool(doc.get("ok"))
+    return {"ok": bool(doc.get("ok")), "kernel": project, "valid": valid,
+            "config": data.get("config"),
             "cmd": data.get("cmd"),
-            "output_tail": (data.get("output_tail") or "")[-600:],
+            "output_tail": str(data.get("output_tail") or data.get("output")
+                               or data.get("log_tail") or "")[-600:],
             "failures": data.get("failures")}
 
 
@@ -434,6 +438,12 @@ def node_export(ctx, args, token_row) -> dict:
             409, "unsupported",
             f"{project} 没有声明 server.node.export"
             + (f"（{spec.get('reason')}）" if spec.get("reason") else "（只能用原生菜单）"))
+    if project == "hysteria2":
+        # HY2 的导出产物是**分享链接**（里面就是凭据）。PCC 的 MCP 承诺"不含密钥"，
+        # 所以这里直接拒绝，而不是把链接塞进对话/日志。
+        raise util.ApiError(
+            409, "unsupported",
+            "hysteria2 的导出是分享链接（含凭据），MCP 不下发；请在内核面板里导出")
     call = ["server", "node", "export"]
     name = (args.get("name") or "").strip()
     if name:
