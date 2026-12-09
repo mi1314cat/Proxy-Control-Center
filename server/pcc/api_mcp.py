@@ -271,6 +271,16 @@ def _register_read_only_tools() -> None:
                       risk="medium", confirm=False,
                       desc="启停/重启内核（start/stop/restart；HY2 可指定 node）")
 
+    add("pcc.traffic.snapshot", T.traffic_snapshot,
+        "用量总览：mihomo 实时总量/内存/按入口聚合/活跃连接；其余内核如实说明读不到的原因",
+        risk="medium", schema={"type": "object", "properties": {
+            "kernel": {"type": "string"}}})
+    add("pcc.latency.probe", T.latency_probe,
+        "对 mihomo 的某个 proxy 测一次延迟（目标固定白名单 gstatic/github）",
+        risk="medium", schema={"type": "object", "properties": {
+            "proxy": {"type": "string"}, "target": {"type": "string"}}})
+    add("pcc.proxy.list", T.proxy_list, "mihomo 的 proxy 清单（名字/类型/可用）")
+
     add("pcc.logs.tail", T.logs_tail,
         "读某个内核的日志尾部（<=200 行；输出带不可信数据围栏）",
         risk="medium", schema={"type": "object", "properties": {

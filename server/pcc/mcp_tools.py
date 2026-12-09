@@ -261,3 +261,30 @@ def logs_tail(ctx, args, token_row) -> dict:
     except Exception as e:  # noqa: BLE001
         raise util.ApiError(500, "internal", f"读日志失败：{type(e).__name__}: {e}") from None
     return out if isinstance(out, dict) else {"log": str(out)[:8000]}
+
+
+# ---------------------------------------------------------------- 流量 / 延迟
+def traffic_snapshot(ctx, args, token_row) -> dict:
+    """四个内核的用量总览：mihomo 有真实数据，其余如实说明读不到的原因。"""
+    from . import traffic
+    kernel = (args.get("kernel") or "").strip()
+    if kernel and kernel != "mihomo":
+        return {"kernel": kernel, "supported": False,
+                "reason": "只有 mihomo 现在能零改动读到；其余内核需先改配置，见 "
+                          "handoff/design-2026-12-09/traffic-online-latency.md"}
+    if kernel == "mihomo":
+        return traffic.mihomo_snapshot()
+    return traffic.snapshot()
+
+
+def latency_probe(ctx, args, token_row) -> dict:
+    """对 mihomo 某个 proxy 做一次延迟探测（目标固定白名单，不接受任意 URL）。"""
+    from . import traffic
+    proxy = (args.get("proxy") or "DIRECT").strip()
+    target = (args.get("target") or "gstatic").strip()
+    return traffic.mihomo_delay(proxy, target)
+
+
+def proxy_list(ctx, args, token_row) -> dict:
+    from . import traffic
+    return {"kernel": "mihomo", "proxies": traffic.proxies()}
