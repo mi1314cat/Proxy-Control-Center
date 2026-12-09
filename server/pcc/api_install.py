@@ -140,7 +140,9 @@ def register(router, ctx: Ctx) -> None:
     # 预设照旧，这一组给"单独建一个特殊配置的节点"用：
     #   ① 字段表由内核自己报（PCC 不编字段、不给默认值）；
     #   ② 创建走 `kctl server node create --params`，内核仍是唯一权威。
-    @router.get("/api/nodes/schema")
+    # 注意：不能叫 /api/nodes/schema —— 会被 /api/nodes/{node_id} 当成 node_id="schema"
+    # 抢先匹配（RN 真机实测：返回 404 unknown node）。用独立前缀避开动态段。
+    @router.get("/api/node-schema")
     def node_schema_get(req: Request):
         """内核自报的建节点字段表（只读；登录用户可读，不改任何状态）。"""
         project = (req.q("project") or "").strip()

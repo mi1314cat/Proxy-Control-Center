@@ -55,7 +55,7 @@ export interface NodeSchemaPreset {
   recommended?: boolean
 }
 
-/** `GET /api/nodes/schema` 的返回（= 后端 node_schema.get()）。 */
+/** `GET /api/node-schema` 的返回（= 后端 node_schema.get()）。 */
 export interface NodeSchemaDoc {
   supported: boolean
   project: string

@@ -507,25 +507,25 @@ class ApiTests(unittest.TestCase):
         return self._request("POST", path, body=body, sid=sid or self.sid,
                              csrf=csrf or self.csrf)
 
-    # ---- GET /api/nodes/schema
+    # ---- GET /api/node-schema
     def test_schema_requires_login(self):
         with self.assertRaises(util.ApiError) as cm:
-            self._request("GET", "/api/nodes/schema?project=xray&proto=vless")
+            self._request("GET", "/api/node-schema?project=xray&proto=vless")
         self.assertEqual(cm.exception.status, 401)
 
     def test_schema_is_readable_by_any_logged_in_user(self):
-        body = self._get("/api/nodes/schema?project=xray&proto=vless").body
+        body = self._get("/api/node-schema?project=xray&proto=vless").body
         self.assertTrue(body["supported"])
         self.assertEqual(len(body["fields"]), len(SCHEMA_DATA["fields"]))
         self.assertEqual(body["presets"], SCHEMA_DATA["presets"])
         # 非 admin 也能读（只读、无副作用）
-        other = self._get("/api/nodes/schema?project=xray&proto=vless",
+        other = self._get("/api/node-schema?project=xray&proto=vless",
                           sid=self.viewer_sid).body
         self.assertTrue(other["supported"])
 
     def test_schema_rejects_unknown_project(self):
         with self.assertRaises(util.ApiError) as cm:
-            self._get("/api/nodes/schema?project=nginx&proto=vless")
+            self._get("/api/node-schema?project=nginx&proto=vless")
         self.assertEqual(cm.exception.status, 400)
 
     # ---- POST /api/nodes/create
