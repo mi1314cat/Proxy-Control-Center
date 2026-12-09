@@ -704,8 +704,15 @@ class NodeRun:
                     except Exception as e:                      # noqa: BLE001
                         start_err.append(f"{name}：{type(e).__name__}: {e}")
                         continue
-                    if str(res.get("state") or "").upper().endswith("FAILED"):
-                        start_err.append(f"{name}：{res.get('kernel_error') or '启动失败'}")
+                    # 成功的判据必须同时满足：内核说 OK **且** 亲眼看到 final_state=active。
+                    # 只看 `state` 会漏掉 ROLLED_BACK（失败已回滚）与"命令成功但实例没起来"
+                    # —— 审查员第二轮就是抓住了这个：状态码 OK 不等于在跑。
+                    st = str(res.get("state") or "").upper()
+                    final = str(res.get("final_state") or "").strip().lower()
+                    if st != "OK" or final != "active":
+                        why = res.get("kernel_error") or (
+                            f"内核状态 {st or '未知'}、单元实际 {final or '未知'}")
+                        start_err.append(f"{name}：{why}")
                     else:
                         started.append(name)
                 inst = readers.hy2_node_instances()

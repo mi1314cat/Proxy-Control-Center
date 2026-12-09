@@ -241,6 +241,13 @@ class RunStateMachineTests(unittest.TestCase):
         def fake_node_action(values):
             name = values.get("node")
             self.started_nodes.append(name)
+            mode = (getattr(self, "start_modes", {}) or {}).get(name)
+            if mode == "rolled_back":
+                return {"state": "ROLLED_BACK", "kernel_error": "配置校验失败已回滚",
+                        "final_state": "inactive", "unit": f"hysteria-server@{name}.service"}
+            if mode == "not_running":          # 命令 OK，但实例没起来
+                return {"state": "OK", "final_state": "inactive",
+                        "unit": f"hysteria-server@{name}.service"}
             if name in start_fails:
                 return {"state": "START_FAILED", "kernel_error": "systemctl 返回 failed",
                         "final_state": "failed", "unit": f"hysteria-server@{name}.service"}
@@ -354,6 +361,34 @@ class RunStateMachineTests(unittest.TestCase):
         self.assertEqual(k["state"], "failed", k)
         self.assertIn("启动失败", k["message"])
         self.assertIn("pcc-hy2", k["message"])
+
+    def test_rolled_back_start_counts_as_failure(self):
+        """内核回报 ROLLED_BACK（失败已回滚）时，不能算"已启动"。"""
+        plan = self._plan(["hysteria2"])
+        run = self.nr.NodeRun("task-6", plan, "tester")
+        nodes = {"hysteria2": [{"name": "pcc-hy2", "protocol": "hysteria2", "port": 31000}]}
+        self.start_modes = {"pcc-hy2": "rolled_back"}
+        try:
+            self._run(run, self._patch(nodes=nodes))
+        finally:
+            self.start_modes = {}
+        k = run.snapshot()["kernels"][0]
+        self.assertEqual(k["state"], "failed", k)
+        self.assertIn("启动失败", k["message"])
+
+    def test_state_ok_but_unit_inactive_still_fails(self):
+        """命令返回 OK 但单元其实没起来（final_state≠active）→ 必须判失败。"""
+        plan = self._plan(["hysteria2"])
+        run = self.nr.NodeRun("task-7", plan, "tester")
+        nodes = {"hysteria2": [{"name": "pcc-hy2", "protocol": "hysteria2", "port": 31000}]}
+        self.start_modes = {"pcc-hy2": "not_running"}
+        try:
+            self._run(run, self._patch(nodes=nodes))
+        finally:
+            self.start_modes = {}
+        k = run.snapshot()["kernels"][0]
+        self.assertEqual(k["state"], "failed", k)
+        self.assertIn("启动失败", k["message"])
 
     def test_other_kernel_next_step_has_no_fake_firewall_endpoint(self):
         """xray/mihomo/sing-box 没有放行接口 → 只给「待放行」提示，不编假按钮。"""
