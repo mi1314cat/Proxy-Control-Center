@@ -23,6 +23,10 @@ import {
   type ServiceOp, type ServiceOpResult,
 } from '../lib/serviceOps'
 import {
+  actionEffect, actionTier, TIER_META, type ActionTier,
+} from '../lib/actionTiers'
+
+import {
   Badge, Card, CardHeader, EmptyState, Field, Help, KV, PageHeader, ProjectMark,
   RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal, Progress,
   type HelpSpec,
@@ -388,7 +392,11 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
     <div className="sticky top-12 z-10 -mx-1 rounded-xl border border-line bg-surface/95 px-2.5 py-2
       shadow-sm backdrop-blur">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="pl-1 text-[10.5px] font-medium uppercase tracking-wide text-faint">常用操作</span>
+        <span className="flex items-center gap-1 pl-1 text-[10.5px] font-medium uppercase tracking-wide text-faint">
+          常用操作
+          <Help name="常用操作" what="启动 / 停止 / 重启在本页直接执行，做完回读真实状态并给提示。停止、更新内核会先弹影响预览，确认后才动。"
+            when="置灰的按钮表示当前做不到，鼠标停上去能看到原因与修法。" />
+        </span>
         <StatusPill state={installed ? status : 'n/a'} />
         <span className="text-[11px] text-muted">{installed ? (running ? '运行中' : '已停止') : '未安装'}</span>
         <span className="mx-1 h-4 w-px bg-line" />
@@ -409,7 +417,7 @@ function QuickActionBar({ role, installed, status, actions, readonly, menuHref,
             ? 'btn-ghost btn-sm'
             : disabled ? 'btn-outline btn-sm opacity-50'
               : it.primary ? 'btn-primary btn-sm'
-                : it.danger === 'stop' ? 'btn-outline btn-sm text-danger'
+                : it.danger ? 'btn-danger-outline btn-sm'
                   : 'btn-outline btn-sm'
           const title = it.reason
             || (it.id === 'menu'
@@ -705,6 +713,13 @@ export default function KernelWorkspace() {
       (a) => a.role === 'any' || a.role === currentRole)
   }, [project, currentRole, readonly])
 
+  /** 本内核的交互式动作 id（去掉 `projectId/` 前缀）——动作行据此判断
+   *  "点这一下是在网页里做完，还是要进内核自己的菜单"。 */
+  const ptySet = useMemo(
+    () => new Set([...ptyIds].filter((k) => k.startsWith(`${projectId}/`))
+      .map((k) => k.slice(projectId.length + 1))),
+    [ptyIds, projectId])
+
   const byGroup = useCallback((...groups: string[]) =>
     actions.filter((a) => groups.includes(a.group)), [actions])
 
@@ -868,6 +883,7 @@ export default function KernelWorkspace() {
   const version = core?.project_version || ''
 
   return (
+    <PtyIdsCtx.Provider value={ptySet}>
     <div className="space-y-4">
       <div className="flex items-center gap-2 text-[12px] text-muted">
         <Link to="/cores" className="btn-ghost btn-sm -ml-2"><ChevronLeft size={14} /> 内核管理</Link>
@@ -1053,8 +1069,8 @@ export default function KernelWorkspace() {
               <ServiceTab project={project} core={core} actions={serviceActions}
                 logs={logActions} readonly={readonly} onRun={runAction} />
             </AdvancedSection>
-            <AdvancedSection title="原生功能全集（清单里登记了什么就能执行什么）"
-              help={{ what: "清单里登记的全部动作。界面上找不到的入口都能在这里执行。" }}>
+            <AdvancedSection title="全部动作（日常 / 高级 / 应急：清单里登记了什么就能执行什么）"
+              help={{ what: "清单里登记的全部动作，按「日常 → 高级 → 应急」分三组。日常点一下就在网页里做完；高级会改配置、要确认；应急是内核自己的交互式菜单，默认收起。界面上找不到的入口都能在这里执行。" }}>
               <NativeTab actions={actions} readonly={readonly} onRun={runAction} />
             </AdvancedSection>
             {/* ---- HY2 客户端：原本"格格不入"的那几块，全部收进这里 ----
@@ -1122,6 +1138,7 @@ export default function KernelWorkspace() {
       <CommandModal spec={cmdSpec} onClose={() => setCmdSpec(null)} />
       <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)} />
     </div>
+    </PtyIdsCtx.Provider>
   )
 }
 
@@ -2429,17 +2446,36 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
 
 
 /* ------------------------------------------------------------------ 原生功能 */
-/** 把 manifest 里登记的全部原项目动作列出来（按 group 分组 + 搜索）。
- *  目的：原面板有什么，Web 里就能找到什么，不因为导航设计而藏功能。 */
+/** 把 manifest 里登记的全部原项目动作列出来。
+ *  目的：原面板有什么，Web 里就能找到什么，不因为导航设计而藏功能。
+ *
+ *  分区口径（2026-12 用户反馈"区域与区域之间要直观"）：
+ *    ① 日常 → ② 高级 → ③ 应急（原生菜单，默认折叠）。
+ *  分档由 `actionTier()` 按 manifest 的 risk + 是否交互式算出来，**无交互式的排前面**；
+ *  交互式动作统一收进最后一档的折叠区（它们只能进内核自己的菜单，点一下就打开它），
+ *  列表里不再和"在网页里点一下就做完"的动作混在一起。 */
 function NativeTab({ actions, readonly, onRun }:
   { actions: ActionDef[]; readonly: boolean; onRun: (a: ActionDef) => void }) {
+  const pty = usePtyIds()
   const [q, setQ] = useState('')
-  const groups = useMemo(() => {
+
+  const tiered = useMemo(() => {
     const kw = q.trim().toLowerCase()
     const list = kw
       ? actions.filter((a) => (a.id + ' ' + a.title + ' ' + (a.description || ''))
         .toLowerCase().includes(kw))
       : actions
+    const out: Record<ActionTier, ActionDef[]> = { daily: [], advanced: [], emergency: [] }
+    for (const a of list) out[actionTier(a, pty.has(a.id))].push(a)
+    return out
+  }, [actions, q, pty])
+
+  /** 档内仍按 manifest 的 group 归类：找东西时用户想的是"服务 / 配置 / 节点"。 */
+  const GROUP_LABEL: Record<string, string> = {
+    service: '服务', config: '配置', nodes: '节点', lifecycle: '安装与内核',
+    sharing: '分享', system: '诊断', pull: '订阅产物', core: '内核', other: '其它',
+  }
+  const byGroup = (list: ActionDef[]) => {
     const map = new Map<string, ActionDef[]>()
     for (const a of list) {
       const g = a.group || 'other'
@@ -2447,22 +2483,45 @@ function NativeTab({ actions, readonly, onRun }:
       map.get(g)!.push(a)
     }
     return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))
-  }, [actions, q])
-
-  const GROUP_LABEL: Record<string, string> = {
-    service: '服务', config: '配置', nodes: '节点', lifecycle: '安装与内核',
-    sharing: '分享', system: '诊断', pull: '订阅产物', core: '内核', other: '其它',
   }
+
+  const Row = ({ list }: { list: ActionDef[] }) => (
+    <div className="grid gap-1.5 sm:grid-cols-2">
+      {list.map((a) => <ActionRow key={a.id} action={a} onRun={onRun} />)}
+    </div>
+  )
+
+  const TierBlock = ({ tier, list }: { tier: ActionTier; list: ActionDef[] }) => (
+    <div className="p-3">
+      <div className="mb-2 flex flex-wrap items-baseline gap-1.5">
+        <span className="text-[12.5px] font-semibold">{TIER_META[tier].title}</span>
+        <span className="rounded bg-elevated px-1 text-[10.5px] text-muted">{list.length}</span>
+        <span className="text-[11.5px] text-muted">{TIER_META[tier].note}</span>
+      </div>
+      <div className="space-y-2.5">
+        {byGroup(list).map(([g, rows]) => (
+          <div key={g}>
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="label">{GROUP_LABEL[g] ?? g}</span>
+              <span className="text-[10.5px] text-faint">{rows.length}</span>
+            </div>
+            <Row list={rows} />
+          </div>
+        ))}
+      </div>
+    </div>
+  )
 
   if (readonly) {
     return (
       <Card>
         <EmptyState compact icon={<Wrench size={18} />} title="只读内核"
-          hint="Hysteria2 在 PCC 中不提供功能入口，请用 SSH。" />
+          hint="该项目在 PCC 里为只读，请在那台机器上用内核自己的菜单管理。" />
       </Card>
     )
   }
 
+  const total = tiered.daily.length + tiered.advanced.length + tiered.emergency.length
   return (
     <div className="space-y-3">
       <Card>
@@ -2472,34 +2531,42 @@ function NativeTab({ actions, readonly, onRun }:
             <input className="input h-8 w-64 pl-8 text-[12.5px]" placeholder="搜索原项目功能（如：证书 / DNS / 测速）"
               value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
-          <span className="text-[11px] text-faint">共 {actions.length} 项</span>
+          <span className="text-[11px] text-muted">
+            共 {actions.length} 项 · 日常 {tiered.daily.length} / 高级 {tiered.advanced.length}
+            {' '}/ 应急 {tiered.emergency.length}
+          </span>
         </Toolbar>
         <div className="divide-y divide-line">
-          {groups.length === 0 && (
-            <EmptyState compact icon={<Search size={18} />} title="没有匹配的功能" />
+          {total === 0 && (
+            <EmptyState compact icon={<Search size={18} />} title="没有匹配的功能"
+              hint="换个关键词试试；清空搜索框可以看全部。" />
           )}
-          {groups.map(([g, list]) => (
-            <div key={g} className="p-3">
-              <div className="mb-1.5 flex items-center gap-1.5">
-                <span className="label">{GROUP_LABEL[g] ?? g}</span>
-                <span className="text-[10px] text-faint">{list.length}</span>
+          {tiered.daily.length > 0 && <TierBlock tier="daily" list={tiered.daily} />}
+          {tiered.advanced.length > 0 && <TierBlock tier="advanced" list={tiered.advanced} />}
+          {/* 应急：交互式动作默认收起。它们必须在内核自己的菜单里逐项选择，
+              摆进日常列表只会让"点一下是什么"变模糊。 */}
+          {tiered.emergency.length > 0 && (
+            <details className="group">
+              <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5
+                text-[12.5px] font-semibold hover:bg-elevated [&::-webkit-details-marker]:hidden">
+                <ChevronRight size={13} className="shrink-0 text-muted" />
+                <span>{TIER_META.emergency.title}</span>
+                <span className="rounded bg-elevated px-1 text-[10.5px] font-normal text-muted">
+                  {tiered.emergency.length}
+                </span>
+                <span className="ml-auto text-[11px] font-normal text-muted">展开 / 收起</span>
+              </summary>
+              <div className="border-t border-line bg-elevated/20 px-3 py-2">
+                <div className="text-[12px] leading-relaxed text-muted" data-keep>
+                  这些是内核自己的交互式菜单项：点「打开菜单」会带上这条动作进入
+                  控制台，由你在菜单里逐步选择；PCC 不代答、也不猜参数。
+                </div>
               </div>
-              <div className="grid gap-1.5 sm:grid-cols-2">
-                {list.map((a) => (
-                  <div key={a.id} className="flex items-center justify-between gap-2 rounded-lg border border-line px-2.5 py-1.5">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[12px] font-medium">{a.title}</span>
-                        {['high', 'critical'].includes(a.risk) && <RiskBadge risk={a.risk} />}
-                      </div>
-                      <div className="truncate text-[10px] text-faint">{a.id}</div>
-                    </div>
-                    <button className="btn-outline btn-sm shrink-0" onClick={() => onRun(a)}>执行</button>
-                  </div>
-                ))}
+              <div className="border-t border-line">
+                <TierBlock tier="emergency" list={tiered.emergency} />
               </div>
-            </div>
-          ))}
+            </details>
+          )}
         </div>
       </Card>
     </div>
@@ -2813,20 +2880,39 @@ function AdvancedTab({ name, projectId, role, core, hostId, kctl, pcc, readonly,
 }
 
 /* ------------------------------------------------------------------ 动作行 */
+/** 交互式动作（清单里 `exec_kind=pty`）的 id 集合，由 `/api/pty/actions` 取。
+ *
+ *  用 context 而不是一路传参：动作行在协议 / 配置 / 服务 / 原生功能四个地方各渲染
+ *  一次，逐层加参数只要漏一处，那一处的按钮就会假装"点一下在网页里做完"。
+ *  值里只放**本内核**的动作 id（`projectId/actionId` 去掉前一半）。 */
+const PtyIdsCtx = React.createContext<ReadonlySet<string>>(new Set())
+const usePtyIds = () => React.useContext(PtyIdsCtx)
+
+/* 动作的三档语义（日常 / 高级 / 应急）与"点下去会怎样"的一句话副标题，
+   都是纯函数，放在 `lib/actionTiers.ts`：那里可以在 node 里直接跑真值测试
+   （测试会拿真实的 manifest 描述过一遍，确认用户可见文案里不会漏出开发期词汇）。 */
+/** 一条动作：标题 + 副标题（会怎样）+ 一个按钮。危险动作统一红边（`.btn-danger-outline`
+ *  + 淡红底），确认仍走既有弹窗（ActionRunner 的 requires_confirm / DangerModal），
+ *  这里不另造一套确认。 */
 function ActionRow({ action, onRun }: { action: ActionDef; onRun: (a: ActionDef) => void }) {
-  const risky = ['high', 'critical'].includes(action.risk)
+  const pty = usePtyIds()
+  const isPty = pty.has(action.id)
+  const risky = action.risk === 'high' || action.risk === 'critical'
+  const effect = actionEffect(action, isPty)
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-line px-2.5 py-1.5">
+    <div className={clsx('flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2',
+      risky ? 'border-danger/35 bg-danger-soft/20' : 'border-line')}>
       <div className="min-w-0">
-        <div className="flex items-center gap-1.5">
-          <span className="truncate text-[12px] font-medium">{action.title}</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[12.5px] font-medium">{action.title}</span>
           {risky && <RiskBadge risk={action.risk} />}
+          {isPty && <Badge tone="info">原生菜单</Badge>}
         </div>
-        <div className="truncate text-[10.5px] text-faint">{action.id}</div>
+        <div className="mt-0.5 text-[12px] leading-relaxed text-muted">{effect}</div>
       </div>
-      <button className={clsx('btn-sm shrink-0', risky ? 'btn-outline' : 'btn-outline')}
-        onClick={() => onRun(action)}>
-        执行
+      <button className={clsx('btn-sm shrink-0', risky ? 'btn-danger-outline' : 'btn-outline')}
+        onClick={() => onRun(action)} title={effect}>
+        {isPty ? '打开菜单' : '执行'}
       </button>
     </div>
   )

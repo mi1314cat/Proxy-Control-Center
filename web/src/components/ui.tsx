@@ -159,6 +159,39 @@ export function EmptyState({ icon, title, hint, action, compact }:
   )
 }
 
+/** 统一的加载态：整页 / 整卡都用它，免得每个页面自己写一遍高度与文案。
+ *  `label` 写"在等什么"（读取本机状态 / 读取隧道状态…），不写"请稍候"。 */
+export function LoadingState({ label, compact }:
+  { label: string; compact?: boolean }) {
+  return (
+    <div className={clsx('flex items-center justify-center gap-2.5 text-[12.5px] text-muted',
+      compact ? 'h-16' : 'h-40')}>
+      <Spinner /> {label}
+    </div>
+  )
+}
+
+/** 统一的"这条路上没有东西"空态：**必须**说清为什么没有 + 下一步做什么。
+ *
+ *  与 `EmptyState` 的分工：`EmptyState` 是"这一块本来就没有内容"的轻量占位
+ *  （说明收进标题旁的「?」）；`BlankState` 给用户可能以为坏了的空态
+ *  （未安装 / 没有数据 / 读不到），原因与下一步直接写在脸上。两者共用
+ *  同一套图标圈与标题排版，视觉一致，只是信息量不同。 */
+export function BlankState({ icon, title, reason, next, action, compact }:
+  { icon?: React.ReactNode; title: string; reason?: string; next?: string
+    action?: React.ReactNode; compact?: boolean }) {
+  return (
+    <div className={clsx('flex flex-col items-center justify-center gap-1.5 text-center',
+      compact ? 'px-4 py-8' : 'px-6 py-12')}>
+      {icon && <div className="mb-1 rounded-full bg-elevated p-2.5 text-faint">{icon}</div>}
+      <div className="text-[13px] font-medium">{title}</div>
+      {reason && <div className="max-w-md text-[11.5px] leading-relaxed text-muted">{reason}</div>}
+      {next && <div className="max-w-md text-[11.5px] leading-relaxed text-faint">{next}</div>}
+      {action && <div className="mt-2">{action}</div>}
+    </div>
+  )
+}
+
 /* ------------------------------------------------------------------ 表单 */
 export function Field({ label, hint, children, required }:
   // label 允许 ReactNode：表单格子旁边要能挂「说明」按钮（中继向导的每一格都有）

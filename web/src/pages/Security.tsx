@@ -5,7 +5,7 @@ import { KeyRound, RefreshCw, ShieldCheck, Search } from 'lucide-react'
 import { api, fmtTime } from '../lib/api'
 import { useStore } from '../lib/store'
 import { useTheme } from '../lib/store'
-import { Badge, Card, CardHeader, EmptyState, Field, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, EmptyState, Field, LoadingState, Spinner, useToast } from '../components/ui'
 
 export default function Security() {
   const { me } = useStore()
@@ -54,8 +54,10 @@ export default function Security() {
                 {loading ? <Spinner /> : <RefreshCw size={12} />}
               </button>
             </div>} />
-          {rows.length === 0 ? (
-            <EmptyState icon={<ShieldCheck size={18} />} title={loading ? '加载中…' : '暂无审计记录'} />
+          {rows.length === 0 && loading ? (
+            <LoadingState label="正在读取审计记录…" />
+          ) : rows.length === 0 ? (
+            <EmptyState icon={<ShieldCheck size={18} />} title="暂无审计记录" />
           ) : (
             <div className="max-h-[32rem] overflow-auto scroll-thin">
               <table className="w-full min-w-[640px]">

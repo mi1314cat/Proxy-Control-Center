@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import {
-  AlertTriangle, CheckCircle2, CircleSlash, Layers, Play, RefreshCw, XCircle,
+  AlertTriangle, CheckCircle2, CircleSlash, Layers, Play, RefreshCw, SlidersHorizontal, XCircle,
 } from 'lucide-react'
 import { api, KERNEL_LABEL, kernelFullName } from '../lib/api'
 import { protocolsOf, type NodeSchemaDoc } from '../lib/nodeSchema'
@@ -165,7 +165,6 @@ export function NodeRunPanel() {
   const [stepBusy, setStepBusy] = useState('')
   const finishedRef = useRef('')
   // 自定义建节点（单个节点）：字段表由内核自己报，PCC 不编字段
-  const [customOpen, setCustomOpen] = useState(false)
   const [customProject, setCustomProject] = useState('')
   const [customProto, setCustomProto] = useState('')
   const [customSchema, setCustomSchema] = useState<NodeSchemaDoc | null>(null)
@@ -398,236 +397,241 @@ export function NodeRunPanel() {
   const running = run?.state === 'running'
 
   return (
-    <Card>
-      <CardHeader
-        title="一键建节点"
-        subtitle="四个内核各建一套默认节点"
-        icon={<Layers size={13} />}
-        help={{
-          name: '一键建节点',
-          what: '按下面这张表的参数，为每个内核各创建一个节点，逐个执行；每个内核一行结果，成功会给出节点名与端口。',
-          when: '只想调某一个内核的节点时，去对应内核工作区的「节点」里改，别在这里重跑。',
-          risk: '会写入内核自己的配置文件；建完不会自动启动，也不会自动放行端口。',
-        }}
-        right={
-          <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>
-            <RefreshCw size={12} /> 重置默认值
-          </button>
-        }
-      />
+    <div className="space-y-3">
+      {/* 建节点有两条路，一左一右分开摆，标题先把区别写死：
+          左「预设」= 一次建一组（每个勾选的内核各一套默认组合）；
+          右「自定义」= 按内核自报的字段表建一个。 */}
+      <div className="grid items-start gap-3 xl:grid-cols-2">
+        <Card className="flex h-full flex-col">
+          <CardHeader
+            title="预设（一键）：一次建一组"
+            subtitle="勾几个内核，就各建一套默认组合"
+            icon={<Layers size={13} />}
+            help={{
+              name: '预设建节点',
+              what: '按下面这张表的参数，为每个勾选的内核各创建一套默认协议节点；逐个执行，每个内核一行结果，成功会给出节点名与端口。',
+              when: '只想给一个内核建一个特殊配置的节点，用右边的「自定义」。',
+              risk: '会写入内核自己的配置文件；建完不会自动启动，也不会自动放行端口。',
+            }}
+            right={
+              <button className="btn-ghost btn-sm" onClick={() => void load()} disabled={busy}>
+                <RefreshCw size={12} /> 重置默认值
+              </button>
+            }
+          />
 
-      {/* 表单：每项都有默认值，不改也能跑 */}
-      <div className="space-y-3 border-b border-line px-4 py-3">
-        <Field label={<>为哪些内核建节点
-          <Help name="内核选择" what="勾选的内核这次各建一套默认节点；未勾选的不动。四个内核全选就是四套。" /></>}>
-          <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-            {def.kernels.map((k) => {
-              const p = planOf(k)
-              const blockedHere = p && (p.available === false || (!p.ok && p.reason))
-              return (
-                <label key={k} className="flex cursor-pointer items-center gap-1.5 text-[12.5px]">
-                  <input type="checkbox" checked={kernels.includes(k)}
-                    onChange={() => toggleKernel(k)} />
-                  <span title={k === 'hysteria2' ? kernelFullName(k) : KERNEL_LABEL[k]}>
-                    {KERNEL_LABEL[k] ?? k}
-                  </span>
-                  {blockedHere && (
-                    <span className="text-[11px] text-warn" title={p?.reason || ''}>不可用</span>
-                  )}
-                </label>
-              )
-            })}
-          </div>
-        </Field>
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label={<>节点名前缀
-            <Help name="节点名前缀" what="节点名的前缀，用来区分不同机器上的节点；后缀由各内核按自己的命名规则拼接。" /></>}>
-            <input className="input" value={prefix} maxLength={32}
-              onChange={(e) => setPrefix(e.target.value)} placeholder="pcc" />
-          </Field>
-
-          <Field label={<>端口
-            <Help name="端口" what="自动：由各内核挑空闲端口；指定：从填的这个端口开始向下规划。" /></>}>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-1.5 text-[12.5px]">
-                <input type="radio" name="nr-port" checked={portMode === 'auto'}
-                  onChange={() => setPortMode('auto')} /> 自动挑空闲
-              </label>
-              <label className="flex items-center gap-1.5 text-[12.5px]">
-                <input type="radio" name="nr-port" checked={portMode === 'fixed'}
-                  onChange={() => setPortMode('fixed')} /> 指定
-              </label>
-              {portMode === 'fixed' && (
-                <input className="input w-24" value={fixedPort} inputMode="numeric"
-                  placeholder="30000"
-                  onChange={(e) => setFixedPort(e.target.value.replace(/\D/g, ''))} />
-              )}
+          {/* 表单：每项都有默认值，不改也能跑 */}
+          <div className="space-y-3 px-4 py-3">
+          <Field label={<>为哪些内核建节点
+            <Help name="内核选择" what="勾选的内核这次各建一套默认节点；未勾选的不动。四个内核全选就是四套。" /></>}>
+            <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+              {def.kernels.map((k) => {
+                const p = planOf(k)
+                const blockedHere = p && (p.available === false || (!p.ok && p.reason))
+                return (
+                  <label key={k} className="flex cursor-pointer items-center gap-1.5 text-[12.5px]">
+                    <input type="checkbox" checked={kernels.includes(k)}
+                      onChange={() => toggleKernel(k)} />
+                    <span title={k === 'hysteria2' ? kernelFullName(k) : KERNEL_LABEL[k]}>
+                      {KERNEL_LABEL[k] ?? k}
+                    </span>
+                    {blockedHere && (
+                      <span className="text-[11px] text-warn" title={p?.reason || ''}>不可用</span>
+                    )}
+                  </label>
+                )
+              })}
             </div>
           </Field>
 
-          <Field label={<>证书来源
-            <Help name="证书来源"
-              what="已有证书：复用本机扫描到的可信证书，不修改原件；自签：由内核自己签发。"
-              when="对外提供 TLS 类协议时不要用自签，客户端会校验失败。" /></>}>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-1.5 text-[12.5px]">
-                <input type="radio" name="nr-cert" checked={certMode === 'existing'}
-                  onChange={() => setCertMode('existing')} /> 已有证书
-                {def.certs.length === 0 && <span className="text-faint">（本机没有可用证书）</span>}
-              </label>
-              <label className="flex items-center gap-1.5 text-[12.5px]">
-                <input type="radio" name="nr-cert" checked={certMode === 'self'}
-                  onChange={() => setCertMode('self')} /> 自签
-              </label>
-            </div>
-          </Field>
-
-          <Field label={<>协议
-            <Help name="协议" what="默认组合 = 内核原生入口一次建出来的那一组协议；只有 Hysteria2 能选单一协议。"
-              when="其它三个内核的原生入口不接受协议参数，选了也会被忽略。" /></>}>
-            <select className="input" value={protocol}
-              onChange={(e) => setProtocol(e.target.value)}>
-              {protoOptions.map((p) => (
-                <option key={p} value={p}>
-                  {p === 'default' ? '默认组合（推荐）' : p}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </div>
-
-        {/* 证书：先选证书，再选用哪个域名（多 SAN 时可换） */}
-        {certMode === 'existing' ? (
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label={<>证书
-              <Help name="证书" what="下拉里是本机扫描到、且 PCC 有权限读取的证书；每行给出域名、剩余天数与 CA 是否可信。"
-                when="标灰的证书本机存在但 PCC 读不到（属主/权限），要在服务器上调整权限后才能用。" /></>}>
-              <select className="input" value={certDomain}
-                onChange={(e) => {
-                  const d = e.target.value
-                  setCertDomain(d)
-                  const c = def.certs.find((x) => x.domain === d)
-                  setCertHost(c?.sans?.[0] ?? d)
-                }}>
-                <option value="">— 选择证书 —</option>
-                {def.certs.map((c) => (
-                  <option key={c.domain} value={c.domain}>{certLine(c)}</option>
-                ))}
-                {blocked.map((b) => (
-                  <option key={`b:${b.domain}:${b.cert_path}`} value="" disabled>
-                    {b.domain || b.cert_path} · 不可用：{b.reason}
+            <Field label={<>节点名前缀
+              <Help name="节点名前缀" what="节点名的前缀，用来区分不同机器上的节点；后缀由各内核按自己的命名规则拼接。" /></>}>
+              <input className="input" value={prefix} maxLength={32}
+                onChange={(e) => setPrefix(e.target.value)} placeholder="pcc" />
+            </Field>
+
+            <Field label={<>端口
+              <Help name="端口" what="自动：由各内核挑空闲端口；指定：从填的这个端口开始向下规划。" /></>}>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-1.5 text-[12.5px]">
+                  <input type="radio" name="nr-port" checked={portMode === 'auto'}
+                    onChange={() => setPortMode('auto')} /> 自动挑空闲
+                </label>
+                <label className="flex items-center gap-1.5 text-[12.5px]">
+                  <input type="radio" name="nr-port" checked={portMode === 'fixed'}
+                    onChange={() => setPortMode('fixed')} /> 指定
+                </label>
+                {portMode === 'fixed' && (
+                  <input className="input w-24" value={fixedPort} inputMode="numeric"
+                    placeholder="30000"
+                    onChange={(e) => setFixedPort(e.target.value.replace(/\D/g, ''))} />
+                )}
+              </div>
+            </Field>
+
+            <Field label={<>证书来源
+              <Help name="证书来源"
+                what="已有证书：复用本机扫描到的可信证书，不修改原件；自签：由内核自己签发。"
+                when="对外提供 TLS 类协议时不要用自签，客户端会校验失败。" /></>}>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-1.5 text-[12.5px]">
+                  <input type="radio" name="nr-cert" checked={certMode === 'existing'}
+                    onChange={() => setCertMode('existing')} /> 已有证书
+                  {def.certs.length === 0 && <span className="text-faint">（本机没有可用证书）</span>}
+                </label>
+                <label className="flex items-center gap-1.5 text-[12.5px]">
+                  <input type="radio" name="nr-cert" checked={certMode === 'self'}
+                    onChange={() => setCertMode('self')} /> 自签
+                </label>
+              </div>
+            </Field>
+
+            <Field label={<>协议
+              <Help name="协议" what="默认组合 = 内核原生入口一次建出来的那一组协议；只有 Hysteria2 能选单一协议。"
+                when="其它三个内核的原生入口不接受协议参数，选了也会被忽略。" /></>}>
+              <select className="input" value={protocol}
+                onChange={(e) => setProtocol(e.target.value)}>
+                {protoOptions.map((p) => (
+                  <option key={p} value={p}>
+                    {p === 'default' ? '默认组合（推荐）' : p}
                   </option>
                 ))}
               </select>
             </Field>
-
-            <Field label={<>对外域名
-              <Help name="对外域名" what="这张证书覆盖的域名。多 SAN 证书可以选其中任意一个作为本节点对外使用的域名（SNI）。" /></>}>
-              <select className="input" value={certHost} disabled={!hosts.length}
-                onChange={(e) => setCertHost(e.target.value)}>
-                {!hosts.length && <option value="">先选上面的证书</option>}
-                {hosts.map((h) => <option key={h} value={h}>{h}</option>)}
-              </select>
-            </Field>
           </div>
-        ) : (
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label={<>自签域名 / CN
-              <Help name="自签域名 / CN" what="自签证书里的域名。留空则由内核用它自己的默认伪装域名。"
-                when="只有 Hysteria2 的自签接受外部域名；其它三个内核自签时用它们各自的默认值。" /></>}>
-              <input className="input" value={certCn} maxLength={253}
-                placeholder="留空用内核默认（如 bing.com）"
-                onChange={(e) => setCertCn(e.target.value.trim())} />
-            </Field>
-          </div>
-        )}
 
-        {singleKernel && (
-          <div className="text-[11px] leading-relaxed text-muted">
-            <b className="text-ink">{KERNEL_LABEL[singleKernel] ?? singleKernel}</b>
-            {' '}默认组合：{meta(singleKernel).combo.join('、') || '—'}
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button className="btn-primary btn-sm" onClick={() => void start()}
-            disabled={busy || !kernels.length || running}>
-            {busy || running ? <Spinner /> : <Play size={13} />}
-            {running ? ' 创建中…' : ' 一键创建'}
-          </button>
-          <button className="btn-outline btn-sm" onClick={() => void doPreview()}
-            disabled={previewing || !kernels.length}>
-            {previewing ? <Spinner /> : null} 预览（不改任何东西）
-          </button>
-        </div>
-        <div className="text-[11px] leading-relaxed text-faint">
-          这一步会**建节点**；Hysteria2 建完由 PCC 调用内核自己的启动命令并设为开机自启，
-          随后回读实例的真实状态（启动失败会在结果里写明原因）。其余三个内核跑的是各自的
-          原生全协议入口，启动与端口放行以内核输出为准；本机没有主机防火墙时只做如实说明，
-          不会假装执行放行。
-        </div>
-
-        {/* 预览：端口 / 节点名 / 协议 / 每核入口 */}
-        {preview && (
-          <div className="rounded-lg border border-line">
-            <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-[11.5px]">
-              <b className="text-ink">预览</b>
-              <span className="text-muted">
-                基础端口 {preview.base_port ?? '—'}
-                {' · '}证书 {preview.cert_domain || preview.cert_cn || '自签（内核默认域名）'}
-              </span>
-              <button className="btn-ghost btn-sm ml-auto" onClick={() => setPreview(null)}>收起</button>
-            </div>
-            <div className="overflow-x-auto px-3 py-2">
-              <table className="table text-[11.5px]">
-                <thead>
-                  <tr><th>内核</th><th>协议</th><th>节点名</th><th>端口</th><th>结论</th></tr>
-                </thead>
-                <tbody>
-                  {preview.kernels.map((k) => (
-                    <tr key={k.kernel}>
-                      <td>{KERNEL_LABEL[k.kernel] ?? k.kernel}</td>
-                      <td className="font-mono">{k.protocol || '—'}</td>
-                      <td className="font-mono">{k.node_name || '—'}</td>
-                      <td className="tabular-nums">{k.port_start
-                        ? (k.port_end && k.port_end !== k.port_start
-                          ? `${k.port_start}-${k.port_end}` : k.port_start)
-                        : '—'}</td>
-                      <td className={clsx(k.ok ? 'text-ok' : 'text-warn')}>
-                        {k.ok ? '可执行' : (k.reason || '不可执行')}
-                      </td>
-                    </tr>
+          {/* 证书：先选证书，再选用哪个域名（多 SAN 时可换） */}
+          {certMode === 'existing' ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={<>证书
+                <Help name="证书" what="下拉里是本机扫描到、且 PCC 有权限读取的证书；每行给出域名、剩余天数与 CA 是否可信。"
+                  when="标灰的证书本机存在但 PCC 读不到（属主/权限），要在服务器上调整权限后才能用。" /></>}>
+                <select className="input" value={certDomain}
+                  onChange={(e) => {
+                    const d = e.target.value
+                    setCertDomain(d)
+                    const c = def.certs.find((x) => x.domain === d)
+                    setCertHost(c?.sans?.[0] ?? d)
+                  }}>
+                  <option value="">— 选择证书 —</option>
+                  {def.certs.map((c) => (
+                    <option key={c.domain} value={c.domain}>{certLine(c)}</option>
                   ))}
-                </tbody>
-              </table>
+                  {blocked.map((b) => (
+                    <option key={`b:${b.domain}:${b.cert_path}`} value="" disabled>
+                      {b.domain || b.cert_path} · 不可用：{b.reason}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+
+              <Field label={<>对外域名
+                <Help name="对外域名" what="这张证书覆盖的域名。多 SAN 证书可以选其中任意一个作为本节点对外使用的域名（SNI）。" /></>}>
+                <select className="input" value={certHost} disabled={!hosts.length}
+                  onChange={(e) => setCertHost(e.target.value)}>
+                  {!hosts.length && <option value="">先选上面的证书</option>}
+                  {hosts.map((h) => <option key={h} value={h}>{h}</option>)}
+                </select>
+              </Field>
             </div>
-            {!!(preview.warnings ?? []).length && (
-              <div className="space-y-0.5 border-t border-line px-3 py-2">
-                {(preview.warnings ?? []).map((w, i) => (
-                  <div key={i} className="text-[10.5px] leading-relaxed text-warn">· {w}</div>
-                ))}
-              </div>
-            )}
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={<>自签域名 / CN
+                <Help name="自签域名 / CN" what="自签证书里的域名。留空则由内核用它自己的默认伪装域名。"
+                  when="只有 Hysteria2 的自签接受外部域名；其它三个内核自签时用它们各自的默认值。" /></>}>
+                <input className="input" value={certCn} maxLength={253}
+                  placeholder="留空用内核默认（如 bing.com）"
+                  onChange={(e) => setCertCn(e.target.value.trim())} />
+              </Field>
+            </div>
+          )}
+
+          {singleKernel && (
+            <div className="text-[11px] leading-relaxed text-muted">
+              <b className="text-ink">{KERNEL_LABEL[singleKernel] ?? singleKernel}</b>
+              {' '}默认组合：{meta(singleKernel).combo.join('、') || '—'}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button className="btn-primary btn-sm" onClick={() => void start()}
+              disabled={busy || !kernels.length || running}>
+              {busy || running ? <Spinner /> : <Play size={13} />}
+              {running ? ' 创建中…' : ' 一键创建'}
+            </button>
+            <button className="btn-outline btn-sm" onClick={() => void doPreview()}
+              disabled={previewing || !kernels.length}>
+              {previewing ? <Spinner /> : null} 预览（不改任何东西）
+            </button>
           </div>
-        )}
-      </div>
+          {/* data-keep：这是"点下去到底会做什么"的关键告知，必须当场看见，不能收进「?」 */}
+          <div data-keep className="text-[11px] leading-relaxed text-faint">
+            这一步会**建节点**；Hysteria2 建完由 PCC 调用内核自己的启动命令并设为开机自启，
+            随后回读实例的真实状态（启动失败会在结果里写明原因）。其余三个内核跑的是各自的
+            原生全协议入口，启动与端口放行以内核输出为准；本机没有主机防火墙时只做如实说明，
+            不会假装执行放行。
+          </div>
 
-      {/* 自定义建节点：预设照旧，这里单独建一个特殊配置的节点（字段表来自内核） */}
-      <div className="space-y-3 border-t border-line px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[13px] font-semibold text-ink">自定义建节点</span>
-          <span className="text-[11px] text-muted">
-            按内核自报的字段表填一张表，单独建一个节点
-          </span>
-          <button className="btn-ghost btn-sm ml-auto"
-            onClick={() => setCustomOpen((v) => !v)}>
-            {customOpen ? '收起' : '展开'}
-          </button>
-        </div>
+          {/* 预览：端口 / 节点名 / 协议 / 每核入口 */}
+          {preview && (
+            <div className="rounded-lg border border-line">
+              <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-[11.5px]">
+                <b className="text-ink">预览</b>
+                <span className="text-muted">
+                  基础端口 {preview.base_port ?? '—'}
+                  {' · '}证书 {preview.cert_domain || preview.cert_cn || '自签（内核默认域名）'}
+                </span>
+                <button className="btn-ghost btn-sm ml-auto" onClick={() => setPreview(null)}>收起</button>
+              </div>
+              <div className="overflow-x-auto px-3 py-2">
+                <table className="table text-[11.5px]">
+                  <thead>
+                    <tr><th>内核</th><th>协议</th><th>节点名</th><th>端口</th><th>结论</th></tr>
+                  </thead>
+                  <tbody>
+                    {preview.kernels.map((k) => (
+                      <tr key={k.kernel}>
+                        <td>{KERNEL_LABEL[k.kernel] ?? k.kernel}</td>
+                        <td className="font-mono">{k.protocol || '—'}</td>
+                        <td className="font-mono">{k.node_name || '—'}</td>
+                        <td className="tabular-nums">{k.port_start
+                          ? (k.port_end && k.port_end !== k.port_start
+                            ? `${k.port_start}-${k.port_end}` : k.port_start)
+                          : '—'}</td>
+                        <td className={clsx(k.ok ? 'text-ok' : 'text-warn')}>
+                          {k.ok ? '可执行' : (k.reason || '不可执行')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {!!(preview.warnings ?? []).length && (
+                <div className="space-y-0.5 border-t border-line px-3 py-2">
+                  {(preview.warnings ?? []).map((w, i) => (
+                    <div key={i} className="text-[10.5px] leading-relaxed text-warn">· {w}</div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          </div>
+        </Card>
 
-        {customOpen && (
-          <>
+        {/* 自定义建节点：按内核自报的字段表建**一个**节点（左边那栏管"一组"）。 */}
+        <Card className="flex h-full flex-col">
+          <CardHeader
+            title="自定义：按字段建一个"
+            subtitle="字段表由内核自报，逐项填一个节点"
+            icon={<SlidersHorizontal size={13} />}
+            help={{
+              name: '自定义建节点',
+              what: '选内核与协议，按内核自己报出来的字段表填一张表，只建一个节点。字段、枚举与默认值全部来自内核。',
+              when: '要一次给多个内核各建一套默认组合，用左边的「预设」。',
+            }}
+          />
+          <div className="space-y-3 px-4 py-3">
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="内核">
                 <select className="input" value={customProject}
@@ -660,9 +664,6 @@ export function NodeRunPanel() {
                 disabled={schemaBusy || !customProject || !customProto}>
                 {schemaBusy ? <Spinner /> : null} 读取字段表
               </button>
-              <span className="text-[10.5px] leading-relaxed text-faint">
-                字段、枚举、默认值都来自内核；PCC 不另存一份，也不替内核编。
-              </span>
             </div>
 
             {schemaError && (
@@ -689,13 +690,13 @@ export function NodeRunPanel() {
                 </span>
               </div>
             )}
-          </>
-        )}
+          </div>
+        </Card>
       </div>
 
-      {/* 汇总 + 每核一行 */}
+      {/* 汇总 + 每核一行：两条路写的是同一批内核配置，结果统一在底部一行一行给 */}
       {run && (
-        <>
+        <Card className="overflow-hidden">
           <div className={clsx('flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5',
             run.state === 'running' ? 'bg-accent-soft/20'
               : run.summary.failed ? 'bg-danger-soft/20' : 'bg-ok-soft/30')}>
@@ -839,16 +840,16 @@ export function NodeRunPanel() {
               )
             })}
           </div>
-        </>
+        </Card>
       )}
 
       {!run && (
-        <div className="flex items-start gap-1.5 px-4 py-2.5 text-[10.5px] leading-relaxed text-faint">
+        <div className="flex items-start gap-1.5 rounded-xl border border-line px-4 py-2.5 text-[10.5px] leading-relaxed text-faint">
           <AlertTriangle size={11} className="mt-0.5 shrink-0" />
           建节点调用各内核自己的入口脚本，PCC 不生成配置文件、不改证书、不开端口、不启服务。
         </div>
       )}
-    </Card>
+    </div>
   )
 }
 

@@ -9,7 +9,7 @@ import { api, fmtBytes, fmtTime, timeAgo, type TaskRow } from '../lib/api'
 import { withBase } from '../lib/base'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, EmptyState, Help, KV, Modal, PageHeader, Progress,
+  Badge, Card, CardHeader, EmptyState, Help, KV, LoadingState, Modal, PageHeader, Progress,
   ProjectMark, Spinner, StatusPill, Tabs, useToast,
 } from '../components/ui'
 import { TaskDrawer } from '../components/ActionRunner'
@@ -141,8 +141,10 @@ function TasksPanel() {
       </Card>
 
       <Card>
-        {rows.length === 0 ? (
-          <EmptyState icon={<ListChecks size={18} />} title={loading ? '加载中…' : '没有任务'}
+        {loading && rows.length === 0 ? (
+          <LoadingState label="正在读取任务…" />
+        ) : rows.length === 0 ? (
+          <EmptyState icon={<ListChecks size={18} />} title="没有任务"
             hint="所有安装、更新、节点创建与分享操作都会记录在这里。" />
         ) : (
           <div className="table-wrap">
@@ -358,9 +360,11 @@ function OplogPanel() {
       </Card>
 
       <Card>
-        {!data || data.items.length === 0 ? (
+        {loading && (!data || data.items.length === 0) ? (
+          <LoadingState label="正在读取操作日志…" />
+        ) : !data || data.items.length === 0 ? (
           <EmptyState icon={<FileText size={18} />}
-            title={loading ? '加载中…' : '没有匹配的操作日志'}
+            title="没有匹配的操作日志"
             hint="这里的每一行都来自真实的 tasks / audit 记录（参数已脱敏）。" />
         ) : (
           <div className="table-wrap">
@@ -602,9 +606,11 @@ function InstallLogsPanel() {
             {loading ? <Spinner /> : <RefreshCw size={13} />} 刷新
           </button>
         </div>
-        {items.length === 0 ? (
+        {loading && items.length === 0 ? (
+          <LoadingState label="正在读取安装/更新日志…" />
+        ) : items.length === 0 ? (
           <EmptyState icon={<FileText size={18} />}
-            title={loading ? '加载中…' : '还没有安装/更新日志'}
+            title="还没有安装/更新日志"
             hint="下一次用 install.sh 安装或更新（--mode update）就会生成，失败也会有。" />
         ) : (
           <div className="table-wrap">

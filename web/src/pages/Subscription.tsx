@@ -6,7 +6,7 @@ import {
 import clsx from 'clsx'
 import { api, fmtTime, KERNELS, KERNEL_LABEL, type ChannelStatus, type SubscriptionRow } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, Modal, PageHeader, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, LoadingState, Modal, PageHeader, Spinner, useToast } from '../components/ui'
 import ClientSubPanel from './ClientSubPanel'
 
 const STATE_LABEL: Record<string, string> = {
@@ -72,7 +72,7 @@ export default function Subscription() {
   }
 
   if (loading) {
-    return <div className="flex h-40 items-center justify-center gap-3 text-sm text-muted"><Spinner /> 加载订阅…</div>
+    return <LoadingState label="正在读取订阅…" />
   }
 
   return (

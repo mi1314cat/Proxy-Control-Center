@@ -302,6 +302,7 @@ class ManifestTests(unittest.TestCase):
             "tunnel.restart": "argv", "tunnel.sync": "argv",
             "tunnel.domain": "argv", "tunnel.status": "argv",
             "tunnel.journal": "argv", "tunnel.rollback": "argv",
+            "argo.install": "argv", "argo.uninstall": "argv",
             "panel.open": "pty", "system.ping": "builtin", "system.diag": "builtin",
         }
         got = {a.id: a.exec.get("kind") for a in self.proj.actions()}
@@ -310,6 +311,8 @@ class ManifestTests(unittest.TestCase):
             if a.exec.get("kind") != "argv":
                 continue
             # kctl 是唯一入口，落点来自安装根；每个 argv 动作都以 --json 结尾
+            if a.id.startswith("argo.install") or a.id.startswith("argo.uninstall"):
+                continue          # 这两个走 install.sh，不是 kctl
             self.assertEqual(a.exec["program"], "{_install_dir}/kctl.sh")
             self.assertEqual(a.exec["args"][-1], "--json",
                              f"{a.id} 的 argv 必须以 --json 结尾")

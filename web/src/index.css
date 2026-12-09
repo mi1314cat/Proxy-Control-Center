@@ -157,6 +157,13 @@
   }
   .btn-ghost { @apply btn text-muted hover:bg-elevated hover:text-ink; }
   .btn-danger { @apply btn bg-danger text-white hover:bg-danger/90; }
+  /* 危险动作（risk high / critical）在列表里的统一外观：红边 + 白底 + 红字。
+     确认仍然只有一个弹窗（ActionRunner 的 requires_confirm / DangerModal），
+     这里只负责"一眼看出这条会动真东西"，不另造确认。 */
+  .btn-danger-outline {
+    @apply btn border border-danger/45 bg-surface text-danger hover:bg-danger-soft
+           hover:border-danger/70;
+  }
 
   .focus-ring {
     @apply outline-none focus-visible:ring-2 focus-visible:ring-accent/35

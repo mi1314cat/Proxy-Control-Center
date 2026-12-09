@@ -12,7 +12,8 @@ import {
 import { consoleUrl, menuTarget } from '../lib/consoleNav'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, PageHeader, ProjectMark, Spinner, StatCard, StatusPill,
+  Badge, BlankState, Card, CardHeader, LoadingState, PageHeader, ProjectMark, SectionTitle,
+  Spinner, StatCard, StatusPill,
 } from '../components/ui'
 
 interface ActivityItem {
@@ -56,8 +57,10 @@ function TrafficCard() {
   const ok = rows.filter((r) => r.supported)
   return (
     <Card>
-      <CardHeader title="用量" icon={<Activity size={13} />} dense
-        subtitle={ok.length ? `${ok.length} 个内核可读` : '暂无可读内核'} />
+      <CardHeader title="各内核读数" icon={<Activity size={13} />} dense
+        subtitle={ok.length
+          ? `${ok.length} / ${rows.length} 个内核可读`
+          : (rows.length ? '0 个可读（原因见每行）' : '等待读数…')} />
       {err && <div className="px-4 py-3 text-[11.5px] text-danger">{err}</div>}
       <div className="divide-y divide-line">
         {rows.map((r) => (
@@ -76,7 +79,7 @@ function TrafficCard() {
           </div>
         ))}
         {!rows.length && !err && (
-          <div className="px-4 py-4 text-center text-[11.5px] text-faint">正在读取…</div>
+          <LoadingState compact label="读取流量读数…" />
         )}
       </div>
     </Card>
@@ -114,11 +117,7 @@ export default function Dashboard() {
   }, [load])
 
   if (!data && !err) {
-    return (
-      <div className="flex h-64 items-center justify-center gap-2.5 text-[13px] text-muted">
-        <Spinner /> 正在读取本机状态…
-      </div>
-    )
+    return <LoadingState label="正在读取本机状态…" />
   }
 
   const isServer = role === 'server'
@@ -154,66 +153,66 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* ---------- 服务器资源 ---------- */}
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-        <StatCard label="CPU" icon={<Cpu size={14} />}
-          value={r?.cpu != null ? r.cpu.toFixed(1) : '—'} unit="%"
-          sub={`${r?.cpu_count ?? '?'} 核 · load ${r?.load1 ?? '—'}`}
-          ratio={r?.cpu} />
-        <StatCard label="内存" icon={<MemoryStick size={14} />}
-          value={r?.mem != null ? r.mem.toFixed(1) : '—'} unit="%"
-          sub={r?.mem_used_mb != null
-            ? `${(r.mem_used_mb / 1024).toFixed(1)} / ${((r.mem_total_mb ?? 0) / 1024).toFixed(1)} GiB`
-            : '未采集'}
-          ratio={r?.mem} />
-        <StatCard label="磁盘" icon={<HardDrive size={14} />}
-          value={r?.disk != null ? r.disk.toFixed(1) : '—'} unit="%"
-          sub={`${r?.disk_used_gb ?? '—'} / ${r?.disk_total_gb ?? '—'} GB`}
-          ratio={r?.disk} />
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <div className="text-[11.5px] font-medium text-muted">网络</div>
-            <Activity size={14} className="text-faint" />
-          </div>
-          <div className="mt-2 space-y-1 text-[12.5px] tabular-nums">
+      {/* ---------- 状态：本机资源 + 四个内核 ---------- */}
+      <section className="space-y-3">
+        <SectionTitle
+          right={<Link to="/cores" className="btn-ghost btn-sm">管理内核 <ChevronRight size={13} /></Link>}
+          help={{ what: '本机 CPU / 内存 / 磁盘 / 网络与运行时间，以及四个内核的安装与运行状态。' }}>
+          状态
+        </SectionTitle>
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+          <StatCard label="CPU" icon={<Cpu size={14} />}
+            value={r?.cpu != null ? r.cpu.toFixed(1) : '—'} unit="%"
+            sub={`${r?.cpu_count ?? '?'} 核 · load ${r?.load1 ?? '—'}`}
+            ratio={r?.cpu} />
+          <StatCard label="内存" icon={<MemoryStick size={14} />}
+            value={r?.mem != null ? r.mem.toFixed(1) : '—'} unit="%"
+            sub={r?.mem_used_mb != null
+              ? `${(r.mem_used_mb / 1024).toFixed(1)} / ${((r.mem_total_mb ?? 0) / 1024).toFixed(1)} GiB`
+              : '未采集'}
+            ratio={r?.mem} />
+          <StatCard label="磁盘" icon={<HardDrive size={14} />}
+            value={r?.disk != null ? r.disk.toFixed(1) : '—'} unit="%"
+            sub={`${r?.disk_used_gb ?? '—'} / ${r?.disk_total_gb ?? '—'} GB`}
+            ratio={r?.disk} />
+          <Card className="p-4">
             <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-muted"><ArrowDown size={11} /> 下行</span>
-              <span className="font-medium">{r?.net_rx_rate != null ? `${fmtBytes(r.net_rx_rate)}/s` : '—'}</span>
+              <div className="text-[11.5px] font-medium text-muted">网络</div>
+              <Activity size={14} className="text-faint" />
             </div>
+            <div className="mt-2 space-y-1 text-[12.5px] tabular-nums">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1 text-muted"><ArrowDown size={11} /> 下行</span>
+                <span className="font-medium">{r?.net_rx_rate != null ? `${fmtBytes(r.net_rx_rate)}/s` : '—'}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1 text-muted"><ArrowUp size={11} /> 上行</span>
+                <span className="font-medium">{r?.net_tx_rate != null ? `${fmtBytes(r.net_tx_rate)}/s` : '—'}</span>
+              </div>
+            </div>
+            <div className="mt-2 text-[10.5px] text-faint tabular-nums">
+              ↓{fmtBytes(r?.net_rx)} · ↑{fmtBytes(r?.net_tx)}
+            </div>
+          </Card>
+          <Card className="p-4">
             <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-muted"><ArrowUp size={11} /> 上行</span>
-              <span className="font-medium">{r?.net_tx_rate != null ? `${fmtBytes(r.net_tx_rate)}/s` : '—'}</span>
+              <div className="text-[11.5px] font-medium text-muted">运行时间</div>
+              <Timer size={14} className="text-faint" />
             </div>
-          </div>
-          <div className="mt-2 text-[10.5px] text-faint tabular-nums">
-            ↓{fmtBytes(r?.net_rx)} · ↑{fmtBytes(r?.net_tx)}
-          </div>
-        </Card>
-        <Card className="p-4">
-          <div className="flex items-center justify-between">
-            <div className="text-[11.5px] font-medium text-muted">运行时间</div>
-            <Timer size={14} className="text-faint" />
-          </div>
-          <div className="mt-2 text-[18px] font-semibold leading-tight tracking-tight">
-            {fmtDuration(r?.uptime)}
-          </div>
-          <div className="mt-1.5 text-[10.5px] text-faint">
-            load {r?.load1 ?? '—'} / {r?.load5 ?? '—'} / {r?.load15 ?? '—'}
-          </div>
-          {r?.swap_total_mb ? (
+            <div className="mt-2 text-[18px] font-semibold leading-tight tracking-tight">
+              {fmtDuration(r?.uptime)}
+            </div>
             <div className="mt-1.5 text-[10.5px] text-faint">
-              swap {r.swap_used_mb} / {r.swap_total_mb} MB
+              load {r?.load1 ?? '—'} / {r?.load5 ?? '—'} / {r?.load15 ?? '—'}
             </div>
-          ) : null}
-        </Card>
-      </section>
-
-      {/* ---------- 内核状态 ---------- */}
-      <section>
-        <div className="mb-2.5 flex items-center justify-between">
-          <h2>内核状态</h2>
-          <Link to="/cores" className="btn-ghost btn-sm">管理内核 <ChevronRight size={13} /></Link>
+            {r?.swap_total_mb ? (
+              <div className="mt-1.5 text-[10.5px] text-faint">
+                swap {r.swap_used_mb} / {r.swap_total_mb} MB
+              </div>
+            ) : null}
+          </Card>
         </div>
+
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {MANAGED.map((k) => (
             <KernelStatusCard key={k} kernel={k} core={byKernel.get(k)} />
@@ -223,52 +222,43 @@ export default function Dashboard() {
         </div>
       </section>
 
-      {/* ---------- 隧道（Argo）：非内核项目，单独一段 ---------- */}
-      <section>
-        <div className="mb-2.5 flex items-center justify-between">
-          <h2>隧道</h2>
-          <Link to={consoleUrl(menuTarget(data?.host.id || 'local', 'argo', 'server'))}
-            className="btn-ghost btn-sm">
-            在控制台里操作 <ChevronRight size={13} />
-          </Link>
-        </div>
-        <TunnelCard hostId={data?.host.id} />
-      </section>
-
-      {/* ---------- 快捷操作 ---------- */}
-      <section>
-        <div className="mb-2.5"><h2>快捷操作</h2></div>
-        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-          {isServer && can('batch.deploy') && (
-            <QuickAction to="/deploy" icon={<Rocket size={16} />} title="一键全协议部署"
-              desc="一个基础端口 + 已有证书" tone="accent" />
-          )}
-          <QuickAction to="/cores" icon={<Boxes size={16} />} title="内核管理"
-            desc={isServer ? 'Xray / Mihomo / Sing-box' : '三个客户端内核'} />
-          <QuickAction to="/subscription" icon={<Link2 size={16} />}
-            title={isServer ? '统一订阅' : '订阅管理'}
-            desc={isServer ? '一条链接管理四个通道' : '同步全部或单个内核'} />
-          {isServer && can('share.manage') && (
-            <QuickAction to="/sharing" icon={<Share2 size={16} />} title="分享管理"
-              desc="独立分享服务（只读索引）" />
-          )}
-          <QuickAction to="/console" icon={<TerminalSquare size={16} />} title="原生菜单 / 控制台"
-            desc="复杂操作用真实命令行" />
-        </div>
-      </section>
-
-      {/* ---------- 用量 ---------- */}
-      <section>
+      {/* ---------- 用量：各内核自报的读数 ---------- */}
+      <section className="space-y-3">
+        <SectionTitle
+          help={{ what: '各内核自报的上下行流量、内存与活跃连接。哪个内核读不到，就在那一行写清原因。' }}>
+          用量
+        </SectionTitle>
         <TrafficCard />
       </section>
 
-      {/* ---------- 告警与异常 ---------- */}
-      <section className="grid gap-3 lg:grid-cols-2">
+      {/* ---------- 隧道（Argo）：非内核项目，单独一段 ---------- */}
+      <section className="space-y-3">
+        <SectionTitle
+          right={
+            <Link to={consoleUrl(menuTarget(data?.host.id || 'local', 'argo', 'server'))}
+              className="btn-ghost btn-sm">
+              在控制台里操作 <ChevronRight size={13} />
+            </Link>
+          }
+          help={{ what: 'Argo 隧道：给本机加一条公网入口。它不是代理内核，装它不会生成任何节点。' }}>
+          隧道
+        </SectionTitle>
+        <TunnelCard hostId={data?.host.id} />
+      </section>
+
+      {/* ---------- 告警 ---------- */}
+      <section className="space-y-3">
+        <SectionTitle
+          help={{ what: '采集时发现、需要你处理的事（内核异常 / 证书到期 / 隧道失败）。为空就是没有。' }}>
+          告警
+        </SectionTitle>
         <Card>
           <CardHeader title="告警" icon={<AlertTriangle size={13} />} dense
-            subtitle={alerts.length ? `${alerts.length} 项` : '无异常'} />
+            subtitle={alerts.length ? `${alerts.length} 项需要处理` : '无异常'} />
           {alerts.length === 0 ? (
-            <div className="px-4 py-6 text-center text-[12px] text-faint">一切正常</div>
+            <BlankState compact icon={<AlertTriangle size={18} />} title="没有需要处理的告警"
+              reason="最近一次采集没有发现异常：内核服务、证书与隧道都在正常范围。"
+              next="有新告警时这里会立刻出现，并标明是哪一个内核或哪一项。" />
           ) : (
             <div className="space-y-1.5 p-3">
               {alerts.slice(0, 5).map((a, i) => (
@@ -284,14 +274,24 @@ export default function Dashboard() {
             </div>
           )}
         </Card>
+      </section>
+
+      {/* ---------- 活动 ---------- */}
+      <section className="space-y-3">
+        <SectionTitle
+          right={<Link to="/operations" className="btn-ghost btn-sm">全部记录 <ChevronRight size={13} /></Link>}
+          help={{ what: '最近做过的操作：安装、更新内核、建节点、分享与审计。完整的在运维中心。' }}>
+          活动
+        </SectionTitle>
         <Card>
           <CardHeader title="最近活动" icon={<Activity size={13} />} dense
-            subtitle={feed.length ? `${feed.length} 条` : '暂无记录'}
-            right={<Link to="/operations" className="btn-ghost btn-sm">全部</Link>} />
+            subtitle={feed.length ? `${feed.length} 条` : '暂无记录'} />
           {feed.length === 0 ? (
-            <div className="px-4 py-6 text-center text-[12px] text-faint">
-              {errors.length ? '暂无活动记录' : '还没有操作记录'}
-            </div>
+            <BlankState compact icon={<Activity size={18} />} title="还没有操作记录"
+              reason={errors.length
+                ? '活动流这次没读到，页面顶部已列出读取失败的原因。'
+                : '这台机器上还没做过安装、更新、建节点或分享，所以这里没有记录。'}
+              next="做过一次操作就会出现在这里；也可以去「运维中心」看完整审计。" />
           ) : (
             <div className="max-h-[300px] divide-y divide-line overflow-auto">
               {feed.slice(0, 8).map((it) => (
@@ -316,6 +316,33 @@ export default function Dashboard() {
           )}
         </Card>
       </section>
+
+      {/* ---------- 更多入口：其余页面的跳转（默认收起，不占版面） ---------- */}
+      <details className="card overflow-hidden">
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5
+          text-[13px] font-semibold hover:bg-elevated [&::-webkit-details-marker]:hidden">
+          <ChevronRight size={13} className="shrink-0 text-muted" />
+          <span>更多入口</span>
+          <span className="ml-auto text-[11px] font-normal text-muted">展开 / 收起</span>
+        </summary>
+        <div className="grid gap-2 border-t border-line p-3 sm:grid-cols-2 xl:grid-cols-4">
+          {isServer && can('batch.deploy') && (
+            <QuickAction to="/deploy" icon={<Rocket size={16} />} title="一键全协议部署"
+              desc="一个基础端口 + 已有证书" tone="accent" />
+          )}
+          <QuickAction to="/cores" icon={<Boxes size={16} />} title="内核管理"
+            desc={isServer ? 'Xray / Mihomo / Sing-box / Hysteria2' : '四个客户端内核'} />
+          <QuickAction to="/subscription" icon={<Link2 size={16} />}
+            title={isServer ? '统一订阅' : '订阅管理'}
+            desc={isServer ? '一条链接管理四个通道' : '同步全部或单个内核'} />
+          {isServer && can('share.manage') && (
+            <QuickAction to="/sharing" icon={<Share2 size={16} />} title="分享管理"
+              desc="独立分享服务（只读索引）" />
+          )}
+          <QuickAction to="/console" icon={<TerminalSquare size={16} />} title="原生菜单 / 控制台"
+            desc="复杂操作用真实命令行" />
+        </div>
+      </details>
     </div>
   )
 }
@@ -358,8 +385,8 @@ function TunnelCard({ hostId }: { hostId?: string }) {
   }
   if (!t) {
     return (
-      <div className="card flex h-24 items-center justify-center gap-2 text-[12px] text-muted">
-        <Spinner /> 正在读取隧道状态…
+      <div className="card">
+        <LoadingState compact label="正在读取隧道状态…" />
       </div>
     )
   }
@@ -389,7 +416,7 @@ function TunnelCard({ hostId }: { hostId?: string }) {
             {t.mode ? <Badge tone="info">{t.mode}</Badge> : null}
             {t.stale ? <Badge tone="warn" dot>域名可能已失效</Badge> : null}
           </div>
-          <div className="mt-0.5 truncate font-mono text-[10.5px] text-faint">
+          <div data-keep className="mt-0.5 truncate font-mono text-[10.5px] text-faint">
             {t.installed ? (t.domain || '域名未出') : '这台机器没有 Argo（未安装）'}
           </div>
         </div>
@@ -400,7 +427,7 @@ function TunnelCard({ hostId }: { hostId?: string }) {
       </div>
 
       {!t.installed && (
-        <div className="mt-2 rounded-md border border-line bg-elevated px-2 py-1.5 text-[11px] leading-relaxed text-muted">
+        <div data-keep className="mt-2 rounded-md border border-line bg-elevated px-2 py-1.5 text-[11px] leading-relaxed text-muted">
           {t.reason || 'Argo 未安装'}。隧道不是代理内核：装它不会生成任何节点，
           只提供一条公网入口；装完在「原生菜单 / 控制台」里启动并同步订阅。
         </div>
@@ -442,7 +469,7 @@ function TunnelCard({ hostId }: { hostId?: string }) {
           )}
 
           {!running && (
-            <div className="mt-2 text-[10.5px] leading-relaxed text-faint">
+            <div data-keep className="mt-2 text-[10.5px] leading-relaxed text-faint">
               隧道当前未运行（argo 装完默认就是停止状态，健康定时器不会自动拉起）；
               在控制台里「启动隧道」并「同步域名到订阅」。
             </div>
@@ -463,14 +490,12 @@ function TunnelCard({ hostId }: { hostId?: string }) {
       )}
 
       <div className="mt-2.5 flex items-center gap-2 text-[11px]">
-        <Link to={consoleUrl(menuTarget(hostId || 'local', 'argo', 'server'))}
-          className="font-medium text-accent-ink">
-          打开 Argo 原生面板
-        </Link>
-        <span className="text-faint">·</span>
-        <span className="truncate text-faint">
+        <span className="truncate font-mono text-faint">
           {t.installed ? (t.unit || 'argo-tunnel.service') : '未安装'}
         </span>
+        {!t.installed && (
+          <Link to="/deploy" className="ml-auto font-medium text-accent-ink">去「部署」里装</Link>
+        )}
       </div>
     </div>
   )
@@ -488,15 +513,15 @@ function KernelStatusCard({ kernel, core }: { kernel: string; core?: DashboardCo
         <ProjectMark projectId={kernel} name={KERNEL_LABEL[kernel]} size="md" />
         <div className="min-w-0 flex-1">
           <div className="truncate text-[13px] font-semibold">{KERNEL_LABEL[kernel] ?? kernel}</div>
-          <div className="mt-0.5 truncate text-[10.5px] text-faint">
-            {core?.project_version || (installed ? '版本未知' : '未安装')}
+          <div data-keep className="mt-0.5 truncate text-[10.5px] text-faint">
+            {core?.project_version || (installed ? '版本未知' : '这台机器没有安装它')}
           </div>
         </div>
-        <StatusPill state={installed ? status : 'n/a'} />
+        {installed ? <StatusPill state={status} /> : <Badge tone="neutral" dot>未安装</Badge>}
       </div>
       <div className="mt-3 flex items-center justify-between text-[11px]">
         <span className="text-muted">
-          {installed ? `${core?.node_count ?? 0} 个节点` : '未检出'}
+          {installed ? `${core?.node_count ?? 0} 个节点` : '未安装，进「内核管理」可安装'}
         </span>
         <span className="text-faint">
           {core?.last_check ? fmtTime(core.last_check) : '未检查'}
@@ -538,7 +563,7 @@ function SingleProtocolKernelCard({ core }: { core?: DashboardCore }) {
         <span title="这一行只是本机服务状态的读数，不需要处理">
           服务状态：{known ? (running ? '运行中（正常）' : '未运行') : '未知'}
         </span>
-        <span className="text-faint"> · 只有一种协议，节点需手工导入</span>
+        <span data-keep className="text-faint"> · 只有一种协议，节点需手工导入</span>
       </div>
       <Link to="/cores/hysteria2"
         className="mt-2.5 flex items-center gap-1 text-[11px] font-medium text-accent-ink">

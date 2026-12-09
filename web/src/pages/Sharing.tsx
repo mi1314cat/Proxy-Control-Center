@@ -7,7 +7,7 @@ import {
 import { api, fmtTime, timeAgo, type ShareRow } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, CopyButton, EmptyState, Modal, ProjectMark, Spinner,
+  Badge, Card, CardHeader, CopyButton, EmptyState, LoadingState, Modal, ProjectMark, Spinner,
   useToast,
 } from '../components/ui'
 import { TaskDrawer } from '../components/ActionRunner'
@@ -120,9 +120,13 @@ export default function Sharing() {
         </div>
       </Card>
 
-      {grouped.length === 0 ? (
+      {grouped.length === 0 && loading ? (
         <Card>
-          <EmptyState icon={<Share2 size={18} />} title={loading ? '加载中…' : '没有分享记录'}
+          <LoadingState label="正在读取分享记录…" />
+        </Card>
+      ) : grouped.length === 0 ? (
+        <Card>
+          <EmptyState icon={<Share2 size={18} />} title="没有分享记录"
             hint="分享由各内核调用 Share-Service 生成；Agent 上报后会出现在这里。" />
         </Card>
       ) : (

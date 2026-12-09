@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 import { api, KERNEL_LABEL } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, ProjectMark, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, LoadingState, PageHeader, ProjectMark, SectionTitle, Spinner, useToast } from '../components/ui'
 import { KernelInstallPanel } from '../components/KernelInstall'
 import { NodeRunPanel } from '../components/NodeRun'
 
@@ -88,18 +88,46 @@ export default function Deploy() {
   }
 
   if (loading) {
-    return <div className="flex h-40 items-center justify-center gap-3 text-sm text-muted"><Spinner /> 检测原生入口…</div>
+    return <Card><LoadingState label="检测原生入口…" /></Card>
   }
 
   return (
-    <div className="space-y-4">
-      {/* ① 内核与服务安装（缺内核时先在这里装） */}
-      <KernelInstallPanel compact />
+    <div className="space-y-5">
+      <PageHeader
+        title="部署"
+        subtitle="服务端的安装与建节点，按顺序三步：装内核 → 建节点 → 看原生入口是否就绪"
+        badge={<Badge tone="accent">Server</Badge>}
+        actions={
+          <button className="btn-outline btn-sm" onClick={() => void load()}>
+            <RefreshCw size={13} /> 重新检测
+          </button>
+        }
+      />
 
-      {/* ② 一键建节点：本页唯一带参数的提交区 */}
-      <NodeRunPanel />
+      {/* ① 内核与服务安装（缺内核时先在这里装） */}
+      <section className="space-y-2">
+        <SectionTitle
+          help={{ what: '一键安装 / 更新四个内核的二进制与 systemd 单元。只动内核，不动 PCC 自身。' }}>
+          ① 装内核
+        </SectionTitle>
+        <KernelInstallPanel compact />
+      </section>
+
+      {/* ② 建节点：左边预设（一键建一组），右边自定义（按字段建一个） */}
+      <section className="space-y-2">
+        <SectionTitle
+          help={{ what: '两条路：左边「预设」按默认组合给每个勾选的内核各建一套；右边「自定义」按内核自报的字段表只建一个。' }}>
+          ② 建节点
+        </SectionTitle>
+        <NodeRunPanel />
+      </section>
 
       {/* ③ 只读：各内核自己的脚本现在能不能调用 */}
+      <section className="space-y-2">
+        <SectionTitle
+          help={{ what: '只读状态：每个内核自己的安装 / 批量脚本是否就位、现在能不能调用；不能调用时给出原因与修法。' }}>
+          ③ 原生入口是否就绪
+        </SectionTitle>
       <Card>
         <CardHeader title="原生入口状态" subtitle="只读：能不能调用内核自己的脚本"
           icon={<ShieldAlert size={14} />}
@@ -156,6 +184,7 @@ export default function Deploy() {
           })}
         </div>
       </Card>
+      </section>
     </div>
   )
 }

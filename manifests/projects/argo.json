@@ -99,6 +99,61 @@
   },
   "actions": [
     {
+      "id": "argo.install",
+      "title": "安装 / 更新 Argo",
+      "role": "server",
+      "group": "core",
+      "risk": "high",
+      "description": "非交互安装 cloudflared + 落 systemd 单元与健康 timer（等价 install.sh --yes）。",
+      "params": {
+        "start": {
+          "kind": "bool",
+          "default": true,
+          "hint": "装完是否立刻启动隧道（false = 只装不启）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "bash",
+        "args": [
+          "{_install_dir}/install.sh",
+          "--yes"
+        ]
+      },
+      "requires_confirm": true,
+      "scope": "project",
+      "timeout": 1800,
+      "supports_progress": true
+    },
+    {
+      "id": "argo.uninstall",
+      "title": "卸载 Argo",
+      "role": "server",
+      "group": "core",
+      "risk": "critical",
+      "description": "停止隧道、删单元与代码；默认保留 /etc/argo 与状态目录（勾选 purge 才连状态一起删）。",
+      "params": {
+        "purge": {
+          "kind": "bool",
+          "default": false,
+          "hint": "连 /etc/argo 与 /var/lib/argo 一起删（不可恢复）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "bash",
+        "args": [
+          "{_install_dir}/install.sh",
+          "--uninstall"
+        ]
+      },
+      "requires_confirm": true,
+      "scope": "project",
+      "timeout": 900,
+      "supports_progress": true,
+      "requires_backup": true
+    },
+    {
       "id": "tunnel.start",
       "title": "启动隧道",
       "role": "server",
