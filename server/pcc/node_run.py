@@ -41,7 +41,7 @@ import threading
 import time
 from typing import Callable
 
-from . import batch, certs as certmod, ports as portplan, readers, role as role_mod, util
+from . import batch, certs as certmod, hy2, ports as portplan, readers, role as role_mod, util
 
 KERNELS = batch.KERNELS
 KERNEL_LABEL = readers.KERNEL_LABEL
@@ -691,17 +691,38 @@ class NodeRun:
                               f"{n.get('protocol') or '?'})" for n in new_nodes[:8])
             msg = f"已创建 {len(new_nodes)} 个节点：{names}"
             if kernel == "hysteria2":
-                # HY2 的节点由内核 `kctl server node create` 自己 enable --now，
-                # 但"发了命令"不等于"真的在跑"：这里回读实例状态再报告。
+                # 内核的**非交互**建节点路径明确返回 `started:false`（不会自己启动），
+                # 所以"建完就启动"必须由 PCC 补：调内核自己的 `node start`（它内部
+                # `systemctl enable --now`），再回读实例状态——"发了命令"不等于"起来了"。
+                started, start_err = [], []
+                for n in new_nodes:
+                    name = str(n.get("name") or "").strip()
+                    if not name:
+                        continue
+                    try:
+                        res = hy2.node_action({"action": "start", "node": name})
+                    except Exception as e:                      # noqa: BLE001
+                        start_err.append(f"{name}：{type(e).__name__}: {e}")
+                        continue
+                    if str(res.get("state") or "").upper().endswith("FAILED"):
+                        start_err.append(f"{name}：{res.get('kernel_error') or '启动失败'}")
+                    else:
+                        started.append(name)
                 inst = readers.hy2_node_instances()
                 if inst:
                     running = [i for i in inst if i.get("active") == "active"]
                     enabled_n = [i for i in inst if i.get("enabled")]
                     self.set_state(kernel, instances=inst)
-                    msg += (f"；实例状态：运行 {len(running)}/{len(inst)}、"
-                            f"开机自启 {len(enabled_n)}/{len(inst)}")
-                    if not running:
-                        msg += "（实例未起来，去看节点日志）"
+                    msg += (f"；已自动启动 {len(started)}/{len(new_nodes)} 个节点，"
+                            f"实例运行 {len(running)}/{len(inst)}、开机自启 {len(enabled_n)}/{len(inst)}")
+                else:
+                    msg += f"；已自动启动 {len(started)}/{len(new_nodes)} 个节点"
+                if start_err:
+                    msg += "；启动失败：" + "；".join(start_err)[:200]
+                    self.set_state(kernel, state="failed", progress=100,
+                                   message=msg, duration=round(time.time() - t0, 1))
+                    self.add_log(kernel, msg, stream="stderr")
+                    return
         else:
             msg = ("执行完成（内核没有新增节点：可能整组已存在，见日志与节点列表）")
         self.set_state(kernel, state="succeeded", progress=100, message=msg,

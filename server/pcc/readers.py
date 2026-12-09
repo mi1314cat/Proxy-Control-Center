@@ -1423,7 +1423,13 @@ def detect_all(only_role: str | None = None) -> dict:
         if pid == "hysteria2" and role == "server":
             inst = hy2_node_instances()
             if inst:
-                rep.enabled = any(bool(i.get("enabled")) for i in inst)
+                vals = [i.get("enabled") for i in inst]
+                if any(v is True for v in vals):
+                    rep.enabled = True
+                elif all(v is False for v in vals):
+                    rep.enabled = False
+                else:
+                    rep.enabled = None      # 判不了就说判不了，不当成 False
                 # probe 可能已经讲过"实例 vs 默认单元"这件事，别把同一句话说两遍。
                 if "节点实例" not in (rep.note or ""):
                     summary = hy2_instances_summary(inst)

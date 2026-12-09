@@ -234,10 +234,24 @@ class RunStateMachineTests(unittest.TestCase):
         def fake_validate(*a, **kw):
             return {"ok": validate_ok, "detail": validate_detail}
 
+        # HY2 建完由 PCC 主动调内核 start；测试里一律打桩，并记录"启动了谁"
+        self.started_nodes = []
+        start_fails = getattr(self, "start_fails", ())
+
+        def fake_node_action(values):
+            name = values.get("node")
+            self.started_nodes.append(name)
+            if name in start_fails:
+                return {"state": "START_FAILED", "kernel_error": "systemctl 返回 failed",
+                        "final_state": "failed", "unit": f"hysteria-server@{name}.service"}
+            return {"state": "OK", "final_state": "active",
+                    "unit": f"hysteria-server@{name}.service"}
+
         return [
             mock.patch.object(self.nr.NodeRun, "_execute", fake_exec),
             mock.patch.object(self.nr, "probe_nodes", fake_probe),
             mock.patch.object(self.nr.batch, "_validate", fake_validate),
+            mock.patch.object(self.nr.hy2, "node_action", fake_node_action),
         ]
 
     def _run(self, run, patches, *, callback=None):
@@ -305,8 +319,11 @@ class RunStateMachineTests(unittest.TestCase):
         self.assertTrue(tail, f"冒号后面不许是空的：{k['message']!r}")
         self.assertIn("内核校验器没有给出原因", tail)
 
-    def test_next_steps_never_auto_start_or_open_firewall(self):
-        """不自动启用/不自动放行：只给按钮，且 HY2 指向真实的两条接口。"""
+    def test_hy2_node_is_started_but_firewall_stays_manual(self):
+        """新契约（用户要求）：HY2 建完**自动启动**；放行端口仍不自动做，只给按钮。
+
+        「不自动放行」保留：开防火墙是有风险的写操作，不能因为一次点选就静默放行。
+        """
         plan = self._plan(["hysteria2"])
         run = self.nr.NodeRun("task-4", plan, "tester")
         nodes = {"hysteria2": [{"name": "pcc-hy2", "protocol": "hysteria2",
@@ -314,12 +331,29 @@ class RunStateMachineTests(unittest.TestCase):
         self._run(run, self._patch(nodes=nodes))
         k = run.snapshot()["kernels"][0]
         self.assertEqual(k["state"], "succeeded", k)
+        # 自动启动必须真的发生（用户诉求："一键之下节点应当起来"）
+        self.assertIn("pcc-hy2", self.started_nodes)
         ids = {s["id"] for s in k["next_steps"]}
         self.assertIn("hy2.node.start", ids)
         self.assertIn("hy2.firewall.allow", ids)
         for s in k["next_steps"]:
             self.assertTrue(s["path"].startswith("/api/"))
             self.assertFalse(s.get("manual"))
+
+    def test_hy2_start_failure_is_reported_not_silent(self):
+        """内核 start 失败 → 该内核状态必须是 failed 且带上原因，不能报"成功"。"""
+        plan = self._plan(["hysteria2"])
+        run = self.nr.NodeRun("task-5", plan, "tester")
+        nodes = {"hysteria2": [{"name": "pcc-hy2", "protocol": "hysteria2", "port": 31000}]}
+        self.start_fails = ("pcc-hy2",)
+        try:
+            self._run(run, self._patch(nodes=nodes))
+        finally:
+            self.start_fails = ()
+        k = run.snapshot()["kernels"][0]
+        self.assertEqual(k["state"], "failed", k)
+        self.assertIn("启动失败", k["message"])
+        self.assertIn("pcc-hy2", k["message"])
 
     def test_other_kernel_next_step_has_no_fake_firewall_endpoint(self):
         """xray/mihomo/sing-box 没有放行接口 → 只给「待放行」提示，不编假按钮。"""
