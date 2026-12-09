@@ -1124,3 +1124,71 @@ def _core_uninstall(params, log_cb, progress_cb):
     """
     from .uninstall import run as _run_uninstall
     return _run_uninstall(params, log_cb, progress_cb)
+
+
+# ---------------------------------------------------------------- 无终端建/删节点
+@builtin("node.create.machine")
+def _node_create_machine(params, log_cb, progress_cb):
+    """无终端建节点：直接调内核的 `kctl server node create --json`。
+
+    为什么要有它：内核已经把非交互建节点做出来了（mihomo / xray / sing-box），
+    但 manifest 里的 `node.create` 仍是 pty（交互菜单）。用户要的是"在外面就能做完"，
+    所以另给一个**机器动作**，交互菜单作为逃生门保留、不删。
+    """
+    from . import kernelcli
+    pid = _project(params)
+    proto = str(params.get("proto") or "").strip()
+    port = params.get("port")
+    domain = str(params.get("domain") or "").strip()
+    if not proto:
+        raise RuntimeError("参数 proto 必填（例如 mihomo: vless-ws / reality；xray: vless）")
+    args = ["server", "node", "create", "--proto", proto]
+    if port not in (None, ""):
+        try:
+            pnum = int(port)
+        except Exception:  # noqa: BLE001
+            raise RuntimeError(f"端口必须是数字: {port!r}") from None
+        if not (1024 <= pnum <= 65535):
+            raise RuntimeError("端口必须在 1024-65535")
+        args += ["--port", str(pnum)]
+    if domain:
+        args += ["--domain", domain]
+    log_cb("meta", "$ kctl.sh " + " ".join(args) + " --json")
+    progress_cb(20)
+    doc = kernelcli.call(pid, *args, timeout=300)
+    log_cb("stdout", json.dumps(doc, ensure_ascii=False, default=str))
+    progress_cb(100)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    node = data.get("node") or "?"
+    if not doc.get("ok"):
+        raise RuntimeError(doc.get("message") or "内核拒绝创建节点")
+    log_cb("meta", f"已创建节点 {node}（端口 {data.get('port')}）")
+    return {"exit_code": 0, "node": node, "port": data.get("port"),
+            "config": data.get("config")}
+
+
+@builtin("node.delete.machine")
+def _node_delete_machine(params, log_cb, progress_cb):
+    """无终端删节点：`kctl server node remove --name <n>`（内核没声明就如实拒绝）。"""
+    from . import kernelcli
+    pid = _project(params)
+    name = str(params.get("name") or "").strip()
+    if not name:
+        raise RuntimeError("参数 name 必填（片段名/listener 名）")
+    try:
+        caps = kernelcli.capabilities(pid) or {}
+    except Exception:  # noqa: BLE001
+        caps = {}
+    spec = (caps.get("commands") or {}).get("server.node.remove") or {}
+    if not spec.get("supported"):
+        raise RuntimeError(
+            f"{pid} 没有声明 server.node.remove"
+            + (f"（{spec.get('reason')}）" if spec.get("reason") else "（只能用原生菜单）"))
+    log_cb("meta", f"$ kctl.sh server node remove --name {name} --json")
+    progress_cb(20)
+    doc = kernelcli.call(pid, "server", "node", "remove", "--name", name, timeout=300)
+    log_cb("stdout", json.dumps(doc, ensure_ascii=False, default=str))
+    progress_cb(100)
+    if not doc.get("ok"):
+        raise RuntimeError(doc.get("message") or "内核拒绝删除")
+    return {"exit_code": 0, "data": doc.get("data")}
