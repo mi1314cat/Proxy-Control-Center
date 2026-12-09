@@ -27,9 +27,9 @@
 
 | project | 内核仓库 | commit | 日期 | 字节 | sha256 |
 |---|---|---|---|---|---|
-| `xray` | kernel-projects/xray--core | `6b3a819` | 2026-12-09 | 42281 | `2d61dd7106bd88c1734fe03702d2afa28085380f5867e2f83db81c933987363f` |
-| `mihomo` | kernel-projects/mihomo--core | `882385c` | 2026-12-09 | 62671 | `19d7db754ca3610bee9a13fb505cc076d5f50dc904b5e98e5a6ecfa3e1e7c6d9` |
-| `sing-box` | kernel-projects/sing-box-core | `c686a83` | 2026-12-09 | 36792 | `ade0ca7551c9a64a16dfc4f02750c641fcd0fcdbaa448cb7d33196630e62c132` |
+| `xray` | kernel-projects/xray--core | `5fa8c80` | 2026-12-09 | 43374 | `140ae02e34a3da6b2c41b3257813f5a54aece96a4b98434408872f4af02eb4b4` |
+| `mihomo` | kernel-projects/mihomo--core | `e3a857c` | 2026-12-09 | 62671 | `19d7db754ca3610bee9a13fb505cc076d5f50dc904b5e98e5a6ecfa3e1e7c6d9` |
+| `sing-box` | kernel-projects/sing-box-core | `f086686` | 2026-12-09 | 36792 | `ade0ca7551c9a64a16dfc4f02750c641fcd0fcdbaa448cb7d33196630e62c132` |
 | `hysteria2` | kernel-projects/hysteria2-core | `700d8ee` | 2026-12-08 | 416225 | `90f2af18cdf8312c5e0fa530bc73472993ee299fdf1a98dd637ca4cae7e334e8` |
 
 ### 2.1 附件：`hysteria2/hy2-panel-b.sh`（面板本体，与 kctl.sh 同一 commit）
