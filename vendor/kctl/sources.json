@@ -1,18 +1,18 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-10T01:39:57Z",
+  "generated_at": "2026-12-10T04:39:51Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "717f07234af15eddbe521e48d8695bf41e4a5652",
-      "commit_short": "717f072",
-      "commit_date": "2026-12-10T09:39:16+08:00",
-      "commit_subject": "feat(kctl): fallbacks（回落伪装）接进 params/schema + 七道闸",
+      "commit": "9db6bb6e5055f3f9651f3463f794fd8c37d34c3b",
+      "commit_short": "9db6bb6",
+      "commit_date": "2026-12-10T11:35:06+08:00",
+      "commit_subject": "feat(tools): routing 唯一性闸门——confdir 是 Override 语义，多份 routing 会静默吞掉分流",
       "path": "kctl.sh",
-      "bytes": 194394,
-      "sha256": "cdcbb1ba12b4677827de72507c858668d7f959b48c35b5db25a4064653663dfe",
+      "bytes": 197919,
+      "sha256": "a6937a0a2b3d173f64320de669bf91e3437ebd8890538bca85d0cec0c0978fa1",
       "schema": 1
     },
     "mihomo": {
@@ -42,10 +42,10 @@
     "hysteria2": {
       "repo": "https://github.com/mi1314cat/hysteria2-core",
       "worktree": "kernel-projects/hysteria2-core",
-      "commit": "74271c193ff3d1d08b5e2cc0bd9696e02656e4f6",
-      "commit_short": "74271c1",
-      "commit_date": "2026-12-09T14:54:05+08:00",
-      "commit_subject": "docs: 建 docs/{PROJECT,PCC-INTEGRATION,MAINTAINER}.md + README 索引",
+      "commit": "c6f74db3e2dde11575b0dc38fc783995f8c85e62",
+      "commit_short": "c6f74db",
+      "commit_date": "2026-12-10T12:33:37+08:00",
+      "commit_subject": "fix(panel): 服务端状态按实例聚合 + catmihy2 幂等",
       "path": "kctl.sh",
       "bytes": 416225,
       "sha256": "90f2af18cdf8312c5e0fa530bc73472993ee299fdf1a98dd637ca4cae7e334e8",
@@ -57,14 +57,14 @@
       {
         "name": "hy2-panel-b.sh",
         "path": "hysteria2/hy2-panel-b.sh",
-        "bytes": 436170,
-        "sha256": "2e786fb194407c2e29c76f4393aeab087a8dba129e35fc2303ca970bda58727a",
+        "bytes": 440716,
+        "sha256": "973d4523a2e2e13e54129461a4617829de7d83349b383807827fcd9f7ef2ae17",
         "repo": "https://github.com/mi1314cat/hysteria2-core",
         "worktree": "kernel-projects/hysteria2-core",
-        "commit": "74271c193ff3d1d08b5e2cc0bd9696e02656e4f6",
-        "commit_short": "74271c1",
-        "commit_date": "2026-12-09T14:54:05+08:00",
-        "commit_subject": "docs: 建 docs/{PROJECT,PCC-INTEGRATION,MAINTAINER}.md + README 索引",
+        "commit": "c6f74db3e2dde11575b0dc38fc783995f8c85e62",
+        "commit_short": "c6f74db",
+        "commit_date": "2026-12-10T12:33:37+08:00",
+        "commit_subject": "fix(panel): 服务端状态按实例聚合 + catmihy2 幂等",
         "requires_marker": "__HY2_JSON__",
         "schema": 1
       }
@@ -74,21 +74,21 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "5070929de273a57a79c3a9100f1dfdb6a8707bc8",
-      "commit_short": "5070929",
-      "commit_date": "2026-12-09T19:40:07+08:00",
-      "commit_subject": "docs: README 只讲 argo 自己（去掉跨项目与内部约定内容），并清理文档里的约定式措辞",
+      "commit": "45772dcfe9547ea3e1e1ede55c31e574e5a7730a",
+      "commit_short": "45772dc",
+      "commit_date": "2026-12-10T09:56:48+08:00",
+      "commit_subject": "feat(tunnel): 多隧道 + 挂载关系（links）+ 静态伪装页入口",
       "path": "vendor/argo/（整目录：kctl.sh + lib/ + panel/）",
       "files": [
         {
           "path": "kctl.sh",
-          "bytes": 17634,
-          "sha256": "8067b6bf4238b26a2cd07cd7bc64638960a7c30485826507c9e563e9f08c9899"
+          "bytes": 32921,
+          "sha256": "4825f4245397bfb6c35d900c290e22ade19a8d6f82e19874f500a69525251341"
         },
         {
           "path": "lib/common.sh",
-          "bytes": 9656,
-          "sha256": "cdfb04879bf0e028e1d43af12b6ef76c2a2523870892e54142303c9db36faedb"
+          "bytes": 14847,
+          "sha256": "392f31a8933eb6389ca9bdb04e3fdeafcf9af38decc6375f3b9d86eb8ef11456"
         },
         {
           "path": "lib/domain.sh",
@@ -97,18 +97,23 @@
         },
         {
           "path": "lib/json.sh",
-          "bytes": 4128,
-          "sha256": "a47fd4c719e73c6e9c89943ae1c1dc84f92822a2faccd4d79bb061e83b46c395"
+          "bytes": 4545,
+          "sha256": "9f8c0ced883a7c21ca1d702832c7c1947f59d16ec7895bf89843cd3b1a8413f2"
         },
         {
           "path": "lib/kernel.sh",
-          "bytes": 15639,
-          "sha256": "de84249a7c6a0dd40df5a8371ff2bd3dc181fc323109c6ac76f0f73159509ee2"
+          "bytes": 15974,
+          "sha256": "8f89022e17bd56d65a226d1c442afebfcd73404bee756889b6416deb26812ab9"
+        },
+        {
+          "path": "lib/links.sh",
+          "bytes": 16568,
+          "sha256": "052e0edbe3bbe42b70787b3037056a33c7dc91c1a25adf4580141916f5115f84"
         },
         {
           "path": "lib/run.sh",
-          "bytes": 3941,
-          "sha256": "cc4e116b7206a4183c31f02297eaee3480189a131e6ec3f74554f2c739678230"
+          "bytes": 4756,
+          "sha256": "8dcf1885a50b4a368539ab08db8542d6cd2cd1ec124b6d5d9446a0eec228d2f1"
         },
         {
           "path": "lib/state.sh",
@@ -122,8 +127,13 @@
         },
         {
           "path": "lib/tunnel.sh",
-          "bytes": 30848,
-          "sha256": "4ef4b5d89b387b858262b2e38ab03899e163448176095a5ebd5587fcb2be3a3b"
+          "bytes": 33771,
+          "sha256": "d3777f01ed1ce6164cf6661ea8c8d1f96e39ec2979c7b232ccf0b40936d03279"
+        },
+        {
+          "path": "lib/tunnels.sh",
+          "bytes": 21303,
+          "sha256": "7799bd05686622782cf11b0f184d597b0867accf932eb51465605d9f195277af"
         },
         {
           "path": "panel/menu.sh",
