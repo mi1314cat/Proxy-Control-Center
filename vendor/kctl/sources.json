@@ -1,18 +1,18 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-10T04:39:51Z",
+  "generated_at": "2026-12-10T10:36:19Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "9db6bb6e5055f3f9651f3463f794fd8c37d34c3b",
-      "commit_short": "9db6bb6",
-      "commit_date": "2026-12-10T11:35:06+08:00",
-      "commit_subject": "feat(tools): routing 唯一性闸门——confdir 是 Override 语义，多份 routing 会静默吞掉分流",
+      "commit": "355000d5c954ac090541512d02afb30bf798ea6c",
+      "commit_short": "355000d",
+      "commit_date": "2026-12-10T18:36:01+08:00",
+      "commit_subject": "fix(kctl): 能力表按真值判定（修传参错位 + 全表复核 11 个字段）",
       "path": "kctl.sh",
-      "bytes": 197919,
-      "sha256": "a6937a0a2b3d173f64320de669bf91e3437ebd8890538bca85d0cec0c0978fa1",
+      "bytes": 201807,
+      "sha256": "a19c2c84a878dd1de391ead02ca677f4fa204190e643147e43c70d4ae14794e8",
       "schema": 1
     },
     "mihomo": {
