@@ -60,7 +60,7 @@ PCC_SRC="${PCC_SRC:-}"
 # ⚠️ 发布纪律：**每次打新 tag 就同步改这一行**，让它指向最新发布版。
 #    否则 `bash <(curl …/main/install.sh)` 这种"裸装"会装到上一个版本，
 #    而 BUILD_INFO 里的 pin= 也会记成旧 tag（本轮 v0.2.2 就踩到过一次）。
-PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.56}"
+PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.57}"
 PCC_PIN_SHA="${PCC_PIN_SHA:-}"
 # 本次实际安装的提交（resolve_src 解析后填入，写进 BUILD_INFO）
 SRC_COMMIT=""
