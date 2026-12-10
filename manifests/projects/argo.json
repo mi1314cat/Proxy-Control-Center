@@ -17,6 +17,8 @@
         "supported": true,
         "install_dir": "/opt/argo",
         "bootstrap": true,
+        "install_owner": "root:root",
+        "install_mode": "0755",
         "config_path": "/etc/argo/argo.conf",
         "service_name": "argo-tunnel.service",
         "protocols": [],

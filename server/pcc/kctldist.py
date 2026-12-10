@@ -14,6 +14,9 @@
     `project.roles.<role>.install_dir`。不在代码里硬编码 `/root/catmi/*`
     （唯一例外：`kernelcli._CANDIDATES` 的历史兜底，本模块不依赖它）。
   * 只往**真实存在**的安装目录放；不存在 = 该内核在这个角色下没装 → 如实跳过。
+    （这一限制**只保留给内核**：内核安装根由内核安装器自己创建。整目录项目
+    argo 这类 manifest 声明 `bootstrap: true` 的，冷机允许先创建安装根再铺树，
+    否则面板的安装动作执行 `{_install_dir}/install.sh` 永远是 exit 127。）
   * 同 sha256 不覆盖（不刷 mtime）；不同则先 `.bak-<epoch>` 再原子替换。
   * 任何失败都只是 warn：kctl 是可选通道，**不能让 PCC 安装失败**。
 
@@ -111,6 +114,13 @@ LIB_REF_RE = re.compile(r"lib/([A-Za-z0-9._-]+\.sh)")
 #: （manifest 的 install 动作执行 `{_install_dir}/install.sh`，冷机没有这一步
 #: 必然 exit 127；铺完 installer 会自己把目录补全）。默认关闭，只有明确声明才做。
 TREE_BOOTSTRAP_ACTION = ACTION_CREATE
+
+#: 冷机 bootstrap 时安装根的属主/权限。manifest 的
+#: `roles.<role>.install_owner` / `install_mode` 可覆盖；默认 root:root 0755。
+DEFAULT_INSTALL_OWNER = "root:root"
+DEFAULT_INSTALL_MODE = 0o755
+#: bootstrap 日志前缀：任务日志里必须能一眼看到"建目录 / 铺几个 / 校验"三步
+BOOTSTRAP_LOG = "bootstrap: "
 
 
 # --------------------------------------------------------------------------- 路径
@@ -240,11 +250,31 @@ def _iter_manifests(manifests_dir: str):
         yield project, path
 
 
+def _mode_value(raw) -> int | None:
+    """manifest 的 `install_mode` → 权限位。接受 "0755" / "755" / 493（JSON 整数）。"""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 0o7777 else None
+    text = str(raw).strip().lower()
+    if text.startswith("0o"):
+        text = text[2:]
+    try:
+        mode = int(text, 8)
+    except ValueError:
+        return None
+    return mode if 0 <= mode <= 0o7777 else None
+
+
 def _entry(project: dict, path: str, kind: str) -> dict:
     """manifest → 分发用的紧凑条目（只留落点与单元名，不复制 manifest 其余内容）。"""
     install_dirs: dict[str, str] = {}
     services: dict[str, str] = {}
     bootstraps: dict[str, bool] = {}
+    owners: dict[str, str] = {}
+    modes: dict[str, int] = {}
     for role, spec in (project.get("roles") or {}).items():
         spec = spec or {}
         if not spec.get("supported"):
@@ -257,9 +287,16 @@ def _entry(project: dict, path: str, kind: str) -> dict:
             services[str(role)] = svc
         if spec.get("bootstrap"):
             bootstraps[str(role)] = True
+        owner = str(spec.get("install_owner") or "").strip()
+        if owner:
+            owners[str(role)] = owner
+        mode = _mode_value(spec.get("install_mode"))
+        if mode is not None:
+            modes[str(role)] = mode
     return {"id": str(project.get("id") or "").strip(), "kind": kind,
             "install_dirs": install_dirs, "services": services,
-            "bootstraps": bootstraps, "path": path}
+            "bootstraps": bootstraps, "install_owners": owners,
+            "install_modes": modes, "path": path}
 
 
 def load_manifests(manifests_dir: str) -> dict[str, dict]:
@@ -621,8 +658,10 @@ def _atomic_install(src: str, dest: str) -> None:
 
     临时文件名带上目标文件名：整目录项目（argo）会在同一个目录里连落多个文件
     （kctl.sh + lib/*.sh），共用一个临时名会让后一个覆盖前一个的半成品。
-    `lib/`、`panel/` 这类子目录如果不存在就建 —— 前提是**安装根存在**（由 plan
-    阶段把关：安装根不存在 = 项目没装 = 整批跳过，绝不在这里凭空造安装根）。
+    `lib/`、`panel/` 这类子目录如果不存在就建 —— 内核路径的前提是**安装根存在**
+    （由 plan 阶段把关：安装根不存在 = 内核没装 = 整批跳过）；整目录项目声明了
+    `bootstrap: true` 时，安装根由 `bootstrap_tree()` 先按 manifest 的属主/权限建好，
+    这里只负责往里落文件。
     """
     d = os.path.dirname(dest)
     if d:
@@ -686,9 +725,99 @@ def apply(items: list[dict], *, dry_run: bool = False,
 
 
 # --------------------------------------------------------------------------- bootstrap
+def _exec_texts(exec_spec: dict) -> list[str]:
+    """动作里所有"可能是路径"的文本：program / path / args（含条件参数）。"""
+    ex = exec_spec or {}
+    out: list[str] = []
+    for key in ("program", "path"):
+        val = ex.get(key)
+        if isinstance(val, str):
+            out.append(val)
+    for row in (ex.get("args") or ()):
+        if isinstance(row, str):
+            out.append(row)
+        elif isinstance(row, dict):
+            text = row.get("arg")
+            if isinstance(text, str):
+                out.append(text)
+    return out
+
+
+def installer_entry(exec_spec: dict) -> str:
+    """动作真正执行的入口（`{_install_dir}/install.sh` 这种占位）。
+
+    为什么不能只看 `program`：`argo.install` 的形状是
+    `{"kind": "argv", "program": "bash", "args": ["{_install_dir}/install.sh", "…"]}` ——
+    只读 program 会得到 "bash"，于是冷机引导**永远**不触发（R1 真机 exit 127 的
+    最终真因）。所以 program/path 不匹配时继续扫 args。
+    """
+    texts = _exec_texts(exec_spec)
+    for key in ("program", "path"):
+        val = (exec_spec or {}).get(key)
+        if isinstance(val, str) and val.strip().startswith("{_install_dir}/"):
+            return val.strip()
+    for text in texts:
+        text = text.strip()
+        if text.startswith("{_install_dir}/"):
+            return text
+    return ""
+
+
+def _ensure_install_root(install_dir: str, owner: str, mode: int,
+                         logs: list[str]) -> bool:
+    """冷机创建安装根；已存在就**绝不动它**（幂等）。
+
+    `owner` 形如 `root:root`；非 root 进程 chown 会失败，此时按当前用户落地并在
+    日志里说明（不把整次 bootstrap 判死：真正的失败由后面的校验兜住）。
+    """
+    if os.path.isdir(install_dir):
+        logs.append(f"{BOOTSTRAP_LOG}安装根已存在 {install_dir}"
+                    f"（按 sha256 比对，相同文件零写入）")
+        return False
+    if os.path.exists(install_dir):
+        raise OSError(f"安装根被非目录占用：{install_dir}")
+    os.makedirs(install_dir, mode=mode, exist_ok=True)
+    try:
+        os.chmod(install_dir, mode)
+    except OSError:
+        pass
+    logs.append(f"{BOOTSTRAP_LOG}创建 {install_dir}")
+    note = f"属主 {owner} 权限 {mode:04o}"
+    if owner:
+        try:
+            import grp
+            import pwd
+            user, _, group = owner.partition(":")
+            uid = pwd.getpwnam(user).pw_uid
+            gid = grp.getgrnam(group).gr_gid if group else -1
+            os.chown(install_dir, uid, gid)
+        except (KeyError, OSError) as exc:
+            note += f"（chown {owner} 未生效：{exc}；已按当前用户落地）"
+    logs.append(f"{BOOTSTRAP_LOG}安装根权限 {note}")
+    return True
+
+
+def verify_install_root(project: str, install_dir: str, vendor_root: str) -> dict:
+    """铺完后复核必备文件：**在**且 sha256 与发布版一致。绝不写盘。"""
+    required = list(tree_required(project, vendor_root))
+    missing: list[str] = []
+    mismatched: list[str] = []
+    for rel in required:
+        dest = os.path.join(install_dir, rel)
+        if not os.path.isfile(dest):
+            missing.append(rel)
+            continue
+        if sha256_file(dest) != sha256_file(os.path.join(vendor_root, rel)):
+            mismatched.append(rel)
+    return {"ok": not missing and not mismatched, "required": required,
+            "missing": missing, "mismatched": mismatched,
+            "bad": missing + mismatched}
+
+
 def bootstrap_tree(project: str, role: str, install_dir: str = "",
                    manifests_dir: str | None = None, vendor_dir: str | None = None,
-                   *, stamp: str | None = None) -> dict:
+                   *, stamp: str | None = None,
+                   owner: str | None = None, mode: int | None = None) -> dict:
     """冷机安装前的"先铺树"（R1 真机缺陷 #1 的正解）。
 
     背景：manifest 的 `argo.install` 执行 `{_install_dir}/install.sh`，而
@@ -697,53 +826,105 @@ def bootstrap_tree(project: str, role: str, install_dir: str = "",
     这里按 manifest 的 `bootstrap: true` 许可，把发布版树先铺到安装根（含
     install.sh / kctl.sh / lib / panel），之后 installer 自己会把机器补全。
 
-    返回 {"ok", "install_dir", "created", "failed", "skipped", "reason"}；
+    冷机语义（与"只落已存在安装根"的内核口径刻意分开）：
+      1. 安装根不存在 → 用 manifest 声明的属主/权限（默认 root:root 0755）**创建**；
+      2. 整棵树按 sha256 比对落地（相同零写入，不同先 `.bak-<ts>` 再覆盖）；
+      3. 铺完复核必备文件（kctl.sh / install.sh / lib/*.sh）：缺任何一个 →
+         ok=False + required_missing，任务必须**在跑 install.sh 之前**失败。
+
+    返回 {"ok", "install_dir", "created", "updated", "failed", "skipped",
+          "logs", "verified", "required", "required_missing", "reason"}；
     **不抛错**：失败只是 ok=False + reason，由调用方如实报给用户，绝不假装成功。
     """
+    logs: list[str] = []
+    out = {"ok": False, "install_dir": install_dir, "created": [], "updated": [],
+           "failed": [], "skipped": [], "logs": logs, "verified": False,
+           "required": [], "required_missing": [], "reason": ""}
     if project not in TREE_PROJECTS:
-        return {"ok": False, "install_dir": install_dir, "created": [], "failed": [],
-                "skipped": [], "reason": "not-a-tree-project"}
+        out["reason"] = "not-a-tree-project"
+        return out
     mdir = manifests_dir or default_manifests_dir()
     vdir = vendor_dir or default_vendor_dir()
     entries = load_tree_manifests(mdir)
     entry = entries.get(project) or {}
     if not install_dir:
         install_dir = (entry.get("install_dirs") or {}).get(role, "")
+        out["install_dir"] = install_dir
     if not install_dir:
-        return {"ok": False, "install_dir": "", "created": [], "failed": [],
-                "skipped": [], "reason": "no-install-dir"}
+        out["reason"] = "no-install-dir"
+        return out
     if not (entry.get("bootstraps") or {}).get(role):
-        return {"ok": False, "install_dir": install_dir, "created": [], "failed": [],
-                "skipped": [], "reason": "bootstrap-not-declared"}
+        out["reason"] = "bootstrap-not-declared"
+        return out
+    owner = (owner or (entry.get("install_owners") or {}).get(role)
+             or DEFAULT_INSTALL_OWNER)
+    mode = (mode if mode is not None
+            else (entry.get("install_modes") or {}).get(role, DEFAULT_INSTALL_MODE))
     root = tree_vendor_root(project, vdir)
+    required = list(tree_required(project, root))
+    out["required"] = required
     missing = tree_required_missing(project, root)
     if missing:
-        return {"ok": False, "install_dir": install_dir, "created": [], "failed": [],
-                "skipped": [], "reason": "vendor-incomplete:" + ",".join(missing)}
+        logs.append(f"{BOOTSTRAP_LOG}发布版缺必备文件 {'、'.join(missing)}，"
+                    f"拒绝铺树（{root}）")
+        out.update(reason="vendor-incomplete:" + ",".join(missing),
+                   required_missing=missing)
+        return out
+    try:
+        _ensure_install_root(install_dir, owner, mode, logs)
+    except OSError as exc:
+        logs.append(f"{BOOTSTRAP_LOG}创建安装根失败 {install_dir}：{exc}")
+        out["reason"] = f"install-root-failed:{exc}"
+        return out
     items = [i for i in plan_tree(role, mdir, vdir, bootstrap=True)
              if i.get("project") == project]
     res = apply(items, stamp=stamp)
     created = [r for r in res if r.get("result") == "created"]
+    updated = [r for r in res if r.get("result") == "updated"]
     failed = [r for r in res if r.get("result") == "failed"]
     skipped = [r for r in res if str(r.get("result", "")).startswith("skip")]
-    return {"ok": bool(created or any(r.get("result") == "uptodate" for r in res))
-                   and not failed,
-            "install_dir": install_dir, "created": created, "failed": failed,
-            "skipped": skipped, "reason": "" if not failed else "write-failed"}
+    written = len(created) + len(updated)
+    if written:
+        logs.append(f"{BOOTSTRAP_LOG}铺 {written} 个文件")
+    else:
+        logs.append(f"{BOOTSTRAP_LOG}铺 0 个文件"
+                    f"（{len(items)} 个已是最新，零写入）")
+    for row in failed[:10]:
+        logs.append(f"{BOOTSTRAP_LOG}落地失败 {row.get('name')}：{row.get('message')}")
+    ver = verify_install_root(project, install_dir, root)
+    out.update(created=created, updated=updated, failed=failed, skipped=skipped,
+               verified=bool(ver["ok"]), required=ver["required"],
+               required_missing=ver["bad"])
+    if ver["ok"]:
+        logs.append(f"{BOOTSTRAP_LOG}校验通过（必备文件齐全且与发布版一致："
+                    f"{'、'.join(ver['required'])}）")
+        out["reason"] = "" if not failed else \
+            "write-failed:" + ",".join(str(r.get("name") or "?") for r in failed)
+        out["ok"] = not failed
+    else:
+        logs.append(f"{BOOTSTRAP_LOG}校验失败，缺/不一致：{'、'.join(ver['bad'])}")
+        out["reason"] = "verify-failed:" + ",".join(ver["bad"])
+        out["ok"] = False
+    return out
 
 
 def bootstrap_for_action(project: str, role: str, exec_spec: dict,
                          exec_desc: dict, manifests_dir: str | None = None,
-                         vendor_dir: str | None = None) -> dict | None:
-    """动作入口在 `{_install_dir}/…` 且目标不存在时，返回 bootstrap 摘要；否则 None。
+                         vendor_dir: str | None = None, *,
+                         transport: str = "local") -> dict | None:
+    """动作入口是 `{_install_dir}/install.sh` 且安装器不在时，返回 bootstrap 摘要。
 
     只对**整目录项目**且 manifest 声明了 `bootstrap: true` 的项目生效；
     四内核（单文件 kctl）走原来的 path_candidates 解析，不受影响。
+
+    * `transport != "local"`：安装根在远端，PCC 无法代铺 —— 不做任何本地写操作，
+      只回一条明确提示（`proxyctl kctl dist --bootstrap`），让失败可解释；
+    * 卸载动作（`--uninstall`）：不铺树，冷机上直接让 installer 如实报错；
+    * 已装且 `install.sh` 在：不是冷机，走常规 dist，不因缺别的文件重铺整棵树。
     """
     if project not in TREE_PROJECTS:
         return None
-    ex = exec_spec or {}
-    entry = str(ex.get("program") or ex.get("path") or "")
+    entry = installer_entry(exec_spec or {})
     if not entry.startswith("{_install_dir}/"):
         return None
     rel = entry[len("{_install_dir}/"):]
@@ -751,15 +932,33 @@ def bootstrap_for_action(project: str, role: str, exec_spec: dict,
     # 不能因为一个 tunnel.start 就凭空把 /opt/argo 铺出来（会掩盖未安装状态）。
     if rel != "install.sh":
         return None
+    if any("--uninstall" in t for t in _exec_texts(exec_spec or {})):
+        return None
     install_dir = str((exec_desc or {}).get("_install_dir") or "").strip()
     if not install_dir:
         return None
-    if os.path.isfile(os.path.join(install_dir, rel)):
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    entry_meta = load_tree_manifests(mdir).get(project) or {}
+    if not (entry_meta.get("bootstraps") or {}).get(role):
         return None
-    # 已经装着（目录里有东西）就不是冷机：不要因为缺一个文件就把整棵树重铺
-    if _dir_state(install_dir) == "present":
+    # 已装齐（目录在 + 必备文件全在）就不是冷机：走常规 dist，别重铺整棵树。
+    # 目录在但缺 install.sh / lib/*.sh（半落地）仍然要补 —— 否则 installer 一样跑不起来。
+    required = tree_required(project, tree_vendor_root(project, vdir))
+    if _dir_state(install_dir) == "present" and all(
+            os.path.isfile(os.path.join(install_dir, rel)) for rel in required):
         return None
-    return bootstrap_tree(project, role, install_dir, manifests_dir, vendor_dir)
+    tr = (transport or "local").strip().lower()
+    if tr != "local":
+        hint = ("远端主机不会自动铺整目录发布版树；若安装失败请先在该主机执行 "
+                "proxyctl kctl dist --bootstrap")
+        return {"ok": True, "skipped": "remote", "install_dir": install_dir,
+                "created": [], "updated": [], "failed": [],
+                "logs": [f"{BOOTSTRAP_LOG}跳过本地铺树（transport={tr}，"
+                         f"安装根在远端：{install_dir}）"],
+                "hint": hint, "verified": False, "required": [],
+                "required_missing": [], "reason": ""}
+    return bootstrap_tree(project, role, install_dir, mdir, vdir)
 
 
 # --------------------------------------------------------------------------- status

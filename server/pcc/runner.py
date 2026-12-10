@@ -181,37 +181,34 @@ class Runner:
 
             # ★ 冷机安装引导（R1 真机缺陷 #1）：整目录项目（argo）的安装动作执行
             #   `{_install_dir}/install.sh`，而该目录只有在项目装过之后才存在 ——
-            #   鸡生蛋。manifest 声明 `bootstrap: true` 时，PCC 在**执行前**把发布版
-            #   树先铺到安装根（本地主机），installer 才有得跑。发布版不完整就如实失败，
-            #   不再让用户看到一个没有解释的 exit 127。
+            #   鸡生蛋。manifest 声明 `bootstrap: true` 时，PCC 在**执行前**创建安装根
+            #   并把发布版树铺进去（本地主机），installer 才有得跑；铺完先校验必备文件，
+            #   缺任何一个就**立即失败且不执行 install.sh**，不再让用户看到一个没有
+            #   解释的 exit 127。远端主机不在本地铺树，只回明确提示。
             boot = None
-            if tr != "ssh" and kind in ("argv", "script"):
+            if kind in ("argv", "script"):
                 try:
                     boot = _kctldist.bootstrap_for_action(
                         proj.id, act.role if act.role != "any" else "server",
-                        act.exec or {}, exec_desc, self.ctx.reg.dir)
+                        act.exec or {}, exec_desc, self.ctx.reg.dir,
+                        transport=tr)
                 except Exception as e:  # noqa: BLE001 - 引导失败不能把任务变成崩溃
                     boot = {"ok": False, "reason": f"{type(e).__name__}: {e}",
-                            "created": [], "failed": [], "install_dir": ""}
+                            "created": [], "updated": [], "failed": [],
+                            "install_dir": "", "logs": [],
+                            "required_missing": []}
             if boot is not None:
-                if boot.get("created"):
-                    self._log(task_id, "meta",
-                              f"安装前铺发布版树: {boot.get('install_dir')} "
-                              f"（{len(boot['created'])} 个文件）")
-                    for row in boot["created"][:20]:
-                        self._log(task_id, "meta", f"  + {row.get('name')}")
+                for line in boot.get("logs") or []:
+                    self._log(task_id, "meta", line)
+                if boot.get("hint"):
+                    self._log(task_id, "meta", "提示：" + boot["hint"])
                 if not boot.get("ok"):
+                    missing = boot.get("required_missing") or []
+                    detail = ("缺必备文件：" + "、".join(missing)) if missing \
+                        else (boot.get("reason") or "unknown")
                     return self._fail(
                         task_id,
-                        f"安装前铺发布版树失败（{boot.get('reason') or 'unknown'}）："
-                        f"整目录发布版不完整或不可写，installer 无法落地")
-            elif tr == "ssh" and kind in ("argv", "script") and \
-                    str((act.exec or {}).get("program") or
-                        (act.exec or {}).get("path") or "").startswith("{_install_dir}/"):
-                # 远端主机的树在远端，PCC 无法代铺；只提示，让失败信息可解释
-                self._log(task_id, "meta",
-                          "提示：远端主机不会自动铺整目录发布版树；"
-                          "若安装失败请先在该主机执行 proxyctl kctl dist --bootstrap")
+                        f"安装前 bootstrap 失败（{detail}）；已中止，未执行 install.sh")
 
             if tr == "ssh":
                 ex = transport.executor_for_host(dict(host))
