@@ -226,15 +226,23 @@ export function NodeRunPanel() {
     setCustomProject((prev) => prev || def.kernels[0] || '')
   }, [def])
 
+  /** 自定义区真正在用的内核：state 为空时**渲染时**也回落到第一个内核。
+   *
+   *  为什么要有这一个：`<select value="">` 没有空选项时，浏览器会把第一项
+   *  （Xray）画成"已选中"，而 state 还是 `''` → 协议变成空文本框、
+   *  「读取字段表」灰着且没有原因（用户视角走查 P1-3：看着选了 Xray，其实没选）。
+   *  取值与显示必须同一个真源，所以下拉、字段表、请求全部用 `activeProject`。 */
+  const activeProject = customProject || def?.kernels[0] || ''
+
   const customProtoOptions = useMemo(() => {
     // 读了字段表就以内核的协议清单为准（`proto` 字段的 values / 顶层 protocols）；
     // 还没读时先用建节点默认值里那份（同一个内核声明，只为了有个初始选项）
     const fromKernel = protocolsOf(customSchema)
     const base = fromKernel.length
       ? fromKernel
-      : (def?.kernels_meta[customProject]?.protocols ?? [])
+      : (def?.kernels_meta[activeProject]?.protocols ?? [])
     return base.filter((p) => p !== 'default')
-  }, [def, customProject, customSchema])
+  }, [def, activeProject, customSchema])
 
   useEffect(() => {
     setCustomProto((prev) => (customProtoOptions.includes(prev) ? prev
@@ -245,11 +253,19 @@ export function NodeRunPanel() {
   useEffect(() => {
     setCustomSchema(null)
     setSchemaError('')
-  }, [customProject, customProto])
+  }, [activeProject, customProto])
 
   const loadSchema = async () => {
-    if (!customProject || !customProto) {
-      push('err', '先选内核与协议，再读字段表')
+    if (!activeProject) {
+      setSchemaError('先选一个内核，再读字段表')
+      return
+    }
+    const proto = customProto.trim()
+    if (!proto) {
+      // 不"无故灰掉"：点得动，只是要先把协议 id 填上，并当场说清为什么
+      const label = KERNEL_LABEL[activeProject] ?? activeProject
+      setSchemaError(`还没填协议 id：先填一个（例如 vless），再读「${label}」的字段表。`
+        + `${label} 的协议清单要读一次字段表才知道，PCC 不替它编。`)
       return
     }
     setSchemaBusy(true)
@@ -257,8 +273,8 @@ export function NodeRunPanel() {
     try {
       // 手动点「读取字段表」就强制重探：装完/升级完 kctl 立刻能看到真实字段表
       const doc = await api.get<NodeSchemaDoc>(
-        `/api/node-schema?project=${encodeURIComponent(customProject)}`
-        + `&proto=${encodeURIComponent(customProto)}&refresh=1`)
+        `/api/node-schema?project=${encodeURIComponent(activeProject)}`
+        + `&proto=${encodeURIComponent(proto)}&refresh=1`)
       setCustomSchema(doc)
     } catch (e) {
       setCustomSchema(null)
@@ -634,7 +650,7 @@ export function NodeRunPanel() {
           <div className="space-y-3 px-4 py-3">
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="内核">
-                <select className="input" value={customProject}
+                <select className="input" value={activeProject}
                   onChange={(e) => setCustomProject(e.target.value)}>
                   {def.kernels.map((k) => (
                     <option key={k} value={k}>{KERNEL_LABEL[k] ?? k}</option>
@@ -659,9 +675,17 @@ export function NodeRunPanel() {
               </Field>
             </div>
 
+            {customProtoOptions.length === 0 && (
+              <div className="text-[10.5px] leading-relaxed text-faint">
+                {KERNEL_LABEL[activeProject] ?? activeProject} 的协议清单要读一次字段表才知道：
+                先填一个协议 id（例如 vless），再点「读取字段表」。
+                读过之后这里会变成内核声明的下拉，不再是手填。
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-2">
               <button className="btn-outline btn-sm" onClick={() => void loadSchema()}
-                disabled={schemaBusy || !customProject || !customProto}>
+                disabled={schemaBusy}>
                 {schemaBusy ? <Spinner /> : null} 读取字段表
               </button>
             </div>
@@ -674,7 +698,7 @@ export function NodeRunPanel() {
             )}
 
             {customSchema && customSchema.supported && (
-              <NodeSchemaForm project={customProject} proto={customProto}
+              <NodeSchemaForm project={activeProject} proto={customProto}
                 schema={customSchema}
                 onCreated={(res: NodeCreateResult) => {
                   push('ok', `已创建 ${res.node || '节点'}${res.port ? ` · 端口 ${res.port}` : ''}`)
@@ -685,7 +709,7 @@ export function NodeRunPanel() {
               <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed text-muted">
                 <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
                 <span>
-                  {KERNEL_LABEL[customProject] ?? customProject} 的 kctl 没有给出
+                  {KERNEL_LABEL[activeProject] ?? activeProject} 的 kctl 没有给出
                   {' '}{customProto} 的字段表，所以这里不能自定义：{customSchema.reason || '内核没有说明原因'}
                 </span>
               </div>

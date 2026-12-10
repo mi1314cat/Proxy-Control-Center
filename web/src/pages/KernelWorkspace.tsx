@@ -9,7 +9,7 @@ import {
   type LucideIcon, Archive, PackageCheck,
 } from 'lucide-react'
 import {
-  api, fmtBytes, fmtTime, timeAgo, KERNEL_LABEL, STATE_LABEL,
+  api, ApiError, fmtBytes, fmtTime, timeAgo, KERNEL_LABEL, NODE_DELETE_CONFIRM, STATE_LABEL,
   type ActionDef, type CoreState, type Host, type NodeRow, type ProjectDef,
 } from '../lib/api'
 import { withBase } from '../lib/base'
@@ -25,6 +25,7 @@ import {
 import {
   actionEffect, actionTier, TIER_META, type ActionTier,
 } from '../lib/actionTiers'
+import { pickNodeCreate } from '../lib/nodeCreateChoice'
 
 import {
   Badge, BlankState, Card, CardHeader, EmptyState, Field, Help, KV, LoadingState, PageHeader,
@@ -666,6 +667,18 @@ export default function KernelWorkspace() {
 
   useEffect(() => { void load() }, [load])
 
+  /** 只重读节点表（不动 loading 状态）。
+   *
+   *  任务落地后调用：整页 `load()` 会把界面闪成"加载中"，还会把正在看的任务抽屉
+   *  卸掉；而用户此刻只关心「节点 N」有没有变（用户视角走查 P1-3）。 */
+  const reloadNodes = useCallback(async () => {
+    try {
+      const ns = await api.get<{ nodes: NodeRow[] }>(
+        `/api/nodes?host_id=${hostId}&project_id=${projectId}&role=${currentRole}`)
+      setNodes(ns.nodes ?? [])
+    } catch { /* 读不到就保持旧列表，下一次整页刷新会补上 */ }
+  }, [hostId, projectId, currentRole])
+
   /** 深链 `?tab=logs`（失败 toast / 外部链接）——只认真的存在的 Tab，不认就留在概览。 */
   useEffect(() => {
     const wanted = (searchParams.get('tab') || '').trim()
@@ -835,13 +848,16 @@ export default function KernelWorkspace() {
     }
     let pick = a ?? null
     if (!pick) {
+      // 「添加节点」= 建**一个**节点。以前优先挑 `*batch*`，于是 xray 用户点到的
+      // 是「批量创建 Xray 节点」参数弹窗（协议枚举还是显示名，连 reality 都没有），
+      // 单节点入口 `node.create.machine` 反而永远看不到（用户视角走查 P1-4）。
+      // 挑选规则抽成纯函数 `pickNodeCreate`：非交互 > 单节点 > 批量 > PTY。
       const all = structuredOf(nodeActions.filter((x) => /create|add/.test(x.id)))
-      // 优先批量/非交互动作（真正的 Web 表单），PTY 菜单兜底
-      pick = all.find((x) => /\.batch$|-batch|batch_/.test(x.id)) ?? all[0] ?? null
+      pick = pickNodeCreate(all, (z) => ptySet.has(z.id))
     }
     if (pick) { runAction(pick); return }
     push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
-  }, [readonly, projectId, structuredOf, nodeActions, runAction, push])
+  }, [readonly, projectId, structuredOf, nodeActions, runAction, push, ptySet])
 
   /** ① / 顶部操作条共用的上下文（内核名、单元名、版本、安装目录）。 */
   const dangerCtx = useMemo<DangerCtx>(() => ({
@@ -1019,7 +1035,8 @@ export default function KernelWorkspace() {
         )}
         {activeTab === 'nodes' && (
           isHy2 ? <Hy2NodesTab /> : (
-            <NodesTab nodes={nodes} readonly={readonly} onChanged={load}
+            <NodesTab nodes={nodes} readonly={readonly} kernelLabel={dangerCtx.name}
+              onChanged={load}
               onAdd={() => openNodeCreate()}
               onTask={setTaskId} />
           )
@@ -1138,7 +1155,11 @@ export default function KernelWorkspace() {
         />
       )}
       <CommandModal spec={cmdSpec} onClose={() => setCmdSpec(null)} />
-      <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)} />
+      <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)}
+        onSettled={(t) => {
+          // 节点改动落地：TaskDrawer 已经清点过（scan），这里把列表读新的
+          if (/^node\./.test(String(t.action || ''))) void reloadNodes()
+        }} />
     </div>
     </PtyIdsCtx.Provider>
   )
@@ -1435,8 +1456,8 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
 }
 
 /* ------------------------------------------------------------------ 节点 */
-function NodesTab({ nodes, readonly, onChanged, onAdd, onTask }:
-  { nodes: NodeRow[]; readonly: boolean; onChanged: () => void
+function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
+  { nodes: NodeRow[]; readonly: boolean; kernelLabel: string; onChanged: () => void
     onAdd: () => void; onTask: (id: string) => void }) {
   const { push } = useToast()
   const [q, setQ] = useState('')
@@ -1463,14 +1484,45 @@ function NodesTab({ nodes, readonly, onChanged, onAdd, onTask }:
     if (!confirm(`确认删除选中的 ${sel.size} 个节点？此操作会调用原项目的删除入口，不可撤销。`)) return
     setBusy(true)
     try {
-      const r = await api.post<{ task_id?: string }>('/api/nodes/bulk-delete',
-        { ids: [...sel], confirm: 'DELETE' })
-      push('ok', `已提交删除（${sel.size} 个）`)
-      if (r?.task_id) onTask(r.task_id)
+      const r = await api.post<{
+        task_ids?: string[]; count?: number
+        skipped?: { project_id?: string; role?: string; reason?: string }[]
+      }>('/api/nodes/bulk-delete', { ids: [...sel], confirm: NODE_DELETE_CONFIRM })
+      const tids = r?.task_ids ?? []
+      if (tids.length) {
+        push('ok', `已提交删除（${tids.length} 个任务）`)
+        onTask(tids[0])
+      } else {
+        push('err', `${kernelLabel} 在这里没有可执行的删除入口：请改用原生菜单`)
+      }
+      // 部分内核删不了时如实说原因（后端已经翻成人话），不吞掉
+      for (const s of r?.skipped ?? []) {
+        push('err', s.reason || `${s.project_id ?? ''} 的节点没能派发删除`)
+      }
       setSel(new Set())
       onChanged()
     } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
+      // 直接调用者（API/自动化）仍然拿到结构化错误；页面上只给用户一句人话，
+      // 不再把后端那串英文 confirm 提示原样怼到弹窗里。
+      if (e instanceof ApiError) {
+        const detail = (e.detail ?? {}) as {
+          skipped?: { reason?: string }[]
+        }
+        const first = detail.skipped?.[0]?.reason
+        if (e.status === 428) {
+          push('err', '删除是不可逆操作，请再确认一次（已自动带上确认令牌，重试即可）')
+        } else if (first) {
+          push('err', first)
+        } else if (e.status === 409) {
+          push('err', e.code === 'not_supported'
+            ? `${kernelLabel} 在这里删不了：请改用「删除节点（原生菜单·应急）」在控制台里执行`
+            : e.message)
+        } else {
+          push('err', e.message)
+        }
+      } else {
+        push('err', e instanceof Error ? e.message : String(e))
+      }
     } finally {
       setBusy(false)
     }

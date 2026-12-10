@@ -17,6 +17,15 @@ let csrfToken = ''
 export function setCsrf(t: string) { csrfToken = t }
 export function getCsrf() { return csrfToken }
 
+/** 删节点族的**确认令牌**（后端 `_dispatch_node_delete` 认的稳定值）。
+ *
+ *  契约：高风险删除必须先拿一次显式确认，令牌是动作**族**的 id，不是界面上
+ *  随便拼的英文（用户视角走查 P0：前端写死 `'DELETE'`、后端要 `'node.delete'`，
+ *  删除因此 100% 返回 428）。非交互入口从 `node.delete` 换成
+ *  `node.delete.machine` 时，这个令牌不用跟着改。
+ */
+export const NODE_DELETE_CONFIRM = 'node.delete'
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -167,6 +176,13 @@ export interface ActionDef {
   requires_confirm: boolean; confidence: string; timeout: number
   params: Record<string, ParamDef>
   impact?: ActionImpact
+  /** 执行方式（后端 `to_public()` 只给这一位）：`pty` = 必须在网页终端里点。
+   *  前端据此优先选"非交互"动作，不再按 id 猜。 */
+  exec_kind?: string
+  /** 清单声明的内核能力 + 内核自己的判定结果（可选，兼容老后端） */
+  requires_capability?: string
+  supported?: boolean
+  unsupported_reason?: string
 }
 export interface ParamDef {
   kind: string; required?: boolean; values?: string[]

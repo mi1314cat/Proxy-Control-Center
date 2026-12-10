@@ -1,7 +1,7 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import activity, lan, oplog, prefs as prefs_mod, readers, role as role_mod, util
+from . import actions as actions_mod, activity, lan, oplog, prefs as prefs_mod, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -254,9 +254,15 @@ def register(router, ctx: Ctx) -> None:
         d["shares"] = [to_dict(s) for s in ctx.db.q(
             "SELECT * FROM shares WHERE host_id=? AND node_id=?",
             (d["host_id"], d["node_key"]))]
+        # `delete` 只说"这个节点现在真的能删"：有非交互入口且内核能力满足。
+        # 只有 pty 菜单的内核（如 hysteria2）如实报 False，前端据此显示原因，
+        # 而不是让用户点一下再收到一个必然失败的任务。
+        _del_act, _del_why = _pick_node_delete(ctx, d["project_id"], d["role"])
         d["capabilities"] = {
             "edit": False,  # real edits must go through the original project
-            "delete": bool(_action_for(ctx, d["project_id"], d["role"], "node.delete")),
+            "delete": _del_act is not None,
+            "delete_reason": ("" if _del_act is not None
+                              else NODE_DELETE_NO_ENTRY + (f"（{_del_why}）" if _del_why else "")),
             "share": bool(_action_for(ctx, d["project_id"], d["role"], "share.create")),
         }
         return d
@@ -745,19 +751,102 @@ def _action_for(ctx: Ctx, project_id: str | None, role: str | None, action_id: s
     return act
 
 
+#: 删节点族对外**稳定的确认令牌**。
+#:
+#: 前端只发这一个（不写死 'DELETE'）；后端按"同族"接受它或具体动作 id。
+#: 这样非交互入口哪天从 `node.delete` 换成 `node.delete.machine`，前后端契约
+#: 不用跟着改 —— 用户视角走查 P0：`confirm:'DELETE'` vs `confirm=='node.delete'`
+#: 永远对不上，删除 100% 428。
+NODE_DELETE_CONFIRM = "node.delete"
+
+#: 没有非交互删除入口时的**用户能看懂**的一句话。
+#: 说清"哪里不行、去哪能做"，不出现 pty / exec.kind / kctl 这类内部词。
+NODE_DELETE_NO_ENTRY = ("该内核没有非交互删除入口（缺 conf/node.sh），这里删不了："
+                        "请改用「删除节点（原生菜单·应急）」在控制台里执行")
+
+
+def _node_delete_family(proj, role: str | None):
+    """删节点族的候选动作，**非交互优先**。
+
+    背景（用户视角走查 RN 2026-12-10）：`node.delete` 在 mihomo / sing-box 的
+    清单里是 pty 菜单，`node.delete.machine` 才是能进任务队列的非交互入口。
+    按 id 精确取 `node.delete` 会把任务派给一个必然失败的 pty 动作
+    （failed：`动作需要交互式终端…`）。所以这里按
+    "同族 → 非 pty → 精确 id / `.machine` 优先"排，pty 只当"不可用"的证据，
+    **永远不返回给任务队列**。
+
+    返回 `(非交互候选列表, 是否存在 pty 入口)`。
+    """
+    if proj is None:
+        return [], False
+    acts = [a for a in proj.actions()
+            if a.id == NODE_DELETE_CONFIRM or a.id.startswith(NODE_DELETE_CONFIRM + ".")]
+    if role:
+        acts = [a for a in acts if a.role in ("any", role)]
+
+    def _is_pty(a) -> bool:
+        return str((getattr(a, "exec", {}) or {}).get("kind") or "") == "pty"
+
+    has_pty = any(_is_pty(a) for a in acts)
+    usable = [a for a in acts if not _is_pty(a)]
+
+    def _rank(a) -> tuple[int, str]:
+        if a.id == NODE_DELETE_CONFIRM:
+            return (0, a.id)
+        if a.id.endswith(".machine"):
+            return (1, a.id)
+        return (2, a.id)
+
+    return sorted(usable, key=_rank), has_pty
+
+
+def _pick_node_delete(ctx: Ctx, project_id: str | None, role: str | None):
+    """挑一个**非交互且能力满足**的删节点动作；挑不到返回 `(None, 人话原因)`。
+
+    能力仍然由内核自己的能力表回答（`server.node.remove`），PCC 不按内核名
+    写死；缺入口时**不创建任务**（用户视角走查 P0：以前会建一个必然 failed 的任务）。
+    """
+    proj = ctx.reg.project(project_id) if project_id else None
+    candidates, has_pty = _node_delete_family(proj, role)
+    reasons: list[str] = []
+    for act in candidates:
+        cap = str(getattr(act, "requires_capability", "") or "").strip()
+        ok, why = actions_mod.capability_gate(project_id or "", cap)
+        if ok:
+            return act, ""
+        text = actions_mod.capability_reason_text(project_id or "", cap, why)
+        if text not in reasons:
+            reasons.append(text)
+    if reasons:
+        return None, "；".join(reasons)
+    if has_pty:
+        return None, "清单里只登记了交互式菜单入口，任务队列跑不了"
+    return None, "清单里没有登记删节点动作"
+
+
 def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) -> dict:
-    """Delete nodes by calling each project's own delete entrypoint."""
+    """Delete nodes by calling each project's own **non-interactive** entrypoint.
+
+    两条硬规则（都是用户视角走查里踩出来的）：
+
+      1. **永远不把 pty 动作塞进任务队列**：优先同族的非交互动作
+         （`node.delete.machine`）；没有就 409 说清"去哪删"，不建必然失败的任务。
+      2. `node.delete.machine` 一次只删一个（`--name <片段名>`），所以按节点
+         建任务；每个节点的成功/失败互不牵连，任务标题用中文。
+    """
     grouped: dict[tuple, list[dict]] = {}
     for n in nodes:
         grouped.setdefault((n["host_id"], n["project_id"], n["role"]), []).append(n)
 
-    task_ids = []
-    skipped = []
+    user = req.ctx["user"]["username"]
+    task_ids: list[str] = []
+    skipped: list[dict] = []
     for (host_id, project_id, role), group in grouped.items():
-        act = _action_for(ctx, project_id, role, "node.delete")
+        act, why = _pick_node_delete(ctx, project_id, role)
         if act is None:
             skipped.append({"project_id": project_id, "role": role,
-                            "reason": "no machine-callable node delete entrypoint in manifest"})
+                            "code": "no_machine_entry",
+                            "reason": NODE_DELETE_NO_ENTRY + (f"（{why}）" if why else "")})
             continue
         _host = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
         _ok, _why = util.host_reachable(to_dict(_host) if _host else {})
@@ -765,22 +854,39 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
             skipped.append({"project_id": project_id, "role": role,
                             "reason": _why})
             continue
-        if act.requires_confirm and confirm != act.id:
-            raise ApiError(428, "confirmation_required",
-                           f"Deleting {len(group)} node(s) from {project_id} {role} is a "
-                           f"{act.risk}-risk operation. Re-send with confirm='{act.id}'.",
-                           {"count": len(group), "action_id": act.id})
-        params = {"node_keys": [g["node_key"] for g in group]}
-        tid = ctx.hub.create_task(act.id, host_id, project_id, role, params,
-                                  title=f"Delete {len(group)} node(s) from {project_id} {role}",
-                                  created_by=req.ctx["user"]["username"])
-        task_ids.append(tid)
-        ctx.db.audit(req.ctx["user"]["username"], f"node.delete:{project_id}:{role}",
-                     target=host_id, ip=req.client_ip,
-                     detail={"nodes": params["node_keys"], "task_id": tid})
+        # 高风险操作要显式确认：认**族令牌**或具体动作 id（前端只发前者）
+        if act.requires_confirm and str(confirm or "") not in (NODE_DELETE_CONFIRM,
+                                                               act.id):
+            raise ApiError(
+                428, "confirmation_required",
+                f"删除是不可逆操作：将从 {project_id} {role} 删除 {len(group)} 个节点，"
+                f"请再确认一次（confirm='{NODE_DELETE_CONFIRM}'）。",
+                {"count": len(group), "action_id": act.id,
+                 "confirm": NODE_DELETE_CONFIRM})
+        names: list[str] = []
+        for node in group:
+            name = str(node.get("node_key") or node.get("name") or "").strip()
+            if not name:
+                skipped.append({"project_id": project_id, "role": role,
+                                "reason": f"节点 {node.get('id')} 没有片段名，内核删不了"})
+                continue
+            names.append(name)
+            # 非交互删节点动作的参数是 `name`（一次一个）
+            tid = ctx.hub.create_task(
+                act.id, host_id, project_id, role, {"name": name},
+                title=f"删除节点 {name}（{project_id} {role}）",
+                created_by=user)
+            task_ids.append(tid)
+        if names:
+            ctx.db.audit(user, f"node.delete:{project_id}:{role}",
+                         target=host_id, ip=req.client_ip,
+                         detail={"nodes": names, "task_ids": task_ids[-len(names):],
+                                 "action_id": act.id})
     if not task_ids and skipped:
+        # 一条都派不出去：用 409 把"为什么"写清楚（前端据此显示人话，不建空任务）
+        first = skipped[0]
         raise ApiError(409, "not_supported",
-                       "No project could accept this delete request.",
+                       str(first.get("reason") or NODE_DELETE_NO_ENTRY),
                        {"skipped": skipped})
     return {"ok": True, "task_ids": task_ids, "skipped": skipped,
             "count": len(nodes)}

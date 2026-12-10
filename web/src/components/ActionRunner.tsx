@@ -58,12 +58,42 @@ export function actionCapabilityState(action: ActionDef | null | undefined) {
 }
 
 /* ================================================================ task drawer */
-export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose: () => void }) {
+/** 任务落地后清点一次节点（`POST /api/hosts/<id>/scan`）。
+ *
+ *  用户视角走查 P1-3：任务 `succeeded`、磁盘上已经有新节点，页面上的「节点 N」
+ *  还是旧数字，点「刷新」也不变 —— 只有 scan 会把内核产物写回 DB 快照。
+ *  建节点表单（`NodeSchemaForm`）建完已经这么做，**任务这条路以前没有**。
+ *
+ *  只在"改节点的动作"成功后才扫（`node.*`），服务重启之类不扫；清点失败也
+ *  不影响任务结果（页面下一次手动刷新仍然能读到）。
+ */
+export async function rescanHost(hostId?: string | null): Promise<void> {
+  try {
+    await api.post(`/api/hosts/${encodeURIComponent(hostId || 'local')}/scan`)
+  } catch { /* 清点失败不影响任务结果 */ }
+}
+
+/** 任务抽屉：实时跟任务与日志；**任务落地时回调一次**（`onSettled`）。
+ *
+ *  落地时先按动作类型决定要不要清点节点，再把任务交给页面（页面自己决定
+ *  重读哪一块数据；`KernelWorkspace` 只重读节点表，不整页 setLoading，
+ *  否则会把正在看的这个抽屉卸掉）。 */
+export function TaskDrawer({ taskId, onClose, onSettled }: {
+  taskId: string | null
+  onClose: () => void
+  /** 任务进入终态时回调一次（成功/失败都调；扫不扫由动作类型决定） */
+  onSettled?: (task: TaskRow) => void
+}) {
   const [task, setTask] = useState<TaskRow | null>(null)
   const [logs, setLogs] = useState<{ seq: number; stream: string; line: string }[]>([])
   const [err, setErr] = useState('')
   const boxRef = useRef<HTMLDivElement | null>(null)
   const seqRef = useRef(0)
+  /** 已经"落地处理"过的任务 id：轮询是每 0.9s/4s 一轮，只处理第一次。 */
+  const settledRef = useRef('')
+  // 回调放进 ref：父组件用内联函数传进来时，不会因为身份变化重启轮询
+  const settledCbRef = useRef(onSettled)
+  useEffect(() => { settledCbRef.current = onSettled }, [onSettled])
 
   useEffect(() => {
     if (!taskId) { setTask(null); setLogs([]); seqRef.current = 0; return }
@@ -82,6 +112,17 @@ export function TaskDrawer({ taskId, onClose }: { taskId: string | null; onClose
           setLogs((v) => [...v, ...r.entries].slice(-4000))
         }
         const running = ['queued', 'dispatched', 'running'].includes(t.state)
+        // 终态只处理一次：建/删节点的任务成功后先清点，再让页面重读节点表。
+        // 只对**刚结束**的节点任务扫（5 分钟内）：翻历史任务时不该再跑一次 kctl 清点。
+        if (!running && settledRef.current !== t.id) {
+          settledRef.current = t.id
+          const endedAt = Number(t.ended_at ?? 0)
+          const fresh = !endedAt || Date.now() / 1000 - endedAt < 300
+          if (fresh && t.state === 'succeeded' && /^node\./.test(String(t.action || ''))) {
+            await rescanHost(t.host_id)
+          }
+          settledCbRef.current?.(t)
+        }
         timer = window.setTimeout(tick, running ? 900 : 4000)
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e))

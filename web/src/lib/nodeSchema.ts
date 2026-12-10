@@ -140,7 +140,14 @@ export function isEmptyValue(value: string | undefined | null): boolean {
   return value === undefined || value === null || String(value).trim() === ''
 }
 
-/** 条件求值：`{字段: [取值…]}` 全部 AND；空条件 = 满足。 */
+/** 条件求值：`{字段: [取值…]}` 全部 AND；空条件 = 满足。
+ *
+ *  ⚠ 这一条"空条件 = 满足"是给 `show_if` 用的（没写 show_if 就永远显示），
+ *  **不能**拿它直接判必填：`isRequired` 以前复用它，导致 `matches(values, undefined)`
+ *  返回 true，于是所有没写 `required_if` 的字段都被当成必填（用户视角走查 P0：
+ *  「一键部署 → 自定义」只填端口就红「缺少必填项：节点名（tag）」，
+ *  而内核 schema 里那两项 `required:false`、页面也写着"留空=内核默认"）。
+ */
 function matches(values: FormValues, cond?: Record<string, string[]>): boolean {
   if (!cond || typeof cond !== 'object') return true
   const keys = Object.keys(cond)
@@ -158,14 +165,34 @@ function matches(values: FormValues, cond?: Record<string, string[]>): boolean {
   })
 }
 
+/** `required_if` 是否**真的给了条件**（给 null / {} / 全是空数组都不算）。 */
+function hasRequiredIf(f: NodeSchemaField): boolean {
+  const cond = f.required_if
+  if (!cond || typeof cond !== 'object') return false
+  const keys = Object.keys(cond)
+  if (!keys.length) return false
+  // `{x: []}` 是"永远不会命中"的条件，等于没写
+  return keys.some((k) => Array.isArray(cond[k]) && cond[k].length > 0)
+}
+
 /** 这一项现在显不显示。派生字段也照样隐藏（它只是说明，不是输入）。 */
 export function isVisible(f: NodeSchemaField, values: FormValues): boolean {
   return matches(values, f.show_if)
 }
 
-/** 这一项现在是不是必填（`required` 或满足 `required_if`）。 */
+/** 这一项现在是不是必填：**只有**两种来源，别的一律不必填。
+ *
+ *    1. 内核显式写了 `required: true`；
+ *    2. 内核写了 `required_if` 且当前值命中这个条件。
+ *
+ *  没有 `required_if` 的字段**永远**不必填 —— 空着就是"交给内核默认值"
+ *  （契约：`default: null` = 内核自动）。这里以前复用 `matches()`，
+ *  把"没有条件"当成"条件满足"，于是整张表全变必填。
+ */
 export function isRequired(f: NodeSchemaField, values: FormValues): boolean {
-  return !!f.required || matches(values, f.required_if)
+  if (!!f.required) return true
+  if (!hasRequiredIf(f)) return false
+  return matches(values, f.required_if)
 }
 
 /** 初始值：只填内核给的默认值；`null`（自动）与 secret 一律留空。 */

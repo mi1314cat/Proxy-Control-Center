@@ -56,8 +56,12 @@ class NodesTabMergeTest(unittest.TestCase):
         body = self.workspace[self.workspace.index("const activeTab: TabId ="):]
         self.assertIn("{activeTab === 'nodes' && (", body)
         self.assertIn("isHy2 ? <Hy2NodesTab /> : (", body)
-        # 其它内核仍然走通用节点表（不能因为 HY2 改了就把别人也换掉）
-        self.assertIn("<NodesTab nodes={nodes} readonly={readonly} onChanged={load}", body)
+        # 其它内核仍然走通用节点表（不能因为 HY2 改了就把别人也换掉）。
+        # 2026-12-10：多加了一个 `kernelLabel`（删除失败文案要点名是哪个内核），
+        # 所以只钉"同一个组件 + 同一批必需 props"，不再钉死一行的换行位置。
+        self.assertIn("<NodesTab nodes={nodes} readonly={readonly}", body)
+        self.assertIn("onChanged={load}", body)
+        self.assertIn("kernelLabel=", body)
 
     def test_relay_tab_no_longer_has_a_node_table(self):
         relay = _fn_body(self.hy2, "export function Hy2NodesRelayTab()")
