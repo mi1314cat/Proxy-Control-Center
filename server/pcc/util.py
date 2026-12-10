@@ -70,11 +70,76 @@ def slug(s: str, maxlen: int = 64) -> str:
     return s[:maxlen] or "unnamed"
 
 
+#: **标识符**（SSH 用户名、主机台账名、登录用户名）的 ASCII 形状。
+#:
+#: 这类值会被拼进命令名 / 台账键，内核与 systemd 侧都按 ASCII 约定，所以保持严格。
+#: **显示名不要用这个**：见 `display_name_error`。
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,62}$")
 
 
 def is_safe_name(s: str) -> bool:
     return bool(s) and bool(NAME_RE.match(s))
+
+
+#: 显示名（节点名 / listener 名 / 标签 / prefix）的长度上限。
+#:
+#: 128 而不是 63：内核自己的 listener 名是"国旗 + 主机名 + 协议后缀"
+#: （`🇺🇸 M-VLESS05-TLS-WS`），按 ASCII 数数本来就不对；这也不是文件名字段。
+DISPLAY_NAME_MAX = 128
+
+#: 显示名里出现时**一律拒绝**的字符：路径分隔符（能把名字变成路径）。
+PATH_SEP_CHARS = ("/", "\\")
+
+#: 非法字符的统一人话（任务日志、接口错误都用它，不再说 invalid format）。
+BAD_NAME_CHARS = "名字里有非法字符（不能包含 / 或控制字符）"
+
+
+def display_name_error(value) -> str:
+    """显示名不合法时返回**中文人话**原因；"" = 通过。
+
+    为什么需要它（RN 2026-12-10，P0-1）：`spec.py` 过去对 `kind:"name"` 套
+    `^[A-Za-z0-9][A-Za-z0-9._@-]{0,62}$`，而 mihomo 的 listener 名带国旗前缀
+    （`🇺🇸 M-VLESS05-TLS-WS`）—— **19/19 个节点**因此删不掉：任务 0s 失败在 PCC
+    自己的前置校验上，而内核 `kctl server node remove --name '🇺🇸 …'` 直接成功。
+    PCC 没理由比内核更严。
+
+    这些名字最终作为**单独一个 argv** 交给内核（argv / builtin 两条路都不经 shell），
+    不是路径片段，所以只挡真正危险的形状：
+
+      * 空 / 纯空白；
+      * 首尾空白（用户看不见，粘贴时常带进来）；
+      * 长度 > `DISPLAY_NAME_MAX`；
+      * 以 `-` 开头（getopt 会当成参数：注入式名字）；
+      * 含 `/`、`\\`（路径分隔符 —— 名字会变成"路径"）；
+      * 含控制字符（C0/C1/DEL，含 NUL/换行/制表）与 Unicode 行/段分隔符；
+      * 恰好是 `.` 或 `..`（目录引用）。
+
+    emoji、中日韩、空格、`@ . _ - + : · ( ) [ ] ,` 等常见符号全部放行。
+    Unicode 格式符（`Cf`，例如 emoji 组合序列里的 ZWJ）也放行，否则 `👨‍👩‍👧` 会被误杀。
+    路径类字段（小节名/文件名/`kind:"path"`）**不适用**本函数，继续用 `NAME_RE`/`safe_join`。
+    """
+    s = "" if value is None else str(value)
+    if not s or not s.strip():
+        return "名字不能为空，也不能全是空白"
+    if s != s.strip():
+        return "名字首尾不能有空白（粘贴时容易带进来）"
+    if len(s) > DISPLAY_NAME_MAX:
+        return f"名字太长（最多 {DISPLAY_NAME_MAX} 个字符，现在 {len(s)} 个）"
+    if s.startswith("-"):
+        return "名字不能以 - 开头（会被当成命令行参数）"
+    if s in (".", ".."):
+        return "名字不能是 . 或 .."
+    for ch in s:
+        if ch in PATH_SEP_CHARS:
+            return f"{BAD_NAME_CHARS}：{ch!r} 是路径分隔符，名字里不能带路径"
+        if unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp"):
+            return f"{BAD_NAME_CHARS}：U+{ord(ch):04X} 是控制字符"
+    return ""
+
+
+def is_safe_display_name(value) -> bool:
+    """显示名（节点名/标签/prefix）是否可用 —— 与 `display_name_error` 同一口径。"""
+    return display_name_error(value) == ""
 
 
 # --------------------------------------------------------------------------- paths

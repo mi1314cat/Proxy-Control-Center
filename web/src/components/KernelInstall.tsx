@@ -11,6 +11,7 @@ import {
   KERNEL_NAMES, KERNEL_ORDER, buildCoreCards, installSummary, needsScan,
 } from '../lib/coreCards'
 import { actionTarget, consoleUrl } from '../lib/consoleNav'
+import { onNodesChanged } from '../lib/nodesChanged'
 import { Badge, Card, CardHeader, ProjectMark, Spinner, StatusPill, useToast } from '../components/ui'
 import { ActionRunner, TaskDrawer } from './ActionRunner'
 
@@ -186,6 +187,14 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
       .then(() => load())
       .catch(() => { /* 清点失败就用现有快照，页面照常显示 + 可手动刷新 */ })
   }, [localHost, load])
+
+  /** 节点表在别处被改了（创建 / 删除 / 清点完成）→ 重拉一次。
+   *
+   *  「① 装内核」那一行写的 `Xray … 8 节点` 来自 `/api/hosts/{id}/cores` 的
+   *  `node_count`；以前只有本面板自己的「自动清点」会刷新它，于是刚建完节点
+   *  这块还是旧数字（复验 §6.2，P3：工作区 Tab 已 `节点 9`、这里仍 `8 节点`）。
+   *  扫描由**改动方**负责（见 `lib/nodesChanged.ts` 的约定），这里只重拉。 */
+  useEffect(() => onNodesChanged(() => { void load() }), [load])
 
   const missing = rows.filter((r) => !r.installed && r.action)
 

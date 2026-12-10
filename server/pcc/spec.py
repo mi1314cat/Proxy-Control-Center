@@ -16,6 +16,7 @@ import os
 import re
 import time
 
+from . import util
 from .exec.base import ExecError, interpolate
 
 FORBIDDEN_PROGRAMS: set[str] = set()
@@ -151,13 +152,20 @@ def validate_params(spec: ActionSpec, params: dict) -> dict:
             clean[name] = items
             continue
         sval = _coerce(pspec, val)
-        if kind in ("name",) and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,62}$", sval):
-            raise ExecError(f"parameter '{name}' has an invalid name format")
+        if kind == "name":
+            # 显示名（节点名 / listener 名 / 标签）**允许 Unicode**：内核自己就用
+            # `🇺🇸 M-VLESS05-TLS-WS` 这种名字，PCC 只挡路径分隔符/控制字符/参数注入
+            # 这类真正危险的形状（统一口径在 util.display_name_error）。
+            why = util.display_name_error(sval)
+            if why:
+                raise ExecError(f"parameter '{name}' 不合法：{why}")
         if kind == "path" and (not sval.startswith("/") or ".." in sval.split("/")):
             raise ExecError(f"parameter '{name}' must be an absolute safe path")
         if pspec.get("pattern") and not re.match(pspec["pattern"], sval):
             raise ExecError(f"parameter '{name}' has an invalid format")
-        maxlen = int(pspec.get("maxlen", 4096 if kind == "multiline" else 512))
+        default_maxlen = 4096 if kind == "multiline" else (
+            util.DISPLAY_NAME_MAX if kind == "name" else 512)
+        maxlen = int(pspec.get("maxlen", default_maxlen))
         if len(sval) > maxlen:
             raise ExecError(f"parameter '{name}' is too long")
         if kind == "multiline" and "\x00" in sval:

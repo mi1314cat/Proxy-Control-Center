@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import { AlertTriangle, CheckCircle2, Play, XCircle } from 'lucide-react'
 import { api, ApiError } from '../lib/api'
+import { notifyNodesChanged } from '../lib/nodesChanged'
 import { Field, Help, Spinner, useToast } from './ui'
 import {
   applyPreset, fieldLabel, isRequired, issuesByField, localValidate, presetsOf,
@@ -178,7 +179,16 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
       onCreated?.(res)
       // 建完立刻清点一次：否则面板上的「节点 N」还是旧数字，用户会以为没建成
       // （用户视角走查 P1：kctl 已 9 条、页面仍显示 8 条）。
-      void api.post('/api/hosts/local/scan').catch(() => { /* 清点失败不影响创建结果 */ })
+      // 清点**完成后**再广播一次：「① 装内核」卡的「N 节点」读的是 DB 快照，
+      // 不广播的话它还是建之前的数字（复验 §6.2，P3）。
+      // 放后台做（不 await 在按钮上）：清点要探四个内核，可能几秒；创建结果
+      // 已经出来了，不该让「创建」按钮一直灰着。先 await 扫描再广播，顺序仍然对。
+      void (async () => {
+        try {
+          await api.post('/api/hosts/local/scan')
+        } catch { /* 清点失败不影响创建结果 */ }
+        notifyNodesChanged()
+      })()
     } catch (e) {
       if (e instanceof ApiError) {
         const detail = (e.detail ?? {}) as { errors?: FieldIssue[] }

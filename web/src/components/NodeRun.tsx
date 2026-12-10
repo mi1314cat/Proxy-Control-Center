@@ -4,6 +4,7 @@ import {
   AlertTriangle, CheckCircle2, CircleSlash, Layers, Play, RefreshCw, SlidersHorizontal, XCircle,
 } from 'lucide-react'
 import { api, KERNEL_LABEL, kernelFullName } from '../lib/api'
+import { notifyNodesChanged } from '../lib/nodesChanged'
 import { protocolsOf, type NodeSchemaDoc } from '../lib/nodeSchema'
 import { Badge, Card, CardHeader, Field, Help, Spinner, useToast } from './ui'
 import { NodeSchemaForm, type NodeCreateResult } from './NodeSchemaForm'
@@ -212,6 +213,11 @@ export function NodeRunPanel() {
           finishedRef.current = runId
           if (timer) clearInterval(timer)
           push(s.summary.failed ? 'err' : 'ok', s.summary.text)
+          // 一轮批量建节点 = 节点表变了：清点完成后再广播，让「① 装内核」卡上的
+          // 「N 节点」与节点表同步（复验 §6.2，P3）。失败也广播，只是数字可能旧一点。
+          void api.post('/api/hosts/local/scan')
+            .catch(() => { /* 清点失败不影响本次结果 */ })
+            .finally(() => notifyNodesChanged())
         }
       } catch { /* 瞬时错误继续轮询 */ }
     }

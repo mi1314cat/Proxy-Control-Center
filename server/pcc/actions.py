@@ -147,9 +147,12 @@ class Action:
                     raise util.bad_request(
                         f"parameter '{name}' must be one of: {', '.join(map(str, allowed))}")
             elif kind == "name":
-                if not util.is_safe_name(str(val)):
-                    raise util.bad_request(
-                        f"parameter '{name}' must match [A-Za-z0-9._@-], max 63 chars")
+                # 显示名（节点名/listener 名/标签）允许 Unicode，只挡路径分隔符/
+                # 控制字符/参数注入 —— 与 `spec.validate_params` 同一口径
+                # （两处必须一致：这里是 `/api/actions` 预览与 PTY 管理器入口）。
+                why = util.display_name_error(val)
+                if why:
+                    raise util.bad_request(f"parameter '{name}' 不合法：{why}")
                 val = str(val)
             elif kind == "path":
                 sval = str(val)
