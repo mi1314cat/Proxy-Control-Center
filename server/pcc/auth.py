@@ -6,7 +6,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from . import security, util
+from . import pwrecovery, security, util
 from .config import CONFIG
 from .db import Database, to_dict
 from .util import ApiError
@@ -81,7 +81,13 @@ class AuthManager:
         return int(self.db.scalar("SELECT id FROM users WHERE username=?", (username,), 0))
 
     def set_password(self, user_id: int, password: str,
-                     *, clear_must_change: bool = True) -> None:
+                     *, clear_must_change: bool = True,
+                     source: str = "web") -> None:
+        """设置新密码。``source`` 只用于 root-only 恢复副本里标注"谁改的"。
+
+        ``source`` 取值限定 install|cli|terminal|web（见 ``pwrecovery.SOURCES``）；
+        这里不校验调用方身份，因为所有调用方都已经在"能设密码"的权限边界内。
+        """
         ok, why = security.password_strength_ok(password)
         if not ok:
             raise util.bad_request(why)
@@ -96,7 +102,20 @@ class AuthManager:
             self.db.execute(
                 "UPDATE users SET password=?, fail_count=0, locked_until=NULL WHERE id=?",
                 (security.hash_password(password), user_id))
+        # 终端可查的 root-only 副本：只记**管理员**的最近一次密码。
+        # 关掉 admin.password_recovery 时 record() 自己会跳过并清掉旧文件。
+        self._remember_password(user_id, password, source)
         self.db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+
+    def _remember_password(self, user_id: int, password: str, source: str) -> None:
+        """写 root-only 恢复副本（失败静默：便利性功能不能拖垮改密本身）。"""
+        try:
+            row = self.db.q1("SELECT username, role FROM users WHERE id=?", (user_id,))
+            if row is not None and row["role"] == "admin":
+                pwrecovery.record(self.db, row["username"], password, source)
+        except Exception:  # noqa: BLE001
+            pass
+
 
     def _destroy_initial_credential(self, user_id: int) -> None:
         """删除 ``initial-admin``：它只对"尚未改密的初始管理员"有意义。"""

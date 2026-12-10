@@ -256,6 +256,25 @@ systemd 状态、节点列表、分享索引、资源指标。
 「重新生成」没有原子原语，实现为：读旧内容 → 建新 token → 删旧 token，
 UI 明确提示旧链接会失效。
 
+### 3.5 忘记密码 / 终端查密码
+
+Web 端**没有**「查看密码」入口（也永远不会有）：面板能看到的只有哈希。但 SSH 终端
+是本机 root 的信任边界内，那里可以查「最近一次设置的管理员密码」：
+
+```bash
+sudo proxyctl admin password show     # 用户名 / 密码 / 最近设置时间 / 来源（仅 root）
+sudo proxyctl admin password forget   # 关闭并删除已保存的副本
+sudo proxyctl admin reset-password    # 忘了就重设（撤销全部会话）
+```
+
+菜单：`[4] 账户与密码` → `[2] 查看用户名与密码（仅终端可见）` /
+`[5] 关闭并删除已保存的密码`。
+
+文件是 `<data_dir>/admin.recovery`（`0600`、属主 root），只保留最近一次；安装、
+`proxyctl admin reset-password`、终端菜单改密、Web 改密都会覆盖写它。为什么
+终端能看、Web 不能，以及威胁模型，见
+[docs/28-terminal-password-recovery.md](28-terminal-password-recovery.md)。
+
 ---
 
 ## 4. 更新与卸载

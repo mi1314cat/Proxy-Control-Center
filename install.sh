@@ -291,6 +291,7 @@ install_log_hints() {
     "journalctl -u $unit -n 80 --no-pager # 启动失败的真实原因"
     "ss -lntp | grep :$port               # 端口是否被别的进程占用"
     "proxyctl admin show-initial          # 还没改过初始密码时查初始凭据"
+    "proxyctl admin password show         # 终端查最近一次设置的密码（仅 root）"
   )
   local tip
   for tip in "${tips[@]}"; do
@@ -1677,7 +1678,7 @@ reset_admin_password() {
   local generated=0
   [[ -z "$pw" ]] && { pw="$(gen_password)"; generated=1; }
   if ! ( cd "$ROOT" && PCC_ENV_FILE="$ENVFILE" python3 server/main.py admin reset-password \
-            --admin-user "$ADMIN_USER" --admin-pass "$pw" ); then
+            --admin-user "$ADMIN_USER" --admin-pass "$pw" --source install ); then
     warn "重设密码失败（多半是不满足密码强度要求，详见上面的输出）"
     return 1
   fi
@@ -1794,6 +1795,8 @@ print_summary() {
     say "  密码状态 : ${C_WARN}沿用原密码（本次安装未改动）${C_RESET}"
     say "  重置密码 : ${C_ACC}sudo proxyctl admin reset-password${C_RESET}   ${C_DIM}(会立即吊销所有会话)${C_RESET}"
   fi
+  # 终端任何时候都能查「最近一次设置的密码」（root-only 副本，Web 永不返回）
+  say "  终端查密码 : ${C_ACC}sudo proxyctl admin password show${C_RESET}   ${C_DIM}(仅 root，Web 永不显示)${C_RESET}"
   say "  数据目录 : $DATA"
   say "  服务单元 : $UNIT"
   say "  环境文件 : $ENVFILE"
@@ -2315,17 +2318,19 @@ menu_admin() {
     say ""
     op_title "账户与密码" "$role"
     say "   ${C_ACC}[1]${C_RESET} 账户状态（是否需要改密）"
-    say "   ${C_ACC}[2]${C_RESET} 查看初始用户名与密码"
+    say "   ${C_ACC}[2]${C_RESET} 查看用户名与密码（仅终端可见）"
     say "   ${C_ACC}[3]${C_RESET} 重置密码（撤销全部会话）"
     say "   ${C_ACC}[4]${C_RESET} 撤销全部会话"
+    say "   ${C_ACC}[5]${C_RESET} 关闭并删除已保存的密码"
     say ""
     say "   ${C_ACC}[0]${C_RESET} 返回"
-    read_choice 4 || return 0
+    read_choice 5 || return 0
     case "$CHOICE" in
       1) run_ctl admin status ;;
-      2) run_ctl admin show-initial ;;
-      3) run_ctl admin reset-password; pause_return || return 0 ;;
+      2) run_ctl admin password show; pause_return || return 0 ;;
+      3) run_ctl admin reset-password --source terminal; pause_return || return 0 ;;
       4) run_ctl admin kick-all ;;
+      5) run_ctl admin password forget; pause_return || return 0 ;;
       0) return 0 ;;
     esac
   done

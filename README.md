@@ -221,6 +221,7 @@ proxy-control-center/
 | [docs/06-test-deployment.md](docs/06-test-deployment.md) | 当前测试部署清单与一键清理 |
 | [docs/07-config-pull.md](docs/07-config-pull.md) | 一次性密钥拉取模型（一个链接四个内核） |
 | [docs/13-hy2-doctor.md](docs/13-hy2-doctor.md) | HY2 一键体检：「体检」按钮 / 14 项 / unknown≠正常 / 修复二次确认 |
+| [docs/28-terminal-password-recovery.md](docs/28-terminal-password-recovery.md) | 终端能看管理员密码、Web 为什么不能（威胁模型与关闭方式） |
 
 ## 开发
 

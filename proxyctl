@@ -566,16 +566,28 @@ open_web() { # $1=可选 role；不传就用检测值
 }
 
 # ---------------------------------------------------------------- admin
+# admin password：终端专查「最近一次设置的管理员密码」（root-only 副本）。
+# Web 永远没有这个入口；这里能看是因为 root 本来就在信任边界内 ——
+# 解释见 docs/28-terminal-password-recovery.md。
 admin_cmd() {
   need_root
   require_role "账户与密码"
-  case "${1:-status}" in
+  local sub="${1:-status}"
+  shift 2>/dev/null || true
+  case "$sub" in
     status)            run_py admin status ;;
     show-initial)      run_py admin show-initial ;;
-    reset-password)    run_py admin reset-password ;;
-    change-password)   run_py admin reset-password ;;
+    reset-password)    run_py admin reset-password "$@" ;;
+    change-password)   run_py admin reset-password "$@" ;;
     kick-all)          run_py admin kick-all ;;
-    *) die "未知 admin 子命令: $1（status|show-initial|reset-password|change-password|kick-all）" ;;
+    password)
+      local act="${1:-show}"
+      [[ $# -gt 0 ]] && shift
+      case "$act" in
+        show|forget|enable|status) run_py admin password "$act" ;;
+        *) die "未知 password 子命令: $act（show|forget|enable|status）" ;;
+      esac ;;
+    *) die "未知 admin 子命令: $sub（status|show-initial|reset-password|change-password|kick-all|password）" ;;
   esac
 }
 
@@ -899,17 +911,19 @@ menu_admin() { # $1=role
     say ""
     op_title "账户与密码" "$role"
     say "   ${C_ACC}[1]${C_RESET} 账户状态（是否需要改密）"
-    say "   ${C_ACC}[2]${C_RESET} 查看初始用户名与密码"
+    say "   ${C_ACC}[2]${C_RESET} 查看用户名与密码（仅终端可见）"
     say "   ${C_ACC}[3]${C_RESET} 重置密码（撤销全部会话）"
     say "   ${C_ACC}[4]${C_RESET} 撤销全部会话"
+    say "   ${C_ACC}[5]${C_RESET} 关闭并删除已保存的密码"
     say ""
     say "   ${C_ACC}[0]${C_RESET} 返回"
-    read_choice 4 || return 0
+    read_choice 5 || return 0
     case "$CHOICE" in
       1) run_py admin status ;;
-      2) run_py admin show-initial ;;
-      3) run_py admin reset-password; pause_return || return 0 ;;
+      2) run_py admin password show; pause_return || return 0 ;;
+      3) run_py admin reset-password --source terminal; pause_return || return 0 ;;
       4) run_py admin kick-all ;;
+      5) run_py admin password forget; pause_return || return 0 ;;
       0) return 0 ;;
     esac
   done
@@ -1124,6 +1138,10 @@ proxyctl - Proxy Control Center 管理入口
   proxyctl status                   状态
   proxyctl web                      显示 Web 入口与访问方式（回环/局域网/公网三套文案）
   proxyctl admin status             账户状态（含是否仍需改密）
+  proxyctl admin password show      查看「最近一次设置的管理员密码」+ 来源/时间
+                                    （仅 root；Web 端永不显示，说明见 docs/28）
+  proxyctl admin password forget    关闭该功能并删除已保存的密码副本
+  proxyctl admin password enable    重新开启（下次改密时再写副本）
   proxyctl admin show-initial       查看初始密码（仅 root，改密后失效）
   proxyctl admin reset-password     重置密码（撤销全部会话）
   proxyctl admin change-password    同 reset-password
@@ -1182,7 +1200,7 @@ case "$cmd" in
   "") menu ;;
   status)      run_installer --mode status ;;
   web)         open_web ;;
-  admin)       admin_cmd "${1:-status}" ;;
+  admin)       admin_cmd "$@" ;;
   port)        port_cmd "${1:-show}" "${2:-}" ;;
   egress)      require_role "出口管理"; run_py egress "${1:-status}" "${2:-}" "${3:-}" ;;
   kctl)        kctl_cmd "${@:-status}" ;;

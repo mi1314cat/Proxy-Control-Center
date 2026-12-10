@@ -1,7 +1,7 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import actions as actions_mod, activity, lan, oplog, prefs as prefs_mod, readers, role as role_mod, util
+from . import actions as actions_mod, activity, lan, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -831,8 +831,13 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
 
       1. **永远不把 pty 动作塞进任务队列**：优先同族的非交互动作
          （`node.delete.machine`）；没有就 409 说清"去哪删"，不建必然失败的任务。
-      2. `node.delete.machine` 一次只删一个（`--name <片段名>`），所以按节点
+      2. `node.delete.machine` 一次只删一个（`--name <tag>`），所以按节点
          建任务；每个节点的成功/失败互不牵连，任务标题用中文。
+
+    名字归一化（RN 2026-12-10，最终验证 B3，P0）：传下去的 `name` 必须是**内核认的
+    tag**，不能是 xray 的片段文件名。口径收在 `nodename.dispatch_name`：
+    `name`/`tag` 优先，其次 `node_key` 去扩展名，最后才是 `node_key` 原值。
+    实际派发的名字同时写进任务日志与回执，出了问题一眼能看见。
     """
     grouped: dict[tuple, list[dict]] = {}
     for n in nodes:
@@ -841,6 +846,7 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
     user = req.ctx["user"]["username"]
     task_ids: list[str] = []
     skipped: list[dict] = []
+    dispatched: list[dict] = []
     for (host_id, project_id, role), group in grouped.items():
         act, why = _pick_node_delete(ctx, project_id, role)
         if act is None:
@@ -865,23 +871,32 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
                  "confirm": NODE_DELETE_CONFIRM})
         names: list[str] = []
         for node in group:
-            name = str(node.get("node_key") or node.get("name") or "").strip()
+            # 内核只认 tag：xray 的 node_key 是片段文件名（`x-….json`），必须归一化。
+            name, source = nodename.dispatch_name(node)
             if not name:
                 skipped.append({"project_id": project_id, "role": role,
                                 "reason": f"节点 {node.get('id')} 没有片段名，内核删不了"})
                 continue
             names.append(name)
+            dispatched.append({"node_id": node.get("id"), "name": name,
+                               "source": source,
+                               "node_key": node.get("node_key")})
             # 非交互删节点动作的参数是 `name`（一次一个）
             tid = ctx.hub.create_task(
                 act.id, host_id, project_id, role, {"name": name},
                 title=f"删除节点 {name}（{project_id} {role}）",
                 created_by=user)
             task_ids.append(tid)
+            # 打印**实际派发**的名字：以后再遇到"传 tag 还是传文件名"一眼可辨。
+            ctx.hub.append_logs(tid, [{
+                "stream": "meta",
+                "line": f"派发删除 name={name!r}（来源：{source}；"
+                        f"node_key={str(node.get('node_key') or '')!r}）"}])
         if names:
             ctx.db.audit(user, f"node.delete:{project_id}:{role}",
                          target=host_id, ip=req.client_ip,
                          detail={"nodes": names, "task_ids": task_ids[-len(names):],
-                                 "action_id": act.id})
+                                 "action_id": act.id, "dispatched": dispatched})
     if not task_ids and skipped:
         # 一条都派不出去：用 409 把"为什么"写清楚（前端据此显示人话，不建空任务）
         first = skipped[0]
@@ -889,4 +904,4 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
                        str(first.get("reason") or NODE_DELETE_NO_ENTRY),
                        {"skipped": skipped})
     return {"ok": True, "task_ids": task_ids, "skipped": skipped,
-            "count": len(nodes)}
+            "count": len(nodes), "dispatched": dispatched}

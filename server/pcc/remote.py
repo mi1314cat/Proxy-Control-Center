@@ -23,8 +23,10 @@ import os
 import tarfile
 
 # 需要送到远端的模块（全部只依赖标准库）
-_MODULES = ("builtins.py", "uninstall.py", "proc.py", "readers.py", "spec.py",
-            "exec/base.py")
+# `nodename.py` 被 builtins 在模块级 import（删除时名字归一化 / 兜底变体），
+# 所以必须一起进 payload —— 少一个文件，远端所有 builtin 都会 ImportError。
+_MODULES = ("builtins.py", "nodename.py", "uninstall.py", "proc.py", "readers.py",
+            "spec.py", "exec/base.py")
 _cache: dict[str, str] = {}
 
 

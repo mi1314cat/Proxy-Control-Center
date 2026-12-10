@@ -1172,8 +1172,16 @@ def _node_create_machine(params, log_cb, progress_cb):
 
 @builtin("node.delete.machine")
 def _node_delete_machine(params, log_cb, progress_cb):
-    """无终端删节点：`kctl server node remove --name <n>`（内核没声明就如实拒绝）。"""
-    from . import kernelcli
+    """无终端删节点：`kctl server node remove --name <tag>`（内核没声明就如实拒绝）。
+
+    名字口径（RN 2026-12-10，最终验证 B3，P0）：正常派发由
+    `api_system._dispatch_node_delete` 用 `nodename.dispatch_name` 归一化好再入队，
+    所以这里的 `name` 通常已经是 tag。但**存量任务**（修好之前入队的）参数里可能
+    还是 xray 的片段文件名（`x-….json`），运行时内核会回「没有这个节点」。
+    兜底：只在这一种错误上，换一次写法（去扩展名 ⇄ 加扩展名）再试**一次**；
+    换完还失败就如实报错，绝不循环重试。
+    """
+    from . import kernelcli, nodename
     pid = _project(params)
     name = str(params.get("name") or "").strip()
     if not name:
@@ -1186,11 +1194,28 @@ def _node_delete_machine(params, log_cb, progress_cb):
         raise RuntimeError(
             "这套内核没有提供「非交互删节点」的入口，只能在原生菜单里删"
             + (f"（内核说明：{spec.get('reason')}）" if spec.get("reason") else ""))
-    log_cb("meta", f"$ kctl.sh server node remove --name {name} --json")
+
+    def _remove(attempt_name: str) -> dict:
+        log_cb("meta", f"$ kctl.sh server node remove --name {attempt_name} --json")
+        doc = kernelcli.call(pid, "server", "node", "remove",
+                             "--name", attempt_name, timeout=300)
+        log_cb("stdout", json.dumps(doc, ensure_ascii=False, default=str))
+        return doc
+
     progress_cb(20)
-    doc = kernelcli.call(pid, "server", "node", "remove", "--name", name, timeout=300)
-    log_cb("stdout", json.dumps(doc, ensure_ascii=False, default=str))
+    try:
+        doc = _remove(name)
+    except kernelcli.CliError as exc:
+        alt = nodename.retry_variant(name, pid)
+        if "没有这个节点" not in str(exc) or not alt or alt == name:
+            raise
+        # 只换一次：tag ⇄ 片段文件名。日志里写清"为什么换、换成什么"。
+        log_cb("meta", f"内核回「没有这个节点: {name}」——换成 {alt!r} 再试一次"
+                       f"（只重试这一次）")
+        progress_cb(35, "换写法重试")
+        doc = _remove(alt)
+        name = alt
     progress_cb(100)
     if not doc.get("ok"):
         raise RuntimeError(doc.get("message") or "内核拒绝删除")
-    return {"exit_code": 0, "data": doc.get("data")}
+    return {"exit_code": 0, "name": name, "data": doc.get("data")}

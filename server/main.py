@@ -23,8 +23,8 @@ from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
                  api_system, api_tasks, api_hy2, api_kernel_upgrade,
                  api_tunnel, landing,
                  auth, hub,
-                 inventory, role, selfhost, sub_content, util, version, api_configs,
-    api_mcp,
+                 inventory, pwrecovery, role, selfhost, sub_content, util, version,
+                 api_configs, api_mcp,
 )
 from pcc.subscriptions import SubscriptionManager
 from pcc.pty.manager import PtyManager
@@ -207,7 +207,8 @@ def cmd_init(args) -> int:
     if ctx.auth.user_count() > 0:
         try:
             ctx.auth.set_password(
-                int(ctx.db.scalar("SELECT id FROM users WHERE username=?", (user,), 0)), pw)
+                int(ctx.db.scalar("SELECT id FROM users WHERE username=?", (user,), 0)), pw,
+                source="install")
             print(f"[pcc] password reset for {user}")
             return 0
         except Exception as e:  # noqa: BLE001
@@ -216,6 +217,8 @@ def cmd_init(args) -> int:
     # 安装器创建的初始管理员：首次登录必须改密
     ctx.auth.create_user(user, pw, role="admin",
                          must_change=bool(getattr(args, "must_change", False)))
+    # 安装时设置的密码也要进 root-only 恢复副本（终端里能查，Web 永不返回）。
+    pwrecovery.record(ctx.db, user, pw, "install")
     print(f"[pcc] created administrator '{user}'"
           f"{' (password change required at first login)' if getattr(args, 'must_change', False) else ''}")
     return 0
@@ -246,10 +249,103 @@ def cmd_diag(args) -> int:
     return 0
 
 
+def _fmt_ts(ts) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return "-"
+
+
+def cmd_admin_password(args) -> int:
+    """``proxyctl admin password show|forget|enable|status``（仅 root）。
+
+    为什么单独一个子命令：终端是**本机 root 的信任边界内**，这里看密码是
+    便利性设计（root 本来就能读 shadow / 内存 / 改二进制）。Web 侧永远没有
+    这个入口，也不会有任何接口返回明文 —— 见 tests/test_admin_password_recovery.py
+    的 HTTP 泄漏断言与 docs/28-terminal-password-recovery.md。
+
+    权限检查必须在 ``build()`` **之前**：非 root 时连库都不该碰（库不可读时也要
+    给出"需要 root"，而不是一个看不懂的 sqlite 错误）。
+    """
+    if os.geteuid() != 0:
+        print("[pcc] must run as root", file=sys.stderr)
+        return 1
+    sub = (getattr(args, "sub", None) or "show").strip().lower()
+    ctx = build()
+    if sub == "forget":
+        had = pwrecovery.forget()
+        pwrecovery.set_enabled(ctx.db, False)
+        ctx.db.audit("cli:root", "auth.password_recovery.off",
+                     detail={"removed": bool(had)})
+        print("[pcc] 已关闭管理员密码恢复（admin.password_recovery=off）")
+        print(f"[pcc] {'已删除' if had else '没有需要删除的'}密码副本：{pwrecovery.path()}")
+        print("[pcc] 以后设置新密码也不会再写这份副本。要重开："
+              "sudo proxyctl admin password enable")
+        return 0
+    if sub == "enable":
+        pwrecovery.set_enabled(ctx.db, True)
+        ctx.db.audit("cli:root", "auth.password_recovery.on")
+        print("[pcc] 已开启管理员密码恢复（admin.password_recovery=on）")
+        print("[pcc] 下次设置密码（Web / CLI / 终端菜单）时会写入 root-only 副本："
+              f"{pwrecovery.path()}")
+        return 0
+    if sub == "status":
+        on = pwrecovery.enabled(ctx.db)
+        info = pwrecovery.describe()
+        print(f"recovery setting: {'on' if on else 'off'} (admin.password_recovery)")
+        print(f"recovery file   : {'present' if info['exists'] else 'absent'} "
+              f"({info['path']})")
+        if info["exists"]:
+            data = info["data"] or {}
+            print(f"  username      : {data.get('username', '?')}")
+            print(f"  source        : {pwrecovery.SOURCE_LABELS.get(data.get('source'), data.get('source', '?'))}")
+            print(f"  updated_at    : {_fmt_ts(data.get('updated_at'))}")
+            print(f"  mode          : {format(info['mode'], 'o') if info['mode'] is not None else '?'}")
+        return 0
+    if sub != "show":
+        print(f"[pcc] 未知 password 子命令: {sub}（show|forget|enable|status）",
+              file=sys.stderr)
+        return 2
+
+    info = pwrecovery.describe()
+    data = info["data"]
+    if not pwrecovery.enabled(ctx.db):
+        # 开关关着就不该还能看到密码：顺手清掉可能残留的旧文件。
+        pwrecovery.forget()
+        print("[pcc] 管理员密码恢复已关闭（admin.password_recovery=off）—— "
+              "没有可查看的密码。")
+        print("[pcc] 要重开：sudo proxyctl admin password enable")
+        return 1
+    if not data:
+        if info["exists"]:
+            print(f"[pcc] {info['path']} 已损坏或无法解析（删掉它再改一次密码即可重建）。")
+        else:
+            print("[pcc] 未开启或已删除：没有保存的密码副本。")
+            print("[pcc] 它只记录「最近一次设置的管理员密码」；安装、改密之后才会有。")
+            print("[pcc] 现在可以：sudo proxyctl admin reset-password"
+                  "（写入新密码并立刻可查）")
+        return 1
+    mode = format(info["mode"], "o") if info["mode"] is not None else "?"
+    owner = "root" if info["uid"] == 0 else str(info["uid"])
+    print("── 最近一次设置的管理员密码（终端专查）──")
+    print(f"  用户名     : {data.get('username', '')}")
+    print(f"  密码       : {data.get('password', '')}")
+    print(f"  最近设置   : {_fmt_ts(data.get('updated_at'))}")
+    print(f"  来源       : {pwrecovery.SOURCE_LABELS.get(data.get('source'), data.get('source', ''))}")
+    print(f"  文件       : {info['path']}（{mode}，属主 {owner}）")
+    print("  提示       : 仅 root 可见，Web 端永不显示；若你觉得不安全，用 [3] 重置或删掉该文件。")
+    return 0
+
+
 def cmd_admin(args) -> int:
     """SSH 侧账户管理。Web 挂了也必须能用。"""
-    ctx = build()
     action = args.action or "status"
+
+    # 「终端能看密码」：单独一条，权限检查在 build() 之前，非 root 直接拒绝。
+    if action == "password":
+        return cmd_admin_password(args)
+
+    ctx = build()
 
     if action == "count":
         print(int(ctx.auth.user_count()))
@@ -269,6 +365,19 @@ def cmd_admin(args) -> int:
                   f"must_change={bool(r['must_change_password'])}, logged_in={first_login})")
         print(f"sessions        : {ctx.auth.session_count()}")
         path = CONFIG.initial_admin_path
+        # 「终端能不能看到密码」也要在这里回答：老版本只报 initial-admin，
+        # 用户改密后菜单就只剩一句"不可查"。恢复副本是 root-only 的，终端可查。
+        rec = pwrecovery.describe()
+        rec_data = rec["data"] or {}
+        if rec["exists"] and rec_data:
+            print(f"recovery file   : present at {rec['path']} "
+                  f"(source={rec_data.get('source', '?')}, "
+                  f"updated={_fmt_ts(rec_data.get('updated_at'))}) — 终端可查")
+            print("                  sudo proxyctl admin password show   # 查看")
+        elif not pwrecovery.enabled(ctx.db):
+            print("recovery file   : disabled (admin.password_recovery=off)")
+        else:
+            print("recovery file   : none yet (设置过密码后才会生成)")
         # 「我现在到底该用哪个密码」—— 用户反馈：重装后没人告诉他密码是哪个，
         # 只能自己翻文件。这里必须直接回答，而不是只报文件在不在。
         if os.path.isfile(path):
@@ -277,7 +386,11 @@ def cmd_admin(args) -> int:
             print("                  sudo proxyctl admin show-initial   # 查看")
         else:
             print("initial cred    : destroyed (initial password already replaced)")
-            print("password to use : 你最后一次设置的密码（初始密码已被修改，PCC 无法找回）")
+            if rec["exists"] and rec_data:
+                print("password to use : 你最后一次设置的密码（终端可查："
+                      "sudo proxyctl admin password show）")
+            else:
+                print("password to use : 你最后一次设置的密码（初始密码已被修改，PCC 无法找回）")
             print("  if forgotten  : sudo proxyctl admin reset-password  # 立即吊销所有会话")
         return 0
 
@@ -323,7 +436,8 @@ def cmd_admin(args) -> int:
                 print("[pcc] passwords do not match", file=sys.stderr)
                 return 2
         try:
-            ctx.auth.set_password(int(row["id"]), pw)
+            ctx.auth.set_password(int(row["id"]), pw,
+                                  source=(getattr(args, "source", "") or "cli"))
         except Exception as e:  # noqa: BLE001
             print(f"[pcc] cannot set password: {e}", file=sys.stderr)
             return 1
@@ -332,6 +446,8 @@ def cmd_admin(args) -> int:
         print(f"[pcc] password updated for {user}; all sessions revoked")
         if not os.path.isfile(CONFIG.initial_admin_path):
             print("[pcc] initial credential file: already absent")
+        if pwrecovery.enabled(ctx.db) and pwrecovery.load():
+            print(f"[pcc] 已保存到 root-only 副本（终端可查）：{pwrecovery.path()}")
         return 0
 
     if action == "kick-all":
@@ -634,9 +750,14 @@ def main(argv: list[str]) -> int:
     ad = sub.add_parser("admin", help="account management over SSH")
     ad.add_argument("action", nargs="?",
                     choices=["status", "count", "show-initial", "reset-password",
-                             "change-password", "kick-all"])
+                             "change-password", "kick-all", "password"])
+    # `admin password show|forget|enable|status` 的第二段
+    ad.add_argument("sub", nargs="?",
+                    choices=["show", "forget", "enable", "status"])
     ad.add_argument("--admin-user")
     ad.add_argument("--admin-pass")
+    # 只影响 root-only 恢复副本里的"谁改的"标注（install|cli|terminal|web）
+    ad.add_argument("--source", default="cli")
     ad.set_defaults(func=cmd_admin)
 
     eg = sub.add_parser("egress", help="client egress (outbound proxy) control")

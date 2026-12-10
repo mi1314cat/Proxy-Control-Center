@@ -1,7 +1,7 @@
 """Authentication + onboarding endpoints."""
 from __future__ import annotations
 
-from . import role, util, version
+from . import pwrecovery, role, util, version
 from .config import CONFIG
 from .context import Ctx
 from .util import ApiError, bad_request, unauthorized  # noqa: F401 - ApiError 由调用方/测试经本模块引用
@@ -90,6 +90,8 @@ def register(router, ctx: Ctx) -> None:
         # create_first_admin 在写事务里重新判定「是否已有用户」：
         # 并发 setup 只能有一个成功（旧实现是 count→insert 两步，可被并发绕过）。
         uid = ctx.auth.create_first_admin(username, password, role="admin")
+        # 首次部署设置的密码也进 root-only 副本（终端可查）。HTTP 响应里**不含**它。
+        pwrecovery.record(ctx.db, username, password, "web")
         ctx.db.audit(f"user:{username}", "auth.setup", ip=req.client_ip)
         sess = ctx.auth.login(username, password, req.client_ip, req.header("user-agent"))
         return _session_payload(ctx, req, sess, uid, username, "admin")

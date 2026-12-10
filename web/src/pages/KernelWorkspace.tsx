@@ -1479,6 +1479,32 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
   })
   const allChecked = filtered.length > 0 && filtered.every((n) => sel.has(n.id))
 
+  /** 删除失败统一翻成人话：「删除选中」与逐行删除**共用这一份**，别各写一份。
+   *
+   *  直接调用者（API/自动化）仍然拿到结构化错误；页面上只给用户一句人话，
+   *  不再把后端那串英文 confirm 提示原样怼到弹窗里。 */
+  const deleteFailed = (e: unknown) => {
+    if (e instanceof ApiError) {
+      const detail = (e.detail ?? {}) as {
+        skipped?: { reason?: string }[]
+      }
+      const first = detail.skipped?.[0]?.reason
+      if (e.status === 428) {
+        push('err', '删除是不可逆操作，请再确认一次（已自动带上确认令牌，重试即可）')
+      } else if (first) {
+        push('err', first)
+      } else if (e.status === 409) {
+        push('err', e.code === 'not_supported'
+          ? `${kernelLabel} 在这里删不了：请改用「删除节点（原生菜单·应急）」在控制台里执行`
+          : e.message)
+      } else {
+        push('err', e.message)
+      }
+    } else {
+      push('err', e instanceof Error ? e.message : String(e))
+    }
+  }
+
   const bulkDelete = async () => {
     if (!sel.size) return
     if (!confirm(`确认删除选中的 ${sel.size} 个节点？此操作会调用原项目的删除入口，不可撤销。`)) return
@@ -1502,27 +1528,42 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
       setSel(new Set())
       onChanged()
     } catch (e) {
-      // 直接调用者（API/自动化）仍然拿到结构化错误；页面上只给用户一句人话，
-      // 不再把后端那串英文 confirm 提示原样怼到弹窗里。
-      if (e instanceof ApiError) {
-        const detail = (e.detail ?? {}) as {
-          skipped?: { reason?: string }[]
-        }
-        const first = detail.skipped?.[0]?.reason
-        if (e.status === 428) {
-          push('err', '删除是不可逆操作，请再确认一次（已自动带上确认令牌，重试即可）')
-        } else if (first) {
-          push('err', first)
-        } else if (e.status === 409) {
-          push('err', e.code === 'not_supported'
-            ? `${kernelLabel} 在这里删不了：请改用「删除节点（原生菜单·应急）」在控制台里执行`
-            : e.message)
-        } else {
-          push('err', e.message)
-        }
+      deleteFailed(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 逐行删除（每行那个垃圾桶图标）：走**同一条**后端链路
+   *  `POST /api/nodes/{id}/delete` → `_dispatch_node_delete`，因此能力门控、
+   *  确认令牌、名字归一化、错误人话都与「删除选中」完全一致，不另开一条路。 */
+  const deleteOne = async (n: NodeRow) => {
+    const label = n.name || n.node_key
+    if (!confirm(`确认删除节点「${label}」？此操作会调用原项目的删除入口，不可撤销。`)) return
+    setBusy(true)
+    try {
+      const r = await api.post<{
+        task_ids?: string[]; count?: number
+        skipped?: { project_id?: string; role?: string; reason?: string }[]
+      }>(`/api/nodes/${encodeURIComponent(n.id)}/delete`, { confirm: NODE_DELETE_CONFIRM })
+      const tids = r?.task_ids ?? []
+      if (tids.length) {
+        push('ok', `已提交删除「${label}」`)
+        onTask(tids[0])
       } else {
-        push('err', e instanceof Error ? e.message : String(e))
+        push('err', `${kernelLabel} 在这里没有可执行的删除入口：请改用原生菜单`)
       }
+      for (const s of r?.skipped ?? []) {
+        push('err', s.reason || `${s.project_id ?? ''} 的节点没能派发删除`)
+      }
+      setSel((v) => {
+        const next = new Set(v)
+        next.delete(n.id)
+        return next
+      })
+      onChanged()
+    } catch (e) {
+      deleteFailed(e)
     } finally {
       setBusy(false)
     }
@@ -1574,6 +1615,9 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
                 </th>
                 <th>名称</th><th>协议</th><th>传输</th><th>地址</th>
                 <th className="text-right">端口</th><th>状态</th><th>来源</th>
+                <th className="w-10 text-right">
+                  <span className="sr-only">删除</span>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -1590,6 +1634,15 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
                   <td>{n.config_state ? <Badge tone={n.config_state === 'ok' ? 'ok' : 'warn'}>{n.config_state}</Badge> : <span className="text-faint">—</span>}</td>
                   <td className="max-w-[180px] truncate font-mono text-[10.5px] text-faint" title={n.source_config_ref ?? ''}>
                     {n.source_config_ref || '—'}
+                  </td>
+                  {/* 逐行删除：以前只有"勾选 → 删除选中"，容易误删隔壁行；
+                      现在每行有独立的垃圾桶，走同一条后端链路、同样二次确认。 */}
+                  <td className="w-10 text-right">
+                    <button className="btn-ghost btn-sm" title="删除这个节点"
+                      aria-label="删除这个节点" disabled={busy}
+                      onClick={() => void deleteOne(n)}>
+                      <Trash2 size={13} />
+                    </button>
                   </td>
                 </tr>
               ))}
