@@ -199,22 +199,29 @@ def xray():
                         "安装器是另一个入口（core.install.client），这里不会再问你"
                         "服务端还是客户端 —— 本机角色是什么就进哪个菜单。",
             confidence=CONF_SUPPORTED),
-        act("panel.open", "进入 Xray 服务端面板（本角色菜单）", role="server",
+        act("panel.open", "进入 Xray 终端菜单（本角色菜单）", role="server",
             group="system",
-            exec_=pty("{_scripts}/xray-panel.sh", steps=[],
-                      candidates=[".panel/xray-panel.sh", "xray-panel.sh"]),
-            description="直接进入本项目自己的服务端面板，全部原生功能在终端里操作。",
-            confidence=CONF_SUPPORTED),
+            # ★ 2026-12-10 真机实测（handoff/verify-2026-12-10/PANEL-AND-GATE.md
+            #   B-1/C）：安装根上没有 xray-panel.sh —— 只有 kctl.sh（纯 JSON
+            #   命令层，无菜单）、bin/xray_install.sh、conf/{mknode.sh,lib}。
+            #   所以指向真机上唯一存在的交互菜单 conf/mknode.sh；真正的面板
+            #   （kctl 薄壳）落地后把这里改回去（同报告 F.1）。
+            exec_=pty("{_scripts}/conf/mknode.sh", steps=[],
+                      candidates=["conf/mknode.sh", "mknode.sh"]),
+            description="真机安装根没有 xray-panel.sh（面板从未落盘），这里进的是"
+                        "唯一存在的交互菜单 conf/mknode.sh（预置档位建节点）。"
+                        "真正的 Xray 面板是独立工单（PANEL-AND-GATE.md F.1）。",
+            confidence=CONF_EXPERIMENTAL),
         # ---- 交互式（进面板 / 菜单），runner 没有 TTY 不能跑
-        act("core.install.server", "安装 Xray 服务端（交互面板）", role="server",
+        act("core.install.server", "安装 Xray 服务端（内核安装器）", role="server",
             group="lifecycle", risk="high", exec_=pty(
-                "{_scripts}/install.sh", args=["server"], steps=[],
-                candidates=["install.sh", ".panel/install.sh"],
-                globs=["install*.sh"]),
+                "{_scripts}/bin/xray_install.sh", steps=[],
+                candidates=["bin/xray_install.sh"],
+                globs=["xray_install*.sh"]),
             confidence=CONF_EXPERIMENTAL,
-            description="install.sh server → run_server（install.sh:463-526）最终 exec 面板；"
-                        "进面板后按提示选 7) 安装 / 更新内核 → 1) 安装 / 更新。"
-                        "全自动安装请用 core.install.server.batch。",
+            description="bin/xray_install.sh 不带参数 = 完整 6 步安装（安装根自带）；"
+                        "install.sh 只是 curl 引导壳、落盘后不存在。"
+                        "同一条命令的非交互形态见 core.install.server.batch。",
             timeout=1800),
         act("core.install.client", "安装 Xray 客户端（交互安装器）", role="client",
             group="lifecycle", risk="high", exec_=pty(
@@ -231,16 +238,16 @@ def xray():
                         "（l.sh:100-136，未知参数直接 die），这里要的就是它的交互提问；"
                         "--yes 的非交互形态已由 core.install.client.batch 覆盖。",
             timeout=1800),
-        act("core.update_kernel", "更新 Xray 内核（面板菜单）", role="server",
+        act("core.update_kernel", "更新 Xray 内核（内核安装器）", role="server",
             group="lifecycle", risk="high", exec_=pty(
-                "{_scripts}/install.sh", args=["server"], steps=[],
-                env={"XRAY_NO_UPDATE": "1"},
-                candidates=["install.sh", ".panel/install.sh"],
-                globs=["install*.sh"]),
+                "{_scripts}/bin/xray_install.sh", steps=[],
+                candidates=["bin/xray_install.sh"],
+                globs=["xray_install*.sh"]),
             confidence=CONF_EXPERIMENTAL,
-            description="打开原项目面板；脚本自己提示「7) 安装 / 更新内核 → 1) 安装 / 更新」"
-                        "（install.sh:469-473）。XRAY_NO_UPDATE=1 跳过进面板前的联网检查。"
-                        "无交互更新用 core.update_kernel.batch。"),
+            description="bin/xray_install.sh 幂等重跑 = 安装/更新内核（先备份旧内核再覆盖，"
+                        "已最新则跳过下载）。原来指向的 install.sh 是 curl 引导壳、"
+                        "真机不存在；面板也不存在，所以不再经「面板 7→1」菜单。",
+            timeout=900),
         act("core.uninstall.server", "卸载 Xray 服务端（彻底删除）", role="server",
             group="lifecycle", risk="critical", confirm=True, backup=True,
             exec_=builtin("core.uninstall"),
@@ -298,8 +305,8 @@ def xray():
             group="nodes", risk="medium", timeout=1800,
             params={"protocol": {"kind": "enum", "default": "Reality",
                                  "values": node_protos,
-                                 "hint": "只用于选择要打开哪个协议的菜单；"
-                                         "具体参数以终端里面板的提问为准",
+                                 "hint": "只用于界面上标注想建哪种协议；"
+                                         "mknode.sh 自己会问，不会收到这个参数",
                                  "presets": {
                                      "Reality": "VLESS+Reality（xtls-rprx-vision）",
                                      "Trojan": "Trojan+TLS",
@@ -312,27 +319,19 @@ def xray():
                                      "sock5": "SOCKS5 代理（裸）",
                                      "tunnel": "隧道中转",
                                  }}},
-            exec_=pty("{_scripts}/conf/{protocol}.sh", steps=[],
-                      candidates=["conf/{protocol}.sh"]),
+            # ★ 真机 conf/ 里只有 mknode.sh（conf/{protocol}.sh 与 conf/node.sh
+            #   都不存在，见 PANEL-AND-GATE.md §0/P0-1），建节点统一进它。
+            exec_=pty("{_scripts}/conf/mknode.sh", steps=[],
+                      candidates=["conf/mknode.sh", "mknode.sh"]),
             confidence=CONF_EXPERIMENTAL,
-            description="直接打开该协议的交互菜单（conf/Reality.sh:586：不带参数 → "
-                        "config_menu），在终端里选 2) 新增配置，脚本自己询问端口/伪装域名/"
-                        "加密方式。非交互批量建节点用 node.create.batch。"),
-        act("node.delete", "删除节点（交互菜单）", role="server", group="nodes",
-            risk="high", params={},
-            exec_=pty("{_scripts}/conf/node.sh", args=["menu"], steps=[],
-                      candidates=["conf/node.sh"], globs=["conf/node*.sh"]),
-            confidence=CONF_EXPERIMENTAL,
-            description="打开节点管理菜单（conf/node.sh:846-875），选 3) 删除节点；"
-                        "原项目会先校验配置、成功后才吊销分享令牌。"),
-        act("node.batch_create", "一键全协议生成（交互菜单）", role="server",
-            group="nodes", risk="high", timeout=3600,
-            exec_=pty("{_scripts}/conf/batch.sh", steps=[],
-                      candidates=["conf/batch.sh"], globs=["conf/batch*.sh"]),
-            confidence=CONF_EXPERIMENTAL,
-            description="打开 conf/batch.sh 的批量菜单（0-4，回车=快速生成），"
-                        "在终端里选档位与端口区间。非交互预置批量用 "
-                        "node.batch_create.batch。"),
+            description="真机 conf/ 里只有 mknode.sh：它按预置档位问协议/端口/伪装域名，"
+                        "再调 conf/lib/deploy.py 落片段（末尾 mk_run 是唯一入口，不收 argv）。"
+                        "非交互建节点用 node.create.batch。"),
+        # ✗ node.delete 已下线（2026-12-10）：真机没有 conf/node.sh，kctl 也自报
+        #   server.node.remove supported=false —— 保留它只是"点了必然失败"的死链。
+        #   删节点请走 node.delete.machine（能力闸门会如实报缺入口）。
+        # ✗ node.batch_create 已下线（同上）：真机没有 conf/batch.sh（conf/*.sh
+        #   只有 mknode.sh）。非交互预置批量仍在 node.batch_create.batch。
         # ---- 非交互（文档化 argv / 环境变量契约）
         act("node.create.batch", "批量创建 Xray 节点（非交互）", role="server",
             group="nodes", risk="medium", timeout=600,
@@ -393,13 +392,9 @@ def xray():
                         "（头注释：内核已是最新则跳过下载，可直接当更新脚本）。"
                         "注意旧动作传的 --update 会被该脚本当成未知参数 exit 2"
                         "（bin/xray_install.sh:143-148）。"),
-        act("core.update_panel", "更新面板脚本副本（非交互）", role="server",
-            group="lifecycle", risk="medium",
-            exec_=script("{_scripts}/install.sh", args=["update-panel"],
-                         candidates=[".panel/install.sh", "install.sh"],
-                         globs=["install*.sh"]),
-            description="install.sh update-panel 是文档化子命令（install.sh:707-711），"
-                        "落地/备份/语法检查/回滚只有一份实现。"),
+        # ✗ core.update_panel 已下线（2026-12-10）：install.sh 是 curl 引导壳、
+        #   真机安装根不存在；面板本体也从未落盘（PANEL-AND-GATE.md B-1），
+        #   "更新面板副本"没有可更新的对象。等真正的面板（F.1）落地再登记。
         act("share.manage", "管理分享", role="any", group="sharing", risk="medium",
             scope="share", params={"share_id": {"kind": "string", "required": True},
                                    "provider": {"kind": "string"},

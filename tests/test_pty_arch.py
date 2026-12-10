@@ -136,12 +136,19 @@ class RouteClassificationTests(unittest.TestCase):
                               f"{act.project_id}/{act.id}: 无扩展名入口必须声明解释器")
             self.assertIsInstance(ex.get("steps"), list, act.id)
         ids = {(a.project_id, a.id) for a in pty}
-        for pair in (("xray", "node.delete"), ("xray", "core.install.server"),
+        for pair in (("xray", "core.install.server"),
                      ("xray", "node.create"),
                      ("mihomo", "node.delete"),
                      ("sing-box", "node.create"), ("sing-box", "core.install.server"),
                      ("hysteria2", "node.create"), ("hysteria2", "core.install.server")):
             self.assertIn(pair, ids, f"{pair} 必须是交互式菜单动作")
+        # 2026-12-10：xray 的 pty `node.delete` **已下线**，不是"忘了登记"。
+        # 真机（handoff/verify-2026-12-10/PANEL-AND-GATE.md §0/P0-1）conf/ 里
+        # 只有 mknode.sh，没有 conf/node.sh；kctl 的 server.node.remove 也自报
+        # supported=false。留着它 = 用户点了必然失败的死链。删节点只剩
+        # node.delete.machine（能力闸门如实报"缺 conf/node.sh"）。
+        self.assertNotIn(("xray", "node.delete"), ids,
+                         "xray 没有 conf/node.sh，pty node.delete 不许再登记")
         # 2026-12-07：卸载已从 PTY 菜单改成 PCC 编排的 builtin（统一彻底删除 +
         # 自动备份 + 追加清理），所以 core.uninstall.* 必须**不在** pty 名单里。
         pty_ids = {(a.project_id, a.id) for a in pty}
