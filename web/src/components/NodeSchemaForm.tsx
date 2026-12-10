@@ -20,7 +20,30 @@ import {
  *       （节点名 / 端口 / `used_defaults` 告诉用户哪些是内核自动决定的）。
  *
  *  预设是"字段集的一个子集"：点一下只预填，不提交（用户能继续改）。
+ *
+ *  另外有一个**可选**开关：「创建后挂到 Argo 隧道」。默认关，勾了才带
+ *  `attach_argo`；Argo 没装时开关是灰的（只说明原因，不报错、不换页面）。
+ *  资格由后端硬判（Reality / 裸 TCP / UDP / ENC 挂不上 CDN），前端不复制白名单。
  */
+
+/** 后端 `data.argo` 的形状：挂上了 `{ok:true, host}`；没挂上一定带 `reason`。 */
+export interface ArgoAttachResult {
+  ok: boolean
+  host: string
+  reason?: string
+}
+
+/** 隧道只读全景里我们用到的几项（`GET /api/tunnel/status`）。 */
+interface TunnelLite {
+  installed: boolean
+  running: boolean | null
+  domain: string | null
+  reason?: string | null
+  capabilities?: {
+    commands?: Record<string, { supported?: boolean; reason?: string }>
+    error?: string
+  }
+}
 
 export interface NodeCreateResult {
   ok: boolean
@@ -39,6 +62,8 @@ export interface NodeCreateResult {
   effective?: Record<string, unknown>
   submitted?: string[]
   message?: string
+  /** 勾了「创建后挂到 Argo 隧道」才有：挂载结果（失败也带原因） */
+  argo?: ArgoAttachResult
 }
 
 export function NodeSchemaForm({ project, proto, schema, onCreated }: {
@@ -54,6 +79,11 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
   const [serverError, setServerError] = useState('')
   const [result, setResult] = useState<NodeCreateResult | null>(null)
   const [busy, setBusy] = useState(false)
+  // ---- 可选的「创建后挂到 Argo 隧道」（默认关；一键全协议那条路不带它）
+  const [tunnel_, setTunnel] = useState<TunnelLite | null>(null)
+  const [attachArgo, setAttachArgo] = useState(false)
+  const [argoTunnelName, setArgoTunnelName] = useState('default')
+  const [argoHost, setArgoHost] = useState('')
 
   // 换内核 / 换协议：整表按新 schema 重铺，**不保留**上一份的值（避免"看起来填了"）
   useEffect(() => {
@@ -63,6 +93,36 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
     setServerError('')
     setResult(null)
   }, [schema])
+
+  // 隧道装没装只影响这个开关灰不灰；读不到就按"没装"处理（不弹错、不挡建节点）
+  useEffect(() => {
+    let alive = true
+    void api.get<TunnelLite>('/api/tunnel/status')
+      .then((doc) => {
+        if (!alive) return
+        setTunnel(doc)
+        const domain = (doc.domain ?? '').trim()
+        if (domain) setArgoHost((prev) => prev || domain)
+      })
+      .catch((e) => {
+        if (!alive) return
+        setTunnel({
+          installed: false, running: null, domain: null,
+          reason: `读不到 Argo 的状态（${e instanceof Error ? e.message : String(e)}），先按没装处理`,
+        })
+      })
+    return () => { alive = false }
+  }, [])
+
+  const argoAttachCap = tunnel_?.capabilities?.commands?.['tunnel.attach']
+  const argoUsable = !!tunnel_?.installed && argoAttachCap?.supported !== false
+  const argoWhy = !tunnel_
+    ? '正在确认这台机器的 Argo…'
+    : !tunnel_.installed
+      ? (tunnel_.reason || '这台机器没装 Argo，装好后这里就能勾选')
+      : argoAttachCap?.supported === false
+        ? (argoAttachCap.reason || '这台机器的 Argo 没有声明挂载能力，装好后这里就能勾选')
+        : ''
 
   const groups = useMemo(() => visibleGroups(schema, values), [schema, values])
   const presets = presetsOf(schema)

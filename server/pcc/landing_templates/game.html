@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>catcat</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{
+  font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  background:#1b2838;
+  color:#f5f5f5;
+}
+nav{
+  width:100%;
+  background:#2ecc71;
+  padding:10px 0;
+  display:flex;
+  justify-content:center;
+  gap:20px;
+  box-shadow:0 4px 10px rgba(0,0,0,0.4);
+}
+nav button{
+  background:#145a32;
+  border:none;
+  padding:8px 16px;
+  border-radius:6px;
+  color:#fff;
+  cursor:pointer;
+  font-size:14px;
+  transition:0.15s;
+}
+nav button:hover{
+  background:#1e8449;
+}
+nav button.active{
+  background:#27ae60;
+}
+.page{
+  display:none;
+  padding:20px;
+  max-width:900px;
+  margin:0 auto;
+  animation:fade .25s ease-out;
+}
+.page.active{display:block;}
+@keyframes fade{
+  from{opacity:0;transform:translateY(6px);}
+  to{opacity:1;transform:translateY(0);}
+}
+h1,h2{
+  margin-bottom:12px;
+  text-shadow:1px 1px 0 #000;
+}
+.section{
+  background:#111;
+  padding:16px;
+  border-radius:8px;
+  border:1px solid #333;
+  box-shadow:0 4px 12px rgba(0,0,0,0.5);
+  margin-bottom:20px;
+}
+ul{margin-left:20px;margin-top:10px;line-height:1.6;}
+/* HUD */
+#hud{
+  width:100%;
+  background:#2b2b2b;
+  border:3px solid #3f3f3f;
+  padding:8px;
+  border-radius:6px;
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+  font-size:14px;
+  margin-bottom:10px;
+}
+.hud-title{
+  font-size:18px;
+  font-weight:bold;
+  color:#fff;
+  text-shadow:2px 2px #000;
+}
+.hud-row{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+}
+.hud-item{
+  display:flex;
+  align-items:center;
+  gap:4px;
+  background:#4f4f4f;
+  border:2px solid #2d2d2d;
+  padding:4px 8px;
+  border-radius:4px;
+}
+.hud-icon{font-size:16px;}
+#hearts{font-size:18px;}
+/* Canvas */
+#gameCanvas{
+  background:#2c3e50;
+  display:block;
+  margin:10px auto;
+  border-radius:6px;
+  image-rendering:pixelated;
+}
+/* Buttons */
+.btn{
+  padding:6px 14px;
+  background:#2980b9;
+  border:none;
+  border-radius:6px;
+  color:#fff;
+  cursor:pointer;
+  font-size:14px;
+}
+.btn:hover{background:#3498db;}
+/* Shop */
+.shop-item{
+  background:#222f3e;
+  border:1px solid #34495e;
+  padding:12px;
+  border-radius:6px;
+  margin-bottom:10px;
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+}
+.shop-item button{
+  padding:6px 12px;
+  background:#8e44ad;
+  border:none;
+  border-radius:4px;
+  color:#fff;
+  cursor:pointer;
+}
+.shop-item button:hover{
+  background:#9b59b6;
+}
+</style>
+</head>
+<body>
+
+<nav>
+  <button data-page="home" class="active">首页</button>
+  <button data-page="guide">玩法说明</button>
+  <button data-page="game">开始游戏</button>
+  <button data-page="shop">商店</button>
+  <button data-page="about">关于</button>
+</nav>
+
+<div id="page-home" class="page active">
+  <h1>catcat</h1>
+  <div class="section">
+    <h2>欢迎来到 catcat 小游戏</h2>
+    <p>catcat 是一款轻量级像素风小游戏，你需要在随机生成的地形中躲避怪物、收集宝石、提升速度并尽可能生存更久。</p>
+    <ul>
+      <li>红心生命系统 ❤️</li>
+      <li>怪物 👾 与掉落物 💎</li>
+      <li>随机地形</li>
+      <li>积分系统</li>
+      <li>积分商城</li>
+    </ul>
+  </div>
+</div>
+<div id="page-guide" class="page">
+  <h1>玩法说明</h1>
+  <div class="section">
+    <h2>操作方式</h2>
+    <ul>
+      <li>W / A / S / D 或方向键移动</li>
+      <li>点击“开始”开始游戏</li>
+      <li>点击“暂停”暂停游戏</li>
+    </ul>
+  </div>
+
+  <div class="section">
+    <h2>怪物</h2>
+    <ul>
+      <li>怪物 👾 会从四周随机进入地图</li>
+      <li>怪物移动速度随机</li>
+      <li>碰到怪物会失去一颗红心</li>
+    </ul>
+  </div>
+
+  <div class="section">
+    <h2>掉落物</h2>
+    <ul>
+      <li>宝石 💎：获得额外积分</li>
+      <li>宝石随机出现在地图中</li>
+    </ul>
+  </div>
+
+  <div class="section">
+    <h2>生命值</h2>
+    <ul>
+      <li>你有 5 颗红心 ❤️❤️❤️❤️❤️</li>
+      <li>每次受伤失去 1 颗</li>
+      <li>红心耗尽则游戏结束</li>
+    </ul>
+  </div>
+
+  <div class="section">
+    <h2>随机地形</h2>
+    <ul>
+      <li>地图由随机方块组成</li>
+      <li>部分方块为障碍物</li>
+      <li>玩家无法穿过障碍物</li>
+    </ul>
+  </div>
+</div>
+
+<div id="page-game" class="page">
+  <h1>开始游戏</h1>
+
+  <div id="hud">
+    <div class="hud-title">cat cat</div>
+
+    <div class="hud-row">
+      <div class="hud-item"><span class="hud-icon">⭐</span><span id="score">0</span></div>
+      <div class="hud-item"><span class="hud-icon">🏆</span><span id="bestScore">0</span></div>
+      <div class="hud-item"><span class="hud-icon">⚡</span><span id="speedLevel">1</span></div>
+      <div class="hud-item"><span class="hud-icon">👾</span><span id="mobCount">0</span></div>
+      <div class="hud-item"><span class="hud-icon">💎</span><span id="dropCount">0</span></div>
+    </div>
+
+    <div class="hud-row">
+      <div class="hud-item"><span id="hearts">❤️❤️❤️❤️❤️</span></div>
+    </div>
+  </div>
+
+  <canvas id="gameCanvas" width="480" height="320"></canvas>
+
+  <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
+    <div>
+      <button class="btn" id="btnStart">开始</button>
+      <button class="btn" id="btnPause">暂停</button>
+    </div>
+    <div id="status">状态：待开始</div>
+  </div>
+</div>
+<div id="page-shop" class="page">
+  <h1>商店</h1>
+
+  <div class="section">
+    <h2>积分商城</h2>
+    <p>使用当前分数购买增益效果。</p>
+    <p>当前分数：<span id="shopScore">0</span></p>
+  </div>
+
+  <div class="shop-item">
+    <div>
+      <strong>速度加成 I</strong><br>
+      价格：20 分<br>
+      效果：移动速度 +10%
+    </div>
+    <button data-cost="20" data-speed="0.1">购买</button>
+  </div>
+
+  <div class="shop-item">
+    <div>
+      <strong>速度加成 II</strong><br>
+      价格：50 分<br>
+      效果：移动速度 +25%
+    </div>
+    <button data-cost="50" data-speed="0.25">购买</button>
+  </div>
+
+  <div class="shop-item">
+    <div>
+      <strong>生命上限 +1</strong><br>
+      价格：80 分<br>
+      效果：最大红心 +1
+    </div>
+    <button data-cost="80" data-hp="1">购买</button>
+  </div>
+
+  <div class="shop-item">
+    <div>
+      <strong>护盾（一次免伤）</strong><br>
+      价格：120 分<br>
+      效果：下一次受伤免疫
+    </div>
+    <button data-cost="120" data-shield="1">购买</button>
+  </div>
+</div>
+
+<div id="page-about" class="page">
+  <h1>关于</h1>
+
+  <div class="section">
+    <h2>catcat 游戏</h2>
+    <p>catcat 是一款轻量级像素风小游戏，包含怪物、掉落物、红心生命、积分系统与积分商城。</p>
+    <p>CATCAT</p>
+  </div>
+
+  <div class="section">
+    <h2>版本</h2>
+    <p>catcat v1.0</p>
+  </div>
+</div>
+<script>
+const pages=document.querySelectorAll(".page");
+const navButtons=document.querySelectorAll("nav button");
+function showPage(name){
+  pages.forEach(p=>p.classList.toggle("active",p.id==="page-"+name));
+  navButtons.forEach(b=>b.classList.toggle("active",b.dataset.page===name));
+}
+navButtons.forEach(b=>b.onclick=()=>showPage(b.dataset.page));
+
+const canvas=document.getElementById("gameCanvas");
+const ctx=canvas.getContext("2d");
+
+const scoreEl=document.getElementById("score");
+const bestScoreEl=document.getElementById("bestScore");
+const speedLevelEl=document.getElementById("speedLevel");
+const mobCountEl=document.getElementById("mobCount");
+const dropCountEl=document.getElementById("dropCount");
+const heartsEl=document.getElementById("hearts");
+const statusEl=document.getElementById("status");
+const shopScoreEl=document.getElementById("shopScore");
+
+const btnStart=document.getElementById("btnStart");
+const btnPause=document.getElementById("btnPause");
+
+const tileSize=20;
+const cols=canvas.width/tileSize;
+const rows=canvas.height/tileSize;
+let map=[];
+
+function generateMap(){
+  map=[];
+  for(let y=0;y<rows;y++){
+    const row=[];
+    for(let x=0;x<cols;x++){
+      let v=Math.random()<0.06?1:0;
+      const cx=cols/2,cy=rows/2;
+      if(Math.abs(x-cx)<3&&Math.abs(y-cy)<3)v=0;
+      row.push(v);
+    }
+    map.push(row);
+  }
+}
+
+function isBlocked(px,py,size){
+  const left=Math.floor(px/tileSize);
+  const right=Math.floor((px+size-1)/tileSize);
+  const top=Math.floor(py/tileSize);
+  const bottom=Math.floor((py+size-1)/tileSize);
+  for(let y=top;y<=bottom;y++){
+    for(let x=left;x<=right;x++){
+      if(y<0||y>=rows||x<0||x>=cols)return true;
+      if(map[y][x]===1)return true;
+    }
+  }
+  return false;
+}
+
+let player={x:0,y:0,size:18,hp:5,maxHp:5,shield:0};
+let mobs=[];
+let drops=[];
+let keys={};
+let score=0;
+let bestScore=0;
+let running=false;
+let paused=false;
+let lastTime=0;
+let speedBase=2.0;
+let speedBonus=0;
+let spawnTimer=0;
+let dropTimer=0;
+
+function updateHearts(){
+  let h="";
+  for(let i=0;i<player.maxHp;i++){
+    h+=i<player.hp?"❤️":"🖤";
+  }
+  heartsEl.textContent=h;
+}
+
+function resetPlayer(){
+  player.size=18;
+  player.hp=player.maxHp;
+  player.x=canvas.width/2-player.size/2;
+  player.y=canvas.height/2-player.size/2;
+  updateHearts();
+}
+
+function resetGame(){
+  generateMap();
+  resetPlayer();
+  mobs=[];
+  drops=[];
+  score=0;
+  spawnTimer=0;
+  dropTimer=0;
+  scoreEl.textContent="0";
+  mobCountEl.textContent="0";
+  dropCountEl.textContent="0";
+}
+
+function spawnMob(){
+  const size=18;
+  const edge=Math.floor(Math.random()*4);
+  let x,y,vx,vy;
+  const speed=1.4+Math.random()*0.6;
+  if(edge===0){x=Math.random()*(canvas.width-size);y=-size;vx=0;vy=speed;}
+  else if(edge===1){x=Math.random()*(canvas.width-size);y=canvas.height;vx=0;vy=-speed;}
+  else if(edge===2){x=-size;y=Math.random()*(canvas.height-size);vx=speed;vy=0;}
+  else{x=canvas.width;y=Math.random()*(canvas.height-size);vx=-speed;vy=0;}
+  mobs.push({x,y,size,vx,vy});
+}
+
+function spawnDrop(){
+  const size=10;
+  const x=Math.random()*(canvas.width-size);
+  const y=Math.random()*(canvas.height-size);
+  drops.push({x,y,size});
+}
+
+function update(dt){
+  const moveSpeed=(speedBase+speedBonus)*(dt/16.67);
+  let oldX=player.x,oldY=player.y;
+
+  if(keys["ArrowUp"]||keys["KeyW"])player.y-=moveSpeed;
+  if(keys["ArrowDown"]||keys["KeyS"])player.y+=moveSpeed;
+  if(keys["ArrowLeft"]||keys["KeyA"])player.x-=moveSpeed;
+  if(keys["ArrowRight"]||keys["KeyD"])player.x+=moveSpeed;
+
+  if(player.x<0)player.x=0;
+  if(player.y<0)player.y=0;
+  if(player.x+player.size>canvas.width)player.x=canvas.width-player.size;
+  if(player.y+player.size>canvas.height)player.y=canvas.height-player.size;
+
+  if(isBlocked(player.x,player.y,player.size)){
+    player.x=oldX;
+    player.y=oldY;
+  }
+
+  spawnTimer+=dt;
+  if(spawnTimer>800){
+    spawnMob();
+    spawnTimer=0;
+  }
+
+  dropTimer+=dt;
+  if(dropTimer>4000){
+    spawnDrop();
+    dropTimer=0;
+  }
+
+  mobs.forEach(m=>{
+    m.x+=m.vx*(dt/16.67);
+    m.y+=m.vy*(dt/16.67);
+  });
+
+  mobs=mobs.filter(m=>
+    m.x+m.size>-40&&m.x<canvas.width+40&&
+    m.y+m.size>-40&&m.y<canvas.height+40
+  );
+
+  for(let m of mobs){
+    if(
+      player.x<m.x+m.size&&
+      player.x+player.size>m.x&&
+      player.y<m.y+m.size&&
+      player.y+player.size>m.y
+    ){
+      if(player.shield>0){
+        player.shield=0;
+      }else{
+        player.hp-=1;
+      }
+      updateHearts();
+      const dx=player.x+player.size/2-(m.x+m.size/2);
+      const dy=player.y+player.size/2-(m.y+m.size/2);
+      const len=Math.sqrt(dx*dx+dy*dy)||1;
+      player.x+=(dx/len)*10;
+      player.y+=(dy/len)*10;
+      if(isBlocked(player.x,player.y,player.size)){
+        player.x=oldX;
+        player.y=oldY;
+      }
+    }
+  }
+
+  drops=drops.filter(d=>{
+    const hit=
+      player.x<d.x+d.size&&
+      player.x+player.size>d.x&&
+      player.y<d.y+d.size&&
+      player.y+player.size>d.y;
+    if(hit){
+      score+=20;
+      scoreEl.textContent=Math.floor(score);
+      if(player.hp<player.maxHp){
+        player.hp+=1;
+        updateHearts();
+      }
+      return false;
+    }
+    return true;
+  });
+
+  score+=dt*0.01;
+  scoreEl.textContent=Math.floor(score);
+  mobCountEl.textContent=mobs.length;
+  dropCountEl.textContent=drops.length;
+
+  if(player.hp<=0){
+    running=false;
+    statusEl.textContent="状态：游戏结束";
+    if(score>bestScore)bestScore=score;
+    bestScoreEl.textContent=Math.floor(bestScore);
+    shopScoreEl.textContent=Math.floor(score);
+  }
+}
+
+function drawMap(){
+  for(let y=0;y<rows;y++){
+    for(let x=0;x<cols;x++){
+      ctx.fillStyle=map[y][x]===1?"#22313f":"#2c3e50";
+      ctx.fillRect(x*tileSize,y*tileSize,tileSize,tileSize);
+    }
+  }
+  ctx.strokeStyle="rgba(52,73,94,0.5)";
+  for(let x=0;x<=canvas.width;x+=tileSize){
+    ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,canvas.height);ctx.stroke();
+  }
+  for(let y=0;y<=canvas.height;y+=tileSize){
+    ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(canvas.width,y);ctx.stroke();
+  }
+}
+
+function render(){
+  drawMap();
+  drops.forEach(d=>{
+    ctx.fillStyle="#f1c40f";
+    ctx.fillRect(d.x,d.y,d.size,d.size);
+  });
+  ctx.fillStyle="#2ecc71";
+  ctx.fillRect(player.x,player.y,player.size,player.size);
+  ctx.fillStyle="#e74c3c";
+  mobs.forEach(m=>{
+    ctx.fillRect(m.x,m.y,m.size,m.size);
+  });
+}
+
+function loop(ts){
+  if(!running||paused){
+    render();
+    requestAnimationFrame(loop);
+    return;
+  }
+  const dt=ts-lastTime;
+  lastTime=ts;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+window.onkeydown=e=>keys[e.code]=true;
+window.onkeyup=e=>keys[e.code]=false;
+
+btnStart.onclick=()=>{
+  resetGame();
+  running=true;
+  paused=false;
+  lastTime=performance.now();
+  statusEl.textContent="状态：进行中";
+};
+
+btnPause.onclick=()=>{
+  if(!running)return;
+  paused=!paused;
+  statusEl.textContent=paused?"状态：已暂停":"状态：进行中";
+};
+/* 商店购买逻辑 */
+document.querySelectorAll(".shop-item button").forEach(btn=>{
+  btn.onclick=()=>{
+    const cost=Number(btn.dataset.cost);
+    if(score<cost){
+      alert("分数不足");
+      return;
+    }
+    score-=cost;
+    scoreEl.textContent=Math.floor(score);
+    shopScoreEl.textContent=Math.floor(score);
+
+    if(btn.dataset.speed){
+      speedBonus+=Number(btn.dataset.speed);
+      speedLevelEl.textContent=(1+speedBonus/speedBase).toFixed(2);
+    }
+    if(btn.dataset.hp){
+      player.maxHp+=Number(btn.dataset.hp);
+      player.hp=player.maxHp;
+      updateHearts();
+    }
+    if(btn.dataset.shield){
+      player.shield=1;
+    }
+    alert("购买成功");
+  };
+});
+
+/* 页面切换时更新商店分数 */
+navButtons.forEach(b=>{
+  b.addEventListener("click",()=>{
+    if(b.dataset.page==="shop"){
+      shopScoreEl.textContent=Math.floor(score);
+    }
+  });
+});
+
+/* 初始化 */
+generateMap();
+resetPlayer();
+requestAnimationFrame(ts=>{
+  lastTime=ts;
+  render();
+  requestAnimationFrame(loop);
+});
+</script>
+
+</body>
+</html>

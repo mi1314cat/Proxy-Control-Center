@@ -428,6 +428,48 @@ def logs_tail(ctx, args, token_row) -> dict:
     return out if isinstance(out, dict) else {"log": str(out)[:8000]}
 
 
+# ---------------------------------------------------------------- 伪装页（landing）
+#
+# 为什么给 MCP 工具：用户的真实用法是"别的 Agent 帮我建节点 / 接隧道"，
+# 它需要能确认"那个 127.0.0.1:18080 的伪装页到底在不在跑、有哪些页面、
+# 哪个域名绑了哪一页"——这三个问题都能只读回答，只有 start 是写。
+# 注意：这组工具**不碰** fallback 的 dest（那是建节点参数，写死在节点里），
+# 也不碰 Reality 的 dest（那是外部真域名）。
+def landing_status(ctx, args, token_row) -> dict:
+    """伪装页服务状态（只读；单例，只监听 127.0.0.1）。"""
+    from . import landing
+    return landing.status(ctx.db)
+
+
+def landing_pages(ctx, args, token_row) -> dict:
+    """伪装页清单（只读）：页面/大小/绑定域名/内置模板，不含绝对路径。"""
+    from . import landing
+    return landing.list_pages(ctx.db)
+
+
+def landing_start(ctx, args, token_row) -> dict:
+    """启动伪装页静态服务（rw；幂等；必须回显 ``landing:start:<port>``）。"""
+    from . import landing
+    raw = args.get("port")
+    if raw in (None, ""):
+        port = int(landing.status(ctx.db).get("port") or landing.DEFAULT_PORT)
+    else:
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            raise util.bad_request("port 必须是整数") from None
+    want = f"landing:start:{port}"
+    confirm = (args.get("confirm") or "").strip()
+    if confirm != want:
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {want}")
+    out = landing.start(ctx.db, port=int(args["port"]) if args.get("port") not in
+                        (None, "") else None)
+    out["confirm"] = want
+    out["note"] = ("单例服务：所有域名/节点共用这一条 127.0.0.1 端口；"
+                   "节点要在**创建时**带 fallback_dest 才会回落到它")
+    return out
+
+
 # ---------------------------------------------------------------- 流量 / 延迟
 def traffic_snapshot(ctx, args, token_row) -> dict:
     """四个内核的用量总览：mihomo 有真实数据，其余如实说明读不到的原因。"""

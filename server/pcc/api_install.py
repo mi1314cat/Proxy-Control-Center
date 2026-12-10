@@ -9,7 +9,8 @@
 """
 from __future__ import annotations
 
-from . import kernel_install as ki, kernelcli, node_run, node_schema, role as role_mod
+from . import argo_attach, kernel_install as ki, kernelcli, node_run, node_schema, \
+    role as role_mod
 from .context import Ctx
 from .util import ApiError, bad_request
 from .web import Request
@@ -156,6 +157,12 @@ def register(router, ctx: Ctx) -> None:
 
         参数：project / proto / params（params 是内核 schema 里的字段名 → 值）。
         没给的值由内核用自己的默认值补，回执里的 `used_defaults` 告诉用户哪些是自动的。
+
+        可选 `attach_argo: {tunnel?: str, host: str}`：**建完顺手挂 Argo**
+        （只有勾了这一项才挂；「一键全协议」不带它）。协议不合格时这里直接
+        400 `invalid_argument` + `data.eligible=false/reason`，**不建节点**；
+        Argo 没装 / 没声明能力 / 内核回写失败时**创建照旧成功**，回执里
+        `data.argo = {ok:false, host, reason}` 如实写原因。
         """
         _require_admin(req)
         if not role_mod.is_server():
@@ -170,6 +177,20 @@ def register(router, ctx: Ctx) -> None:
             params = {}
         if not isinstance(params, dict):
             raise bad_request("params 必须是 JSON 对象（{字段: 值}）")
+        # `attach_argo` 允许放顶层，也允许混在 params 里（老前端/脚本两种写法都认）：
+        # 它是 PCC 自己的开关，不是内核字段 —— 必须从 params 里摘掉，
+        # 否则 node_schema.validate 会把它当"未知参数"拒掉。
+        raw_attach = body.get("attach_argo")
+        if raw_attach is None and "attach_argo" in params:
+            raw_attach = params.get("attach_argo")
+        params = {k: v for k, v in params.items() if str(k) != "attach_argo"}
+        attach_req = None
+        if raw_attach is not None:
+            try:
+                attach_req = argo_attach.parse_request(raw_attach)
+            except argo_attach.AttachError as e:
+                raise ApiError(400, "invalid_argument", str(e),
+                               {"field": e.field, "attach_argo": True}) from None
         actor = req.ctx["user"]["username"]
         target = f"{project}/{proto}"
 
@@ -179,6 +200,27 @@ def register(router, ctx: Ctx) -> None:
 
         # 先取字段表（有缓存）：同源校验 + 审计脱敏都用同一份，不再各写一套规则
         doc = node_schema.get(project, proto)
+        # 挂 Argo 的**硬判据**：在真建节点之前判，不合格就整单拒（不留下半成品）。
+        # 白名单只看"内核自己说的话"（预置 / 字段默认值 / 本次参数），不另存一份。
+        attach_plan = None
+        if attach_req:
+            expect = argo_attach.expected(doc, params)
+            verdict = argo_attach.judge(project, proto, **expect)
+            if not verdict["eligible"]:
+                _audit("ineligible", {"project": project, "proto": proto,
+                                      "params": _mask_params(doc, params),
+                                      "attach_argo": attach_req,
+                                      "eligible": False,
+                                      "reason": verdict["reason"]})
+                raise ApiError(
+                    400, "invalid_argument",
+                    f"这个组合不能挂 Argo：{verdict['reason']}",
+                    {"eligible": False, "reason": verdict["reason"],
+                     "project": project, "proto": proto,
+                     "transport": verdict["transport"],
+                     "security": verdict["security"],
+                     "data": {"eligible": False, "reason": verdict["reason"]}}) from None
+            attach_plan = (expect, verdict)
         try:
             with node_schema.exclusive(project=project, proto=proto, actor=actor):
                 res = node_schema.create(project, proto, params, schema=doc)
@@ -205,9 +247,17 @@ def register(router, ctx: Ctx) -> None:
                            f"内核拒绝建节点（{e.code}）：{e.message or '没有给出原因'}",
                            {"kctl_code": e.code,
                             "kctl_message": e.message}) from None
+        # 节点已经建好：这一步只做"附加动作"，失败只写进回执，不回滚、不报错。
+        if attach_req and attach_plan:
+            res["argo"] = argo_attach.attach_result(
+                res, project=project, proto=proto,
+                tunnel_name=attach_req["tunnel"], host=attach_req["host"],
+                expected_values=attach_plan[0], params=params)
         _audit("ok", {"project": project, "proto": proto,
                       "params": _mask_params(doc, params),
                       "node": res.get("node"), "port": res.get("port"),
-                      "used_defaults": res.get("used_defaults")})
+                      "used_defaults": res.get("used_defaults"),
+                      "attach_argo": attach_req or {},
+                      "argo": res.get("argo") or {}})
         return res
 

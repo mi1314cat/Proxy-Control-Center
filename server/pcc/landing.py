@@ -1,0 +1,1494 @@
+"""内置静态伪装页（landing）：PCC 自带的**一个**极小静态服务。
+
+为什么要有它（用户原话）：
+
+    "你可以写几个网页服务作为伪装，这样可以吗？它能指向我服务器的网页文件吗？"
+    "如果是 Nginx 的话就算了，我本来就有 Nginx。我在想他们能不能指向本地的静态网页文件。"
+    "我不能开启多个这种小服务。如果我已经有这个小服务了，我其他的伪装都可以用这个小服务。"
+
+所以这里刻意做成**单例**：
+  * 一个进程里**只有一个**静态服务，固定只听 ``127.0.0.1:<port>``（默认 18080）；
+  * 多个域名 / 多个节点 / 多条隧道共用它，靠 **Host 头** 或路径前缀选页面；
+  * 不给 nginx 依赖：``install.sh`` 装完就有，不需要用户再维护一套反代。
+
+与内核的边界（★ 三个 dest 不是一回事，见 ``docs/PCC-INTEGRATION.md`` §12）：
+
+  ==========================  ======================================  ==================
+  名字                        指向                                    谁提供
+  ==========================  ======================================  ==================
+  Reality ``dest``/SNI        外部真实 TLS 站点（**握手伪装目标**）   内核域名池
+  fallback ``dest``           **本机端口**（本服务）                  PCC landing
+  Argo ingress ``service``    本机端口或静态页                        Argo 配置
+  ==========================  ======================================  ==================
+
+  ★ fallback 的 dest 必须是本机（xray 侧 ``kctl.sh`` 已加硬闸，远端域名/公网 IP
+    一律 INVALID_ARGUMENT(2)）。Reality 的 dest 反过来**必须**是外部真域名 ——
+    拿本地静态页给 REALITY 做 target 只会让握手直接失败，两者不要混。
+
+安全底线（都是"拒绝"而不是"打个警告"）：
+  * 只监听回环，不绑 0.0.0.0（否则等于又开了一个公网服务）；
+  * 页面文件只允许单层文件名 + 白名单后缀（``.html/.htm/.css/.js/.png/.jpg/.svg/.ico``），
+    任何 ``..`` / 绝对路径 / 反斜杠 / 隐藏文件一律拒；
+  * 单文件 ≤ 512 KiB，整个页面目录 ≤ 20 MiB；
+  * 不提供上传可执行文件、不执行任何页面内容（纯静态读文件）；
+  * 没有目录列表；未匹配到页面时返回**内置默认页**（不 404，避免"这里有个空壳"）；
+  * 访问日志只写 ``oplog`` 表，**不落文件**、不写访问者 URL 查询串里的敏感值（过脱敏）。
+"""
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import threading
+import time
+import urllib.parse
+import uuid
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from . import oplog
+from .config import CONFIG
+from .context import Ctx
+from .util import ApiError, bad_request, conflict, not_found, safe_join
+from .web import Request
+
+# --------------------------------------------------------------------------- 常量
+BIND_HOST = "127.0.0.1"
+DEFAULT_PORT = 18080
+MAX_FILE_BYTES = 512 * 1024
+MAX_TOTAL_BYTES = 20 * 1024 * 1024
+
+TEXT_EXT = (".html", ".htm", ".css", ".js", ".svg")
+BIN_EXT = (".png", ".jpg", ".ico")
+ALLOWED_EXT = TEXT_EXT + BIN_EXT
+
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+}
+
+#: 页面名（单层文件名）。首字符必须是字母数字，禁止点开头（隐藏文件）。
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+#: Host 名（请求头用）：只收主机名形态，**不允许**通配符。
+_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+#: 规则表的键：允许多一个 ``*.`` 前缀（``*.example.com`` 匹配所有子域）。
+_ROUTE_HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+
+SETTING_PORT = "landing.port"
+SETTING_ROUTES = "landing.routes"          # Host → 页面
+SETTING_PATHS = "landing.paths"            # 路径前缀 → 页面
+SETTING_AUTOSTART = "landing.autostart"
+
+#: 从 URL 抓网页（"资源库"的入口）：只允许 https 公网地址。
+FETCH_TIMEOUT = 10.0
+FETCH_MAX_REDIRECTS = 3
+
+DEFAULT_TEMPLATE = "default.html"
+#: 内置模板（来自用户自己的两份伪装页 1.HTML / 2.HTML，已去掉外部请求）。
+TEMPLATE_NAMES = ("blog", "game", "default")
+
+
+# --------------------------------------------------------------------------- 状态
+_lock = threading.RLock()
+_srv: ThreadingHTTPServer | None = None
+_thread: threading.Thread | None = None
+_port = 0
+_db: Any = None
+
+#: 运行期统计（给 Web 卡片用；进程重启归零，历史在 oplog 里）
+_stats: dict[str, Any] = {"requests_total": 0, "last_request_at": 0.0,
+                          "last_error": ""}
+
+#: sha256 缓存：path -> (mtime_ns, size, hexdigest)，避免每次 status 都重算
+_hash_cache: dict[str, tuple[int, int, str]] = {}
+
+#: 路径绑定：只能单层、字母数字与 ``-_.~/``，必须 ``/`` 开头。
+_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]{0,63}$")
+
+
+# --------------------------------------------------------------------------- 路径与校验
+def landing_dir() -> str:
+    return os.path.join(CONFIG.data_dir, "landing")
+
+
+def templates_dir() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "landing_templates")
+
+
+def _ensure_dir() -> str:
+    d = landing_dir()
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def normalize_host(raw: str) -> str:
+    """把 ``Host`` 头 / 用户输入收敛成裸主机名（小写、去端口、去尾点）。"""
+    host = (raw or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):                       # [::1]:18080
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:                     # example.com:8443
+        host = host.rsplit(":", 1)[0]
+    host = host.rstrip(".")
+    return host if _HOST_RE.match(host) else ""
+
+
+def normalize_route_host(raw: str) -> str:
+    """规则表用的 host：与请求 Host 同规则，但允许多一个 ``*.`` 前缀。"""
+    host = (raw or "").strip().lower()
+    if host.startswith("*."):
+        tail = normalize_host(host[2:])
+        return f"*.{tail}" if tail else ""
+    return normalize_host(host)
+
+
+def valid_page_name(name: str) -> bool:
+    """单层文件名 + 白名单后缀。任何路径成分都在这里被挡住。"""
+    name = (name or "").strip()
+    if not name or len(name) > 64:
+        return False
+    if "/" in name or "\\" in name or "\x00" in name or ".." in name:
+        return False
+    if name.startswith("."):
+        return False
+    if not _NAME_RE.match(name):
+        return False
+    return os.path.splitext(name)[1].lower() in ALLOWED_EXT
+
+
+def _page_path(name: str) -> str:
+    """安全解析页面路径：名字不合法就 400，绝不拼出目录外的路径。"""
+    if not valid_page_name(name):
+        raise bad_request(
+            f"页面名不合法: {name!r}（只收单层文件名，后缀限 "
+            f"{'/'.join(ALLOWED_EXT)}；不允许路径、'..'、隐藏文件）")
+    try:
+        return safe_join(_ensure_dir(), name)
+    except ValueError:
+        raise bad_request(f"页面名不合法: {name!r}（越出页面目录）") from None
+
+
+def page_exists(name: str) -> bool:
+    try:
+        return os.path.isfile(_page_path(name))
+    except ApiError:
+        return False
+
+
+def file_meta(path: str) -> dict:
+    """页面的 bytes / sha256 / mtime（带缓存；页面本身 ≤512KiB，成本可控）。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"bytes": 0, "size": 0, "sha256": "", "mtime": 0}
+    key = os.path.abspath(path)
+    with _lock:
+        hit = _hash_cache.get(key)
+        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            digest = hit[2]
+        else:
+            digest = ""
+    if not digest:
+        h = hashlib.sha256()
+        try:
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+        except OSError:
+            digest = ""
+        else:
+            with _lock:
+                _hash_cache[key] = (st.st_mtime_ns, st.st_size, digest)
+    return {"bytes": int(st.st_size), "size": int(st.st_size),
+            "sha256": digest, "mtime": int(st.st_mtime)}
+
+
+def _flat_pages() -> list[dict]:
+    d = landing_dir()
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for entry in os.scandir(d):
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        if not valid_page_name(entry.name):
+            continue
+        meta = file_meta(entry.path)
+        meta["page"] = entry.name
+        out.append(meta)
+    out.sort(key=lambda p: p["page"])
+    return out
+
+
+def _host_dirs() -> list[dict]:
+    """``landing/<host>/`` 约定：不需要调 API，直接把文件丢进去也能按域名分流。"""
+    d = landing_dir()
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for entry in os.scandir(d):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        host = normalize_host(entry.name)
+        if not host:
+            continue
+        files, total = [], 0
+        for f in os.scandir(entry.path):
+            if not f.is_file(follow_symlinks=False) or not valid_page_name(f.name):
+                continue
+            try:
+                size = f.stat().st_size
+            except OSError:
+                continue
+            meta = file_meta(f.path)
+            total += int(meta["bytes"])
+            meta["page"] = f.name
+            files.append(meta)
+        out.append({"host": host, "files": files, "bytes": total,
+                    "index": any(f["page"] in ("index.html", "index.htm")
+                                 for f in files)})
+    out.sort(key=lambda h: h["host"])
+    return out
+
+
+def total_bytes() -> int:
+    d = landing_dir()
+    if not os.path.isdir(d):
+        return 0
+    total = 0
+    for root, _dirs, names in os.walk(d):
+        for n in names:
+            try:
+                total += os.path.getsize(os.path.join(root, n))
+            except OSError:
+                continue
+    return total
+
+
+def _read_setting(key: str, default: str = "", db=None) -> str:
+    from .prefs import get_setting
+    handle = db if db is not None else _db
+    if handle is None:
+        return default
+    try:
+        return get_setting(handle, key, default)
+    except Exception:                             # noqa: BLE001
+        return default
+
+
+def _write_setting(key: str, value: str) -> None:
+    from .prefs import set_setting
+    if _db is not None:
+        set_setting(_db, key, value)
+
+
+def configured_port(db=None) -> int:
+    raw = _read_setting(SETTING_PORT, str(DEFAULT_PORT), db=db)
+    try:
+        p = int(raw)
+    except (TypeError, ValueError):
+        p = DEFAULT_PORT
+    return p if 1 <= p <= 65535 else DEFAULT_PORT
+
+
+def routes(db) -> dict[str, str]:
+    raw = ""
+    try:
+        from .prefs import get_setting
+        raw = get_setting(db, SETTING_ROUTES, "") if db is not None else ""
+    except Exception:                             # noqa: BLE001
+        raw = ""
+    try:
+        doc = json.loads(raw) if raw else {}
+    except ValueError:
+        doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    clean = {}
+    for k, v in doc.items():
+        host = normalize_route_host(str(k))
+        if host and isinstance(v, str) and valid_page_name(v):
+            clean[host] = v
+    return clean
+
+
+def _save_routes(db, table: dict[str, str]) -> None:
+    from .prefs import set_setting
+    set_setting(db, SETTING_ROUTES,
+                json.dumps(table, ensure_ascii=False, sort_keys=True))
+
+
+def normalize_bind_path(raw: str) -> str:
+    """路径绑定的键：``/promo``（前缀，含子路径）。根 ``/`` 不收（用 Host 或 index.html）。"""
+    p = "/" + (raw or "").strip().strip("/")
+    if p == "/":
+        return ""
+    if "//" in p or ".." in p or "\\" in p or "?" in p or "#" in p:
+        return ""
+    return p if _PATH_RE.match(p) else ""
+
+
+def paths(db) -> dict[str, str]:
+    raw = ""
+    try:
+        from .prefs import get_setting
+        raw = get_setting(db, SETTING_PATHS, "") if db is not None else ""
+    except Exception:                             # noqa: BLE001
+        raw = ""
+    try:
+        doc = json.loads(raw) if raw else {}
+    except ValueError:
+        doc = {}
+    clean = {}
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            p = normalize_bind_path(str(k))
+            if p and isinstance(v, str) and valid_page_name(v):
+                clean[p] = v
+    return clean
+
+
+def _save_paths(db, table: dict[str, str]) -> None:
+    from .prefs import set_setting
+    set_setting(db, SETTING_PATHS,
+                json.dumps(table, ensure_ascii=False, sort_keys=True))
+
+
+def path_for(table: dict[str, str], req_path: str) -> str:
+    """最长前缀匹配：``/promo`` 命中 ``/promo``、``/promo/`` 与 ``/promo/xxx``。"""
+    p = (req_path or "/").rstrip("/") or "/"
+    best = ""
+    for prefix in table:
+        q = prefix.rstrip("/")
+        if p == q or p.startswith(q + "/"):
+            if len(q) > len(best):
+                best = q
+    return table.get(best, "") if best else ""
+
+
+def bind(db, *, page: str, host: str = "", path: str = "") -> dict:
+    """把一个页面绑到 Host 或路径前缀上（同一键重复绑 = 换页，旧值回 ``replaced``）。
+
+    ``page`` 留空 = 解绑。一个服务、多页面：换页不需要重启服务。
+    """
+    page = (page or "").strip()
+    host = (host or "").strip()
+    path = (path or "").strip()
+    if bool(host) == bool(path):
+        raise bad_request("host 与 path 必须且只能给一个（二选一）")
+    if page:
+        if not valid_page_name(page):
+            raise bad_request(f"页面名不合法: {page!r}（只收单层文件名）")
+        if not page_exists(page):
+            raise not_found(f"页面不存在: {page}")
+
+    if host:
+        h = normalize_route_host(host)
+        if not h or not _ROUTE_HOST_RE.match(h):
+            raise bad_request(f"host 不合法: {host!r}（只要主机名，可带 *. 前缀）")
+        table = routes(db)
+        replaced = table.get(h, "")
+        if page:
+            table[h] = page
+        else:
+            table.pop(h, None)
+        _save_routes(db, table)
+        return {"ok": True, "page": page, "host": h, "path": "",
+                "replaced": replaced, "bindings": {"hosts": table,
+                                                   "paths": paths(db)}}
+
+    p = normalize_bind_path(path)
+    if not p:
+        raise bad_request(f"path 不合法: {path!r}（必须 / 开头；只收字母数字与 -_.~/）")
+    table = paths(db)
+    replaced = table.get(p, "")
+    if page:
+        table[p] = page
+    else:
+        table.pop(p, None)
+    _save_paths(db, table)
+    return {"ok": True, "page": page, "host": "", "path": p,
+            "replaced": replaced, "bindings": {"hosts": routes(db),
+                                               "paths": table}}
+
+
+def bindings(db) -> dict:
+    """所有绑定（Host 与路径前缀）+ 每个页面被谁绑着。"""
+    host_map, path_map = routes(db), paths(db)
+    hosts_of: dict[str, list[str]] = {}
+    paths_of: dict[str, list[str]] = {}
+    for h, page in host_map.items():
+        hosts_of.setdefault(page, []).append(h)
+    for p, page in path_map.items():
+        paths_of.setdefault(page, []).append(p)
+    pages = []
+    for meta in _flat_pages():
+        name = meta["page"]
+        pages.append({"page": name, "bytes": meta["bytes"],
+                      "sha256": meta["sha256"],
+                      "hosts": sorted(hosts_of.get(name, [])),
+                      "paths": sorted(paths_of.get(name, []))})
+    return {"ok": True, "hosts": host_map, "paths": path_map,
+            "pages": pages}
+
+
+def route_for(table: dict[str, str], host: str) -> str:
+    if not host:
+        return ""
+    if host in table:
+        return table[host]
+    for key, page in table.items():
+        if key.startswith("*.") and host.endswith(key[1:]):
+            return page
+    return ""
+
+
+# --------------------------------------------------------------------------- 页面 CRUD
+def list_pages(db) -> dict:
+    flat = _flat_pages()
+    table = routes(db)
+    path_map = paths(db)
+    hosts_of: dict[str, list[str]] = {}
+    paths_of: dict[str, list[str]] = {}
+    for host, page in table.items():
+        hosts_of.setdefault(page, []).append(host)
+    for prefix, page in path_map.items():
+        paths_of.setdefault(page, []).append(prefix)
+    for p in flat:
+        p["hosts"] = sorted(hosts_of.get(p["page"], []))
+        p["paths"] = sorted(paths_of.get(p["page"], []))
+    return {
+        "ok": True,
+        "pages": flat,
+        "host_dirs": _host_dirs(),
+        "routes": table,
+        "paths": path_map,
+        "templates": list(TEMPLATE_NAMES),
+        "default_page": DEFAULT_TEMPLATE,
+        "total_bytes": total_bytes(),
+        "max_file_bytes": MAX_FILE_BYTES,
+        "max_total_bytes": MAX_TOTAL_BYTES,
+        "allowed_ext": list(ALLOWED_EXT),
+        "dir": "landing",          # 只回相对名，不回绝对路径
+    }
+
+
+def _template_bytes(name: str) -> bytes:
+    stem = (name or "").strip()
+    if stem.endswith(tuple(ALLOWED_EXT)):
+        stem = os.path.splitext(stem)[0]
+    if stem not in TEMPLATE_NAMES:
+        raise bad_request(
+            f"未知模板: {name!r}（可用: {', '.join(TEMPLATE_NAMES)}）")
+    path = os.path.join(templates_dir(), f"{stem}.html")
+    if not os.path.isfile(path):
+        raise ApiError(500, "template_missing",
+                       f"内置模板缺失: {os.path.basename(path)}（安装不完整？）")
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+DEFAULT_PAGE_HTML = b"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Welcome</title>
+<style>body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+background:#f7f8fa;color:#243044;display:flex;min-height:100vh;align-items:center;
+justify-content:center}main{max-width:34rem;padding:2rem}h1{font-size:1.4rem;
+margin:0 0 .75rem}p{line-height:1.7;margin:.4rem 0;color:#4a5568}
+footer{margin-top:2rem;font-size:.8rem;color:#8a94a6}</style></head>
+<body><main><h1>Welcome</h1>
+<p>This site is being set up. Please check back later.</p>
+<footer>&copy; 2026</footer></main></body></html>
+"""
+
+
+def default_bytes() -> bytes:
+    path = os.path.join(templates_dir(), DEFAULT_TEMPLATE)
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_FILE_BYTES + 1)
+            if 0 < len(data) <= MAX_FILE_BYTES:
+                return data
+    except OSError:
+        pass
+    return DEFAULT_PAGE_HTML
+
+
+def _write_page_bytes(name: str, payload: bytes) -> dict:
+    """把字节原子写进 ``landing/<name>``（大小/配额在这里一次性把关）。"""
+    path = _page_path(name)
+    exists = os.path.isfile(path)
+    if not payload:
+        raise bad_request("页面内容不能为空")
+    if len(payload) > MAX_FILE_BYTES:
+        raise ApiError(413, "too_large",
+                       f"单文件不能超过 {MAX_FILE_BYTES // 1024} KiB"
+                       f"（现在 {len(payload)} 字节）",
+                       {"limit": MAX_FILE_BYTES, "size": len(payload),
+                        "field": "content"})
+    old = 0
+    if exists:
+        try:
+            old = os.path.getsize(path)
+        except OSError:
+            old = 0
+    used = total_bytes()
+    if used - old + len(payload) > MAX_TOTAL_BYTES:
+        raise ApiError(413, "quota_exceeded",
+                       f"页面总量不能超过 {MAX_TOTAL_BYTES // (1024 * 1024)} MiB",
+                       {"limit": MAX_TOTAL_BYTES, "size": used})
+    # 原子写：先写同目录临时文件再 rename，绝不留下半截页面给公网看
+    tmp = path + ".tmp-%s" % uuid.uuid4().hex[:8]
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return {"page": name, "created": not exists, "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def create_page(db, *, name: str, content: str | None = None,
+                content_b64: str | None = None, template: str | None = None,
+                hosts: list[str] | None = None) -> dict:
+    """新建/覆盖一个页面。``hosts`` 给了就同时更新 Host→页面 的规则表。
+
+    覆盖语义：``name`` 已存在且既没给 content/template 时，只更新规则表。
+    """
+    path = _page_path(name)
+    exists = os.path.isfile(path)
+    payload: bytes | None = None
+    if content is not None or content_b64 is not None:
+        if content is not None:
+            if not isinstance(content, str):
+                raise bad_request("content 必须是字符串")
+            payload = content.encode("utf-8")
+        else:
+            try:
+                payload = base64.b64decode(str(content_b64), validate=True)
+            except Exception:                     # noqa: BLE001
+                raise bad_request("content_b64 不是合法 base64") from None
+    elif template:
+        payload = _template_bytes(template)
+    elif not exists:
+        raise bad_request("新建页面必须给 content / content_b64 / template 之一")
+
+    written = None
+    if payload is not None:
+        ext = os.path.splitext(name)[1].lower()
+        if ext in BIN_EXT:
+            if content is not None:
+                raise bad_request(f"{ext} 是二进制类型，请用 content_b64 上传")
+        elif content_b64 is not None:
+            try:
+                payload = payload.decode("utf-8").encode("utf-8")
+            except UnicodeDecodeError:
+                raise bad_request(f"{ext} 是文本类型，content_b64 解出来不是 UTF-8") from None
+        written = _write_page_bytes(name, payload)
+
+    applied = sorted(_apply_hosts(db, hosts or [], name))
+    meta = file_meta(path)
+    return {"ok": True, "page": name, "created": not exists,
+            "size": meta["bytes"], "bytes": meta["bytes"],
+            "sha256": meta["sha256"], "hosts": applied}
+
+
+def _apply_hosts(db, hosts: list[str], page: str) -> list[str]:
+    table = routes(db)
+    applied = []
+    for raw in hosts:
+        host = normalize_route_host(str(raw))
+        if not host or not _ROUTE_HOST_RE.match(host):
+            raise bad_request(f"host 不合法: {raw!r}（只要主机名，可带 *. 前缀）")
+        if not page_exists(page):
+            raise not_found(f"页面不存在: {page}")
+        table[host] = page
+        applied.append(host)
+    if applied:
+        _save_routes(db, table)
+    return applied
+
+
+def delete_page(db, name: str) -> dict:
+    path = _page_path(name)
+    table = routes(db)
+    removed_hosts = sorted(h for h, p in table.items() if p == name)
+    for host in removed_hosts:
+        table.pop(host, None)
+    if removed_hosts:
+        _save_routes(db, table)
+    pt = paths(db)
+    removed_paths = sorted(p for p, page in pt.items() if page == name)
+    for prefix in removed_paths:
+        pt.pop(prefix, None)
+    if removed_paths:
+        _save_paths(db, pt)
+    existed = os.path.isfile(path)
+    if existed:
+        try:
+            os.remove(path)
+        except OSError as e:
+            raise ApiError(500, "delete_failed", f"删除失败: {e}") from None
+    return {"ok": True, "page": name, "deleted": existed,
+            "routes_removed": removed_hosts,
+            "paths_removed": removed_paths}
+
+
+def set_route(db, host: str, page: str | None) -> dict:
+    host = normalize_route_host(host)
+    if not host:
+        raise bad_request(f"host 不合法: {host!r}")
+    table = routes(db)
+    if page:
+        if not valid_page_name(page):
+            raise bad_request(f"页面名不合法: {page!r}（只收单层文件名）")
+        if not page_exists(page):
+            raise not_found(f"页面不存在: {page}")
+        table[host] = page
+    else:
+        table.pop(host, None)
+    _save_routes(db, table)
+    return {"ok": True, "host": host, "page": page or "", "routes": table}
+
+
+# --------------------------------------------------------------------------- 从 URL 添加页面
+#
+# 面板上的用法："输入一个网页地址 → 点一下就变成伪装页"。
+# 这是一条**服务端主动出网**的路径，所以按 SSRF 来防：
+#   * 只允许 https（http/file/data/ftp 全拒）；
+#   * 每一跳都重新解析 DNS，**所有**解析结果都必须是公网地址
+#     （回环/私网/链路本地/保留段/CGNAT 一律 400 blocked_address）；
+#   * 连接的是**已校验的那个 IP**（证书仍按域名校验），因此不会出现
+#     "校验时解析到公网、连接时被 DNS 重绑定到 127.0.0.1" 的时间差；
+#   * 最多 3 次重定向、总超时 10s、响应体 ≤512KiB（含 gzip 解压后）。
+class _PinnedHTTPSConnection(http.client.HTTPConnection):
+    """连到已校验的 IP，但 SNI/证书校验仍用域名。"""
+
+    def __init__(self, host: str, ip: str, port: int = 443,
+                 timeout: float = FETCH_TIMEOUT):
+        super().__init__(host, port, timeout=timeout)
+        self._ip = ip
+        self._ctx = ssl.create_default_context()
+
+    def connect(self) -> None:                    # noqa: D401
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self._ctx.wrap_socket(sock, server_hostname=self.host)
+
+
+def _public_ip_for(host: str) -> str:
+    """解析域名并校验：**每一个**结果都必须是公网地址（防 SSRF / DNS 重绑定）。"""
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ApiError(502, "dns_failed",
+                       f"域名解析失败: {host}（{e.strerror or e}）") from None
+    addrs = []
+    for info in infos:
+        try:
+            addrs.append(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]))
+        except ValueError:
+            continue
+    if not addrs:
+        raise ApiError(502, "dns_failed", f"域名 {host} 没有解析到任何地址")
+    for addr in addrs:
+        if not addr.is_global:
+            raise ApiError(400, "blocked_address",
+                           f"拒绝访问非公网地址 {addr}（只允许 https 公网网页，防 SSRF）",
+                           {"host": host, "address": str(addr)})
+    return str(addrs[0])
+
+
+def _validate_fetch_url(url: str):
+    raw = (url or "").strip()
+    if not raw:
+        raise bad_request("url 不能为空")
+    try:
+        u = urllib.parse.urlsplit(raw)
+    except ValueError as e:
+        raise bad_request(f"URL 不合法: {e}") from None
+    if u.scheme.lower() != "https":
+        raise bad_request("只允许 https 公网地址（http / file / data / ftp 一律拒绝）")
+    if not u.hostname:
+        raise bad_request("URL 里没有主机名")
+    if u.username or u.password:
+        raise bad_request("URL 里不要带用户名或密码")
+    try:
+        port = u.port or 443
+    except ValueError:
+        raise bad_request("URL 里的端口不合法") from None
+    if not (1 <= port <= 65535):
+        raise bad_request(f"端口不合法: {port}")
+    return u, port, _public_ip_for(u.hostname)
+
+
+def _http_get_checked(url: str):
+    """一次 GET（不跟重定向）。返回 (status, headers, body)。"""
+    u, port, ip = _validate_fetch_url(url)
+    conn = _PinnedHTTPSConnection(u.hostname, ip, port)
+    target = u.path or "/"
+    if u.query:
+        target += "?" + u.query
+    try:
+        conn.request("GET", target, headers={
+            "Host": u.hostname,
+            "User-Agent": "Mozilla/5.0 (compatible; PCC-landing/1.0)",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            "Accept-Encoding": "identity",
+        })
+        resp = conn.getresponse()
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+        body = resp.read(MAX_FILE_BYTES + 1)
+        return resp.status, headers, body
+    except TimeoutError:
+        raise ApiError(504, "fetch_timeout",
+                       f"下载超时（{int(FETCH_TIMEOUT)}s）: {url}") from None
+    except ssl.SSLError as e:
+        raise ApiError(502, "tls_failed",
+                       f"TLS 握手失败: {url}（{e}）") from None
+    except OSError as e:
+        raise ApiError(502, "fetch_failed",
+                       f"连不上目标站点: {url}（{e}）") from None
+    finally:
+        try:
+            conn.close()
+        except Exception:                     # noqa: BLE001
+            pass
+
+
+def _decode_fetch_body(headers: dict, body: bytes, url: str) -> bytes:
+    """解压（带解压上限，防 zip bomb）并做单文件大小检查。"""
+    enc = (headers.get("content-encoding") or "").strip().lower()
+    if enc in ("gzip", "x-gzip"):
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif enc == "deflate":
+        d = zlib.decompressobj()
+    else:
+        d = None
+    if d is not None:
+        try:
+            body = d.decompress(body, MAX_FILE_BYTES + 1)
+        except zlib.error as e:
+            raise ApiError(502, "bad_encoding",
+                           f"响应体的 {enc} 解压失败: {url}（{e}）") from None
+    if len(body) > MAX_FILE_BYTES:
+        raise ApiError(413, "too_large",
+                       f"网页超过 {MAX_FILE_BYTES // 1024} KiB 上限，已放弃: {url}",
+                       {"limit": MAX_FILE_BYTES, "size": len(body)})
+    if not body:
+        raise ApiError(502, "empty_body", f"目标返回了空响应: {url}")
+    return body
+
+
+def _fetch_page_name(name: str, url: str) -> str:
+    """显式 ``name`` 或从 URL 派生（派生值会被清洗成合法单层文件名）。"""
+    if name:
+        n = (name or "").strip()
+        if n != os.path.basename(n):
+            raise bad_request(f"name 不合法: {name!r}（只收单层文件名）")
+        if valid_page_name(n):
+            return n
+        if "." not in n and valid_page_name(n + ".html"):
+            return n + ".html"
+        raise bad_request(
+            f"name 不合法: {name!r}（只收字母数字与 . _ -，后缀限 "
+            f"{'/'.join(ALLOWED_EXT)}）")
+    u = urllib.parse.urlsplit(url)
+    base = os.path.basename((u.path or "").rstrip("/")) or (u.hostname or "")
+    base = re.sub(r"[^A-Za-z0-9._-]", "-", base).strip("-.")[:48] or "page"
+    if not base.lower().endswith((".html", ".htm")):
+        base += ".html"
+    return base
+
+
+def fetch_page(db, *, url: str, name: str = "") -> dict:
+    """下载一个 https 网页存成伪装页。失败一律说清原因，不假装成功。"""
+    raw = (url or "").strip()
+    if not raw:
+        raise bad_request("url 不能为空")
+    if not raw.lower().startswith("https://"):
+        raise bad_request("只允许 https 公网地址（http / file / data / ftp 一律拒绝）")
+    current = raw
+    status = 0
+    headers: dict = {}
+    body = b""
+    for _hop in range(FETCH_MAX_REDIRECTS + 1):
+        status, headers, body = _http_get_checked(current)
+        if status in (301, 302, 303, 307, 308):
+            loc = (headers.get("location") or "").strip()
+            if not loc:
+                raise ApiError(502, "http_error",
+                               f"目标返回 {status} 却没有 Location 头: {current}")
+            current = urllib.parse.urljoin(current, loc)
+            if not current.lower().startswith("https://"):
+                raise bad_request("重定向到了非 https 地址，拒绝（防降级/SSRF）")
+            continue
+        break
+    else:
+        raise ApiError(400, "too_many_redirects",
+                       f"重定向超过 {FETCH_MAX_REDIRECTS} 次，已放弃: {raw}")
+
+    if status >= 400:
+        raise ApiError(502, "http_error", f"目标返回 HTTP {status}: {current}")
+    if not (200 <= status < 300):
+        raise ApiError(502, "http_error", f"目标返回了意外的状态码 {status}: {current}")
+
+    body = _decode_fetch_body(headers, body, current)
+    ctype = (headers.get("content-type") or "").split(";")[0].strip().lower()
+    if ctype and ctype not in ("text/html", "application/xhtml+xml"):
+        raise ApiError(400, "not_html",
+                       f"下载到的不是 HTML（Content-Type: {ctype}）: {current}")
+    if not ctype:
+        head = body[:4096].lower()
+        if (b"<html" not in head and b"<!doctype html" not in head
+                and b"<head" not in head):
+            raise ApiError(400, "not_html",
+                           f"目标返回的内容看起来不是 HTML（没有 <html> / "
+                           f"<!DOCTYPE html>）: {current}")
+
+    page = _fetch_page_name(name, current)
+    written = _write_page_bytes(page, body)
+    return {"ok": True, "page": page, "bytes": written["bytes"],
+            "sha256": written["sha256"], "created": written["created"],
+            "url": current, "content_type": ctype or "text/html",
+            "fetched_at": time.time()}
+
+
+# --------------------------------------------------------------------------- HTTP 服务
+class _Handler(BaseHTTPRequestHandler):
+    """只读的静态文件处理器：GET/HEAD，别的一律 405。"""
+
+    server_version = "nginx"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+    timeout = 15
+    db = None
+
+    # 默认实现会把每条请求打到 stderr；访问日志统一进 oplog，不落文件。
+    def log_message(self, fmt, *args):        # noqa: D401
+        return
+
+    def log_error(self, fmt, *args):          # noqa: D401
+        return
+
+    # ---- 方法面 ---------------------------------------------------------
+    def do_GET(self):                          # noqa: N802
+        self._serve(head=False)
+
+    def do_HEAD(self):                         # noqa: N802
+        self._serve(head=True)
+
+    def _not_allowed(self):
+        _bump_request()
+        body = b"method not allowed\n"
+        self.send_response(405)
+        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+        _log_access(self.db, method=self.command, path=self.path,
+                    host=self.headers.get("Host", ""),
+                    status=405, size=len(body), page="",
+                    ip=self.client_address[0] if self.client_address else "")
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_allowed  # noqa: N815
+
+    # ---- 选页 / 回包 ----------------------------------------------------
+    def _serve(self, head: bool):
+        _bump_request()
+        try:
+            self._serve_inner(head)
+        except (BrokenPipeError, ConnectionResetError):
+            return                                  # 探测者提前断开，不算错误
+        except Exception as e:                      # noqa: BLE001
+            _note_error(f"{type(e).__name__}: {e}")
+            try:
+                self.send_response(500)
+                body = b"internal error\n"
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head:
+                    self.wfile.write(body)
+            except OSError:
+                pass
+
+    def _serve_inner(self, head: bool):
+        host = normalize_host(self.headers.get("Host", ""))
+        path = urllib.parse.urlsplit(self.path).path
+        try:
+            rel = urllib.parse.unquote(path)
+        except Exception:                     # noqa: BLE001
+            rel = path
+        target, page, status = _resolve(host, rel)
+        if target is None:
+            body = default_bytes()
+            ctype = MIME[".html"]
+            page = DEFAULT_TEMPLATE
+        else:
+            try:
+                with open(target, "rb") as fh:
+                    body = fh.read(MAX_FILE_BYTES + 1)
+            except OSError:
+                body = default_bytes()
+                ctype = MIME[".html"]
+                page, status = DEFAULT_TEMPLATE, 200
+            else:
+                if len(body) > MAX_FILE_BYTES:     # 手工丢进去的超大文件也不给
+                    body = default_bytes()
+                    ctype = MIME[".html"]
+                    page, status = DEFAULT_TEMPLATE, 200
+                else:
+                    ctype = MIME.get(os.path.splitext(target)[1].lower(),
+                                     "application/octet-stream")
+        html = ctype.startswith("text/html")
+        _log_access(self.db, method=self.command, path=self.path, host=host,
+                    status=status, size=len(body), page=page,
+                    ip=self.client_address[0] if self.client_address else "")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store" if html else "public, max-age=300")
+        self.end_headers()
+        if not head:
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+
+def _resolve(host: str, rel: str) -> tuple[str | None, str, int]:
+    """把 (Host, path) 解析成一个真实文件。返回 (path|None, page 标签, 状态码)。
+
+    解析顺序（★ 没有目录列表，也不会把 ``/`` 变成索引页）：
+      1. ``landing/<host>/<file>`` —— 手工丢文件的约定，Host 精确匹配；
+      2. 扁平页面 ``landing/<file>`` —— 直接路径（``/blog.html``）；
+      3. 规则表 Host→页面（含 ``*.`` 通配）；
+      4. 扁平 ``index.html``；
+      5. 内置默认页（**不 404**，避免让人一眼看出这是空壳）。
+    """
+    p = (rel or "/").lstrip("/")
+    if not p:
+        p = "index.html"
+    # 0) 路径前缀绑定（最显式）：/promo → 某个页面，含 /promo/xxx
+    req_path = "/" + (rel or "").lstrip("/")
+    bound = path_for(paths(_db), req_path)
+    if bound and page_exists(bound):
+        bp = _page_path(bound)
+        if _small_enough(bp):
+            return bp, bound, 200
+    if "/" in p or "\\" in p or ".." in p or "\x00" in p:
+        return None, DEFAULT_TEMPLATE, 200          # 穿越/嵌套 → 默认页
+    d = landing_dir()
+    if host and valid_page_name(p):
+        try:
+            safe = safe_join(os.path.join(d, host), p)
+        except ValueError:
+            safe = ""
+        if (safe and os.path.isfile(safe) and not os.path.islink(safe)
+                and _small_enough(safe)):
+            return safe, "%s/%s" % (host, p), 200
+    # 根路径（/ 或 /index.html）先看 Host→页面 规则：规则的意义就是"这个域名
+    # 用这一页"，被一个通用 index.html 抢在前面它就永远不生效。
+    if p in ("index.html", "index.htm"):
+        page = route_for(routes(_db), host)
+        if page and page_exists(page):
+            path = _page_path(page)
+            if _small_enough(path):
+                return path, page, 200
+    if valid_page_name(p):
+        try:
+            safe_flat = safe_join(d, p)
+        except ValueError:
+            safe_flat = ""
+        if (safe_flat and os.path.isfile(safe_flat)
+                and not os.path.islink(safe_flat) and _small_enough(safe_flat)):
+            return safe_flat, p, 200
+    page = route_for(routes(_db), host)
+    if page and page_exists(page):
+        path = _page_path(page)
+        if _small_enough(path):
+            return path, page, 200
+    index = os.path.join(d, "index.html")
+    if (os.path.isfile(index) and not os.path.islink(index)
+            and _small_enough(index)):
+        return index, "index.html", 200
+    return None, DEFAULT_TEMPLATE, 200
+
+
+def _small_enough(path: str) -> bool:
+    try:
+        return os.path.getsize(path) <= MAX_FILE_BYTES
+    except OSError:
+        return False
+
+
+def _bump_request() -> None:
+    """每处理一个请求就记一次（给状态卡片；不落库，历史在 oplog）。"""
+    with _lock:
+        _stats["requests_total"] = int(_stats.get("requests_total") or 0) + 1
+        _stats["last_request_at"] = time.time()
+
+
+def _note_error(text: str) -> None:
+    with _lock:
+        _stats["last_error"] = str(text or "")[:300]
+
+
+def _log_access(db, *, method: str, path: str, host: str,
+                status: int, size: int, page: str, ip: str = "") -> None:
+    """访问日志进 ``oplog``（不落文件），失败绝不影响回包。"""
+    if db is None:
+        return
+    try:
+        detail = {"method": method, "host": host, "status": int(status),
+                  "bytes": int(size), "page": page}
+        db.insert("oplog", {
+            "ts": time.time(),
+            "kind": "landing",
+            "ref": "landing:%s" % uuid.uuid4().hex,
+            "actor": "-",
+            "action": "landing.access",
+            "result": "ok" if status < 400 else "failed",
+            "params": oplog.sanitize_text(
+                json.dumps({"method": method, "host": host,
+                            "path": path.split("?", 1)[0]},
+                           ensure_ascii=False), 400),
+            "detail": json.dumps(detail, ensure_ascii=False),
+            "ip": ip or "",
+        })
+    except Exception:                          # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------- 启停
+def status(db) -> dict:
+    with _lock:
+        running = _srv is not None
+        port = _port if running else (configured_port(db) if db is not None
+                                      else DEFAULT_PORT)
+        requests_total = int(_stats.get("requests_total") or 0)
+        last_request_at = float(_stats.get("last_request_at") or 0.0)
+        last_error = str(_stats.get("last_error") or "")
+    doc = list_pages(db)
+    doc.update({
+        "running": running,
+        "bind": "%s:%d" % (BIND_HOST, port),
+        "host": BIND_HOST,
+        "port": port,
+        "page_count": len(doc.get("pages") or []),
+        # Web 卡片要的字段：请求总数 / 最后一次访问 / 最后一次错误
+        "requests_total": requests_total,
+        "last_request_at": last_request_at,
+        "last_error": last_error,
+        "autostart": _read_setting(SETTING_AUTOSTART, "0", db=db) == "1",
+        "default_page": DEFAULT_TEMPLATE,
+        "templates": list(TEMPLATE_NAMES),
+        "paths": doc.get("paths") or {},
+    })
+    if not running:
+        # 未启动也要说清为什么：没开过 / 或者自动拉起失败
+        doc["reason"] = ("静态服务未启动（POST /api/landing/start 或面板上点启动）"
+                         if not doc.get("autostart")
+                         else "配置了自动拉起但当前没在跑（看 last_error）")
+    return doc
+
+
+def start(db, port: int | None = None) -> dict:
+    """启动静态服务（幂等）。已在跑就回 ``already_running=True`` 与当前端口。"""
+    global _srv, _thread, _port, _db
+    with _lock:
+        if _srv is not None:
+            if port and int(port) != _port:
+                _stop_locked()
+            else:
+                return {"ok": True, "running": True, "started": False,
+                        "already_running": True, "port": _port,
+                        "bind": "%s:%d" % (BIND_HOST, _port)}
+        want = int(port) if port else configured_port(db)
+        if not (1 <= want <= 65535):
+            raise bad_request(f"端口必须在 1-65535: {want}")
+        _db = db
+        _Handler.db = db
+        try:
+            srv = ThreadingHTTPServer((BIND_HOST, want), _Handler)
+        except OSError as e:
+            raise conflict(
+                f"无法监听 {BIND_HOST}:{want}（{e.strerror or e}）—— 端口可能被占用，"
+                f"请在设置里换一个端口",
+                {"bind": "%s:%d" % (BIND_HOST, want), "reason": "bind_failed"}) from None
+        srv.daemon_threads = True
+        th = threading.Thread(target=srv.serve_forever, name="pcc-landing",
+                              daemon=True)
+        th.start()
+        _srv, _thread = srv, th
+        _port = int(srv.server_address[1])
+        _write_setting(SETTING_PORT, str(_port))
+        _write_setting(SETTING_AUTOSTART, "1")
+        return {"ok": True, "running": True, "started": True,
+                "already_running": False, "port": _port,
+                "bind": "%s:%d" % (BIND_HOST, _port),
+                "pages": len(_flat_pages())}
+
+
+def ensure_started(db) -> dict:
+    st = status(db)
+    if st.get("running"):
+        st["already_running"] = True
+        return st
+    out = start(db)
+    out["pages"] = len(_flat_pages())
+    return out
+
+
+def _stop_locked() -> None:
+    global _srv, _thread, _port
+    srv, th = _srv, _thread
+    _srv, _thread, _port = None, None, 0
+    if srv is not None:
+        try:
+            srv.shutdown()
+        except Exception:                      # noqa: BLE001
+            pass
+        try:
+            srv.server_close()
+        except Exception:                      # noqa: BLE001
+            pass
+    if th is not None and th.is_alive():
+        th.join(timeout=2.0)
+
+
+def stop(db=None) -> dict:
+    """停止静态服务（幂等：没在跑也算成功）。显式停止会关掉 autostart。"""
+    global _db
+    with _lock:
+        was = _srv is not None
+        _stop_locked()
+        db = db if db is not None else _db
+        _db = db
+        if db is not None:
+            _write_setting(SETTING_AUTOSTART, "0")
+        return {"ok": True, "running": False, "stopped": was,
+                "bind": None, "port": configured_port(db) if db is not None else 0}
+
+
+def boot(db) -> dict:
+    """PCC 进程启动时调用：只有上次是"开着的"才拉起（默认不碰）。"""
+    with _lock:
+        if _srv is not None:
+            return {"ok": True, "running": True, "started": False,
+                    "already_running": True, "port": _port}
+        if db is None or _read_setting_db(db, SETTING_AUTOSTART, "0") != "1":
+            return {"ok": True, "running": False, "started": False,
+                    "reason": "autostart 未开启"}
+        if not _flat_pages() and not _host_dirs():
+            return {"ok": True, "running": False, "started": False,
+                    "reason": "没有页面（先建一个再自动拉起）"}
+        try:
+            return start(db)
+        except ApiError as e:
+            return {"ok": False, "running": False, "started": False,
+                    "reason": e.message}
+
+
+def _read_setting_db(db, key: str, default: str = "") -> str:
+    try:
+        from .prefs import get_setting
+        return get_setting(db, key, default)
+    except Exception:                             # noqa: BLE001
+        return default
+
+
+def reset() -> None:
+    """测试用：无条件回到"没在跑"的状态（不写设置、清零进程内统计）。"""
+    global _db
+    with _lock:
+        _stop_locked()
+        _db = None
+        _stats.update({"requests_total": 0, "last_request_at": 0.0,
+                       "last_error": ""})
+        _hash_cache.clear()
+
+
+# --------------------------------------------------------------------------- 内核联动
+def _kernel_node_names(project: str) -> tuple[bool, list[str], str]:
+    """读内核节点表。返回 (是否读到了, 名字列表, 读不到的原因)。"""
+    try:
+        from . import kernelcli
+        doc = kernelcli.call(project, "server", "nodes", timeout=30)
+    except Exception as e:                        # noqa: BLE001
+        return False, [], f"{type(e).__name__}: {e}"
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    names = []
+    for n in (data.get("nodes") or []):
+        if not isinstance(n, dict):
+            continue
+        for key in ("id", "tag", "name", "node_key"):
+            v = n.get(key)
+            if isinstance(v, str) and v:
+                names.append(v)
+    return True, sorted(set(names)), ""
+
+
+def use_for_node(db, *, project: str = "xray", node: str, page: str = "",
+                 hosts: list[str] | None = None) -> dict:
+    """把一个节点的回落目标指到本机静态服务（**只保证服务与规则，绝不假成功**）。
+
+    xray 的 ``fallbacks`` 只能**建节点时**写进片段（``conf/lib/node_build.py``
+    按 ``fallback_port`` 生成）；节点已经存在时改不了。所以这里：
+      ① 确保静态服务在跑（单例，多节点共用）；
+      ② 有 page/hosts 就登记 Host→页面规则；
+      ③ 节点已存在 → 抛 409 ``recreate_required``（人话：删掉重建）；
+      ④ 节点不存在 → 回建节点时要带的 ``fallback_dest``（不是"已经改好了"）。
+    """
+    project = (project or "xray").strip().lower()
+    if project != "xray":
+        raise bad_request(
+            f"回落 (fallbacks) 目前只有 xray 的实现支持（内核只对 VLESS/Trojan "
+            f"实现），{project} 上写它不会生效")
+    node = (node or "").strip()
+    if not node:
+        raise bad_request("node 不能为空（节点 tag / 名称）")
+    if "/" in node or "\\" in node or ".." in node:
+        raise bad_request(f"node 不合法: {node!r}")
+
+    st = ensure_started(db)
+    effective_page = ""
+    if page:
+        if not valid_page_name(page):
+            raise bad_request(f"页面名不合法: {page!r}（只收单层文件名）")
+        if not page_exists(page):
+            raise not_found(f"页面不存在: {page}")
+        effective_page = page
+        if hosts:
+            _apply_hosts(db, hosts, page)
+    port = int(st.get("port") or 0)
+
+    ok, names, why = _kernel_node_names(project)
+    base = {"ok": False, "applied": False, "project": project, "node": node,
+            "port": port, "bind": "%s:%d" % (BIND_HOST, port),
+            "page": effective_page, "hosts": sorted(hosts or []),
+            "fallback_dest": str(port)}
+    if not ok:
+        base.update({"node_exists": None, "needs_recreate": True,
+                     "code": "node_table_unreadable",
+                     "message": f"静态服务已在 {BIND_HOST}:{port} 跑着，但读不到 xray "
+                                f"的节点表（{why}），无法确认这个节点是否存在；"
+                                f"回落只能在建节点时写入，不能事后补。"})
+        return base
+    if node in names:
+        base.update({
+            "node_exists": True, "needs_recreate": True,
+            "code": "recreate_required",
+            "message": "xray 的回落 (fallbacks) 只能在**建节点时**写进片段 —— "
+                       "这个节点已经存在，事后改不了。要让它回落到本机静态页，"
+                       "必须用 fallback_dest 重建这个节点（本接口不假装改成功）。",
+            "rebuild": {"params": {"fallback_dest": str(port)},
+                        "note": "重建时把这个键交给内核即可（kctl server node create --params）"},
+        })
+        return base
+    base.update({
+        "ok": True, "node_exists": False, "needs_recreate": False,
+        "message": "节点还不存在：建它的时候把 fallback_dest 带上，回落才会写进片段。",
+        "create": {"params": {"fallback_dest": str(port)},
+                   "example": "kctl.sh server node create --params "
+                              "'{\"proto\":\"vless\",\"port\":30443,\"preset\":4,"
+                              "\"tier\":\"cdn\",\"fallback_dest\":\"%d\"}'" % port},
+    })
+    return base
+
+
+# --------------------------------------------------------------------------- API
+def _require_server() -> None:
+    from . import role
+    if not role.is_server():
+        raise ApiError(403, "role_denied",
+                       "伪装页只装在服务端实例上（client 实例没有入口层）",
+                       {"capability": "cores.server.control", "role": role.current()})
+
+
+def _require_write() -> None:
+    from . import role
+    role.require_capability("cores.server.control")
+
+
+def register(router, ctx: Ctx) -> None:
+    """``/api/landing/*``：一个服务、多页面、多域名，全部可查可停。"""
+    global _db
+    if _db is None:
+        _db = ctx.db
+
+    @router.get("/api/landing/status", auth="admin")
+    def landing_status(req: Request):
+        _require_server()
+        return status(ctx.db)
+
+    @router.get("/api/landing/pages", auth="admin")
+    def landing_pages(req: Request):
+        _require_server()
+        return list_pages(ctx.db)
+
+    @router.post("/api/landing/pages", auth="admin")
+    def landing_page_create(req: Request):
+        _require_write()
+        _require_server()
+        body = req.json()
+        op = str(body.get("op") or "create").strip().lower()
+        name = str(body.get("name") or "").strip()
+        if op == "delete":
+            if not name:
+                raise bad_request("name 不能为空")
+            out = delete_page(ctx.db, name)
+        elif op in ("create", "save", "update"):
+            out = create_page(
+                ctx.db, name=name,
+                content=body.get("content") if "content" in body else None,
+                content_b64=(body.get("content_b64")
+                             if "content_b64" in body else None),
+                template=(body.get("template") or None),
+                hosts=body.get("hosts") or ([body["host"]]
+                                            if body.get("host") else None))
+        else:
+            raise bad_request(f"不支持的 op: {op}（可用 create / delete）")
+        ctx.db.audit(req.ctx["user"]["username"], f"landing.page.{op}",
+                     target=name, ip=req.client_ip, detail=out)
+        return out
+
+    @router.delete("/api/landing/pages/{name}", auth="admin")
+    def landing_page_delete(req: Request, name: str):
+        _require_write()
+        _require_server()
+        out = delete_page(ctx.db, name)
+        ctx.db.audit(req.ctx["user"]["username"], "landing.page.delete",
+                     target=name, ip=req.client_ip, detail=out)
+        return out
+
+    @router.post("/api/landing/routes", auth="admin")
+    def landing_route_set(req: Request):
+        _require_write()
+        _require_server()
+        body = req.json()
+        host = str(body.get("host") or "").strip()
+        page = str(body.get("page") or "").strip() or None
+        out = set_route(ctx.db, host, page)
+        ctx.db.audit(req.ctx["user"]["username"], "landing.route.set",
+                     target=host, ip=req.client_ip, detail=out)
+        return out
+
+    @router.post("/api/landing/pages/fetch", auth="admin")
+    def landing_page_fetch(req: Request):
+        """从 https 公网 URL 抓一个网页存成伪装页（SSRF 防在 landing._validate_fetch_url）。"""
+        _require_write()
+        _require_server()
+        body = req.json()
+        out = fetch_page(ctx.db, url=str(body.get("url") or ""),
+                         name=str(body.get("name") or ""))
+        ctx.db.audit(req.ctx["user"]["username"], "landing.page.fetch",
+                     target=out.get("page") or "", ip=req.client_ip,
+                     detail={"url": out.get("url"), "bytes": out.get("bytes"),
+                             "sha256": out.get("sha256")})
+        return out
+
+    @router.get("/api/landing/bindings", auth="admin")
+    def landing_bindings(req: Request):
+        _require_server()
+        return bindings(ctx.db)
+
+    @router.post("/api/landing/bind", auth="admin")
+    def landing_bind(req: Request):
+        """页面切域名/路径：同一键重复绑 = 换页（旧值回 replaced）。"""
+        _require_write()
+        _require_server()
+        body = req.json()
+        out = bind(ctx.db, page=str(body.get("page") or ""),
+                   host=str(body.get("host") or ""),
+                   path=str(body.get("path") or ""))
+        ctx.db.audit(req.ctx["user"]["username"], "landing.bind",
+                     target=out.get("host") or out.get("path") or "",
+                     ip=req.client_ip,
+                     detail={"page": out.get("page"),
+                             "replaced": out.get("replaced")})
+        return out
+
+    @router.post("/api/landing/start", auth="admin")
+    def landing_start(req: Request):
+        _require_write()
+        _require_server()
+        body = req.json()
+        port = body.get("port")
+        if port in (None, ""):
+            port = None
+        else:
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                raise bad_request("port 必须是整数") from None
+        out = start(ctx.db, port=port)
+        ctx.db.audit(req.ctx["user"]["username"], "landing.start",
+                     target=out.get("bind") or "", ip=req.client_ip,
+                     detail={"port": out.get("port"),
+                             "already_running": out.get("already_running")})
+        return out
+
+    @router.post("/api/landing/stop", auth="admin")
+    def landing_stop(req: Request):
+        _require_write()
+        _require_server()
+        out = stop(ctx.db)
+        ctx.db.audit(req.ctx["user"]["username"], "landing.stop",
+                     ip=req.client_ip, detail={"stopped": out.get("stopped")})
+        return out
+
+    @router.post("/api/landing/use-for-node", auth="admin")
+    def landing_use_for_node(req: Request):
+        _require_write()
+        _require_server()
+        body = req.json()
+        project = str(body.get("project") or "xray").strip().lower()
+        node = str(body.get("node") or "").strip()
+        page = str(body.get("page") or "").strip()
+        hosts = body.get("hosts")
+        if not hosts and body.get("domain"):
+            hosts = [body["domain"]]
+        if not isinstance(hosts, list):
+            hosts = None
+        out = use_for_node(ctx.db, project=project, node=node, page=page,
+                           hosts=hosts)
+        if not out.get("ok") and out.get("needs_recreate"):
+            # 已存在 / 读不到节点表：如实 409，不假装改成功
+            raise ApiError(409, out.get("code") or "recreate_required",
+                           out.get("message") or "需要重建节点",
+                           {k: v for k, v in out.items()
+                            if k not in ("message", "ok")})
+        ctx.db.audit(req.ctx["user"]["username"], "landing.use_for_node",
+                     target=node, ip=req.client_ip, detail=out)
+        return out

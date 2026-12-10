@@ -38,6 +38,7 @@ CAPABILITY_KEY = {
     "journal": "tunnel.journal",
     "status": "status",
     "health": "health",
+    "attach": "tunnel.attach",
 }
 
 #: 命令超时（秒）：`tunnel start` 可能要等 quick 隧道出域名，其余是快速操作。
@@ -360,6 +361,80 @@ def run(op: str, *, mode=None, port=None, timeout=None, proto=None,
         raise Refused(message or "隧道已拉起，但超时没拿到域名",
                       code="domain_timeout", detail=result)
     raise Refused(message or f"argo 执行 {op} 失败（rc={rc}）",
+                  code=str(code or "internal").lower(), detail=result)
+
+
+# --------------------------------------------------------------------------- attach
+def attach(*, node: str, project: str, tunnel_name: str = "",
+           host: str = "", timeout: float | None = None) -> dict:
+    """把**内核节点**挂到一条隧道：`kctl.sh tunnel attach --node … --project …`。
+
+    与 `run()` 分开放，是因为 attach 的参数形状不同（node/project/name），
+    但门控、信封解析、失败分支与 `run()` 完全同一套口径：
+
+      * 能力表没有 `tunnel.attach` 或 `supported=false` → `Unsupported`（如实拒绝）；
+      * argo 契约退出码 2 / 3 / 6 分别翻成参数错 / 不支持 / 内核超时；
+      * 成功时节点地址由**内核**自己改（`server node set-endpoint`），PCC 不碰内核配置。
+
+    `host` 只用于**核对**：argo 的 kernel-node attach 用的是它自己的当前域名
+    （`domain_current_get`），**不接受**调用方指定 hostname —— 所以这里不把
+    `--host` 塞进 argv（那会变成一个"看起来设置了、其实没设置"的假参数），
+    实际域名以 argo 回执为准，由调用方比对。
+
+    token 类凭据不经过这里；`--json` 由 `readers.argo_json` 统一追加。
+    """
+    node = str(node or "").strip()
+    project = str(project or "").strip()
+    if not node:
+        raise Invalid("attach 需要节点名（--node <n>）")
+    if not project:
+        raise Invalid("attach 需要内核 id（--project xray|mihomo|sing-box）")
+    name = str(tunnel_name or "").strip() or "default"
+    caps = None
+    try:
+        caps = capabilities(timeout=15)
+    except Exception:  # noqa: BLE001 —— 由 require() 如实拒绝
+        caps = None
+    require("attach", caps)
+
+    argv = ["tunnel", "attach", "--node", node, "--project", project]
+    # `default` 就是 argo 的默认作用域：不传 --name 与传 --name default 等价，
+    # 少一个参数就少一处"看起来设置了、其实没设置"的歧义。
+    if name != "default":
+        argv += ["--name", name]
+    tmo = float(timeout or DEFAULT_TIMEOUT)
+    doc = _call(argv, timeout=tmo)
+    rc = doc.get("_rc")
+    ok = bool(doc.get("ok"))
+    code = str(doc.get("code") or ("OK" if ok else "INTERNAL"))
+    message = str(doc.get("message") or "")
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    # argo 的 attach 回执里 `attached` 才是真判据（`ok:true` 只代表信封合法）
+    if data.get("attached") is False:
+        ok = False
+    reason = str(data.get("reason") or "").strip()
+    result = {
+        "ok": ok, "project": PROJECT, "op": "attach", "code": code,
+        "message": message or reason, "node": node,
+        "tunnel": str(data.get("tunnel") or name),
+        "host": str(data.get("host") or data.get("server") or ""),
+        "port": data.get("port"), "data": data, "rc": rc,
+        "argv": [a for a in (doc.get("_argv") or [])],
+    }
+    if ok:
+        return result
+    reason = reason or message
+    # ---- 与 run() 同一套退出码分支（不解析 message 下判断） -------------------
+    if rc == 3 or code == "UNSUPPORTED":
+        raise Unsupported(reason or "argo 报告 attach 当前不可用",
+                          code="unsupported", detail=result)
+    if rc == 2 or code == "INVALID_ARGUMENT":
+        raise Refused(reason or "argo 认为 attach 的参数不合法",
+                      code="invalid_argument", detail=result)
+    if rc == 6 or code == "KERNEL_TIMEOUT":
+        raise Refused(reason or "内核 set-endpoint 超时",
+                      code="kernel_timeout", detail=result)
+    raise Refused(reason or f"argo attach 失败（rc={rc}）",
                   code=str(code or "internal").lower(), detail=result)
 
 

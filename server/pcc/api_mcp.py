@@ -373,6 +373,27 @@ def _register_read_only_tools() -> None:
                            "可再用 pcc.tunnel.start 恢复）",
                       schema={"type": "object", "properties": {}})
 
+    # ---- 伪装页（内置静态服务）：服务端单例，client 实例不该出现 ----
+    if "pcc.landing.status" not in TOOLS:
+        register_tool("pcc.landing.status", fn=T.landing_status, scope=mcp.SCOPE_RO,
+                      risk="low", roles=("server",),
+                      desc="内置静态伪装页服务状态（只读）：是否在跑 / 127.0.0.1 端口 / "
+                           "页面数 / 域名规则；未跑时如实 running=false")
+    if "pcc.landing.pages" not in TOOLS:
+        register_tool("pcc.landing.pages", fn=T.landing_pages, scope=mcp.SCOPE_RO,
+                      risk="low", roles=("server",),
+                      desc="伪装页清单（只读）：页面名/大小/绑定域名/内置模板；"
+                           "不含数据目录绝对路径")
+    if "pcc.landing.start" not in TOOLS:
+        register_tool("pcc.landing.start", fn=T.landing_start, scope=mcp.SCOPE_RW,
+                      risk="medium", roles=("server",), confirm=True,
+                      desc="启动（或确认已在跑）伪装页静态服务：单例、只监听 "
+                           "127.0.0.1、端口默认 18080；必须回显 landing:start:<port>",
+                      schema={"type": "object", "properties": {
+                          "port": {"type": "integer"},
+                          "confirm": {"type": "string"}},
+                          "required": ["confirm"]})
+
     add("pcc.traffic.snapshot", T.traffic_snapshot,
         "用量总览：mihomo 实时总量/内存/按入口聚合/活跃连接；其余内核如实说明读不到的原因",
         risk="medium", schema={"type": "object", "properties": {

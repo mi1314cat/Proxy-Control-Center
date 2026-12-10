@@ -21,7 +21,7 @@ from pcc import (actions, api_auth, api_clients, api_hosts, api_pty,
                  api_client, api_deploy, api_panels, api_prefs, api_pull, api_share_live,
                  api_sub, api_sub_admin, api_install,
                  api_system, api_tasks, api_hy2, api_kernel_upgrade,
-                 api_tunnel,
+                 api_tunnel, landing,
                  auth, hub,
                  inventory, role, selfhost, sub_content, util, version, api_configs,
     api_mcp,
@@ -69,6 +69,18 @@ def build() -> Ctx:
     except Exception as e:  # noqa: BLE001
         print(f"[pcc] host normalize failed: {e}", flush=True)
     print(f"[pcc] role={current_role} base_path={CONFIG.mount_path or '/'}", flush=True)
+    # 伪装页：单例静态服务，只在服务端存在。默认不拉起；上次是开着的（且已有页面）
+    # 才自动恢复 —— 否则 PCC 重启会让已经指向 127.0.0.1:18080 的域名变成 502，
+    # 那比"不回落"更显眼。失败只警告，不拖垮服务启动。
+    if current_role == "server":
+        try:
+            booted = landing.boot(db)
+            if booted.get("started"):
+                print(f"[pcc] landing started on {booted.get('bind')}", flush=True)
+            elif booted.get("reason"):
+                print(f"[pcc] landing not started: {booted['reason']}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[pcc] landing boot skipped: {e}", flush=True)
     return ctx
 
 
@@ -88,7 +100,7 @@ def build_app(ctx: Ctx) -> App:
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
                 api_deploy, api_client, api_panels, api_prefs, api_share_live,
                 api_configs, api_hy2, api_kernel_upgrade, api_install,
-                api_tunnel, api_mcp):
+                api_tunnel, api_mcp, landing):
         mod.register(router, ctx)
 
     @router.get("/api/diag/ping", auth="public")
