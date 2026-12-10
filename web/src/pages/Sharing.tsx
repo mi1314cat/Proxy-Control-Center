@@ -7,9 +7,10 @@ import {
 import { api, fmtTime, timeAgo, type ShareRow } from '../lib/api'
 import { useStore } from '../lib/store'
 import {
-  Badge, Card, CardHeader, CopyButton, EmptyState, LoadingState, Modal, ProjectMark, Spinner,
-  useToast,
+  Badge, Card, CardHeader, CopyButton, EmptyState, IconAction, LoadingState, Modal, ProjectMark,
+  RowActions, Spinner, useToast,
 } from '../components/ui'
+import { AsyncButton } from '../components/AsyncButton'
 import { TaskDrawer } from '../components/ActionRunner'
 
 const SHARE_PROVIDERS = ['xray', 'mihomo', 'sing-box', 'hysteria2', 'catmi']
@@ -68,11 +69,12 @@ export default function Sharing() {
     } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
   }
 
-  const act = async (row: ShareRow, op: string) => {
+  /** 行内动作：确认取消 → `false`（按钮回 idle，不闪对勾）；失败 → toast + error 态。 */
+  const act = async (row: ShareRow, op: string): Promise<boolean> => {
     const label = { disable: '停用', enable: '启用', revoke: '撤销', regenerate: '重新生成', delete: '删除' }[op] ?? op
     if (['delete', 'regenerate', 'revoke'].includes(op)) {
       if (!window.confirm(`确认对分享 ${row.share_id.slice(0, 12)}… 执行「${label}」？${
-        op === 'regenerate' ? '\n旧链接会立即失效。' : op === 'delete' ? '\n该操作不可恢复。' : ''}`)) return
+        op === 'regenerate' ? '\n旧链接会立即失效。' : op === 'delete' ? '\n该操作不可恢复。' : ''}`)) return false
     }
     try {
       const r = await api.post<{ task_id: string }>(`/api/shares/${row.share_id}/action`,
@@ -80,7 +82,12 @@ export default function Sharing() {
       setTaskId(r.task_id)
       push('ok', `已下发「${label}」`)
       setTimeout(() => void load(), 2500)
-    } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
+      return true
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      push('err', `「${label}」没有下发成功：${msg}`)
+      throw new Error(msg)
+    }
   }
 
   return (
@@ -189,21 +196,24 @@ export default function Sharing() {
                         </td>
                         <td className="td text-[10.5px] text-muted">{timeAgo(r.created_at)}</td>
                         <td className="td">
-                          <div className="flex justify-end gap-0.5">
-                            <button className="btn-ghost btn-sm" title="二维码" onClick={() => void doQr(r)}>
-                              <QrCode size={13} />
-                            </button>
-                            <a className="btn-ghost btn-sm" title="打开链接" href={absoluteUrl(r.url)}
-                              target="_blank" rel="noreferrer"><ExternalLink size={13} /></a>
-                            <button className="btn-ghost btn-sm" title="重新生成"
-                              onClick={() => void act(r, 'regenerate')}><RotateCcw size={13} /></button>
-                            <button className="btn-ghost btn-sm" title={r.state === 'active' ? '停用' : '启用'}
-                              onClick={() => void act(r, r.state === 'active' ? 'disable' : 'enable')}>
-                              {r.state === 'active' ? <Ban size={13} /> : <RefreshCw size={13} />}
-                            </button>
-                            <button className="tone-danger btn-ghost btn-sm" title="删除"
-                              onClick={() => void act(r, 'delete')}><Trash2 size={13} /></button>
-                          </div>
+                          <RowActions>
+                            <IconAction title="二维码" onClick={() => void doQr(r)}>
+                              <QrCode size={14} />
+                            </IconAction>
+                            <a className="btn-ghost btn-sm icon-action" title="打开链接" href={absoluteUrl(r.url)}
+                              target="_blank" rel="noreferrer"><ExternalLink size={14} /></a>
+                            <AsyncButton variant="ghost" size="sm" className="icon-action"
+                              title="重新生成" aria-label="重新生成" icon={<RotateCcw size={14} />}
+                              onAction={() => act(r, 'regenerate')} />
+                            <AsyncButton variant="ghost" size="sm" className="icon-action"
+                              title={r.state === 'active' ? '停用' : '启用'}
+                              aria-label={r.state === 'active' ? '停用' : '启用'}
+                              icon={r.state === 'active' ? <Ban size={14} /> : <RefreshCw size={14} />}
+                              onAction={() => act(r, r.state === 'active' ? 'disable' : 'enable')} />
+                            <AsyncButton variant="ghost" size="sm" className="icon-action is-danger"
+                              title="删除" aria-label="删除" icon={<Trash2 size={14} />}
+                              onAction={() => act(r, 'delete')} />
+                          </RowActions>
                         </td>
                       </tr>
                     ))}

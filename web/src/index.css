@@ -192,21 +192,98 @@
            focus-visible:ring-offset-2 focus-visible:ring-offset-bg;
   }
 
-  /* ---------------------------------------------------------------- 表格 */
+  /* ---------------------------------------------------------------- 表格
+     清爽化口径（2026-12）：
+       - 单元格统一 8px 纵向呼吸（4/8/12/16/24 间距体系里的一档）；
+       - 行 hover 120ms，选中行左侧 2px 主色条（不靠整行染色喊"选中"）；
+       - 表头 sticky：长列表滚动时列名不消失（底色实心，避免透出下面的行）；
+       - 行内操作默认藏起来，hover / 键盘聚焦才浮出（移动端常显，见 .row-actions）。 */
   .table { @apply w-full border-collapse text-[13px]; }
   .table thead th {
-    @apply border-b border-line bg-surface px-3 py-2.5 text-left text-[11px] font-medium
-           uppercase tracking-wide text-muted;
+    @apply sticky top-0 z-[2] border-b border-line bg-surface px-3 py-2 text-left
+           text-[11px] font-medium uppercase tracking-wide text-muted;
   }
-  .table tbody td { @apply border-b border-line/60 px-3 py-2.5 align-middle; }
+  .table tbody td { @apply border-b border-line/60 px-3 py-2 align-middle; }
   .table tbody tr:last-child td { @apply border-b-0; }
+  .table tbody tr { @apply transition-colors; transition-duration: 120ms; }
   .table tbody tr:hover { @apply bg-elevated/70; }
+  .table tbody tr.is-selected { background-color: rgb(var(--accent) / 0.07); }
+  .table tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 rgb(var(--accent)); }
 
   /* 旧页面仍在用的别名 */
   .table-wrap { @apply w-full overflow-x-auto; }
-  .th { @apply px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted whitespace-nowrap; }
-  .td { @apply px-3 py-2.5 text-sm align-middle; }
-  .row { @apply border-t border-line/70 transition-colors hover:bg-elevated/60; }
+  .th { @apply sticky top-0 z-[2] bg-surface px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-muted whitespace-nowrap; }
+  .td { @apply px-3 py-2 text-sm align-middle; }
+  .row { @apply border-t border-line/70 transition-colors duration-[120ms] hover:bg-elevated/60; }
+
+  /* 行内操作：默认不可见（少一层视觉噪音），hover / 键盘聚焦浮出；触屏常显。
+     opacity 而不是 display/visibility：键盘 Tab 进来仍能聚焦，聚焦即显形。 */
+  .row-actions {
+    @apply flex items-center justify-end gap-0.5;
+    opacity: 0;
+    transition: opacity 120ms ease-out;
+  }
+  tr:hover .row-actions, tr:focus-within .row-actions,
+  .row-actions:hover, .row-actions:focus-within { opacity: 1; }
+  @media (hover: none) { .row-actions { opacity: 1; } }
+
+  /* 图标按钮：28×28、图标 14px；危险动作用统一的红字（不再每页自己配红）。 */
+  .icon-action { width: 28px; padding-left: 0; padding-right: 0; }
+  .icon-action.is-danger { color: rgb(var(--danger)); }
+  .icon-action.is-danger:hover { background-color: rgb(var(--danger-soft)); }
+
+  /* ---------------------------------------------------------------- 异步按钮四态 */
+  /* 细节见 components/AsyncButton.tsx。这里只管视觉：
+     loading = 转圈 + 可选细进度条；success = 语义绿 + 对勾；
+     error = 语义红 + 红边 + 240ms 抖动（≤300ms 口径）。 */
+  .async-btn { position: relative; overflow: hidden; }
+  .async-btn.is-loading { cursor: progress; }
+  .async-btn.is-success {
+    border-color: rgb(var(--ok) / 0.55);
+    background-color: rgb(var(--ok-soft));
+    color: rgb(var(--ok));
+  }
+  .async-btn.btn-primary.is-success, .async-btn.btn-danger.is-success {
+    border-color: transparent;
+    background-color: rgb(var(--ok));
+    color: #fff;
+  }
+  .async-btn.is-error {
+    border-color: rgb(var(--danger) / 0.7);
+    background-color: rgb(var(--danger-soft));
+    color: rgb(var(--danger));
+    animation: pcc-shake 240ms cubic-bezier(.36, .07, .19, .97) both;
+  }
+  .async-btn.btn-primary.is-error, .async-btn.btn-danger.is-error {
+    border-color: transparent;
+    background-color: rgb(var(--danger));
+    color: #fff;
+  }
+
+  /* 按钮底部 2px 细进度条：不确定进度时 30% 宽度来回滑（1.2s 一轮）。 */
+  .async-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    overflow: hidden;
+    pointer-events: none;
+    background-color: rgb(var(--accent) / 0.14);
+  }
+  .async-bar > i {
+    display: block;
+    height: 100%;
+    width: 100%;
+    border-radius: 999px;
+    background-color: currentColor;
+    opacity: 0.7;
+    transition: width 120ms linear;
+  }
+  .async-bar.is-indeterminate > i {
+    width: 30%;
+    animation: pcc-indet 1.2s ease-in-out infinite alternate;
+  }
 
   /* ---------------------------------------------------------------- 标签 */
   .tag {
@@ -443,7 +520,38 @@
   .motion-card, .motion-bar, .motion-rows, .motion-chevron { transition: none !important; }
   .motion-card:hover { transform: none; box-shadow: none; }
   .motion-fold[open] .motion-chevron { transform: rotate(90deg); }
+  /* 微交互（2026-12）：四态按钮 / 骨架屏 / toast / 加载淡入全部静止。
+     loading 仍保留转圈以外的语义（对勾、!、进度条静态位置），只是不再动。 */
+  .async-btn.is-error, .async-bar.is-indeterminate > i,
+  .toast-in, .fade-in-150, .skel { animation: none !important; }
+  .async-bar > i { transition: none !important; }
+  .table tbody tr, .row, .row-actions { transition: none !important; }
 }
+
+/* 异步按钮四态的关键帧（类名见 @layer components 的 .async-*） */
+@keyframes pcc-shake {
+  0%, 100% { transform: none; }
+  20% { transform: translateX(-3px); }
+  40% { transform: translateX(3px); }
+  60% { transform: translateX(-2px); }
+  80% { transform: translateX(1px); }
+}
+@keyframes pcc-indet {
+  from { transform: translateX(-105%); }
+  to { transform: translateX(335%); }
+}
+
+/* 真实内容回来时淡入 150ms；不做位移，避免"整页往上顶" */
+.fade-in-150 { animation: pcc-fade-in 150ms ease-out both; }
+@keyframes pcc-fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* Toast：右上角，从右往左滑入 180ms（≤300ms 口径） */
+.toast-in { animation: pcc-toast-in 180ms cubic-bezier(.2, .7, .3, 1) both; }
+@keyframes pcc-toast-in {
+  from { opacity: 0; transform: translateX(12px); }
+  to { opacity: 1; transform: none; }
+}
+
 
 /* ------------------------------------------------ 路由级 loading（Task 3.2） */
 .pcc-route-progress {

@@ -23,6 +23,7 @@ import clsx from 'clsx'
 import { api, ApiError } from '../lib/api'
 import { copyHint, copyText as copyToClipboard } from '../lib/clipboard'
 import { Badge, Help, Modal, Spinner, useToast } from './ui'
+import { DownloadButton } from './DownloadButton'
 
 /* ------------------------------------------------------------------ 后端契约 */
 export interface ExportEch {
@@ -183,26 +184,13 @@ function CopyBtn({ text, label = '复制', disabled, title }: {
   )
 }
 
+/** 单个客户端配置的下载：走全站唯一的 `<DownloadButton>`（进度条 + 已下载 + 失败人话）。 */
 function DownloadBtn({ text, name, disabled }: { text: string; name: string; disabled?: boolean }) {
-  const { push } = useToast()
   const mime = name.endsWith('.json') ? 'application/json' : 'text/yaml'
   return (
-    <button className="btn-outline btn-sm" disabled={disabled || !text}
-      title={disabled || !text ? '没有可下载的内容' : `下载 ${name}`}
-      onClick={() => {
-        try {
-          const blob = new Blob([text], { type: `${mime};charset=utf-8` })
-          const url = URL.createObjectURL(blob)
-          const a = document.createElement('a')
-          a.href = url; a.download = name; a.click()
-          setTimeout(() => URL.revokeObjectURL(url), 2000)
-          push('ok', `已下载 ${name}`)
-        } catch {
-          push('err', '浏览器拒绝下载')
-        }
-      }}>
-      <Download size={12} /> 下载
-    </button>
+    <DownloadButton text={text} filename={name} mime={mime}
+      label="下载" disabled={disabled || !text}
+      title={disabled || !text ? '没有可下载的内容' : `下载 ${name}`} />
   )
 }
 

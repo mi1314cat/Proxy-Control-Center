@@ -32,6 +32,7 @@ import { copyHint, copyText as copyToClipboard } from '../lib/clipboard'
 import {
   Badge, Card, CardHeader, EmptyState, Field, Help, Modal, Spinner, useToast,
 } from './ui'
+import { DownloadButton } from './DownloadButton'
 
 /* ------------------------------------------------------------------ 后端契约的类型 */
 /** `/api/client/hysteria2/relay/mapping` 的一条映射（与 kctl `mapping list` 同字段）。 */
@@ -484,17 +485,7 @@ export function Hy2RelayWizard({ view, onChanged }: {
     push(ok ? 'ok' : 'info', copyHint(ok))
   }, [client, push])
 
-  const downloadClientConfig = useCallback(() => {
-    if (!client) return
-    const blob = new Blob([client.config], { type: 'text/yaml;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = client.filename || 'client-relay.yaml'
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(url), 2000)
-    push('ok', `已下载 ${client.filename || 'client-relay.yaml'}`)
-  }, [client, push])
+  // 下载统一走 <DownloadButton>（useDownload）：进度条 / 已下载 / 失败人话都只有一份实现。
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -894,10 +885,10 @@ export function Hy2RelayWizard({ view, onChanged }: {
               <button className="btn-outline btn-sm" onClick={() => void copyClientConfig()}>
                 <Copy size={12} /> 复制
               </button>
-              <button className="btn-primary btn-sm" onClick={downloadClientConfig}
-                title="下载 client-relay.yaml（在你电脑上用 hysteria 跑它）">
-                <Download size={12} /> 下载 client-relay.yaml
-              </button>
+              <DownloadButton variant="primary" text={client.config}
+                filename={client.filename || 'client-relay.yaml'} mime="text/yaml"
+                label="下载 client-relay.yaml"
+                title="下载 client-relay.yaml（在你电脑上用 hysteria 跑它）" />
             </div>} />
           <div className="space-y-2 p-3">
             <div className="rounded-lg border border-ok/30 bg-ok-soft/50 px-2.5 py-2 text-[12px] leading-relaxed">

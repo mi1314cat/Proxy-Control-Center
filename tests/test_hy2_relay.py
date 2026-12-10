@@ -1451,8 +1451,11 @@ class RelayWizardThreeQuestionsUiTest(unittest.TestCase):
         self.assertIn("不是新增节点", self.src)
         self.assertIn("不是给客户端 App 新增一个节点", self.src)
         self.assertIn("独立的转发进程", self.src)
-        # 下载用文件名 client-relay.yaml
-        self.assertIn(".download", self.src)
+        # 下载用文件名 client-relay.yaml（2026-12：抓取/落盘收敛到全站唯一的
+        # DownloadButton/useDownload，页面只传 filename，不再自己写 a.download）
+        self.assertIn("<DownloadButton", self.src)
+        self.assertIn("client-relay.yaml", self.src)
+        self.assertIn("filename={client.filename || 'client-relay.yaml'}", self.src)
 
     def test_three_point_explainer_is_collapsed(self):
         self.assertIn("认识这三点", self.src)

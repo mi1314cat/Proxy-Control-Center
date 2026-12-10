@@ -30,14 +30,18 @@ import { pickNodeCreate } from '../lib/nodeCreateChoice'
 import {
   Badge, BlankState, Card, CardHeader, EmptyState, Field, Help, KV, LoadingState, PageHeader,
   ProjectMark, RiskBadge, Spinner, StatusPill, Tabs, Toolbar, useToast, CopyButton, Modal, Progress,
+  RowActions,
   type HelpSpec,
 } from '../components/ui'
+import { AsyncButton } from '../components/AsyncButton'
 import { ActionRunner, ImpactPreview, TaskDrawer } from '../components/ActionRunner'
 import {
   Hy2ClientAccessCard, Hy2FeaturesCard, Hy2IntroBar, Hy2NodesRelayTab, Hy2NodesTab,
   Hy2ShuntTab,
 } from '../components/Hy2Workspace'
 import { Hy2Doctor } from '../components/Hy2Doctor'
+import { DownloadButton } from '../components/DownloadButton'
+import { NodeTableSkeleton } from '../components/Skeleton'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
 interface BackupRow {
@@ -883,7 +887,8 @@ export default function KernelWorkspace() {
   }, [dangerCtx, projectId])
 
   if (loading) {
-    return <LoadingState label="加载内核工作区…" />
+    // 首屏骨架：形状按"页头 + Tab 条 + 节点表"排，替代一行"加载中…"
+    return <NodeTableSkeleton />
   }
   if (err) {
     return (
@@ -900,7 +905,7 @@ export default function KernelWorkspace() {
 
   return (
     <PtyIdsCtx.Provider value={ptySet}>
-    <div className="space-y-4">
+    <div className="space-y-4 fade-in-150">
       <div className="flex items-center gap-2 text-[12px] text-muted">
         <Link to="/cores" className="btn-ghost btn-sm -ml-2"><ChevronLeft size={14} /> 内核管理</Link>
       </div>
@@ -1505,9 +1510,9 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
     }
   }
 
-  const bulkDelete = async () => {
-    if (!sel.size) return
-    if (!confirm(`确认删除选中的 ${sel.size} 个节点？此操作会调用原项目的删除入口，不可撤销。`)) return
+  const bulkDelete = async (): Promise<boolean> => {
+    if (!sel.size) return false
+    if (!confirm(`确认删除选中的 ${sel.size} 个节点？此操作会调用原项目的删除入口，不可撤销。`)) return false
     setBusy(true)
     try {
       const r = await api.post<{
@@ -1519,7 +1524,9 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
         push('ok', `已提交删除（${tids.length} 个任务）`)
         onTask(tids[0])
       } else {
-        push('err', `${kernelLabel} 在这里没有可执行的删除入口：请改用原生菜单`)
+        const msg = `${kernelLabel} 在这里没有可执行的删除入口：请改用原生菜单`
+        push('err', msg)
+        throw new Error(msg)
       }
       // 部分内核删不了时如实说原因（后端已经翻成人话），不吞掉
       for (const s of r?.skipped ?? []) {
@@ -1527,8 +1534,10 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
       }
       setSel(new Set())
       onChanged()
+      return true
     } catch (e) {
       deleteFailed(e)
+      throw e
     } finally {
       setBusy(false)
     }
@@ -1537,9 +1546,9 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
   /** 逐行删除（每行那个垃圾桶图标）：走**同一条**后端链路
    *  `POST /api/nodes/{id}/delete` → `_dispatch_node_delete`，因此能力门控、
    *  确认令牌、名字归一化、错误人话都与「删除选中」完全一致，不另开一条路。 */
-  const deleteOne = async (n: NodeRow) => {
+  const deleteOne = async (n: NodeRow): Promise<boolean> => {
     const label = n.name || n.node_key
-    if (!confirm(`确认删除节点「${label}」？此操作会调用原项目的删除入口，不可撤销。`)) return
+    if (!confirm(`确认删除节点「${label}」？此操作会调用原项目的删除入口，不可撤销。`)) return false
     setBusy(true)
     try {
       const r = await api.post<{
@@ -1551,7 +1560,9 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
         push('ok', `已提交删除「${label}」`)
         onTask(tids[0])
       } else {
-        push('err', `${kernelLabel} 在这里没有可执行的删除入口：请改用原生菜单`)
+        const msg = `${kernelLabel} 在这里没有可执行的删除入口：请改用原生菜单`
+        push('err', msg)
+        throw new Error(msg)
       }
       for (const s of r?.skipped ?? []) {
         push('err', s.reason || `${s.project_id ?? ''} 的节点没能派发删除`)
@@ -1562,8 +1573,10 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
         return next
       })
       onChanged()
+      return true
     } catch (e) {
       deleteFailed(e)
+      throw e
     } finally {
       setBusy(false)
     }
@@ -1584,12 +1597,15 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
         right={
           <>
             {sel.size > 0 && (
-              <button className="btn-danger btn-sm" onClick={() => void bulkDelete()} disabled={busy}>
-                <Trash2 size={13} /> 删除选中（{sel.size}）
-              </button>
+              <AsyncButton variant="danger" size="sm" icon={<Trash2 size={14} />}
+                title="删除选中的节点（不可撤销）"
+                successLabel={`已提交 ${sel.size} 个`}
+                onAction={bulkDelete}>
+                删除选中（{sel.size}）
+              </AsyncButton>
             )}
             <button className="btn-primary btn-sm" onClick={onAdd}>
-              <Plus size={13} /> 添加节点
+              <Plus size={14} /> 添加节点
             </button>
           </>
         }>
@@ -1622,7 +1638,7 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
             </thead>
             <tbody>
               {filtered.map((n) => (
-                <tr key={n.id}>
+                <tr key={n.id} className={sel.has(n.id) ? 'is-selected' : undefined}>
                   <td>
                     <input type="checkbox" checked={sel.has(n.id)} onChange={() => toggle(n.id)} />
                   </td>
@@ -1636,13 +1652,15 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
                     {n.source_config_ref || '—'}
                   </td>
                   {/* 逐行删除：以前只有"勾选 → 删除选中"，容易误删隔壁行；
-                      现在每行有独立的垃圾桶，走同一条后端链路、同样二次确认。 */}
+                      现在每行有独立的垃圾桶，走同一条后端链路、同样二次确认。
+                      操作默认藏在 hover 之后（.row-actions），红色图标按钮统一语义色。 */}
                   <td className="w-10 text-right">
-                    <button className="btn-ghost btn-sm" title="删除这个节点"
-                      aria-label="删除这个节点" disabled={busy}
-                      onClick={() => void deleteOne(n)}>
-                      <Trash2 size={13} />
-                    </button>
+                    <RowActions>
+                      <AsyncButton variant="ghost" size="sm" className="icon-action is-danger"
+                        title="删除这个节点" aria-label="删除这个节点"
+                        icon={<Trash2 size={14} />} disabled={busy}
+                        onAction={() => deleteOne(n)} />
+                    </RowActions>
                   </td>
                 </tr>
               ))}
@@ -2329,16 +2347,12 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
   useEffect(() => { void loadInv() }, [loadInv])
   useEffect(() => { void loadTail() }, [loadTail])
 
-  const download = () => {
+  /** 下载地址：真正抓取 / 落盘统一由 `<DownloadButton>`（useDownload）做，
+   *  这里只拼 query，不再自己 createObjectURL。 */
+  const downloadUrl = () => {
     const p = new URLSearchParams({ lines: '2000' })
     if (sourceId) p.set('source', sourceId)
-    const a = document.createElement('a')
-    a.href = withBase(`/api/kernels/logs/${encodeURIComponent(projectId)}/download?${p}`)
-    a.rel = 'noopener'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    push('ok', '已开始下载（单次上限 1 MiB，超出会标注截断）')
+    return `/api/kernels/logs/${encodeURIComponent(projectId)}/download?${p}`
   }
 
   const doClear = async (dryRun: boolean) => {
@@ -2388,9 +2402,9 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
             onClick={() => { void loadInv(); void loadTail() }}>
             {loading ? <Spinner /> : <RefreshCw size={13} />} 刷新
           </button>
-          <button className="btn-outline btn-sm" onClick={download} disabled={!sources.length}>
-            <Download size={13} /> 下载
-          </button>
+          <DownloadButton url={downloadUrl()} disabled={!sources.length}
+            filename={`${projectId}-logs.txt`} label="下载"
+            title="下载完整日志（单次上限 1 MiB，超出会标注截断）" />
           <button className="btn-danger-ghost btn-sm" disabled={!sources.length || readonly}
             title={readonly ? '只读内核不能清空日志' : 'admin + 二次确认 + 审计'}
             onClick={() => {
@@ -2534,9 +2548,8 @@ function WorkspaceLogsTab({ projectId, role, actions, readonly, onRun }:
                   : '（PCC 会先在同目录备份成 *.pcc-bak-时间戳）'}
               </span>
             </label>
-            <button className="btn-outline btn-sm" onClick={download}>
-              <Download size={13} /> 先下载再清空
-            </button>
+            <DownloadButton url={downloadUrl()} filename={`${projectId}-logs.txt`}
+              label="先下载再清空" title="先留一份完整日志，再清空" />
           </div>
         )}
       </Modal>

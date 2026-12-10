@@ -13,6 +13,7 @@ import {
   ProjectMark, Spinner, Tabs, useToast,
 } from '../components/ui'
 import { TaskDrawer, TaskStateBadge } from '../components/ActionRunner'
+import { DownloadButton } from '../components/DownloadButton'
 
 const STATES = ['all', 'running', 'succeeded', 'failed', 'queued', 'cancelled']
 const STATE_LABELS: Record<string, string> = { all: '全部', running: '进行中', succeeded: '成功', failed: '失败', queued: '排队', cancelled: '已取消' }
@@ -287,17 +288,13 @@ function OplogPanel() {
     void api.get<OplogStats>('/api/oplog/stats').then(setStats).catch(() => {})
   }, [])
 
-  const exportAs = (format: 'csv' | 'json') => {
+  /** 导出地址：抓取/落盘/进度/失败原因统一交给 `<DownloadButton>`。
+   *  以前的 `a.href` 直点没有任何反馈，用户不知道到底点没点上。 */
+  const exportUrl = (format: 'csv' | 'json') => {
     const p = new URLSearchParams(qs)
     p.set('format', format)
     p.set('limit', '2000')
-    const a = document.createElement('a')
-    a.href = withBase(`/api/oplog/export?${p}`)
-    a.rel = 'noopener'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    push('ok', `已导出 ${format.toUpperCase()}（最多 2000 条，内容已脱敏）`)
+    return `/api/oplog/export?${p}`
   }
 
   const facets = data?.facets
@@ -350,12 +347,10 @@ function OplogPanel() {
           <button className="btn-outline btn-sm" onClick={() => void load()} disabled={loading}>
             {loading ? <Spinner /> : <RefreshCw size={13} />}
           </button>
-          <button className="btn-outline btn-sm" onClick={() => exportAs('csv')}>
-            <Download size={13} /> CSV
-          </button>
-          <button className="btn-outline btn-sm" onClick={() => exportAs('json')}>
-            <Download size={13} /> JSON
-          </button>
+          <DownloadButton url={exportUrl('csv')} filename="oplog.csv" label="CSV"
+            title="导出当前筛选结果（最多 2000 条，内容已脱敏）" successLabel="已导出" />
+          <DownloadButton url={exportUrl('json')} filename="oplog.json" label="JSON"
+            title="导出当前筛选结果（最多 2000 条，内容已脱敏）" successLabel="已导出" />
         </div>
       </Card>
 
@@ -538,11 +533,11 @@ function InstallSummaryBlock({ params }: { params: InstallParams }) {
         </div>
       )}
       {params.log_id && (
-        <a className="btn-outline btn-sm mt-2 inline-flex"
-          href={withBase(`/api/oplog/install-logs/${encodeURIComponent(params.log_id)}`)}
-          rel="noopener">
-          <Download size={12} /> 下载完整安装日志
-        </a>
+        <div className="mt-2">
+          <DownloadButton className="inline-flex"
+            url={`/api/oplog/install-logs/${encodeURIComponent(params.log_id)}`}
+            filename={`install-${params.log_id}.log`} label="下载完整安装日志" />
+        </div>
       )}
       {params.log_path && (
         <div className="mt-1 break-all font-mono text-[10px] text-muted">{params.log_path}</div>)}
@@ -668,10 +663,9 @@ function InstallLogsPanel() {
         footer={<>
           <button className="btn-outline btn-sm" onClick={() => setOpen(null)}>关闭</button>
           {open && (
-            <a className="btn-primary btn-sm inline-flex" rel="noopener"
-              href={withBase(`/api/oplog/install-logs/${encodeURIComponent(open.id)}`)}>
-              <Download size={13} /> 下载原文
-            </a>
+            <DownloadButton variant="primary"
+              url={`/api/oplog/install-logs/${encodeURIComponent(open.id)}`}
+              filename={open.name || `${open.id}.log`} label="下载原文" />
           )}
         </>}>
         {open && (
@@ -756,16 +750,10 @@ function KernelLogsPanel() {
   }
   useEffect(() => { void loadTail() }, [kernel, sourceId, lines])
 
-  const download = () => {
+  const downloadUrl = () => {
     const p = new URLSearchParams({ lines: '2000' })
     if (sourceId) p.set('source', sourceId)
-    const a = document.createElement('a')
-    a.href = withBase(`/api/kernels/logs/${encodeURIComponent(kernel)}/download?${p}`)
-    a.rel = 'noopener'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    push('ok', '已开始下载（单次上限 1 MiB，超出会标注截断）')
+    return `/api/kernels/logs/${encodeURIComponent(kernel)}/download?${p}`
   }
 
   const doClear = async (dryRun: boolean) => {
@@ -832,9 +820,9 @@ function KernelLogsPanel() {
             onClick={() => { void loadInv(); void loadTail() }} disabled={loading}>
             {loading ? <Spinner /> : <RefreshCw size={13} />} 刷新
           </button>
-          <button className="btn-outline btn-sm" onClick={download} disabled={!kernel}>
-            <Download size={13} /> 下载
-          </button>
+          <DownloadButton url={downloadUrl()} disabled={!kernel}
+            filename={`${kernel || 'kernel'}-logs.txt`} label="下载"
+            title="下载完整日志（单次上限 1 MiB，超出会标注截断）" />
           <button className="btn-danger-ghost btn-sm" onClick={() => {
             const src = sources.find((s) => s.id === sourceId) || sources[0]
             if (!src) { push('err', '没有可清空的日志来源'); return }
@@ -969,9 +957,8 @@ function KernelLogsPanel() {
                   : '（PCC 会先在同目录备份成 *.pcc-bak-时间戳）'}
               </span>
             </label>
-            <button className="btn-outline btn-sm" onClick={download}>
-              <Download size={13} /> 先下载再清空
-            </button>
+            <DownloadButton url={downloadUrl()} filename={`${kernel || 'kernel'}-logs.txt`}
+              label="先下载再清空" title="先留一份完整日志，再清空" />
           </div>
         )}
       </Modal>

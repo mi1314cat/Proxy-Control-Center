@@ -16,8 +16,10 @@ import {
 } from '../lib/coreCards'
 import { consoleUrl } from '../lib/consoleNav'
 import {
-  Badge, Card, CardHeader, EmptyState, Help, PageHeader, ProjectMark, Spinner, StatusPill, useToast,
+  Badge, Card, CardHeader, EmptyState, Help, PageHeader, ProjectMark, StatusPill, useToast,
 } from '../components/ui'
+import { AsyncButton } from '../components/AsyncButton'
+import { CoresSkeleton } from '../components/Skeleton'
 
 /** 「内核管理」页。
  *
@@ -129,23 +131,28 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   }, [localHost, scan])
 
   if (loading) {
-    return <div className="flex h-56 items-center justify-center gap-2.5 text-[13px] text-muted"><Spinner /> 读取内核状态…</div>
+    return <CoresSkeleton />
   }
 
   const kernelInfo = (id: string) => (projects as ProjectDef[]).find((p) => p.id === id)
   const roleLabel = currentRole === 'server' ? '服务端' : '客户端'
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 fade-in-150">
       <PageHeader
         title="内核管理"
         subtitle={`${localHost?.name || '本机'} · ${roleLabel} · 上次清点 ${
           localHost?.last_scan_at ? fmtTime(localHost.last_scan_at) : '从未（进入本页会自动清点一次）'}${
           scanning ? ' · 正在清点…' : ''}`}
         badge={<Badge tone={currentRole === 'server' ? 'accent' : 'info'}>{currentRole === 'server' ? 'Server' : 'Client'}</Badge>}
-        actions={<button className="btn-primary btn-sm" onClick={() => void scan({})} disabled={scanning}>
-          {scanning ? <Spinner /> : <RefreshCw size={13} />} 扫描本机
-        </button>}
+        actions={<AsyncButton variant="primary" size="sm" icon={<RefreshCw size={14} />}
+          title="重新探测本机四个内核（只读，不改任何配置）"
+          onAction={async () => {
+            const r = await scan({})
+            if (!r) throw new Error('清点没有完成：原因见页面顶部的错误提示')
+          }}>
+          扫描本机
+        </AsyncButton>}
       />
 
       {err && (

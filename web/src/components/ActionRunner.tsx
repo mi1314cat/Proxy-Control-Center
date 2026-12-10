@@ -5,9 +5,10 @@ import {
   api, fmtTime, type ActionDef, type Host, type ParamDef, type TaskRow,
 } from '../lib/api'
 import {
-  Badge, ConfidenceBadge, Field, Help, Modal, Progress, RiskBadge, Spinner,
+  Badge, ConfidenceBadge, Field, Help, Modal, Progress, RiskBadge,
   Toggle, useToast,
 } from './ui'
+import { AsyncButton } from './AsyncButton'
 
 /* ================================================================ shared states */
 /** 任务 state → 中文/色调的**唯一**映射（`/api/tasks` 的 state 字段）。
@@ -263,14 +264,16 @@ export function ActionRunner({
   const params = Object.entries(action.params ?? {})
   const needsConfirm = action.requires_confirm
   const capState = actionCapabilityState(action)
-  const canRun = Boolean(hostId) && (!needsConfirm || confirmed) && !busy && !capState.missing
+  /** 能不能点：host 选好、需要确认的已勾选、内核能力不缺。
+   *  loading 的禁用由 AsyncButton 自己管（宽度不变 + pointer-events:none）。 */
+  const canRun = Boolean(hostId) && (!needsConfirm || confirmed) && !capState.missing
 
-  const run = async () => {
+  const run = async (): Promise<boolean> => {
     if (capState.missing) {
       const msg = capState.reason || `缺少内核能力 ${capState.capability}`
       setErr(msg)
       push('err', msg)
-      return
+      throw new Error(msg)
     }
     setBusy(true)
     setErr('')
@@ -290,10 +293,12 @@ export function ActionRunner({
         : `任务已创建：${res.task_id}`)
       onDispatched?.(res.task_id)
       onClose()
+      return true
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       setErr(msg)
-      push('err', msg)
+      push('err', `任务没有创建成功：${msg}`)
+      throw new Error(msg)
     } finally {
       setBusy(false)
     }
@@ -309,9 +314,12 @@ export function ActionRunner({
     } footer={
       <>
         <button className="btn-outline" onClick={onClose} disabled={busy}>取消</button>
-        <button className="btn-primary" onClick={() => void run()} disabled={!canRun}>
-          {busy ? <Spinner /> : <Play size={14} />} 执行
-        </button>
+        <AsyncButton variant="primary" icon={<Play size={14} />} disabled={!canRun}
+          title={canRun ? '创建任务' : '先选目标主机并按需确认'}
+          successLabel="已创建"
+          onAction={run}>
+          执行
+        </AsyncButton>
       </>
     }>
       <div className="space-y-4">

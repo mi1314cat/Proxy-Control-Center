@@ -16,6 +16,8 @@ import {
   Badge, BlankState, Card, CardHeader, LoadingState, PageHeader, ProjectMark, SectionTitle,
   Spinner, StatCard, StatusPill,
 } from '../components/ui'
+import { AsyncButton } from '../components/AsyncButton'
+import { DashboardSkeleton } from '../components/Skeleton'
 
 interface ActivityItem {
   kind: 'task' | 'audit'
@@ -94,7 +96,7 @@ export default function Dashboard() {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<boolean> => {
     setBusy(true)
     try {
       const d = await api.get<DashboardData>('/api/dashboard')
@@ -104,8 +106,10 @@ export default function Dashboard() {
         const a = await api.get<{ items: ActivityItem[] }>('/api/activity?limit=12')
         setFeed(a.items ?? [])
       } catch { /* 活动流失败不影响总览 */ }
+      return true
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
+      return false
     } finally {
       setBusy(false)
     }
@@ -118,7 +122,7 @@ export default function Dashboard() {
   }, [load])
 
   if (!data && !err) {
-    return <LoadingState label="正在读取本机状态…" />
+    return <DashboardSkeleton />
   }
 
   const isServer = role === 'server'
@@ -131,7 +135,7 @@ export default function Dashboard() {
   const errors = data?.recent_errors ?? []
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 fade-in-150">
       <PageHeader
         title="总览"
         subtitle={`${data?.host.name || '本机'} · ${data?.host.os || ''} ${data?.host.arch || ''}`}
@@ -141,9 +145,13 @@ export default function Dashboard() {
             <span className="text-[11px] text-faint">
               采集于 {data ? fmtTime(data.collected_at) : '—'}
             </span>
-            <button className="btn-outline btn-sm" onClick={() => void load()} disabled={busy}>
-              <RefreshCw size={13} className={busy ? 'animate-spin' : undefined} /> 刷新
-            </button>
+            <AsyncButton variant="outline" size="sm" icon={<RefreshCw size={14} />}
+              title="重新读取本机状态"
+              onAction={async () => {
+                if (!(await load())) throw new Error('刷新没有拿到数据：错误原因见页面顶部提示')
+              }}>
+              刷新
+            </AsyncButton>
           </>
         }
       />

@@ -20,8 +20,10 @@ export function CardHeader({ title, subtitle, right, icon, dense, help }:
   { title: React.ReactNode; subtitle?: React.ReactNode; right?: React.ReactNode
     icon?: React.ReactNode; dense?: boolean; help?: HelpSpec }) {
   return (
+    // 标题区两档只差 4px（8 / 12），落在 4/8/12/16 间距体系上；
+    // 标题与正文统一 4px（mt-1），不再一半 2px 一半 4px。
     <div className={clsx('flex items-start justify-between gap-3 border-b border-line px-4',
-      dense ? 'py-2.5' : 'py-3')}>
+      dense ? 'py-2' : 'py-3')}>
       <div className="flex min-w-0 items-start gap-2">
         {icon && <div className="mt-[3px] shrink-0 text-muted">{icon}</div>}
         <div className="min-w-0">
@@ -29,7 +31,7 @@ export function CardHeader({ title, subtitle, right, icon, dense, help }:
             <div className="truncate text-[13.5px] font-semibold">{title}</div>
             {help && <Help {...help} />}
           </div>
-          {subtitle && <div className="mt-0.5 truncate text-[11.5px] text-muted">{subtitle}</div>}
+          {subtitle && <div className="mt-1 truncate text-[11.5px] text-muted">{subtitle}</div>}
         </div>
       </div>
       {right && <div className="shrink-0">{right}</div>}
@@ -133,9 +135,12 @@ export function ProjectMark({ projectId, name, size = 'md' }:
   return <KernelIcon projectId={projectId} name={name} size={size} />
 }
 
-export function Spinner({ className }: { className?: string }) {
+/** 转圈图标：尺寸两档（14 = 按钮内，16 = 独立加载态）。
+ *  以前页面里 12/13/14/16 四种尺寸混用，视觉上"一会大一会小"。 */
+export function Spinner({ className, size = 16 }: { className?: string; size?: number }) {
   return (
-    <svg className={clsx('h-4 w-4 animate-spin', className)} viewBox="0 0 24 24" fill="none">
+    <svg className={clsx('animate-spin', className)} viewBox="0 0 24 24" fill="none"
+      style={{ width: size, height: size }} aria-hidden="true">
       <circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".18" strokeWidth="3" />
       <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
     </svg>
@@ -358,30 +363,40 @@ export function Help({ name, what, when, risk, source }: HelpSpec) {
  *  `onClick` 用于"就地切 Tab"这种不必改路由的场景；两者都给时以 `to` 为准。
  */
 export interface ToastAction { label: string; to?: string; onClick?: () => void }
-type Toast = { id: number; kind: 'ok' | 'err' | 'info'; msg: string; action?: ToastAction }
-const ToastCtx = createContext<{ push: (k: Toast['kind'], m: string, a?: ToastAction) => void }>(
+/** 三种语义 + 一个中性（`info` 是历史调用点：模块被"重新导出"这类无成败的信息）。 */
+export type ToastKind = 'ok' | 'err' | 'warn' | 'info'
+type Toast = { id: number; kind: ToastKind; msg: string; action?: ToastAction }
+const ToastCtx = createContext<{ push: (k: ToastKind, m: string, a?: ToastAction) => void }>(
   { push: () => {} })
 export const useToast = () => useContext(ToastCtx)
 
+/** Toast 统一口径：右上角滑入 180ms、3s 自动消失、最多同时 3 条。
+ *  超出的从**最旧**那条开始丢（新提示更重要），不做无限堆叠把页面盖住。 */
+const TOAST_TTL_MS = 3000
+const TOAST_MAX = 3
+
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<Toast[]>([])
-  const push = useCallback((kind: Toast['kind'], msg: string, action?: ToastAction) => {
+  const push = useCallback((kind: ToastKind, msg: string, action?: ToastAction) => {
     const id = Date.now() + Math.random()
-    setItems((v) => [...v, { id, kind, msg, action }])
-    setTimeout(() => setItems((v) => v.filter((t) => t.id !== id)), kind === 'err' ? 7000 : 3800)
+    setItems((v) => [...v, { id, kind, msg, action }].slice(-TOAST_MAX))
+    setTimeout(() => setItems((v) => v.filter((t) => t.id !== id)), TOAST_TTL_MS)
   }, [])
   const value = useMemo(() => ({ push }), [push])
   return (
     <ToastCtx.Provider value={value}>
       {children}
-      <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(92vw,24rem)] flex-col gap-2">
+      <div className="pointer-events-none fixed right-4 top-4 z-[60] flex w-[min(92vw,24rem)] flex-col gap-2"
+        aria-live="polite" aria-atomic="false">
         {items.map((t) => (
           <div key={t.id} className={clsx(
-            'animate-in pointer-events-auto flex items-start gap-2 rounded-xl border px-3 py-2.5 text-[12.5px] shadow-lg',
+            'toast-in pointer-events-auto flex items-start gap-2 rounded-xl border px-3 py-2.5 text-[12.5px] shadow-lg',
             t.kind === 'ok' ? 'border-ok/30 bg-ok-soft text-ok'
               : t.kind === 'err' ? 'border-danger/30 bg-danger-soft text-danger'
-                : 'border-line bg-surface text-ink')}>
-            <span className="mt-px text-[11px]">{t.kind === 'ok' ? '✓' : t.kind === 'err' ? '✕' : 'ℹ'}</span>
+                : t.kind === 'warn' ? 'border-warn/30 bg-warn-soft text-warn'
+                  : 'border-line bg-surface text-ink')}>
+            <span className="mt-px text-[11px]">{t.kind === 'ok' ? '✓'
+              : t.kind === 'err' ? '✕' : t.kind === 'warn' ? '!' : 'ℹ'}</span>
             <span className="min-w-0 break-words leading-relaxed">
               {t.msg}
               {t.action?.label && (t.action.to ? (
@@ -476,10 +491,34 @@ export function StatCard({ label, value, unit, sub, ratio, icon, tone = 'accent'
 export function Toolbar({ children, right }:
   { children?: React.ReactNode; right?: React.ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2.5">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
       <div className="flex flex-wrap items-center gap-2">{children}</div>
       {right && <div className="flex items-center gap-2">{right}</div>}
     </div>
+  )
+}
+
+/** 行内操作容器：默认隐形，行 hover / 键盘聚焦才浮出（触屏常显）。
+ *
+ *  为什么：一屏十行的表格，每行五个按钮 = 五十个图标同时喊话，页面很吵。
+ *  操作本身没消失（Tab 仍可到达、hover 即显），只是不再常驻占视线。
+ *  样式在 index.css 的 `.row-actions`（含 `prefers-reduced-motion` 与触屏分支）。 */
+export function RowActions({ children, className }:
+  { children: React.ReactNode; className?: string }) {
+  return <div className={clsx('row-actions', className)}>{children}</div>
+}
+
+/** 统一的图标按钮（28×28，图标 14px）。危险动作用 `danger`，颜色走语义 token。 */
+export function IconAction({ title, onClick, children, danger, disabled, className }:
+  { title: string; onClick?: React.MouseEventHandler<HTMLButtonElement>
+    children: React.ReactNode; danger?: boolean; disabled?: boolean; className?: string }) {
+  return (
+    <button type="button" title={title} aria-label={title} disabled={disabled}
+      onClick={onClick}
+      className={clsx('btn-ghost btn-sm icon-action focus-ring',
+        danger && 'is-danger', className)}>
+      {children}
+    </button>
   )
 }
 

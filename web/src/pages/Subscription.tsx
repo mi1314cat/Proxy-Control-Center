@@ -6,7 +6,9 @@ import {
 import clsx from 'clsx'
 import { api, fmtTime, KERNEL_LABEL, MIHOMO_ALL, SUB_CHANNELS, type ChannelStatus, type SubscriptionRow } from '../lib/api'
 import { useStore } from '../lib/store'
-import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, LoadingState, Modal, PageHeader, Spinner, useToast } from '../components/ui'
+import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, IconAction, LoadingState, Modal, PageHeader, RowActions, Spinner, useToast } from '../components/ui'
+import { AsyncButton } from '../components/AsyncButton'
+import { SubscriptionSkeleton } from '../components/Skeleton'
 import ClientSubPanel from './ClientSubPanel'
 
 /** 通道显示名：四内核沿用 KERNEL_LABEL，聚合通道单独给一个名字。
@@ -56,10 +58,12 @@ export default function Subscription() {
 
   useEffect(() => { void load() }, [load])
 
-  const act = async (row: SubscriptionRow, action: string) => {
-    if (action === 'delete' && !confirm(`确认删除订阅「${row.label || row.id}」？访问记录会一并删除。`)) return
+  /** 行内动作：确认取消返回 `false`（AsyncButton 直接回 idle，不闪对勾）；
+   *  失败时先 toast 人话原因再抛出，按钮落到 error 态（红边 + 抖动）。 */
+  const act = async (row: SubscriptionRow, action: string): Promise<boolean> => {
+    if (action === 'delete' && !confirm(`确认删除订阅「${row.label || row.id}」？访问记录会一并删除。`)) return false
     if (action === 'rotate' && !confirm(
-      '重新生成后，旧链接会立即失效，需要把新链接重新填到客户端。\n继续？')) return
+      '重新生成后，旧链接会立即失效，需要把新链接重新填到客户端。\n继续？')) return false
     try {
       const r = await api.post<{ url?: string }>(`/api/subscriptions/${row.id}/action`, { action })
       if (r?.url) {
@@ -69,8 +73,11 @@ export default function Subscription() {
         push('ok', '已执行：' + action)
       }
       await load()
+      return true
     } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
+      push('err', `订阅没有更新：${msg}`)
+      throw new Error(msg)
     }
   }
 
@@ -79,11 +86,11 @@ export default function Subscription() {
   }
 
   if (loading) {
-    return <LoadingState label="正在读取订阅…" />
+    return <SubscriptionSkeleton />
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 fade-in-150">
       <Modal open={!!rotated} onClose={() => setRotated(null)} title="新的订阅链接"
         footer={<button className="btn-primary btn-sm" onClick={() => setRotated(null)}>我已保存</button>}>
         <div className="space-y-2">
@@ -177,32 +184,32 @@ export default function Subscription() {
                       })}
                     </td>
                     <td className="text-right">
-                      <div className="flex justify-end gap-1">
-                        <button className="btn-ghost btn-sm" title="访问记录" onClick={() => setLogsFor(r)}>
-                          <ListChecks size={13} />
-                        </button>
+                      <RowActions>
+                        <IconAction title="访问记录" onClick={() => setLogsFor(r)}>
+                          <ListChecks size={14} />
+                        </IconAction>
                         {r.state === 'active' ? (
-                          <button className="btn-ghost btn-sm" title="禁用" onClick={() => void act(r, 'disable')}>
-                            <Ban size={13} />
-                          </button>
+                          <AsyncButton variant="ghost" size="sm" className="icon-action" title="禁用"
+                            aria-label="禁用" icon={<Ban size={14} />}
+                            onAction={() => act(r, 'disable')} />
                         ) : r.state === 'disabled' ? (
-                          <button className="btn-ghost btn-sm" title="启用" onClick={() => void act(r, 'enable')}>
-                            <PlayCircle size={13} />
-                          </button>
+                          <AsyncButton variant="ghost" size="sm" className="icon-action" title="启用"
+                            aria-label="启用" icon={<PlayCircle size={14} />}
+                            onAction={() => act(r, 'enable')} />
                         ) : null}
-                        <button className="btn-ghost btn-sm" title="重新生成链接（旧链接立即失效）"
-                          onClick={() => void act(r, 'rotate')} disabled={r.state === 'revoked'}>
-                          <RefreshCw size={13} />
-                        </button>
+                        <AsyncButton variant="ghost" size="sm" className="icon-action"
+                          title="重新生成链接（旧链接立即失效）" aria-label="重新生成链接"
+                          icon={<RefreshCw size={14} />} disabled={r.state === 'revoked'}
+                          onAction={() => act(r, 'rotate')} />
                         {r.state !== 'revoked' && (
-                          <button className="btn-ghost btn-sm" title="撤销" onClick={() => void act(r, 'revoke')}>
-                            <Trash2 size={13} />
-                          </button>
+                          <AsyncButton variant="ghost" size="sm" className="icon-action" title="撤销"
+                            aria-label="撤销" icon={<Trash2 size={14} />}
+                            onAction={() => act(r, 'revoke')} />
                         )}
-                        <button className="btn-ghost btn-sm" title="删除" onClick={() => void act(r, 'delete')}>
-                          <Trash2 size={13} className="tone-danger" />
-                        </button>
-                      </div>
+                        <AsyncButton variant="ghost" size="sm" className="icon-action is-danger" title="删除"
+                          aria-label="删除" icon={<Trash2 size={14} />}
+                          onAction={() => act(r, 'delete')} />
+                      </RowActions>
                     </td>
                   </tr>
                 ))}
@@ -256,8 +263,11 @@ function CreateModal({ open, onClose, channels, onCreated }: {
   const toggle = (k: string) =>
     setKernels((v) => v.includes(k) ? v.filter((x) => x !== k) : [...v, k])
 
-  const submit = async () => {
-    if (!kernels.length) { push('err', '至少选择一个通道'); return }
+  const submit = async (): Promise<boolean> => {
+    if (!kernels.length) {
+      push('warn', '至少选择一个通道：否则客户端拿到的订阅里没有任何内容')
+      return false
+    }
     setBusy(true)
     try {
       const r = await api.post<{ url: string }>('/api/subscriptions', {
@@ -267,8 +277,11 @@ function CreateModal({ open, onClose, channels, onCreated }: {
       })
       onCreated({ url: r.url, label })
       push('ok', '订阅已创建')
+      return true
     } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
+      push('err', `订阅没有创建成功：${msg}`)
+      throw new Error(msg)
     } finally {
       setBusy(false)
     }
@@ -278,9 +291,12 @@ function CreateModal({ open, onClose, channels, onCreated }: {
     <Modal open={open} onClose={onClose} title="新建订阅"
       footer={<>
         <button className="btn-ghost btn-sm" onClick={onClose}>取消</button>
-        <button className="btn-primary btn-sm" onClick={() => void submit()} disabled={busy}>
-          {busy ? <Spinner /> : <Plus size={14} />} 创建
-        </button>
+        <AsyncButton variant="primary" size="sm" icon={<Plus size={14} />}
+          title="创建一条订阅链接（完整链接只显示一次）"
+          successLabel="已创建"
+          onAction={submit}>
+          创建
+        </AsyncButton>
       </>}>
       <div className="space-y-3">
         <Field label="标签" hint="用于区分用途，例如「主用线路」">
@@ -337,7 +353,7 @@ function LogsModal({ row, onClose }: { row: SubscriptionRow | null; onClose: () 
 
   return (
     <Modal open={!!row} onClose={onClose} title={`访问记录 · ${row?.label || row?.id || ''}`} width="lg">
-      {loading ? <div className="flex h-24 items-center justify-center"><Spinner /></div> : (
+      {loading ? <LoadingState compact label="正在读取访问记录…" /> : (
         <div className="space-y-3">
           <div className="grid grid-cols-4 gap-2">
             {SUB_CHANNELS.map((k) => {
