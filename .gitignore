@@ -40,3 +40,6 @@ docs/local/
 
 # 门禁的本地私有清单（每行一个真实值，只在你这台机器上用，绝不提交）
 .leak-extra.txt
+
+# --- 生成物：面板一致性报告（scripts/check_panel_parity.py 按本机内核生成）---
+panel-parity.md

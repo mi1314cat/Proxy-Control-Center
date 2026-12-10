@@ -55,6 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from . import oplog
+from . import ports as portutil
 from .config import CONFIG
 from .context import Ctx
 from .util import ApiError, bad_request, conflict, not_found, safe_join
@@ -63,6 +64,10 @@ from .web import Request
 # --------------------------------------------------------------------------- 常量
 BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 18080
+#: 首选端口被占时，在 ``[requested, requested+PORT_FALLBACK_SPAN-1]`` 里依次
+#: 尝试；整段都被占才退到系统临时端口（bind port=0）。**不是写死端口**：
+#: requested 永远来自设置项 ``landing.port``（或 API 参数）。
+PORT_FALLBACK_SPAN = 10
 MAX_FILE_BYTES = 512 * 1024
 MAX_TOTAL_BYTES = 20 * 1024 * 1024
 
@@ -108,6 +113,18 @@ _srv: ThreadingHTTPServer | None = None
 _thread: threading.Thread | None = None
 _port = 0
 _db: Any = None
+
+#: 最近一次 start 的端口事实（Web 卡片 / MCP 要能区分"你设的"和"实际听到的"）。
+#:   requested     : 这次想用的端口（来自设置或 API 入参）
+#:   bound         : 实际 bind 成功的端口（服务器 socket 的 server_address[1]）
+#:   fallback_used : 本次不是首选即命中（等价 port_source != "settings"）
+#:   occupied_by   : 首选端口的占用者（能定位时才有）
+#:   port_source   : settings（首选即命中）| fallback（+1..+9）| ephemeral（系统临时端口）
+#: 注意：start 成功后会按用户要求把**实际端口**写回 ``landing.port``，所以下次
+#: 启动的 requested 就是这次实际用上的端口（粘住在能用的端口上）；但本次运行
+#: 期间 status 仍回放"这次原本想要哪个"，面板才说得出"18080 被占、已回避"。
+_port_meta: dict[str, Any] = {"requested": 0, "bound": 0, "fallback_used": False,
+                              "occupied_by": None, "port_source": "settings"}
 
 #: 运行期统计（给 Web 卡片用；进程重启归零，历史在 oplog 里）
 _stats: dict[str, Any] = {"requests_total": 0, "last_request_at": 0.0,
@@ -1091,11 +1108,75 @@ def _log_access(db, *, method: str, path: str, host: str,
 
 
 # --------------------------------------------------------------------------- 启停
+def _owner_label(occupied) -> str:
+    if not isinstance(occupied, dict) or not occupied:
+        return ""
+    comm = str(occupied.get("comm") or "").strip() or "未知进程"
+    pid = occupied.get("pid")
+    return f"{comm}(pid {pid})" if pid else comm
+
+
+def _attempt_range(want: int) -> tuple[int, int]:
+    return int(want), min(65535, int(want) + PORT_FALLBACK_SPAN - 1)
+
+
+def _fallback_reason(want: int, bound: int, source: str, occupied) -> str:
+    who = _owner_label(occupied)
+    low, high = _attempt_range(want)
+    if source == "ephemeral":
+        head = f"{want} 被 {who} 占用" if who else f"{want} 被占用"
+        return f"{head}，{low}-{high} 也没有空位，已退到系统临时端口 {bound}"
+    why = f"被 {who} 占用" if who else "被占用"
+    return f"{want} {why}，已自动回避到 {bound}"
+
+
+def _bind_with_avoidance(want: int):
+    """按 ``[want, want+9]`` 依次 bind；整段被占才退到系统临时端口 0。
+
+    返回 ``(srv|None, bound, source, occupied_by, last_err)``。``source`` 取值
+    与 status 的 ``port_source`` 一致：settings / fallback / ephemeral。
+    ``last_err`` 只在临时端口也失败时非 None。
+    """
+    occupied = None
+    candidate, owner = portutil.pick_free_port(
+        want, span=PORT_FALLBACK_SPAN, host=BIND_HOST)
+    if owner is not None:
+        occupied = owner
+    while candidate:
+        try:
+            srv = ThreadingHTTPServer((BIND_HOST, candidate), _Handler)
+        except OSError:                        # 探测后又被抢：继续往后找
+            nxt = int(candidate) + 1
+            remaining = (int(want) + PORT_FALLBACK_SPAN) - nxt
+            if remaining <= 0:
+                break
+            candidate, owner = portutil.pick_free_port(
+                nxt, span=remaining, host=BIND_HOST)
+            if occupied is None and owner is not None:
+                occupied = owner
+            continue
+        bound = int(srv.server_address[1])
+        return (srv, bound, "settings" if bound == int(want) else "fallback",
+                occupied, None)
+    try:
+        srv = ThreadingHTTPServer((BIND_HOST, 0), _Handler)
+    except OSError as e:
+        return None, 0, "ephemeral", occupied, e
+    return srv, int(srv.server_address[1]), "ephemeral", occupied, None
+
+
 def status(db) -> dict:
     with _lock:
         running = _srv is not None
-        port = _port if running else (configured_port(db) if db is not None
-                                      else DEFAULT_PORT)
+        requested = (int(_port_meta.get("requested") or 0) if running
+                     else (configured_port(db) if db is not None
+                           else DEFAULT_PORT))
+        bound = int(_port) if running else 0
+        fallback_used = bool(_port_meta.get("fallback_used")) if running else False
+        occupied_by = _port_meta.get("occupied_by") if running else None
+        port_source = (str(_port_meta.get("port_source") or "settings")
+                       if running else "settings")
+        port = bound if running else requested
         requests_total = int(_stats.get("requests_total") or 0)
         last_request_at = float(_stats.get("last_request_at") or 0.0)
         last_error = str(_stats.get("last_error") or "")
@@ -1105,6 +1186,12 @@ def status(db) -> dict:
         "bind": "%s:%d" % (BIND_HOST, port),
         "host": BIND_HOST,
         "port": port,
+        # ---- 端口回避（面板/MCP 要能分辨"你设的"与"实际听到的"） ----
+        "requested": requested,
+        "bound": bound,
+        "fallback_used": fallback_used,
+        "occupied_by": occupied_by,
+        "port_source": port_source,
         "page_count": len(doc.get("pages") or []),
         # Web 卡片要的字段：请求总数 / 最后一次访问 / 最后一次错误
         "requests_total": requests_total,
@@ -1124,40 +1211,62 @@ def status(db) -> dict:
 
 
 def start(db, port: int | None = None) -> dict:
-    """启动静态服务（幂等）。已在跑就回 ``already_running=True`` 与当前端口。"""
-    global _srv, _thread, _port, _db
+    """启动静态服务（幂等）。端口**不写死**：``port`` → 设置项 → 默认值。
+
+    首选端口被占时自动在 ``[port, port+9]`` 内回避，仍全被占就退到系统临时
+    端口；只有"整段 + 临时端口都 bind 失败"才报错（并说清试过哪些）。
+    """
+    global _srv, _thread, _port, _db, _port_meta
     with _lock:
         if _srv is not None:
             if port and int(port) != _port:
                 _stop_locked()
             else:
-                return {"ok": True, "running": True, "started": False,
-                        "already_running": True, "port": _port,
-                        "bind": "%s:%d" % (BIND_HOST, _port)}
+                meta = dict(_port_meta)
+                meta.update({"ok": True, "running": True, "started": False,
+                             "already_running": True, "port": _port,
+                             "bind": "%s:%d" % (BIND_HOST, _port)})
+                return meta
         want = int(port) if port else configured_port(db)
         if not (1 <= want <= 65535):
             raise bad_request(f"端口必须在 1-65535: {want}")
         _db = db
         _Handler.db = db
-        try:
-            srv = ThreadingHTTPServer((BIND_HOST, want), _Handler)
-        except OSError as e:
+        srv, bound, source, occupied, err = _bind_with_avoidance(want)
+        if srv is None:
+            low, high = _attempt_range(want)
             raise conflict(
-                f"无法监听 {BIND_HOST}:{want}（{e.strerror or e}）—— 端口可能被占用，"
-                f"请在设置里换一个端口",
-                {"bind": "%s:%d" % (BIND_HOST, want), "reason": "bind_failed"}) from None
+                f"无法监听 {BIND_HOST}:{want} —— 已尝试 {low}-{high} + 临时端口，"
+                f"仍失败（{getattr(err, 'strerror', None) or err}）",
+                {"bind": "%s:%d" % (BIND_HOST, want), "reason": "bind_failed",
+                 "requested": want, "attempted": [low, high], "ephemeral": True,
+                 "occupied_by": occupied}) from None
         srv.daemon_threads = True
         th = threading.Thread(target=srv.serve_forever, name="pcc-landing",
                               daemon=True)
         th.start()
         _srv, _thread = srv, th
-        _port = int(srv.server_address[1])
+        _port = int(bound)
+        fallback_used = source != "settings"
+        _port_meta = {"requested": int(want), "bound": int(bound),
+                      "fallback_used": fallback_used,
+                      "occupied_by": occupied if fallback_used else None,
+                      "port_source": source}
+        # 用户要求：成功后把**实际端口**写回设置（下次启动直接粘在能用的口上）
         _write_setting(SETTING_PORT, str(_port))
         _write_setting(SETTING_AUTOSTART, "1")
-        return {"ok": True, "running": True, "started": True,
-                "already_running": False, "port": _port,
-                "bind": "%s:%d" % (BIND_HOST, _port),
-                "pages": len(_flat_pages())}
+        out = {"ok": True, "running": True, "started": True,
+               "already_running": False, "port": _port,
+               "bind": "%s:%d" % (BIND_HOST, _port),
+               "requested": int(want), "bound": int(bound),
+               "fallback_used": fallback_used,
+               "occupied_by": _port_meta["occupied_by"],
+               "port_source": source,
+               "pages": len(_flat_pages())}
+        if fallback_used:
+            out["reason"] = _fallback_reason(int(want), int(bound), source,
+                                             occupied)
+        return out
 
 
 def ensure_started(db) -> dict:
@@ -1171,9 +1280,11 @@ def ensure_started(db) -> dict:
 
 
 def _stop_locked() -> None:
-    global _srv, _thread, _port
+    global _srv, _thread, _port, _port_meta
     srv, th = _srv, _thread
     _srv, _thread, _port = None, None, 0
+    _port_meta = {"requested": 0, "bound": 0, "fallback_used": False,
+                  "occupied_by": None, "port_source": "settings"}
     if srv is not None:
         try:
             srv.shutdown()
@@ -1198,7 +1309,65 @@ def stop(db=None) -> dict:
         if db is not None:
             _write_setting(SETTING_AUTOSTART, "0")
         return {"ok": True, "running": False, "stopped": was,
-                "bind": None, "port": configured_port(db) if db is not None else 0}
+                "bind": None, "port": configured_port(db) if db is not None else 0,
+                "requested": configured_port(db) if db is not None else 0,
+                "bound": 0, "fallback_used": False, "occupied_by": None,
+                "port_source": "settings"}
+
+
+def set_port(db, port) -> dict:
+    """改 ``landing.port``（面板「换端口」/ MCP ``pcc.landing.port``）。
+
+    规则（用户硬要求"端口绝不写死"）：
+      * 1024-65535（低于 1024 需要 root，自找麻烦）；
+      * **先探测再写**：已被任何进程监听就 409，并回占用者（能定位时）；
+      * 服务在跑 → 直接切过去（先停后起，仍走同一套端口回避）；没跑 → 只记设置。
+    """
+    global _db
+    try:
+        want = int(port)
+    except (TypeError, ValueError):
+        raise bad_request("port 必须是整数") from None
+    if not (1024 <= want <= 65535):
+        raise bad_request(f"端口必须在 1024-65535: {want}")
+    with _lock:
+        running = _srv is not None
+        current = int(_port) if running else 0
+        if running and want == current:
+            return {"ok": True, "changed": False, "running": True,
+                    "requested": want, "bound": current,
+                    "fallback_used": False, "occupied_by": None,
+                    "port_source": "settings",
+                    "bind": "%s:%d" % (BIND_HOST, current),
+                    "reason": "服务已经在这个端口上，设置未变"}
+        occupied = portutil.port_owner(want)
+        if not portutil.is_port_free(want, host=BIND_HOST):
+            who = _owner_label(occupied) or "其他进程"
+            raise conflict(
+                f"端口 {want} 已被 {who} 占用，不能设为伪装页端口",
+                {"port": want, "reason": "port_in_use",
+                 "occupied_by": occupied})
+        _db = db
+        if running:
+            old = current
+            try:
+                out = start(db, port=want)
+            except ApiError:
+                # 切端口失败就尽量回到旧端口，绝不留下"服务没了"的假成功
+                try:
+                    start(db, port=old)
+                except ApiError:
+                    pass
+                raise
+            out["changed"] = True
+            out["requested"] = want
+            return out
+        _write_setting(SETTING_PORT, str(want))
+        return {"ok": True, "changed": True, "running": False,
+                "requested": want, "bound": 0, "fallback_used": False,
+                "occupied_by": None, "port_source": "settings",
+                "bind": "%s:%d" % (BIND_HOST, want),
+                "reason": "服务未启动：已记为下次启动的首选端口"}
 
 
 def boot(db) -> dict:
@@ -1455,8 +1624,33 @@ def register(router, ctx: Ctx) -> None:
         out = start(ctx.db, port=port)
         ctx.db.audit(req.ctx["user"]["username"], "landing.start",
                      target=out.get("bind") or "", ip=req.client_ip,
-                     detail={"port": out.get("port"),
+                     detail={"requested": out.get("requested"),
+                             "bound": out.get("bound"),
+                             "fallback_used": out.get("fallback_used"),
+                             "port_source": out.get("port_source"),
                              "already_running": out.get("already_running")})
+        return out
+
+    @router.post("/api/landing/port", auth="admin")
+    def landing_port_set(req: Request):
+        """「换端口」：先探测（被占就 409），再写设置；在跑就当场切过去。"""
+        _require_write()
+        _require_server()
+        body = req.json()
+        raw = body.get("port")
+        if raw in (None, ""):
+            raise bad_request("port 不能为空")
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            raise bad_request("port 必须是整数") from None
+        out = set_port(ctx.db, port)
+        ctx.db.audit(req.ctx["user"]["username"], "landing.port.set",
+                     target="landing:port:%d" % port, ip=req.client_ip,
+                     detail={"requested": out.get("requested"),
+                             "bound": out.get("bound"),
+                             "changed": out.get("changed"),
+                             "port_source": out.get("port_source")})
         return out
 
     @router.post("/api/landing/stop", auth="admin")

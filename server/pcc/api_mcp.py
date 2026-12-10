@@ -388,11 +388,23 @@ def _register_read_only_tools() -> None:
         register_tool("pcc.landing.start", fn=T.landing_start, scope=mcp.SCOPE_RW,
                       risk="medium", roles=("server",), confirm=True,
                       desc="启动（或确认已在跑）伪装页静态服务：单例、只监听 "
-                           "127.0.0.1、端口默认 18080；必须回显 landing:start:<port>",
+                           "127.0.0.1、端口来自 landing.port（默认 18080）；"
+                           "被占会自动 +1..+9、再退临时端口并回 requested/bound/"
+                           "occupied_by；必须回显 landing:start:<port>",
                       schema={"type": "object", "properties": {
                           "port": {"type": "integer"},
                           "confirm": {"type": "string"}},
                           "required": ["confirm"]})
+    if "pcc.landing.port" not in TOOLS:
+        register_tool("pcc.landing.port", fn=T.landing_port, scope=mcp.SCOPE_RW,
+                      risk="medium", roles=("server",), confirm=True,
+                      desc="改伪装页服务的首选端口（1024-65535；先探测占用，"
+                           "被占就拒绝；运行中会直接切过去并照常回避）；"
+                           "必须回显 landing:port:<port>",
+                      schema={"type": "object", "properties": {
+                          "port": {"type": "integer"},
+                          "confirm": {"type": "string"}},
+                          "required": ["port", "confirm"]})
 
     add("pcc.traffic.snapshot", T.traffic_snapshot,
         "用量总览：mihomo 实时总量/内存/按入口聚合/活跃连接；其余内核如实说明读不到的原因",

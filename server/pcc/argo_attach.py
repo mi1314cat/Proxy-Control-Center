@@ -52,6 +52,10 @@ WHITELIST: dict[str, dict[str, tuple[str, ...]]] = {
 ALLOWED_SECURITY = ("", "none", "tls")
 REALITY_SECURITY = ("reality",)
 
+#: 安全层的别名：sing-box 用 `cert=self|real` 表示"自签 TLS / 真证书 TLS"，
+#: 语义都是 TLS（不是"没有加密"），所以先归一再按白名单判。
+SECURITY_ALIASES = {"self": "tls", "real": "tls", "tls-ech": "tls"}
+
 #: 传输的别名（内核的协议 id 有的把传输写在里面：`vless-ws` / `trojan-xhttp`）
 TRANSPORT_ALIASES = {
     "ws": "ws", "websocket": "ws",
@@ -201,6 +205,7 @@ def judge(project: str, proto, *, transport="", security="", enh="",
     base, embedded = _split_proto(project, raw_proto)
     transport = _transport(transport) or embedded
     security = _lower(security)
+    security = SECURITY_ALIASES.get(security, security)
     meta = {
         "eligible": False, "project": project, "protocol": base or raw_proto,
         "transport": transport, "security": security, "reason": "",

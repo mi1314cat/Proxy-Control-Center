@@ -395,16 +395,24 @@ class ServiceLifecycleTest(LandingTestBase):
         self.assertIn("example.com", row["params"])
         self.assertNotIn(self.tmp, json.dumps(dict(rows[0])))
 
-    def test_bind_failure_reported(self):
+    def test_occupied_port_is_avoided_not_fatal(self):
+        """首选端口被占不再直接 409：自动在 +1..+9 内回避并如实说明。
+
+        （"整段 + 临时端口都失败才报错"由 ``test_landing_port.py`` 覆盖。）
+        """
         port = _free_port()
         blocker = socket.socket()
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         blocker.bind(("127.0.0.1", port))
         blocker.listen(1)
         try:
             status, doc = self._start(port)
-            self.assertEqual(status, 409, doc)
-            self.assertEqual(doc["code"], "conflict")
-            self.assertIn("端口", doc["message"])
+            self.assertEqual(status, 200, doc)
+            self.assertTrue(doc["fallback_used"])
+            self.assertEqual(doc["requested"], port)
+            self.assertNotEqual(doc["bound"], port)
+            self.assertEqual(doc["port_source"], "fallback")
+            self.assertIn("已自动回避", doc.get("reason", ""))
         finally:
             blocker.close()
             self.landing.reset()

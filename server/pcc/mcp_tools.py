@@ -470,6 +470,25 @@ def landing_start(ctx, args, token_row) -> dict:
     return out
 
 
+def landing_port(ctx, args, token_row) -> dict:
+    """改伪装页首选端口（rw；先探测占用再写；必须回显 ``landing:port:<port>``）。"""
+    from . import landing
+    raw = args.get("port")
+    if raw in (None, ""):
+        raise util.bad_request("port 不能为空")
+    try:
+        port = int(raw)
+    except (TypeError, ValueError):
+        raise util.bad_request("port 必须是整数") from None
+    want = f"landing:port:{port}"
+    confirm = (args.get("confirm") or "").strip()
+    if confirm != want:
+        raise util.bad_request(f"confirm 不匹配：必须原样回显 {want}")
+    out = landing.set_port(ctx.db, port)
+    out["confirm"] = want
+    return out
+
+
 # ---------------------------------------------------------------- 流量 / 延迟
 def traffic_snapshot(ctx, args, token_row) -> dict:
     """四个内核的用量总览：mihomo 有真实数据，其余如实说明读不到的原因。"""

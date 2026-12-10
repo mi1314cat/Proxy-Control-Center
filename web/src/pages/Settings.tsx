@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, CheckCircle2, Info, Link2, Server, Terminal, UserRound } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Globe, Info, Link2, Server, Terminal, UserRound } from 'lucide-react'
 import { api, fmtBytes } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, KV, PageHeader, ProjectMark, SectionTitle, Spinner, Toggle, useToast } from '../components/ui'
@@ -46,6 +46,14 @@ export default function Settings() {
       {/* ------------------------------------------------ 外观与品牌（Task 1） */}
       <SectionTitle>外观与品牌</SectionTitle>
       <AppearanceCard />
+
+      {/* ------------------------------------------------ 伪装页服务（端口回避 + 可见） */}
+      {role === 'server' && (
+        <>
+          <SectionTitle>伪装页服务</SectionTitle>
+          <LandingCard />
+        </>
+      )}
 
       {/* ------------------------------------------------ 日志保留（Task A） */}
       <SectionTitle>日志</SectionTitle>
@@ -338,6 +346,136 @@ const PUBLIC_URL_SOURCE: Record<string, string> = {
   settings: '来源：本页「站点地址」里保存的值',
   env: '来源：启动时的环境变量 PCC_PUBLIC_BASE_URL',
   auto: '还没设置：按当前访问地址生成',
+}
+
+/* ------------------------------------------------------------------ 伪装页服务
+ * 用户原话："我们的服务一定要有端口回避这个东西。在面板中，我也可以看到、观察到
+ * 这些东西。这个端口一定不要，不要写死。"
+ *
+ * 这一行必须让人一眼看懂三件事：
+ *   1. 服务在不在跑、实际听到哪个端口；
+ *   2. 你设的是哪个端口、有没有被回避；
+ *   3. 谁占了首选端口（能定位到时给 comm(pid)）。
+ * 换端口走后端 POST /api/landing/port：先探测再写，被占用直接 409。
+ */
+interface LandingOwner { pid: number; comm: string; cmdline: string }
+interface LandingStatus {
+  running: boolean
+  bind: string
+  host: string
+  port: number
+  requested: number
+  bound: number
+  fallback_used: boolean
+  occupied_by: LandingOwner | null
+  port_source: 'settings' | 'fallback' | 'ephemeral'
+  page_count: number
+  requests_total: number
+  reason?: string
+}
+
+const LANDING_SOURCE_LABEL: Record<LandingStatus['port_source'], string> = {
+  settings: '首选端口',
+  fallback: '自动回避 (+1..+9)',
+  ephemeral: '系统临时端口',
+}
+
+function landingLine(st: LandingStatus): string {
+  if (!st.running) {
+    return st.requested
+      ? `未运行（首选端口 ${st.requested}，启动时自动回避占用）`
+      : '未运行'
+  }
+  const who = st.occupied_by
+    ? `${st.occupied_by.comm || '未知进程'}${st.occupied_by.pid ? `(pid ${st.occupied_by.pid})` : ''}`
+    : '其他进程'
+  if (st.port_source === 'ephemeral') {
+    return `运行中 · ${st.bind}（${st.requested} 及后续端口都被占用，已退到系统临时端口）`
+  }
+  if (st.fallback_used) {
+    return `运行中 · ${st.bind}（${st.requested} 被 ${who} 占用，已自动回避）`
+  }
+  return `运行中 · ${st.bind}（你设的是 ${st.requested}，未被回避）`
+}
+
+function LandingCard() {
+  const { me } = useStore()
+  const { push } = useToast()
+  const isAdmin = me?.user.role === 'admin'
+  const [st, setSt] = useState<LandingStatus | null>(null)
+  const [port, setPort] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
+
+  const load = async () => {
+    try {
+      const r = await api.get<LandingStatus>('/api/landing/status')
+      setSt(r)
+      setPort(String(r.requested || r.port || ''))
+      setError('')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+  useEffect(() => { void load() }, [])
+
+  const change = async () => {
+    const n = Number(port)
+    if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+      push('err', '端口必须是 1024-65535 的整数')
+      return
+    }
+    setBusy('port')
+    try {
+      const r = await api.post<LandingStatus>('/api/landing/port', { port: n })
+      await load()
+      push('ok', r.running
+        ? `伪装页已切到 ${r.bind}`
+        : `已记为下次启动的首选端口 ${n}`)
+    } catch (e) {
+      push('err', e instanceof Error ? e.message : String(e))
+    } finally { setBusy(null) }
+  }
+
+  return (
+    <Card>
+      <CardHeader title="本地静态伪装页" icon={<Globe size={13} />}
+        subtitle="单例服务，只听 127.0.0.1；端口不写死，被占用时自动回避" />
+      <div className="space-y-3 p-4">
+        <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+          <span className="text-muted">伪装页服务：</span>
+          <span className={st?.running ? 'tone-ok' : 'text-muted'}>●</span>
+          <span className="font-medium">{st ? landingLine(st) : '读取中…'}</span>
+          {st?.fallback_used && st.occupied_by?.cmdline && (
+            <span className="font-mono text-[10px] text-muted" title={st.occupied_by.cmdline}>
+              占用者：{st.occupied_by.cmdline}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-muted">
+          <span>页面 {st?.page_count ?? 0} 个</span>
+          <span>累计请求 {st?.requests_total ?? 0} 次</span>
+          <span title="settings=首选即命中 / fallback=+1..+9 回避 / ephemeral=系统临时端口">
+            端口来源 {LANDING_SOURCE_LABEL[st?.port_source ?? 'settings']}
+          </span>
+        </div>
+        {error && <div className="tone-danger text-[11px]">{error}</div>}
+        <Field label="换端口" hint="1024-65535；先探测占用再写，被 PCC/内核占用会被拒绝">
+          <div className="flex items-center gap-2">
+            <input className="input" inputMode="numeric" value={port}
+              disabled={!isAdmin}
+              onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))}
+              placeholder="18080" />
+            <button className="btn-primary btn-sm" disabled={!isAdmin || busy === 'port'}
+              onClick={() => void change()}>
+              {busy === 'port' ? <Spinner /> : null} 换端口
+            </button>
+            <Help what="服务在跑就当场切过去；没在跑就只记录为下次启动的首选端口。端口被占用时不会写设置。" />
+          </div>
+        </Field>
+      </div>
+    </Card>
+  )
 }
 
 function LogRetentionCard() {

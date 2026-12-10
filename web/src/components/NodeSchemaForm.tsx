@@ -151,15 +151,30 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
       push('err', found[0].message)
       return
     }
+    const wantArgo = attachArgo && argoUsable
+    if (wantArgo && !argoHost.trim()) {
+      setServerError('勾了「创建后挂到 Argo 隧道」，就要填隧道域名（例如 tunnel.example.com）。'
+        + '不想挂就把勾去掉，节点照常建。')
+      return
+    }
     setBusy(true)
     setServerError('')
     setResult(null)
     try {
       const params = toParams(schema, values)
-      const res = await api.post<NodeCreateResult>('/api/nodes/create',
-        { project, proto, params })
+      const body: Record<string, unknown> = { project, proto, params }
+      if (wantArgo) {
+        body.attach_argo = {
+          tunnel: argoTunnelName.trim() || 'default',
+          host: argoHost.trim(),
+        }
+      }
+      const res = await api.post<NodeCreateResult>('/api/nodes/create', body)
       setResult(res)
-      push('ok', `已创建 ${res.node || '节点'}${res.port ? ` · 端口 ${res.port}` : ''}`)
+      const argoNote = res.argo
+        ? (res.argo.ok ? ` · 已挂到 ${res.argo.host || 'Argo 隧道'}` : ' · 但没挂上 Argo')
+        : ''
+      push('ok', `已创建 ${res.node || '节点'}${res.port ? ` · 端口 ${res.port}` : ''}${argoNote}`)
       onCreated?.(res)
       // 建完立刻清点一次：否则面板上的「节点 N」还是旧数字，用户会以为没建成
       // （用户视角走查 P1：kctl 已 9 条、页面仍显示 8 条）。
@@ -235,6 +250,47 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
         </details>
       )}
 
+      {/* 可选：建完顺手挂 Argo。默认关；Argo 没装时灰掉并写清原因（不报错） */}
+      <div className="rounded-lg border border-line px-3 py-2">
+        <label className={clsx('flex items-start gap-2 text-[12px]',
+          argoUsable ? 'cursor-pointer' : 'cursor-not-allowed')}>
+          <input type="checkbox" className="mt-0.5" checked={attachArgo && argoUsable}
+            disabled={!argoUsable}
+            onChange={(e) => {
+              setAttachArgo(e.target.checked)
+              setServerError('')
+            }} />
+          <span className={clsx(argoUsable ? 'text-ink' : 'text-muted')}>
+            创建后挂到 Argo 隧道（可选）
+            <span className="mt-0.5 block text-[10.5px] leading-relaxed text-faint">
+              勾上就多挂一个公网入口；不勾就只建节点。
+              能挂的是 Xray 的 ws / xhttp / httpupgrade、Mihomo 与 Sing-box 的 ws
+              （Reality、裸 TCP、Hysteria2 这类直连形态走不了 CDN）。
+            </span>
+          </span>
+        </label>
+        {!argoUsable && argoWhy && (
+          <div className="mt-1 pl-6 text-[10.5px] leading-relaxed text-faint">{argoWhy}</div>
+        )}
+        {argoUsable && !tunnel_?.running && (
+          <div className="mt-1 pl-6 text-[10.5px] leading-relaxed text-faint">
+            隧道现在没在运行：挂载时如果 Argo 拿不到域名，回执里会写清原因，节点本身不受影响。
+          </div>
+        )}
+        {attachArgo && argoUsable && (
+          <div className="mt-2 grid gap-2 pl-6 sm:grid-cols-2">
+            <Field label="隧道名" hint="默认 default；有多条隧道时填对应的名字">
+              <input className="input" value={argoTunnelName} placeholder="default"
+                onChange={(e) => setArgoTunnelName(e.target.value)} />
+            </Field>
+            <Field label="域名" hint="隧道对外域名，例如 tunnel.example.com">
+              <input className="input" value={argoHost} placeholder="tunnel.example.com"
+                onChange={(e) => setArgoHost(e.target.value)} />
+            </Field>
+          </div>
+        )}
+      </div>
+
       <div className="flex flex-wrap items-center gap-2">
         <button className="btn-primary btn-sm" onClick={() => void submit()} disabled={busy}>
           {busy ? <Spinner /> : <Play size={13} />}
@@ -270,6 +326,19 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
               这些是内核替你决定的：{(result.used_defaults ?? []).join('、')}
               {' '}（想固定就填上再建，或直接用预置档）
             </div>
+          )}
+          {result.argo && (
+            result.argo.ok ? (
+              <div className="mt-1 flex items-start gap-1.5 text-muted">
+                <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-ok" />
+                <span>已挂到 Argo 隧道：<b className="text-ink">{result.argo.host || '（当前域名）'}</b></span>
+              </div>
+            ) : (
+              <div className="mt-1 flex items-start gap-1.5 text-muted">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
+                <span>节点已创建，但没挂到 Argo：{result.argo.reason || 'Argo 没有给出原因'}</span>
+              </div>
+            )
           )}
         </div>
       )}

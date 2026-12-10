@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import os
+import re
 import socket
 import subprocess
 from dataclasses import asdict, dataclass, field
@@ -296,6 +298,190 @@ def plan(base_port: int, needs: list[KernelPortNeed],
                 ok=True, reason="")
 
 
+# --------------------------------------------------------------------------- 单端口占用
+#
+# 上面的 ``plan()`` 是"一个基础端口 → 一块端口位"的规划器；这里补的是
+# **单端口**的"先看谁占着、再挑一个能用的"小工具。landing 的端口回避用它，
+# 其它硬编码端口的地方暂不改造，但可以直接复用 ``pick_free_port()``。
+#
+# 边界：只回答"这个 TCP 端口现在能不能 bind"以及"谁在听"。不做 UDP、
+# 不杀进程、不改配置 —— 调用方自己决定是回避还是报错。
+
+_PROC_TCP = ("/proc/net/tcp", "/proc/net/tcp6")
+
+
+def _proc_cmdline(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read(8192)
+    except OSError:
+        return ""
+    text = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    return text[:120]
+
+
+def _proc_comm(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8",
+                  errors="replace") as fh:
+            return fh.read().strip()[:64]
+    except OSError:
+        return ""
+
+
+def _owner_from_pid(pid: int) -> dict[str, Any]:
+    return {"pid": int(pid), "comm": _proc_comm(pid),
+            "cmdline": _proc_cmdline(pid)}
+
+
+def _owner_from_ss(port: int) -> dict[str, Any] | None:
+    """``ss -lntp``：有权限时能直接拿到 pid/进程名。"""
+    try:
+        p = subprocess.run(["ss", "-lntp"], capture_output=True, text=True,
+                           timeout=4, stdin=subprocess.DEVNULL,
+                           errors="replace")
+    except Exception:                             # noqa: BLE001
+        return None
+    for line in (p.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "LISTEN":
+            continue
+        local = parts[3]
+        if ":" not in local:
+            continue
+        ps = local.rsplit(":", 1)[-1]
+        if not ps.isdigit() or int(ps) != int(port):
+            continue
+        m = re.search(r'\("([^"]+)",pid=(\d+)', line)
+        if not m:
+            continue
+        owner = _owner_from_pid(int(m.group(2)))
+        if not owner.get("comm"):
+            owner["comm"] = m.group(1)
+        return owner
+    return None
+
+
+def _listen_inodes(port: int) -> set[str]:
+    """从 /proc/net/tcp{,6} 找 LISTEN 状态且本地端口匹配的 socket inode。"""
+    inodes: set[str] = set()
+    for fn in _PROC_TCP:
+        try:
+            with open(fn, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            cols = line.split()
+            if len(cols) < 10 or cols[3] != "0A":   # 0A = LISTEN
+                continue
+            local = cols[1]
+            if ":" not in local:
+                continue
+            try:
+                p = int(local.rsplit(":", 1)[-1], 16)
+            except ValueError:
+                continue
+            if p == int(port):
+                inodes.add(cols[9])
+    return inodes
+
+
+def _owner_from_proc(port: int) -> dict[str, Any] | None:
+    """``/proc/<pid>/fd`` × ``/proc/net/tcp``：ss 拿不到 pid 时的兜底。"""
+    inodes = _listen_inodes(port)
+    if not inodes:
+        return None
+    try:
+        pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        fd_dir = os.path.join("/proc", pid, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(os.path.join(fd_dir, fd))
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link[8:-1] in inodes:
+                return _owner_from_pid(int(pid))
+    return None
+
+
+def port_owner(port, host: str | None = None) -> dict[str, Any] | None:
+    """谁在监听这个 TCP 端口：``{pid, comm, cmdline[:120]}``；取不到就 None。
+
+    ``host`` 只为签名一致性保留（占用者与绑定地址无关）；失败/无权限一律
+    None，绝不因为"查不到"就假装端口是空的。
+    """
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    return _owner_from_ss(port) or _owner_from_proc(port)
+
+
+def is_port_free(port, host: str = "127.0.0.1") -> bool:
+    """真的 bind 一次再关掉：比"查 ss 里有没有"更接近调用方的实际结果。
+
+    ★ 这里**故意不设** ``SO_REUSEADDR``：本机内核在双方都设 reuse 时可能
+    允许第二个 bind 成功（把"已被监听"误判成空闲），而 landing 的
+    ``ThreadingHTTPServer`` 本身是 allow_reuse_address 的。严格 bind 宁可
+    把 TIME_WAIT 判成占用（保守回避），也不把真占用判成空闲。
+    """
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not (0 <= port <= 65535):
+        return False
+    fam = socket.AF_INET6 if ":" in (host or "") else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    try:
+        s.bind((host or "127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def pick_free_port(preferred, span: int = 10,
+                   host: str = "127.0.0.1") -> tuple[int, dict[str, Any] | None]:
+    """在 ``[preferred, preferred+span-1]`` 里挑第一个能 bind 的 TCP 端口。
+
+    返回 ``(port, occupied_by)``：
+
+      * 首选端口空闲 → ``(preferred, None)``；
+      * 首选被占、后面有空 → ``(可用端口, 首选端口的占用者)``；
+      * 整段都被占 → ``(0, 首选端口的占用者)``。调用方应把 0 交给系统
+        临时端口（``bind((host, 0))``），**不是**"0 号端口能监听"。
+
+    只做 TCP bind 探测；不杀进程、不改任何配置。其它需要"端口回避"的
+    地方可以直接复用这个函数。
+    """
+    try:
+        preferred = int(preferred)
+        span = max(1, int(span or 1))
+    except (TypeError, ValueError):
+        return 0, None
+    if preferred <= 0:
+        return 0, None
+    occupied = port_owner(preferred)
+    last = min(65535, preferred + span - 1)
+    for port in range(preferred, last + 1):
+        if is_port_free(port, host=host):
+            return port, occupied
+    return 0, occupied
+
+
 # 兼容导出
 __all__ = ["KernelPortNeed", "Allocation", "Plan", "plan", "listening_ports",
-           "tcp_udp_free", "verify_allocation"]
+           "tcp_udp_free", "verify_allocation", "port_owner", "is_port_free",
+           "pick_free_port"]
