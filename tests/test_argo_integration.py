@@ -302,6 +302,7 @@ class ManifestTests(unittest.TestCase):
             "tunnel.restart": "argv", "tunnel.sync": "argv",
             "tunnel.domain": "argv", "tunnel.status": "argv",
             "tunnel.journal": "argv", "tunnel.rollback": "argv",
+            "tunnel.route.static": "argv",
             "argo.install": "argv", "argo.uninstall": "argv",
             "panel.open": "pty", "system.ping": "builtin", "system.diag": "builtin",
         }

@@ -20,6 +20,7 @@ last_error/sync` 全部来自 `kctl status` 的 `data`。
 from __future__ import annotations
 
 import os
+import re
 
 from . import readers
 
@@ -39,6 +40,9 @@ CAPABILITY_KEY = {
     "status": "status",
     "health": "health",
     "attach": "tunnel.attach",
+    # ingress 路由（`kctl.sh route add|list|remove`）：能力表 since 2 才有；
+    # 老 argo 没声明就只能如实拒绝（PCC 不自己写 ingress 文件）。
+    "route": "tunnel.route",
 }
 
 #: 命令超时（秒）：`tunnel start` 可能要等 quick 隧道出域名，其余是快速操作。
@@ -271,6 +275,35 @@ def _timeout_s(value) -> int:
     return int(raw)
 
 
+#: ingress 的 hostname 形态（与 argo `domain_valid` 同口径的保守子集：
+#: 小写字母/数字/点/连字符，不允许通配符、端口与协议前缀）。
+_HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def _hostname(value) -> str:
+    host = str(value or "").strip().lower().rstrip(".")
+    if not host:
+        raise Invalid("route add 需要 host（域名，例如 landing.example.com）")
+    if not _HOSTNAME_RE.match(host) or ".." in host:
+        raise Invalid(f"host 必须是合法域名（收到 {value!r}）")
+    return host
+
+
+def _route_path(value) -> str:
+    path = str(value or "/").strip() or "/"
+    if not path.startswith("/"):
+        raise Invalid(f"path 必须以 / 开头（收到 {path!r}）")
+    return path
+
+
+def _route_origin(route: dict) -> str:
+    """把 argo `route list` 的一行收敛成 `host:port`（给"重复绑定"的 replaced 用）。"""
+    origin = route.get("origin") if isinstance(route.get("origin"), dict) else {}
+    host = str(origin.get("host") or route.get("origin_host") or "127.0.0.1")
+    port = origin.get("port", route.get("origin_port"))
+    return f"{host}:{port}" if port not in (None, "") else host
+
+
 def _start_argv(*, mode: str, port, timeout, proto, domain, creds) -> list[str]:
     port_s, to_s = _port(port), _timeout_s(timeout)
     argv = ["tunnel", "start", "--tunnel", mode]
@@ -435,6 +468,120 @@ def attach(*, node: str, project: str, tunnel_name: str = "",
         raise Refused(reason or "内核 set-endpoint 超时",
                       code="kernel_timeout", detail=result)
     raise Refused(reason or f"argo attach 失败（rc={rc}）",
+                  code=str(code or "internal").lower(), detail=result)
+
+
+# --------------------------------------------------------------------------- route
+def route_list(*, tunnel_name: str = "default", timeout: float | None = None) -> dict:
+    """`kctl.sh route list --name <t>`（只读；用来判断"这条 host 之前有没有"）。"""
+    name = str(tunnel_name or "").strip() or "default"
+    caps = None
+    try:
+        caps = capabilities(timeout=15)
+    except Exception:  # noqa: BLE001 —— 由 require() 如实拒绝
+        caps = None
+    require("route", caps)
+    doc = _call(["route", "list", "--name", name],
+                timeout=float(timeout or DEFAULT_TIMEOUT))
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    routes = data.get("routes") if isinstance(data.get("routes"), list) else []
+    return {
+        "ok": bool(doc.get("ok")), "project": PROJECT, "op": "route.list",
+        "tunnel": str(data.get("tunnel") or name),
+        "count": int(data.get("count") or len(routes)), "routes": routes,
+        "config": data.get("config"), "ingress_managed": data.get("ingress_managed"),
+        "code": str(doc.get("code") or ""), "message": str(doc.get("message") or ""),
+        "argv": [a for a in (doc.get("_argv") or [])],
+    }
+
+
+def route_add(*, host: str, port=18080, tunnel_name: str = "default",
+              path: str = "/", proto: str = "http",
+              origin_host: str = "127.0.0.1",
+              timeout: float | None = None) -> dict:
+    """把一条 **ingress**（host+path → 本机端口）写进 argo：`kctl.sh route add`。
+
+    这是 landing → Argo 入口的唯一实现：PCC 不写 ingress 文件、不猜 cloudflared
+    的配置，只把 argo 自己声明的 `tunnel.route` 能力透传一次。
+
+    能力/失败口径与 `run()` / `attach()` 完全一致：
+
+      * 没装 argo / 没声明 `tunnel.route` → `Unsupported`（409，带 argo 的原因）；
+      * argo 退出码 2 / 3 / 6 → `Refused`；PCC 不解析 message 下判断；
+      * quick 隧道不能有多条 ingress 时，argo 会回 rc=3 并给
+        `QUICK_TUNNEL_HAS_NO_INGRESS`，这里原样转述（不假装成功）。
+
+    `replaced`：argo 的 `route add` 对同 host+path 是**覆盖**（幂等），但回执里
+    不区分"新增/替换"。所以先 `route list` 一次，把旧 origin 记进 `replaced`；
+    拿不到列表（老 argo / 列表失败）就回空串，绝不编造。
+    """
+    target = _hostname(host)
+    route_path = _route_path(path)
+    port_s = _port(port)
+    if not port_s:
+        raise Invalid("route add 需要 origin 端口（--origin-port <1-65535>）")
+    proto_s = str(proto or "http").strip().lower()
+    if proto_s not in ("http", "https"):
+        raise Invalid(f"--origin-proto 只支持 http|https（收到 {proto!r}）")
+    oh = str(origin_host or "127.0.0.1").strip() or "127.0.0.1"
+    if any(ch.isspace() for ch in oh):
+        raise Invalid(f"--origin-host 不能含空白（收到 {origin_host!r}）")
+    name = str(tunnel_name or "").strip() or "default"
+
+    caps = None
+    try:
+        caps = capabilities(timeout=15)
+    except Exception:  # noqa: BLE001 —— 由 require() 如实拒绝
+        caps = None
+    require("route", caps)
+
+    # "重复绑定"要能说出来：先看一眼这条 host+path 现在指向哪。
+    replaced = ""
+    try:
+        prev = _call(["route", "list", "--name", name], timeout=15)
+        pdata = prev.get("data") if isinstance(prev.get("data"), dict) else {}
+        for row in (pdata.get("routes") or []):
+            if not isinstance(row, dict):
+                continue
+            if (str(row.get("host") or "").strip().lower() == target
+                    and str(row.get("path") or "/") == route_path):
+                replaced = _route_origin(row)
+                break
+    except Exception:  # noqa: BLE001 —— 列表只是"锦上添花"，失败不影响 add 本身
+        replaced = ""
+
+    argv = ["route", "add", "--name", name, "--host", target,
+            "--path", route_path, "--origin-port", port_s,
+            "--origin-host", oh, "--origin-proto", proto_s]
+    doc = _call(argv, timeout=float(timeout or DEFAULT_TIMEOUT))
+    rc = doc.get("_rc")
+    ok = bool(doc.get("ok"))
+    code = str(doc.get("code") or ("OK" if ok else "INTERNAL"))
+    message = str(doc.get("message") or "")
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    result = {
+        "ok": ok, "project": PROJECT, "op": "route.add", "code": code,
+        "message": message, "tunnel": str(data.get("tunnel") or name),
+        "host": str(data.get("host") or target),
+        "path": str(data.get("path") or route_path),
+        "port": int(port_s),
+        "origin": f"{oh}:{port_s}",
+        "replaced": replaced,
+        "data": data, "rc": rc,
+        "argv": [a for a in (doc.get("_argv") or [])],
+    }
+    if ok:
+        return result
+    if rc == 3 or code == "UNSUPPORTED":
+        raise Unsupported(message or "argo 报告 ingress 路由能力当前不可用",
+                          code="unsupported", detail=result)
+    if rc == 2 or code == "INVALID_ARGUMENT":
+        raise Refused(message or "argo 认为 ingress 参数不合法",
+                      code="invalid_argument", detail=result)
+    if rc == 6 or code == "DOMAIN_TIMEOUT":
+        raise Refused(message or "隧道已拉起，但超时没拿到域名",
+                      code="domain_timeout", detail=result)
+    raise Refused(message or f"argo 执行 route add 失败（rc={rc}）",
                   code=str(code or "internal").lower(), detail=result)
 
 

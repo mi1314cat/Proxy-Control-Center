@@ -759,6 +759,15 @@ def _action_for(ctx: Ctx, project_id: str | None, role: str | None, action_id: s
 #: 永远对不上，删除 100% 428。
 NODE_DELETE_CONFIRM = "node.delete"
 
+#: hysteria2 的**旁路删除**：清单里只有 pty `node.delete`（kctl 也没有
+#: `server.node.remove`），但 hy2 自己的 `POST /api/client/hysteria2/node/delete`
+#: （实现是 `hy2.node_delete` → `kctl server node delete --name N`）本来就是
+#: 非交互入口。它不是清单动作，所以不进任务队列；审计用这个 action_id 单独记。
+NODE_DELETE_HY2_ACTION = "node.delete.hy2"
+
+#: hy2 旁路回执里的 backend 标记（与任务队列里的 kctl 入口区分）。
+HY2_DELETE_BACKEND = "hy2-client-api"
+
 #: 没有非交互删除入口时的**用户能看懂**的一句话。
 #: 说清"哪里不行、去哪能做"，不出现 pty / exec.kind / kctl 这类内部词。
 NODE_DELETE_NO_ENTRY = ("该内核没有非交互删除入口（缺 conf/node.sh），这里删不了："
@@ -824,6 +833,115 @@ def _pick_node_delete(ctx: Ctx, project_id: str | None, role: str | None):
     return None, "清单里没有登记删节点动作"
 
 
+def _hy2_delete_availability() -> tuple[bool, str]:
+    """hysteria2 的旁路删除现在能不能用；不能就回一句人话原因。
+
+    判据只有两条，都是"真实可用性"而不是猜：
+
+      1. 这台机器上真的有 hy2 的 `kctl.sh`（`kernelcli.find_kctl`）；
+      2. 那份 kctl 的能力表声明了 `server.node.delete`（hy2 旁路的唯一写路径
+         就是它）。读不到能力表按"不可用"处理，绝不假装删掉。
+
+    `server.node.remove`（清单里 pty 动作用的能力）**不是**这条旁路的判据：
+    它正是 hy2 没有的那条 kctl 命令，拿它判会永远判死。
+    """
+    from . import hy2, kernelcli
+    if not kernelcli.find_kctl(hy2.KERNEL):
+        return False, ("这台机器上找不到 Hysteria2 的 kctl.sh"
+                       "（内核未安装或装在非标准目录）")
+    try:
+        avail = hy2.node_ops_availability()
+    except Exception as e:                       # noqa: BLE001 —— 读不到就如实说
+        return False, f"读取 Hysteria2 能力表失败：{type(e).__name__}: {e}"
+    item = (avail.get("actions") or {}).get("delete") or {}
+    if not item.get("supported"):
+        return False, str(item.get("reason") or "kctl.sh 没有声明 server.node.delete")
+    return True, ""
+
+
+def _dispatch_hy2_delete(ctx: Ctx, req: Request, host_id: str, role: str,
+                         group: list[dict], confirm, user: str) -> dict:
+    """hysteria2 的删除改走它自己的旁路端点（**同步**，不建任务）。
+
+    为什么同步：hy2 的 `POST /api/client/hysteria2/node/delete` 本来就是一次
+    HTTP 调用就出结果（内核先备份再删）。塞进任务队列反而要多一条清单里不存在
+    的动作 id。护栏不因此减少：admin 由路由保证，这里再按角色能力闸一次，
+    确认令牌仍然只认 `node.delete`（或本条旁路的 action_id），审计单独记
+    `node.delete.hy2`。
+
+    返回 `{available, reason, deleted, dispatched, skipped}`；
+    `available=False` 时调用方仍要按"没有非交互入口"如实 409。
+    """
+    from . import hy2
+    ok, why = _hy2_delete_availability()
+    out: dict = {"available": ok, "reason": why, "deleted": 0,
+                 "dispatched": [], "skipped": []}
+    if not ok:
+        return out
+    # 旁路走的是 PCC 自己的端点：角色闸门与确认令牌一个都不能少。
+    role_mod.require_capability("nodes.manage")
+    if str(confirm or "") not in (NODE_DELETE_CONFIRM, NODE_DELETE_HY2_ACTION):
+        raise ApiError(
+            428, "confirmation_required",
+            f"删除是不可逆操作：将从 hysteria2 {role} 删除 {len(group)} 个节点，"
+            f"请再确认一次（confirm='{NODE_DELETE_CONFIRM}'）。",
+            {"count": len(group), "action_id": NODE_DELETE_HY2_ACTION,
+             "confirm": NODE_DELETE_CONFIRM})
+    _host = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
+    reachable, reach_why = util.host_reachable(to_dict(_host) if _host else {})
+    if not reachable:
+        out["skipped"].append({"project_id": hy2.KERNEL, "role": role,
+                               "code": "host_unreachable",
+                               "reason": reach_why})
+        return out
+
+    names: list[str] = []
+    deleted: list[dict] = []
+    for node in group:
+        name, source = nodename.dispatch_name(node)
+        if not name:
+            out["skipped"].append({
+                "project_id": hy2.KERNEL, "role": role, "node_id": node.get("id"),
+                "code": "no_node_name",
+                "reason": f"节点 {node.get('id')} 没有名字，hy2 删不了"})
+            continue
+        # 参数按 hy2 自己的契约校验（小写、NODE_NAME_RE、保留名 default），
+        # 与 `POST /api/client/hysteria2/node/delete` 同一份实现，不另抄一套。
+        values, errors = hy2.validate_node_delete({"node": name, "confirm": "DELETE"})
+        if errors:
+            out["skipped"].append({
+                "project_id": hy2.KERNEL, "role": role, "node_id": node.get("id"),
+                "name": name, "code": "hy2_invalid_node",
+                "reason": "；".join(errors)})
+            continue
+        name = values["node"]
+        try:
+            result = hy2.node_delete(values)
+        except Exception as e:                   # noqa: BLE001 —— 单节点失败不牵连其它
+            out["skipped"].append({
+                "project_id": hy2.KERNEL, "role": role, "node_id": node.get("id"),
+                "name": name, "code": "hy2_delete_failed",
+                "reason": f"hy2 旁路删除失败：{getattr(e, 'message', '') or e}"})
+            continue
+        names.append(name)
+        out["deleted"] += 1
+        # 回执字段按契约只放这四个；内核回执里的 removed/backup 进审计详情。
+        out["dispatched"].append({
+            "node_id": node.get("id"), "name": name, "source": source,
+            "backend": HY2_DELETE_BACKEND})
+        deleted.append({"name": name, "removed": bool(result.get("removed")),
+                        "backup": str(result.get("backup") or "")})
+    if names:
+        ctx.db.audit(user, f"node.delete:{hy2.KERNEL}:{role}",
+                     target=host_id, ip=req.client_ip,
+                     detail={"nodes": names, "task_ids": [],
+                             "action_id": NODE_DELETE_HY2_ACTION,
+                             "backend": HY2_DELETE_BACKEND,
+                             "deleted": deleted,
+                             "dispatched": out["dispatched"]})
+    return out
+
+
 def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) -> dict:
     """Delete nodes by calling each project's own **non-interactive** entrypoint.
 
@@ -847,8 +965,21 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
     task_ids: list[str] = []
     skipped: list[dict] = []
     dispatched: list[dict] = []
+    hy2_deleted = 0
     for (host_id, project_id, role), group in grouped.items():
         act, why = _pick_node_delete(ctx, project_id, role)
+        if act is None and project_id == "hysteria2":
+            # hy2 只有 pty 菜单，但它有自己的非交互旁路：改走那条。
+            hy2_out = _dispatch_hy2_delete(ctx, req, host_id, role, group,
+                                           confirm, user)
+            if hy2_out["available"]:
+                skipped.extend(hy2_out["skipped"])
+                dispatched.extend(hy2_out["dispatched"])
+                hy2_deleted += int(hy2_out["deleted"])
+                continue
+            # 旁路也不可用（未安装 / 旧 kctl 没有 server.node.delete）：
+            # 仍然如实 409，并把旁路的原因一并说清。
+            why = ((why + "；") if why else "") + "hy2 旁路不可用：" + hy2_out["reason"]
         if act is None:
             skipped.append({"project_id": project_id, "role": role,
                             "code": "no_machine_entry",
@@ -897,7 +1028,7 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
                          target=host_id, ip=req.client_ip,
                          detail={"nodes": names, "task_ids": task_ids[-len(names):],
                                  "action_id": act.id, "dispatched": dispatched})
-    if not task_ids and skipped:
+    if not task_ids and not hy2_deleted and skipped:
         # 一条都派不出去：用 409 把"为什么"写清楚（前端据此显示人话，不建空任务）
         first = skipped[0]
         raise ApiError(409, "not_supported",

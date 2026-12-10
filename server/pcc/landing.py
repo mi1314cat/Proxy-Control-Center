@@ -1279,6 +1279,59 @@ def ensure_started(db) -> dict:
     return out
 
 
+def attach_tunnel(db, *, host: str, tunnel_name: str = "") -> dict:
+    """把 landing 的**根路径**挂到 Argo 的一条 ingress 上（`kctl.sh route add`）。
+
+    为什么要有它：文档一直写 ``ingress: / → http://127.0.0.1:18080``，但 Argo
+    侧从来没人去生成这条入口，结果 landing 只能本机访问。这个函数是 PCC 侧
+    唯一一次"把 landing 的端口告诉 Argo"的动作，参数就是域名 + 端口：
+
+      * landing 没在跑 → 409，说清先启动（端口以**实际绑定的那个**为准，
+        因为 landing 遇占用会自动 +1..+9，硬编码 18080 会绑到一个空端口）；
+      * argo 没装 / 没声明 `tunnel.route` → 409 + argo 自己的原因，不假装成功；
+      * 同 host+path 重复绑 = argo 覆盖写（幂等），旧 origin 回 ``replaced``。
+
+    PCC 不写 ingress 文件、不碰 cloudflared：写盘与渲染都在 argo 的
+    `route add` 里（与 `tunnel.run()` / `tunnel.attach()` 同一套能力门控）。
+    """
+    from . import tunnel as tunnel_mod
+    st = status(db)
+    if not st.get("running"):
+        raise conflict(
+            "伪装页静态服务没在跑：先在面板上启动 landing"
+            "（或 POST /api/landing/start），再挂隧道入口",
+            {"reason": "landing_not_running", "running": False,
+             "bind": st.get("bind")})
+    h = normalize_host(host)
+    if not h:
+        raise bad_request(
+            f"host 必须是合法域名（收到 {host!r}；不要带协议/端口/路径）",
+            {"field": "host"})
+    name = str(tunnel_name or "").strip() or "default"
+    # 用 landing **实际**监听的端口：它可能不是 18080（被占时已自动回避）。
+    port = int(st.get("port") or DEFAULT_PORT)
+    try:
+        res = tunnel_mod.route_add(host=h, port=port, tunnel_name=name, path="/")
+    except tunnel_mod.Invalid as e:
+        raise bad_request(f"隧道入口参数不合法：{e}", e.detail) from None
+    except tunnel_mod.TunnelError as e:
+        raise ApiError(e.status, e.code,
+                       f"Argo 没有接受这次入口绑定：{e}", e.detail) from None
+    return {
+        "ok": True,
+        "host": h,
+        "origin": f"{BIND_HOST}:{port}",
+        "tunnel": str(res.get("tunnel") or name),
+        "port": port,
+        "path": "/",
+        # argo 的 route add 对同 host+path 是覆盖写（幂等）；旧 origin 由
+        # tunnel.route_add 先 route list 拿到，拿不到就是空串（不编造）。
+        "replaced": str(res.get("replaced") or ""),
+        "argo": {"code": res.get("code"), "message": res.get("message"),
+                 "argv": res.get("argv")},
+    }
+
+
 def _stop_locked() -> None:
     global _srv, _thread, _port, _port_meta
     srv, th = _srv, _thread
@@ -1605,6 +1658,21 @@ def register(router, ctx: Ctx) -> None:
                      target=out.get("host") or out.get("path") or "",
                      ip=req.client_ip,
                      detail={"page": out.get("page"),
+                             "replaced": out.get("replaced")})
+        return out
+
+    @router.post("/api/landing/attach-tunnel", auth="admin")
+    def landing_attach_tunnel(req: Request):
+        """landing → Argo ingress：把根路径绑到 landing 端口（幂等；重复绑回 replaced）。"""
+        _require_write()
+        _require_server()
+        body = req.json()
+        out = attach_tunnel(ctx.db, host=str(body.get("host") or ""),
+                            tunnel_name=str(body.get("tunnel") or ""))
+        ctx.db.audit(req.ctx["user"]["username"], "landing.attach_tunnel",
+                     target=out.get("host") or "", ip=req.client_ip,
+                     detail={"origin": out.get("origin"),
+                             "tunnel": out.get("tunnel"),
                              "replaced": out.get("replaced")})
         return out
 

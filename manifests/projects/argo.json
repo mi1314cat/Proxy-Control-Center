@@ -312,6 +312,48 @@
       "supports_progress": true
     },
     {
+      "id": "tunnel.route.static",
+      "title": "绑定根路径到 Landing（生成 ingress）",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "medium",
+      "description": "kctl route add：把一条 ingress「host/ → 本机端口」写进 Argo，让 landing 静态伪装页从公网域名可达。默认 origin 是 landing 的 127.0.0.1:18080；同 host+path 重复绑 = argo 覆盖写（幂等）。argo 未装 / quick 隧道没有 ingress 能力时由 argo 如实拒绝（PCC 不写 ingress 文件）。",
+      "params": {
+        "host": {
+          "kind": "string",
+          "required": true,
+          "maxlen": 253,
+          "hint": "ingress 的域名（如 landing.example.com）；必须是 argo 侧已配置的 Cloudflare 域名"
+        },
+        "port": {
+          "kind": "port",
+          "default": 18080,
+          "hint": "landing 实际监听的端口（默认 18080；被占用时 landing 会自动 +1..+9）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "route",
+          "add",
+          "--name",
+          "default",
+          "--host",
+          "{host}",
+          "--origin-port",
+          "{port}",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "tunnel.domain",
       "title": "查看当前域名",
       "role": "server",
