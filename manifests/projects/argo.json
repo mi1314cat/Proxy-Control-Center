@@ -16,10 +16,11 @@
       "server": {
         "supported": true,
         "install_dir": "/opt/argo",
+        "bootstrap": true,
         "config_path": "/etc/argo/argo.conf",
         "service_name": "argo-tunnel.service",
         "protocols": [],
-        "notes": "kctl.sh 依赖 lib/*.sh 与 panel/：PCC 的分发是**整目录**（vendor/argo → /opt/argo），不能只拷 kctl.sh。安装根可用 ARGO_ROOT 覆盖（argo 自己用 ARGO_PREFIX）。"
+        "notes": "kctl.sh 依赖 lib/*.sh 与 panel/：PCC 的分发是**整目录**（vendor/argo → /opt/argo），不能只拷 kctl.sh；安装动作执行 {_install_dir}/install.sh，所以整目录分发**必须**含 install.sh，冷机（/opt/argo 不存在）时按 bootstrap 先铺树再装（否则必然 exit 127）。"
       },
       "client": {
         "supported": false,
@@ -104,12 +105,12 @@
       "role": "server",
       "group": "core",
       "risk": "high",
-      "description": "非交互安装 cloudflared + 落 systemd 单元与健康 timer（等价 install.sh --yes）。",
+      "description": "非交互安装 cloudflared + 落 systemd 单元与健康 timer（等价 install.sh --yes）。start=false 时传 --no-start（只装不启、单元不 enable）。",
       "params": {
         "start": {
           "kind": "bool",
           "default": true,
-          "hint": "装完是否立刻启动隧道（false = 只装不启）"
+          "hint": "装完是否立刻启动隧道（false = 只装不启；翻成 install.sh --no-start）"
         }
       },
       "exec": {
@@ -117,7 +118,11 @@
         "program": "bash",
         "args": [
           "{_install_dir}/install.sh",
-          "--yes"
+          "--yes",
+          {
+            "arg": "--no-start",
+            "when": "start=0"
+          }
         ]
       },
       "requires_confirm": true,
@@ -131,12 +136,12 @@
       "role": "server",
       "group": "core",
       "risk": "critical",
-      "description": "停止隧道、删单元与代码；默认保留 /etc/argo 与状态目录（勾选 purge 才连状态一起删）。",
+      "description": "停止隧道、删单元与代码；默认保留 /etc/argo 与状态目录（勾选 purge 时传 --purge，连状态一起删）。",
       "params": {
         "purge": {
           "kind": "bool",
           "default": false,
-          "hint": "连 /etc/argo 与 /var/lib/argo 一起删（不可恢复）"
+          "hint": "连 /etc/argo 与 /var/lib/argo 一起删（不可恢复；翻成 install.sh --purge）"
         }
       },
       "exec": {
@@ -144,7 +149,11 @@
         "program": "bash",
         "args": [
           "{_install_dir}/install.sh",
-          "--uninstall"
+          "--uninstall",
+          {
+            "arg": "--purge",
+            "when": "purge=1"
+          }
         ]
       },
       "requires_confirm": true,

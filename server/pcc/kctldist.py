@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import json
 import os
 import shutil
@@ -51,6 +52,7 @@ SKIP_NO_INSTALL_DIR = "skip-no-install-dir"  # manifest 没给 install_dir
 SKIP_SYNTAX = "skip-syntax"            # 发布版过不了 bash -n（绝不落地）
 SKIP_BROKEN = "skip-broken"            # 目标机上的旧文件异常（如不是普通文件）
 SKIP_NO_MARKER = "skip-no-marker"      # 发布版附件缺内容契约（如面板里没有 __HY2_JSON__）
+SKIP_REQUIRED_MISSING = "skip-required-missing"  # 发布版树缺**必备**文件（如 argo 缺 install.sh）
 
 #: 与 kctl.sh 走**同一条分发链**的附件：{project: ({name, marker, why}, ...)}
 #:
@@ -86,9 +88,29 @@ BAK_STAMP = ".bak-"
 TREE_PROJECTS = ("argo",)
 #: 项目 id → 发布版目录名（`vendor/<dir>/`）。现在只有 argo，留成表是为了将来加隧道项目。
 TREE_VENDOR_DIRS = {"argo": "argo"}
-TREE_PATH_ENTRIES = ("kctl.sh", "lib", "panel")
+#: 发布版树里要分发的顶层项。`install.sh` 必须在（R1 真机缺陷 #1）：
+#: manifest 的 `argo.install` 执行 `{_install_dir}/install.sh`，而 install.sh 又是
+#: 唯一会把 /opt/argo 铺全的入口 —— vendor 里没有它 = 面板永远装不上（exit 127）。
+TREE_PATH_ENTRIES = ("kctl.sh", "install.sh", "lib", "panel")
 TREE_EXCLUDE_DIRS = (".git", "__pycache__", "node_modules", "tests", "docs")
 TREE_SKIP_SUFFIX = (".bak", ".tmp", ".swp", ".orig", "~")
+
+#: 整目录项目的**必备**文件核心集：缺任何一个，发布版就是不完整的 ——
+#: 过去的做法是"缺了就静默跳过"，结果面板点安装只得到一个没有解释的 exit 127
+#: （R1 真机 2026-12-10）。现在改为逐条报 `skip-required-missing`（失败级），
+#: 并让 `status()["trees"][id]["distributable"]` 为 false。
+#:
+#: `lib/*.sh` 不在这里硬编码，而是从 `kctl.sh` / `install.sh` 的 source 行里解析
+#: （`tree_required()`）：入口脚本引用哪个库，哪个库就是必备的 —— 既不会漏，
+#: 也不会因为新增一个库就要求发布版里有个用不到的旧名字。
+TREE_REQUIRED_CORE = {
+    "argo": ("kctl.sh", "install.sh"),
+}
+LIB_REF_RE = re.compile(r"lib/([A-Za-z0-9._-]+\.sh)")
+#: 角色声明了 `bootstrap: true` 时，安装根不存在也允许**先铺发布版树**
+#: （manifest 的 install 动作执行 `{_install_dir}/install.sh`，冷机没有这一步
+#: 必然 exit 127；铺完 installer 会自己把目录补全）。默认关闭，只有明确声明才做。
+TREE_BOOTSTRAP_ACTION = ACTION_CREATE
 
 
 # --------------------------------------------------------------------------- 路径
@@ -142,6 +164,47 @@ def tree_files(root: str) -> list[str]:
     return sorted(out)
 
 
+def tree_required(project: str, root: str = "") -> tuple[str, ...]:
+    """整目录项目的必备文件：核心入口 + 入口脚本真正 source 的 lib/*.sh。
+
+    缺任何一个 = 发布版不完整（面板点安装会 exit 127 或装上跑不起来）。
+    """
+    core = list(TREE_REQUIRED_CORE.get(project) or ())
+    refs: set[str] = set()
+    if root:
+        for name in ("kctl.sh", "install.sh"):
+            path = os.path.join(root, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    refs.update(LIB_REF_RE.findall(fh.read()))
+            except OSError:
+                continue
+    out: list[str] = []
+    for rel in core + [f"lib/{r}" for r in sorted(refs)]:
+        if rel not in out:
+            out.append(rel)
+    return tuple(out)
+
+
+def tree_required_missing(project: str, root: str) -> list[str]:
+    """发布版树里缺了哪些**必备**文件（逐个 os.path.isfile，不做任何写操作）。"""
+    return [rel for rel in tree_required(project, root)
+            if not os.path.isfile(os.path.join(root, rel))]
+
+
+def tree_bootstrap_enabled(role: str, manifests_dir: str | None = None,
+                           vendor_dir: str | None = None) -> dict[str, bool]:
+    """哪些整目录项目在**该角色**下声明了 `bootstrap: true`（冷机先铺树的许可）。"""
+    entries = load_tree_manifests(manifests_dir or default_manifests_dir())
+    out: dict[str, bool] = {}
+    for pid in TREE_PROJECTS:
+        roles = (entries.get(pid) or {}).get("bootstraps") or {}
+        out[pid] = bool(roles.get(role))
+    return out
+
+
 def sha256_file(path: str) -> str:
     try:
         h = hashlib.sha256()
@@ -181,6 +244,7 @@ def _entry(project: dict, path: str, kind: str) -> dict:
     """manifest → 分发用的紧凑条目（只留落点与单元名，不复制 manifest 其余内容）。"""
     install_dirs: dict[str, str] = {}
     services: dict[str, str] = {}
+    bootstraps: dict[str, bool] = {}
     for role, spec in (project.get("roles") or {}).items():
         spec = spec or {}
         if not spec.get("supported"):
@@ -191,8 +255,11 @@ def _entry(project: dict, path: str, kind: str) -> dict:
         svc = str(spec.get("service_name") or "").strip()
         if svc:
             services[str(role)] = svc
+        if spec.get("bootstrap"):
+            bootstraps[str(role)] = True
     return {"id": str(project.get("id") or "").strip(), "kind": kind,
-            "install_dirs": install_dirs, "services": services, "path": path}
+            "install_dirs": install_dirs, "services": services,
+            "bootstraps": bootstraps, "path": path}
 
 
 def load_manifests(manifests_dir: str) -> dict[str, dict]:
@@ -425,20 +492,25 @@ def plan_artifacts(role: str, manifests_dir: str | None = None,
 
 def plan_all(role: str, manifests_dir: str | None = None,
              vendor_dir: str | None = None, *,
-             check_syntax: bool = True) -> list[dict]:
+             check_syntax: bool = True, bootstrap: bool | None = None) -> list[dict]:
     """`plan()` + `plan_artifacts()` + `plan_tree()`：这一角色要落的**全部**文件。"""
     return (plan(role, manifests_dir, vendor_dir, check_syntax=check_syntax)
             + plan_artifacts(role, manifests_dir, vendor_dir, check_syntax=check_syntax)
-            + plan_tree(role, manifests_dir, vendor_dir, check_syntax=check_syntax))
+            + plan_tree(role, manifests_dir, vendor_dir, check_syntax=check_syntax,
+                        bootstrap=bootstrap))
 
 
 # --------------------------------------------------------------------------- 整目录 plan
 def _plan_tree_file(pid: str, role: str, install_dir: str, root: str, rel: str,
-                    *, check_syntax: bool = True) -> dict:
+                    *, check_syntax: bool = True, bootstrap: bool = False) -> dict:
     """整目录项目里的**单个文件**该不该落（纯只读；字段与 `_plan_target()` 对齐）。
 
     状态词表与四内核完全一致（create/update/uptodate/skip-*），这样 `apply()`
     与 `format_plan()` / `install.sh` 的日志解析都能原样复用。
+
+    `bootstrap=True`（manifest 的 `roles.<role>.bootstrap`）时，安装根不存在也
+    按 create 处理 —— 这是冷机点「安装 Argo」唯一的出路：面板执行的是
+    `{_install_dir}/install.sh`，树先落地，installer 才有得跑（R1 缺陷 #1）。
     """
     src = os.path.join(root, rel)
     dest = os.path.join(install_dir, rel) if install_dir else ""
@@ -455,12 +527,18 @@ def _plan_tree_file(pid: str, role: str, install_dir: str, root: str, rel: str,
         return item
     item["vendor_sha256"] = sha256_file(src)
     state = _dir_state(install_dir)
-    if state == "absent":
-        item.update(action=SKIP_ABSENT,
-                    reason=f"安装目录不存在（该隧道项目未安装）：{install_dir}")
-        return item
-    if state == "empty":
-        item.update(action=SKIP_EMPTY, reason=f"安装目录为空（视为未安装）：{install_dir}")
+    if state in ("absent", "empty"):
+        if bootstrap:
+            item["bootstrap"] = True
+            item.update(action=ACTION_CREATE,
+                        reason=("安装根不存在/为空：先铺发布版树（含 install.sh），"
+                                f"再由面板的安装动作把它装全：{install_dir}"))
+        elif state == "absent":
+            item.update(action=SKIP_ABSENT,
+                        reason=f"安装目录不存在（该隧道项目未安装）：{install_dir}")
+        else:
+            item.update(action=SKIP_EMPTY,
+                        reason=f"安装目录为空（视为未安装）：{install_dir}")
         return item
     parent = os.path.dirname(dest)
     if parent and os.path.exists(parent) and not os.path.isdir(parent):
@@ -484,11 +562,16 @@ def _plan_tree_file(pid: str, role: str, install_dir: str, root: str, rel: str,
 
 def plan_tree(role: str, manifests_dir: str | None = None,
               vendor_dir: str | None = None, *,
-              check_syntax: bool = True) -> list[dict]:
+              check_syntax: bool = True, bootstrap: bool | None = None) -> list[dict]:
     """整目录项目（argo）这一角色下**每个文件**该不该落。**纯只读**。
 
-    只往真实存在的安装根放（`/opt/argo` 不存在 = 没装 = 如实跳过，绝不凭空创建）；
-    发布版树缺文件 = 这些文件跳过，其余照常（失败只 warn，绝不挡安装）。
+    默认只往真实存在的安装根放（`/opt/argo` 不存在 = 没装 = 如实跳过）；
+    `bootstrap=True` 时允许先铺树（冷机安装的必要条件，见 `_plan_tree_file`）。
+    `bootstrap=None` = 按 manifest 的 `roles.<role>.bootstrap` 决定。
+
+    发布版树缺**必备**文件（`TREE_REQUIRED`：kctl.sh / install.sh / lib/*.sh …）
+    时不再静默跳过：逐条产出 `skip-required-missing`（format_plan 里显示为失败），
+    因为那正是"面板点安装 exit 127"的真因。
     """
     mdir = manifests_dir or default_manifests_dir()
     vdir = vendor_dir or default_vendor_dir()
@@ -498,7 +581,24 @@ def plan_tree(role: str, manifests_dir: str | None = None,
         entry = entries.get(pid) or {}
         install_dir = (entry.get("install_dirs") or {}).get(role, "")
         root = tree_vendor_root(pid, vdir)
+        if bootstrap is None:
+            boot = bool((entry.get("bootstraps") or {}).get(role))
+        else:
+            boot = bool(bootstrap)
+        missing = tree_required_missing(pid, root)
         rels = tree_files(root) if os.path.isdir(root) else []
+        if missing and rels:
+            # 树在但缺必备文件：这不是"跳过"，是发布版坏了 → 每缺一个报一条
+            for rel in missing:
+                out.append({"project": pid, "role": role, "name": rel,
+                            "label": f"{pid} {rel}（必备）", "install_dir": install_dir,
+                            "source": os.path.join(root, rel), "dest": "", "tree": True,
+                            "action": SKIP_REQUIRED_MISSING,
+                            "reason": (f"发布版缺必备文件 {rel}：{root}。"
+                                       f"manifest 的安装动作执行 {{_install_dir}}/install.sh，"
+                                       f"缺它面板点安装必然失败（先重跑 "
+                                       f"scripts/sync_vendor_kctl.sh）"),
+                            "current_sha256": "", "vendor_sha256": ""})
         if not rels:
             # 发布版整棵缺失：给一条可见的跳过记录（而不是静默什么都不做）
             out.append({"project": pid, "role": role, "name": "",
@@ -509,8 +609,9 @@ def plan_tree(role: str, manifests_dir: str | None = None,
                         "vendor_sha256": ""})
             continue
         for rel in rels:
-            out.append(_plan_tree_file(pid, role, install_dir, root, rel,
-                                       check_syntax=check_syntax))
+            item = _plan_tree_file(pid, role, install_dir, root, rel,
+                                   check_syntax=check_syntax, bootstrap=boot)
+            out.append(item)
     return out
 
 
@@ -582,6 +683,83 @@ def apply(items: list[dict], *, dry_run: bool = False,
         res["result"] = "updated" if action == ACTION_UPDATE else "created"
         out.append(res)
     return out
+
+
+# --------------------------------------------------------------------------- bootstrap
+def bootstrap_tree(project: str, role: str, install_dir: str = "",
+                   manifests_dir: str | None = None, vendor_dir: str | None = None,
+                   *, stamp: str | None = None) -> dict:
+    """冷机安装前的"先铺树"（R1 真机缺陷 #1 的正解）。
+
+    背景：manifest 的 `argo.install` 执行 `{_install_dir}/install.sh`，而
+    `{_install_dir}` 只在项目**已装**时才存在 —— 鸡生蛋。PCC 以前的 dist 对
+    "安装目录不存在"直接跳过，于是面板点安装只会得到 `exit 127`。
+    这里按 manifest 的 `bootstrap: true` 许可，把发布版树先铺到安装根（含
+    install.sh / kctl.sh / lib / panel），之后 installer 自己会把机器补全。
+
+    返回 {"ok", "install_dir", "created", "failed", "skipped", "reason"}；
+    **不抛错**：失败只是 ok=False + reason，由调用方如实报给用户，绝不假装成功。
+    """
+    if project not in TREE_PROJECTS:
+        return {"ok": False, "install_dir": install_dir, "created": [], "failed": [],
+                "skipped": [], "reason": "not-a-tree-project"}
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    entries = load_tree_manifests(mdir)
+    entry = entries.get(project) or {}
+    if not install_dir:
+        install_dir = (entry.get("install_dirs") or {}).get(role, "")
+    if not install_dir:
+        return {"ok": False, "install_dir": "", "created": [], "failed": [],
+                "skipped": [], "reason": "no-install-dir"}
+    if not (entry.get("bootstraps") or {}).get(role):
+        return {"ok": False, "install_dir": install_dir, "created": [], "failed": [],
+                "skipped": [], "reason": "bootstrap-not-declared"}
+    root = tree_vendor_root(project, vdir)
+    missing = tree_required_missing(project, root)
+    if missing:
+        return {"ok": False, "install_dir": install_dir, "created": [], "failed": [],
+                "skipped": [], "reason": "vendor-incomplete:" + ",".join(missing)}
+    items = [i for i in plan_tree(role, mdir, vdir, bootstrap=True)
+             if i.get("project") == project]
+    res = apply(items, stamp=stamp)
+    created = [r for r in res if r.get("result") == "created"]
+    failed = [r for r in res if r.get("result") == "failed"]
+    skipped = [r for r in res if str(r.get("result", "")).startswith("skip")]
+    return {"ok": bool(created or any(r.get("result") == "uptodate" for r in res))
+                   and not failed,
+            "install_dir": install_dir, "created": created, "failed": failed,
+            "skipped": skipped, "reason": "" if not failed else "write-failed"}
+
+
+def bootstrap_for_action(project: str, role: str, exec_spec: dict,
+                         exec_desc: dict, manifests_dir: str | None = None,
+                         vendor_dir: str | None = None) -> dict | None:
+    """动作入口在 `{_install_dir}/…` 且目标不存在时，返回 bootstrap 摘要；否则 None。
+
+    只对**整目录项目**且 manifest 声明了 `bootstrap: true` 的项目生效；
+    四内核（单文件 kctl）走原来的 path_candidates 解析，不受影响。
+    """
+    if project not in TREE_PROJECTS:
+        return None
+    ex = exec_spec or {}
+    entry = str(ex.get("program") or ex.get("path") or "")
+    if not entry.startswith("{_install_dir}/"):
+        return None
+    rel = entry[len("{_install_dir}/"):]
+    # 只给**安装器**做引导：别的动作在冷机上应该如实报"没装"，
+    # 不能因为一个 tunnel.start 就凭空把 /opt/argo 铺出来（会掩盖未安装状态）。
+    if rel != "install.sh":
+        return None
+    install_dir = str((exec_desc or {}).get("_install_dir") or "").strip()
+    if not install_dir:
+        return None
+    if os.path.isfile(os.path.join(install_dir, rel)):
+        return None
+    # 已经装着（目录里有东西）就不是冷机：不要因为缺一个文件就把整棵树重铺
+    if _dir_state(install_dir) == "present":
+        return None
+    return bootstrap_tree(project, role, install_dir, manifests_dir, vendor_dir)
 
 
 # --------------------------------------------------------------------------- status
@@ -782,9 +960,15 @@ def tree_status(manifests_dir: str | None = None,
                              "state": role_state, "files": files,
                              "path": os.path.join(install_dir, "kctl.sh")
                              if install_dir else ""})
+        missing = tree_required_missing(pid, root)
         out[pid] = {
             "project": pid, "kind": "tunnel",
-            "distributable": bool(rels),
+            # 可分发 = 树在 && 必备文件齐（缺 install.sh 时"可分发"是假的）
+            "distributable": bool(rels) and not missing,
+            "required": list(tree_required(pid, root)),
+            "required_missing": missing,
+            "bootstrap": any(bool(v) for v in
+                             ((entry.get("bootstraps") or {}).values())),
             "vendor": {"root": root, "exists": os.path.isdir(root),
                        "files": rels, "count": len(rels),
                        "tampered": tampered,
@@ -938,7 +1122,12 @@ def format_status(doc: dict, *, probe: bool = False) -> list[str]:
         for pid, item in trees.items():
             v = item.get("vendor") or {}
             if not item["distributable"]:
-                head = f"不可分发（发布版缺失：{v.get('root') or '?'}）"
+                missing = item.get("required_missing") or []
+                if missing and v.get("exists"):
+                    head = ("不可分发（发布版缺必备文件："
+                            + "、".join(missing) + "）")
+                else:
+                    head = f"不可分发（发布版缺失：{v.get('root') or '?'}）"
             elif v.get("tampered"):
                 head = "可分发（但 vendor 文件与 sources.json 不一致）"
             else:
@@ -975,6 +1164,9 @@ def format_plan(items: list[dict]) -> list[str]:
             lines.append(f"  {name} 已是最新: {dest}")
         elif act == "dry-run":
             lines.append(f"  {name} 预演（未改动）: {dest}")
+        elif act == SKIP_REQUIRED_MISSING:
+            # 发布版不完整是**错误**，不是"跳过"：它必然导致面板安装失败
+            lines.append(f"  {name} 发布版缺必备文件: {msg}")
         elif act == "failed":
             lines.append(f"  {name} 失败: {dest}  {msg}")
         else:
@@ -999,6 +1191,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--json", action="store_true")
         p.add_argument("--no-syntax-check", action="store_true",
                        help="跳过 bash -n（只给测试用）")
+        p.add_argument("--bootstrap", action="store_true",
+                       help="整目录项目：安装根不存在也先铺树（冷机安装用）")
 
     p = sub.add_parser("status")
     p.add_argument("--manifests", default=default_manifests_dir())
@@ -1017,7 +1211,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     items = plan_all(args.role, args.manifests, args.vendor,
-                     check_syntax=not args.no_syntax_check)
+                     check_syntax=not args.no_syntax_check,
+                     bootstrap=True if args.bootstrap else None)
     if args.cmd == "plan":
         results = apply(items, dry_run=True) if args.dry_run else [
             dict(i, result=i["action"]) for i in items]

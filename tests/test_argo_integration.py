@@ -673,9 +673,14 @@ class TreeDistSandbox(unittest.TestCase):
             json.dump(doc, fh, ensure_ascii=False)
 
     def _make_vendor(self):
-        """假 argo 发布版整棵树：kctl.sh + lib/common.sh + panel/menu.sh。"""
+        """假 argo 发布版整棵树：kctl.sh + install.sh + lib/common.sh + panel/menu.sh。
+
+        install.sh 是**必备**的（manifest 的 argo.install 执行 {_install_dir}/install.sh），
+        所以假发布版也必须带它 —— 否则测的就不是真实发布产物了。
+        """
         files = {
             "kctl.sh": "#!/usr/bin/env bash\n. \"$(dirname \"$0\")/lib/common.sh\"\necho ok\n",
+            "install.sh": "#!/usr/bin/env bash\n. \"$(dirname \"$0\")/lib/common.sh\"\necho install\n",
             "lib/common.sh": "#!/usr/bin/env bash\nARGO_LIB=1\n",
             "panel/menu.sh": "#!/usr/bin/env bash\necho menu\n",
         }
@@ -718,9 +723,11 @@ class TreeDistSandbox(unittest.TestCase):
         self.assertTrue(kctldist.tree_vendor_root("argo").endswith(
             os.path.join("vendor", "argo")))
 
-    def test_only_the_three_path_entries_are_distributed(self):
+    def test_path_entries_are_distributed_including_install_sh(self):
+        """整目录分发必须含 install.sh（R1 缺陷 #1：没有它面板装不上）。"""
         names = sorted(i["name"] for i in self.plan())
-        self.assertEqual(names, ["kctl.sh", "lib/common.sh", "panel/menu.sh"])
+        self.assertEqual(names, ["install.sh", "kctl.sh", "lib/common.sh",
+                                 "panel/menu.sh"])
 
     def test_tree_loader_is_separate_from_kernel_loader(self):
         """四内核语义不受影响：argo 只在整目录那张表里，不进 load_manifests。"""
@@ -732,12 +739,25 @@ class TreeDistSandbox(unittest.TestCase):
         self.assertNotIn("share-service", trees)   # kind=service 不是隧道
 
     # ---- 落地语义 -------------------------------------------------------
-    def test_absent_install_dir_is_skipped_and_not_created(self):
-        items = self.plan()
+    def test_absent_install_dir_is_skipped_when_bootstrap_is_off(self):
+        """没声明 bootstrap 的项目照旧"不凭空造安装根"（默认口径不变）。"""
+        items = self.plan(bootstrap=False)
         self.assertTrue(items)
         for it in items:
             self.assertEqual(it["action"], kctldist.SKIP_ABSENT)
         self.assertFalse(os.path.exists(self.install))
+
+    def test_absent_install_dir_is_bootstrapped_when_manifest_allows_it(self):
+        """真实 argo manifest 声明了 bootstrap：冷机先铺树，installer 才有得跑。"""
+        items = self.plan()          # bootstrap=None → 按 manifest
+        self.assertTrue(items)
+        self.assertTrue(all(it.get("bootstrap") for it in items))
+        self.assertEqual({it["action"] for it in items}, {kctldist.ACTION_CREATE})
+        res = kctldist.apply(items, stamp="100")
+        self.assertEqual({r["result"] for r in res}, {"created"})
+        self.assertTrue(os.path.isfile(os.path.join(self.install, "install.sh")))
+        self.assertTrue(os.path.isfile(os.path.join(self.install, "kctl.sh")))
+        self.assertTrue(os.path.isfile(os.path.join(self.install, "lib", "common.sh")))
 
     def test_create_then_uptodate(self):
         self.install_dir()
@@ -745,7 +765,7 @@ class TreeDistSandbox(unittest.TestCase):
         self.assertEqual({i["action"] for i in items}, {kctldist.ACTION_CREATE})
         res = kctldist.apply(items, stamp="100")
         self.assertEqual({r["result"] for r in res}, {"created"})
-        for rel in ("kctl.sh", "lib/common.sh", "panel/menu.sh"):
+        for rel in ("kctl.sh", "install.sh", "lib/common.sh", "panel/menu.sh"):
             dest = os.path.join(self.install, rel)
             self.assertTrue(os.path.isfile(dest), dest)
             self.assertTrue(os.stat(dest).st_mode & stat.S_IXUSR, dest)
@@ -822,7 +842,7 @@ class TreeDistSandbox(unittest.TestCase):
         kctldist.apply(self.plan())
         doc = kctldist.tree_status(self.manifests, self.vendor_kctl)["argo"]
         self.assertTrue(doc["distributable"])
-        self.assertEqual(doc["vendor"]["count"], 3)
+        self.assertEqual(doc["vendor"]["count"], 4)
         row = [r for r in doc["installs"] if r["role"] == "server"][0]
         self.assertEqual(row["state"], "uptodate")
         os.unlink(os.path.join(self.install, "lib", "common.sh"))
@@ -859,6 +879,9 @@ class VendorArtifactTests(unittest.TestCase):
 
     def test_vendor_argo_is_a_whole_tree(self):
         self.assertTrue(os.path.isfile(os.path.join(VENDOR_ARGO, "kctl.sh")))
+        # R1 缺陷 #1：manifest 的 argo.install 执行 {_install_dir}/install.sh，
+        # 整目录发布产物里没有它 → 面板永远 exit 127。
+        self.assertTrue(os.path.isfile(os.path.join(VENDOR_ARGO, "install.sh")))
         lib = os.path.join(VENDOR_ARGO, "lib")
         self.assertTrue(os.path.isdir(lib))
         self.assertTrue(os.listdir(lib))

@@ -85,6 +85,59 @@ def check_argv(argv: list[str]) -> list[str]:
     return out
 
 
+#: 条件参数对象：`{"arg": "--purge", "when": "purge=1"}`
+#:
+#: 为什么需要：manifest 的 params 是**声明**，argv 是**固定模板**。像 `--purge`、
+#: `--no-start` 这类旗标只在某个 bool 参数为真/假时才该出现，固定模板表达不了，
+#: 于是历史上就出现了"面板传了参数、脚本根本没收到"（R1 真机缺陷 #6：
+#: `argo.uninstall` 勾了 purge 仍保留 /etc/argo，`argo.install` 的 start 也不接线）。
+#: 这里给 argv 增加一种显式的条件项：值为字符串时原样插值；值为对象时按 `when`
+#: 条件决定要不要加这条参数。未知键一律报错（不静默忽略，避免拼错关键字后"看起来生效"）。
+COND_ARG_KEYS = {"arg", "when", "help"}
+
+
+def _norm_flag(value) -> str:
+    """把 bool 参数归一成 '1'/'0'（spec 校验后的值是 '1'/'0'，但手写 YAML 可能写 true/false）。"""
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return "1"
+    if text in ("0", "false", "no", "off", ""):
+        return "0"
+    return text
+
+
+def arg_enabled(spec: dict, params: dict) -> bool:
+    """条件参数 `{"arg": ..., "when": "name=value"}` 是否成立（无 when = 永远成立）。"""
+    cond = str(spec.get("when") or "").strip()
+    if not cond:
+        return True
+    if "=" not in cond:
+        raise ExecError(f"exec arg condition must be 'param=value': {cond!r}")
+    name, want = cond.split("=", 1)
+    name = name.strip()
+    if name not in params:
+        raise ExecError(f"exec arg condition refers to unknown parameter '{name}'")
+    return _norm_flag(params[name]) == _norm_flag(want)
+
+
+def expand_args(args, params: dict):
+    """把 argv 模板展开成纯字符串列表（字符串 + 条件参数对象），并做占位符插值。"""
+    out: list[str] = []
+    for raw in (args or []):
+        if isinstance(raw, dict):
+            unknown = set(raw) - COND_ARG_KEYS
+            if unknown:
+                raise ExecError(f"exec arg object has unknown keys: {sorted(unknown)}")
+            if "arg" not in raw:
+                raise ExecError("exec arg object requires 'arg'")
+            if not arg_enabled(raw, params):
+                continue
+            out.append(interpolate(str(raw["arg"]), params))
+        else:
+            out.append(interpolate(str(raw), params))
+    return out
+
+
 def interpolate(template: str, params: dict) -> str:
     """替换 {name} 占位符；未知占位符必须报错，不能静默留下字面量。
 

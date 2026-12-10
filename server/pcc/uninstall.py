@@ -264,7 +264,10 @@ def _capture(argv: list[str], timeout: int = 20) -> tuple[int, str]:
 #: PCC 的 unit 用 `ReadWritePaths=` 给内核安装器开的目录（install.sh 会预先创建）。
 #: 沙箱内能清空里面的内容，但**删不掉目录本身**：它的父目录 /etc 仍是只读，
 #: rmdir 会 EROFS/EACCES（目录是 bind mount 时是 EBUSY）。这不是卸载失败。
-SANDBOX_KERNEL_DIRS = ("/etc/hysteria", "/etc/mihomo", "/etc/sing-box")
+#: Argo（隧道）的两个目录也在同一张表里：PCC 的 unit 现在会为它们开 ReadWritePaths，
+#: 沙箱内同样删不掉目录本身（R1 真机 2026-12-10 加）。
+SANDBOX_KERNEL_DIRS = ("/etc/hysteria", "/etc/mihomo", "/etc/sing-box",
+                       "/etc/argo", "/var/lib/argo")
 
 
 def _empty_bind_mount(path: str) -> bool:

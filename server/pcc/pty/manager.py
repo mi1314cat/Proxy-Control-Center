@@ -24,7 +24,7 @@ import threading
 import time
 
 from .. import util
-from ..exec.base import ExecError, check_argv, interpolate
+from ..exec.base import ExecError, check_argv, expand_args, interpolate
 from .session import PTY_TRANSPORT_ALLOW, PtyError, PtySession
 
 SESSION_PREFIX = "pty_"
@@ -270,11 +270,10 @@ class PtyManager:
             raise PtyDenied(f"exec path 插值失败: {e}") from None
         interp = ex.get("interpreter") or ""
         argv = ([interp] if interp else []) + [path]
-        for a in (ex.get("args") or []):
-            try:
-                argv.append(interpolate(str(a), data))
-            except ExecError as e:
-                raise PtyDenied(f"exec 参数插值失败: {e}") from None
+        try:
+            argv.extend(expand_args(ex.get("args") or [], data))
+        except ExecError as e:
+            raise PtyDenied(f"exec 参数插值失败: {e}") from None
         env = {}
         for k, v in (ex.get("env") or {}).items():
             try:

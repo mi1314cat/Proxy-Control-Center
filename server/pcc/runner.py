@@ -18,6 +18,7 @@ import time
 import traceback
 
 from . import builtins as _bi
+from . import kctldist as _kctldist
 from . import remote, scripts
 from . import proc as _proc
 from . import spec as _spec
@@ -177,6 +178,41 @@ class Runner:
                 return self._finish(task_id, {"exit_code": 0, "dry_run": True})
 
             tr = (host["transport"] or "local").strip().lower()
+
+            # ★ 冷机安装引导（R1 真机缺陷 #1）：整目录项目（argo）的安装动作执行
+            #   `{_install_dir}/install.sh`，而该目录只有在项目装过之后才存在 ——
+            #   鸡生蛋。manifest 声明 `bootstrap: true` 时，PCC 在**执行前**把发布版
+            #   树先铺到安装根（本地主机），installer 才有得跑。发布版不完整就如实失败，
+            #   不再让用户看到一个没有解释的 exit 127。
+            boot = None
+            if tr != "ssh" and kind in ("argv", "script"):
+                try:
+                    boot = _kctldist.bootstrap_for_action(
+                        proj.id, act.role if act.role != "any" else "server",
+                        act.exec or {}, exec_desc, self.ctx.reg.dir)
+                except Exception as e:  # noqa: BLE001 - 引导失败不能把任务变成崩溃
+                    boot = {"ok": False, "reason": f"{type(e).__name__}: {e}",
+                            "created": [], "failed": [], "install_dir": ""}
+            if boot is not None:
+                if boot.get("created"):
+                    self._log(task_id, "meta",
+                              f"安装前铺发布版树: {boot.get('install_dir')} "
+                              f"（{len(boot['created'])} 个文件）")
+                    for row in boot["created"][:20]:
+                        self._log(task_id, "meta", f"  + {row.get('name')}")
+                if not boot.get("ok"):
+                    return self._fail(
+                        task_id,
+                        f"安装前铺发布版树失败（{boot.get('reason') or 'unknown'}）："
+                        f"整目录发布版不完整或不可写，installer 无法落地")
+            elif tr == "ssh" and kind in ("argv", "script") and \
+                    str((act.exec or {}).get("program") or
+                        (act.exec or {}).get("path") or "").startswith("{_install_dir}/"):
+                # 远端主机的树在远端，PCC 无法代铺；只提示，让失败信息可解释
+                self._log(task_id, "meta",
+                          "提示：远端主机不会自动铺整目录发布版树；"
+                          "若安装失败请先在该主机执行 proxyctl kctl dist --bootstrap")
+
             if tr == "ssh":
                 ex = transport.executor_for_host(dict(host))
                 if kind == "script":

@@ -2,7 +2,7 @@
 # 把四个内核仓库根的 kctl.sh（以及 hysteria2 的面板 hy2-panel-b.sh）原样复制到
 # vendor/kctl/<project>/，并重写 sources.json。
 #
-# 另外把 **Argo（隧道管理）** 的整棵代码树（kctl.sh + lib/ + panel/）复制到
+# 另外把 **Argo（隧道管理）** 的整棵代码树（kctl.sh + install.sh + lib/ + panel/）复制到
 # vendor/argo/ —— argo 的 kctl.sh 自己 `source lib/*.sh`，单文件分发必然跑不起来，
 # 所以它的发布产物是"一棵树"而不是"一个文件"（见 argo docs/PCC-INTEGRATION.md §8）。
 # argo 取 **HEAD 的内容**（git archive），不是工作树：未提交的改动不该被发布出去。
@@ -138,13 +138,17 @@ if [[ -n "$ARGO" ]]; then
   ARGO_SHORT="$(git -C "$ARGO" rev-parse --short HEAD)"
   rm -rf "$OUT_ARGO"
   mkdir -p "$OUT_ARGO"
-  # 只要 kctl 真正依赖的三处；docs/install.sh/tests 不进发布产物
-  if ! git -C "$ARGO" archive HEAD kctl.sh lib panel | tar -x -C "$OUT_ARGO" 2>/dev/null; then
-    warn "argo: git archive 失败（HEAD 里缺 kctl.sh/lib/panel？）—— 跳过 argo 分发"
+  # 只收 kctl 真正依赖的几处：kctl.sh + install.sh + lib/ + panel/。
+  # ★ install.sh 必须在内（R1 真机缺陷 #1）：manifest 的 argo.install 执行的是
+  #   `{_install_dir}/install.sh`，vendor 树里没有它 → 面板点安装必然 exit 127，
+  #   而 install.sh 又是唯一会把 /opt/argo 铺全的入口（鸡生蛋）。
+  #   docs/tests 之类仍然不进发布产物（装上也没用，还会让"sha 变了"莫名其妙）。
+  if ! git -C "$ARGO" archive HEAD kctl.sh install.sh lib panel | tar -x -C "$OUT_ARGO" 2>/dev/null; then
+    warn "argo: git archive 失败（HEAD 里缺 kctl.sh/install.sh/lib/panel？）—— 跳过 argo 分发"
     rmdir "$OUT_ARGO" 2>/dev/null || true
     ARGO=""
   else
-    chmod 0755 "$OUT_ARGO/kctl.sh" 2>/dev/null || true
+    chmod 0755 "$OUT_ARGO/kctl.sh" "$OUT_ARGO/install.sh" 2>/dev/null || true
     find "$OUT_ARGO/lib" "$OUT_ARGO/panel" -type f -name '*.sh' -exec chmod 0755 {} + 2>/dev/null || true
     say "  已复制 vendor/argo/（整目录）$ARGO_SHORT"
   fi
@@ -269,7 +273,7 @@ if argo_repo and argo_vendor and os.path.isdir(argo_vendor):
         "commit_short": git(argo_repo, "rev-parse", "--short", "HEAD"),
         "commit_date": git(argo_repo, "log", "-1", "--format=%cI"),
         "commit_subject": git(argo_repo, "log", "-1", "--format=%s"),
-        "path": "vendor/argo/（整目录：kctl.sh + lib/ + panel/）",
+        "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
         "files": files,
         "schema": 1,
     }

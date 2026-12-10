@@ -54,6 +54,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Protocol, Sequence
 
+from .exec import base as base_mod
 from .exec.base import ExecError, Executor, interpolate
 from .exec.local import LocalExecutor
 
@@ -851,7 +852,13 @@ def _build_argv(exec_spec: dict, path: str, data: dict, *, executable: bool,
     """
     interpreter = str(_interp(exec_spec.get("interpreter") or "", data, s))
     argv = ([interpreter] if interpreter else []) + [path]
+    # 条件参数（{"arg": ..., "when": "purge=1"}）走同一条展开逻辑：
+    # 这里手动插值（要复用 _interp 的 root 校验），所以条件判断单独复用 arg_enabled。
     for arg in (exec_spec.get("args") or []):
+        if isinstance(arg, dict):
+            if not base_mod.arg_enabled(arg, data):
+                continue
+            arg = arg.get("arg", "")
         argv.append(_interp(arg, data, s))
     if not interpreter and not executable:
         # 解释器兜底：git 缓存丢执行位且 chmod 失败时仍然能跑

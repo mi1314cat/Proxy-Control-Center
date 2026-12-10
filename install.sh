@@ -1837,6 +1837,13 @@ write_tag() {
 # 所以安装/更新 unit 之前先把内核要用的目录建好（幂等）。
 ensure_kernel_write_dirs() {
   install -d -m 0755 /etc/hysteria /etc/mihomo /etc/sing-box 2>/dev/null || true
+  # Argo（cloudflared 隧道）：/etc/argo 放 argo.conf + token.env(0600)，
+  # /var/lib/argo 放 state/日志/订阅快照。R1 真机（2026-12-10）实测：这两个目录
+  # 不在 ReadWritePaths 里 → 面板点安装时 argo 的 install.sh 在 `mkdir /etc/argo`
+  # 直接 EROFS（install.sh 自己建目录时已经太晚：unit 的沙箱在建之前就定了）。
+  # 目录必须**先存在**（带 `-` 前缀的 ReadWritePaths 条目要求路径存在，否则
+  # unit 起不来：status=226/NAMESPACE）；权限按 argo 自己的口径 0750。
+  install -d -m 0750 /etc/argo /var/lib/argo 2>/dev/null || true
   # hysteria 官方安装器会 `useradd -r -d /var/lib/hysteria -m hysteria`。
   # useradd 要锁 /etc/passwd、写 /etc/shadow：在 ProtectSystem=full 的沙箱里是
   # EROFS（真机实测 "useradd: cannot lock /etc/passwd"）。这里在**沙箱外**先按
@@ -1880,10 +1887,12 @@ ProtectSystem=full
 #   /usr/local/etc        xray 官方安装器的配置目录
 #   /etc/systemd/system   四个内核都要写自己的 service 单元
 #   /etc/mihomo /etc/sing-box /etc/hysteria  内核默认安装目录
+#   /etc/argo /var/lib/argo  Argo 的配置与状态目录（安装器要 mkdir + 写 conf/token）
 #   /opt                  xray 客户端(/opt/xray-browser-dialer)、sb 客户端(/opt/sb-client)
+#                         以及 argo 的安装根 /opt/argo
 # 不加这些，ProtectSystem=full 会让"一键安装"在最后一步报
 # "Read-only file system"（真机实测：xray/mihomo/hysteria2 三个内核全挂在这）。
-ReadWritePaths=$DATA $ETC -/usr/local/bin -/usr/local/etc -/etc/systemd/system -/etc/mihomo -/etc/sing-box -/etc/hysteria -/opt -/etc/environment.d -/etc/profile.d
+ReadWritePaths=$DATA $ETC -/usr/local/bin -/usr/local/etc -/etc/systemd/system -/etc/mihomo -/etc/sing-box -/etc/hysteria -/etc/argo -/var/lib/argo -/opt -/etc/environment.d -/etc/profile.d
 RuntimeDirectory=pcc-$ROLE
 RuntimeDirectoryMode=0700
 StateDirectory=pcc-$ROLE

@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-10T10:36:19Z",
+  "generated_at": "2026-12-10T17:29:52Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -74,26 +74,31 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "45772dcfe9547ea3e1e1ede55c31e574e5a7730a",
-      "commit_short": "45772dc",
-      "commit_date": "2026-12-10T09:56:48+08:00",
-      "commit_subject": "feat(tunnel): 多隧道 + 挂载关系（links）+ 静态伪装页入口",
-      "path": "vendor/argo/（整目录：kctl.sh + lib/ + panel/）",
+      "commit": "0233d6547649e2e6538630b08e6f957ae42dfcde",
+      "commit_short": "0233d65",
+      "commit_date": "2026-12-11T01:29:42+08:00",
+      "commit_subject": "fix(install,run,domain,kernel): 修 R1 真机暴露的 6 个安装缺陷",
+      "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
       "files": [
         {
+          "path": "install.sh",
+          "bytes": 17459,
+          "sha256": "138eb0e9a077ec655fb5d548070ed7c381c6d790a1961635cf8870e12dfe30bf"
+        },
+        {
           "path": "kctl.sh",
-          "bytes": 32921,
-          "sha256": "4825f4245397bfb6c35d900c290e22ade19a8d6f82e19874f500a69525251341"
+          "bytes": 33480,
+          "sha256": "cea7abe57f70d653382924213cb8403031e7fd3d74ff6cc0eb42aa1f2aeb9e51"
         },
         {
           "path": "lib/common.sh",
-          "bytes": 14847,
-          "sha256": "392f31a8933eb6389ca9bdb04e3fdeafcf9af38decc6375f3b9d86eb8ef11456"
+          "bytes": 15123,
+          "sha256": "8004183b7e9d6e9725a08121d1ff8d4747ecfc1f65110a57b41ef7a89521d9c5"
         },
         {
           "path": "lib/domain.sh",
-          "bytes": 2619,
-          "sha256": "caf25ad242abefcdfaa8df8a0ad7ceb81e9beb18b47da47608eb2da8a3eb81d6"
+          "bytes": 5229,
+          "sha256": "7e06d59387612b1578b96e1138ffa717d7272edd0d258f94a8669519e486eef9"
         },
         {
           "path": "lib/json.sh",
@@ -102,8 +107,8 @@
         },
         {
           "path": "lib/kernel.sh",
-          "bytes": 15974,
-          "sha256": "8f89022e17bd56d65a226d1c442afebfcd73404bee756889b6416deb26812ab9"
+          "bytes": 18373,
+          "sha256": "e9ceace2b805ccd62c072888e52a83457d94b3f5928e86b1e75c638832591393"
         },
         {
           "path": "lib/links.sh",
@@ -112,8 +117,8 @@
         },
         {
           "path": "lib/run.sh",
-          "bytes": 4756,
-          "sha256": "8dcf1885a50b4a368539ab08db8542d6cd2cd1ec124b6d5d9446a0eec228d2f1"
+          "bytes": 5724,
+          "sha256": "7244f69e93ae8384d8ed5ab3654aac38ea62bd11f2867dad68a33b9c98d71d90"
         },
         {
           "path": "lib/state.sh",
@@ -127,8 +132,8 @@
         },
         {
           "path": "lib/tunnel.sh",
-          "bytes": 33771,
-          "sha256": "d3777f01ed1ce6164cf6661ea8c8d1f96e39ec2979c7b232ccf0b40936d03279"
+          "bytes": 34785,
+          "sha256": "7707c64103b90b2e2b8d3c20abf45f3ac408d82e283a50f28808c77e98d6b47d"
         },
         {
           "path": "lib/tunnels.sh",

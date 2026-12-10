@@ -828,7 +828,36 @@ kctl_cmd() {
       [[ -n "$mdir" ]] && args+=(--manifests "$mdir")
       python3 "$helper" "${args[@]}"
       ;;
-    *) die "用法: proxyctl kctl status [--json] [--probe]" ;;
+    dist)
+      # 只给"本机没装面板/远端主机冷装"用：按 manifest 的 bootstrap 许可先把
+      # 整目录发布版树铺到安装根（含 install.sh），之后面板的安装动作才有得跑。
+      # 四内核的 kctl.sh 单文件仍由 install.sh --mode … 下发，这里只动整目录项目。
+      local r; r="$(detect_role)"
+      [[ -n "$r" ]] && role_paths "$r"
+      local helper vdir mdir role="server"
+      helper="$(kctl_first server/pcc/kctldist.py)"
+      [[ -n "$helper" ]] || die "找不到分发模块 kctldist.py（PCC 似乎没装在这台机器上；可用 PCC_CTL_ROOT 指定安装根）"
+      vdir="$(kctl_first vendor/kctl)"
+      mdir="$(kctl_first manifests)"
+      local -a args=(dist --role "$role")
+      local a
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --role) role="${2:-}"; shift 2 ;;
+          --bootstrap) args+=(--bootstrap); shift ;;
+          --dry-run) args+=(--dry-run); shift ;;
+          --json) args+=(--json); shift ;;
+          --no-syntax-check) args+=(--no-syntax-check); shift ;;
+          dist|"") shift ;;
+          *) die "未知参数: $1（用法: proxyctl kctl dist [--role server|client] [--bootstrap] [--dry-run] [--json]）" ;;
+        esac
+      done
+      args=(dist --role "$role" "${args[@]:3}")
+      [[ -n "$vdir" ]] && args+=(--vendor "$vdir")
+      [[ -n "$mdir" ]] && args+=(--manifests "$mdir")
+      python3 "$helper" "${args[@]}"
+      ;;
+    *) die "用法: proxyctl kctl status [--json] [--probe] | proxyctl kctl dist [--role …] [--bootstrap] [--dry-run]" ;;
   esac
 }
 
@@ -1149,6 +1178,8 @@ proxyctl - Proxy Control Center 管理入口
   proxyctl port                     查看端口
   proxyctl port set <PORT>          改端口（bind 验证 + 健康检查 + 失败回滚）
   proxyctl port pick <START>        从 START 起找可用端口
+  proxyctl kctl dist [--bootstrap]  按 manifest 下发整目录项目（argo：含 install.sh）；
+                                    冷机/远端主机装 Argo 前先跑这个（--dry-run 只预演）
   proxyctl kctl status              四内核 kctl.sh 的分发状态（只读：该在哪、在不在、
                                     与发布版 vendor/kctl 对不对得上；--json / --probe）
   proxyctl oplog list               安装/更新日志（从 install.sh 第一步就开始记；Web 挂了也能查）

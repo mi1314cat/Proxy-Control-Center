@@ -17,7 +17,7 @@ import re
 import time
 
 from . import util
-from .exec.base import ExecError, interpolate
+from .exec.base import ExecError, expand_args, interpolate
 
 FORBIDDEN_PROGRAMS: set[str] = set()
 
@@ -190,7 +190,7 @@ def build_argv(spec: ActionSpec, params: dict) -> tuple[list[str], dict, str | N
         program = interpolate(ex.get("program", ""), params)
         if not program:
             raise ExecError("argv action without program")
-        argv = [program] + [interpolate(str(a), params) for a in (ex.get("args") or [])]
+        argv = [program] + expand_args(ex.get("args") or [], params)
         return argv, env_extra, cwd
 
     if kind == "script":
@@ -200,7 +200,7 @@ def build_argv(spec: ActionSpec, params: dict) -> tuple[list[str], dict, str | N
         if interp:
             argv.append(interp)
         argv.append(path)
-        argv.extend(interpolate(str(a), params) for a in (ex.get("args") or []))
+        argv.extend(expand_args(ex.get("args") or [], params))
         return argv, env_extra, cwd
 
     raise ExecError(f"unsupported exec kind '{kind}' (pty/argv/script/builtin handled elsewhere)")
