@@ -1448,8 +1448,13 @@ install_web_dist() { # [$1=源 dist 目录] [$2=安装根]
     return 1
   fi
   if [[ ! -d "$src" ]]; then
-    # 没有新前端时保留现有 UI —— 铺空目录等于把能用的面板弄没
-    warn "未找到已构建前端（web/dist），保留现有 Web UI 不动"
+    # 没有新前端时保留现有 UI —— 铺空目录等于把能用的面板弄没；
+    # 但全新机器上确实没有可保留的，必须如实说"不可用"。
+    if [[ -d "$root/web/dist" ]]; then
+      warn "未找到已构建前端（web/dist），保留现有 Web UI 不动"
+    else
+      warn "未找到已构建前端（web/dist），Web UI 将不可用"
+    fi
     return 0
   fi
 
