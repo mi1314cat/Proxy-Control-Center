@@ -197,12 +197,20 @@ def register(router, ctx: Ctx) -> None:
         （4 → 11 没回落）。所以删除动作要成对做两件事：
 
           1. `client_sub.reclaim_source()`：按来源标记调内核自己的删除入口
-             （kctl `client remove --source-id` / 删 PCC 的 sing-box 分片）；
-             内核没有非交互回收入口时如实写 `manual` 指引，不假装删了；
+             （kctl `client remove --source-id <真实 id>` / 删 PCC 的 sing-box 分片）；
+             内核没有非交互回收入口、或内核回 `removed:false` / `nodes_deleted:0`
+             时如实写 `manual` + `reason` + `hint`，**不假装删了**；
           2. 立刻按真实清点刷新节点台账，保证 `/api/nodes` 不再含这些节点。
 
-        回执给 `reclaimed:N`；`?reclaim=0`（或 body `{"reclaim": false}`）可跳过
-        回收只删来源 —— 给"这条来源的节点我想留着"的场景。
+        回执口径（RV263 ④：以前把 `removed:false` 当成功，回 `ok:true reclaimed:0`）：
+          * `ok=true`  ⇔ 来源已删**且**节点真的回收了（或本来就没同步过）；
+          * `ok=false` + `partial=true` + `source_removed=true` + `reason` + `manual[]`
+            ⇔ 来源删了但节点没回收干净 —— 前端必须把 `reason`/`hint` 显示出来；
+          * `nodes_after` / `expected_baseline` / `delta` / `verified` 是删除后的
+            **真实清点**与"导入前基线"的对比（未回落基线时 `verified=false`）。
+
+        `?reclaim=0`（或 body `{"reclaim": false}`）可跳过回收只删来源 ——
+        给"这条来源的节点我想留着"的场景。
         """
         _require_client(req)
         src = client_sub.get_source(ctx.db, source_id)
@@ -226,15 +234,33 @@ def register(router, ctx: Ctx) -> None:
                 rescan = _inv.scan_host(ctx, _to_dict(row)) or {}
             except Exception as e:               # noqa: BLE001 —— 清点失败不影响删除回执
                 rescan = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+        reclaim_ok = bool(reclaim.get("ok", True))
+        manual = reclaim.get("manual") or []
+        reason = str(reclaim.get("reason") or "")
         ctx.db.audit(req.ctx["user"]["username"], "client.subscription.remove",
                      target=source_id, ip=req.client_ip,
                      detail={"reclaimed": int(reclaim.get("count") or 0),
+                             "ok": reclaim_ok,
                              "reclaim": {k: v for k, v in reclaim.items()
-                                         if k in ("ok", "prefix", "manual", "reason")},
+                                         if k in ("ok", "prefix", "manual", "reason",
+                                                  "nodes_after", "expected_baseline",
+                                                  "delta", "verified")},
                              "labels": src.label})
-        return {"ok": True, "reclaimed": int(reclaim.get("count") or 0),
-                "reclaim": reclaim, "nodes": rescan.get("nodes"),
-                "rescanned": bool(rescan)}
+        return {"ok": reclaim_ok,
+                # 来源本身确实删掉了（即便回收没成）；前端据此区分"两件事"
+                "source_removed": True,
+                "partial": bool(want) and not reclaim_ok,
+                "reclaimed": int(reclaim.get("count") or 0),
+                "reclaim": reclaim,
+                "reason": reason,
+                "manual": manual,
+                "nodes": rescan.get("nodes"),
+                "rescanned": bool(rescan),
+                # 回收后校验：真实读客户端节点数，与"导入前基线"对比
+                "nodes_after": reclaim.get("nodes_after"),
+                "expected_baseline": reclaim.get("expected_baseline"),
+                "delta": reclaim.get("delta"),
+                "verified": reclaim.get("verified")}
 
     @router.post("/api/client/subscriptions/{source_id}/accept-cert", auth="admin")
     def accept_cert_for(req: Request, source_id: str):

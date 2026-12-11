@@ -170,8 +170,12 @@ def _pcc_sources(db) -> list:
 
 
 def _pcc_public(src) -> dict:
+    ids = getattr(src, "kernel_source_id", None) or {}
     return {"source_id": src.id, "label": src.label or "", "prefix": src.prefix or "",
             "enabled": bool(src.enabled),
+            # 内核里**真实登记**的 source id（撞名时内核会加成 `prefix-2/-3`）；
+            # 空串 = 还没回读过（老来源）。台账按它优先匹配，比按 prefix 更准。
+            "kernel_source_id": str((ids.get(KERNEL) if isinstance(ids, dict) else "") or ""),
             "last_sync": src.last_sync,
             "last_result": (src.last_result or "")[:200]}
 
@@ -233,9 +237,14 @@ def collect(db=None, root: str | None = None) -> dict:
     # ④ 逐个来源
     pcc_items = _pcc_sources(db)
     by_prefix: dict[str, object] = {}
+    by_kernel_id: dict[str, object] = {}
     for src in pcc_items:
         if (src.prefix or "").strip():
             by_prefix.setdefault(src.prefix.strip(), src)
+        ids = getattr(src, "kernel_source_id", None) or {}
+        kid = str((ids.get(KERNEL) if isinstance(ids, dict) else "") or "").strip()
+        if kid:
+            by_kernel_id.setdefault(kid, src)
     used_pcc: set[str] = set()
     out: list[dict] = []
     nodes_total = declared_total = frag_total = 0
@@ -248,7 +257,11 @@ def collect(db=None, root: str | None = None) -> dict:
             declared = None
         actual = _count_nodes(nodes_dir, prefix)
         frag = _fragment(conf, prefix)
-        pcc = by_prefix.get(prefix)
+        # 先按"内核真实登记的 source id"配（撞名后内核会起 prefix-2，按 prefix 配不上），
+        # 再退回按 prefix 配（老来源还没回读过 id）。
+        pcc = (by_kernel_id.get(prefix)
+               or by_kernel_id.get(str(rec.get("id") or "").strip())
+               or by_prefix.get(prefix))
         if pcc is not None:
             used_pcc.add(pcc.id)
         item = {

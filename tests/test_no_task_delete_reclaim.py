@@ -184,11 +184,18 @@ class ReclaimSourceTests(unittest.TestCase):
         self.assertIn("fvt", out["manual"][0]["hint"])
 
     def test_calls_kernel_with_source_id(self):
+        """没记录真实 id 时仍按 prefix 删（旧行为），且确实发出了 remove 调用。
+
+        2026-12-11 之后回收会先读一次内核台账（`client list`）拿真实 source id，
+        所以这里不再断言"第一条调用就是 remove"，而是断言 remove 用的 id 正确。
+        """
         self.caps(isolated=True)
         calls = self.patch_call(deleted=1)
         self.cs.reclaim_source(None, self.src(["xray"], prefix="fvt"))
         self.assertEqual(calls[0][0], "xray")
-        self.assertEqual(list(calls[0][1]), ["client", "remove", "--source-id", "fvt"])
+        removes = [args for (_kernel, args) in calls if list(args[:2]) == ["client", "remove"]]
+        self.assertTrue(removes, calls)
+        self.assertEqual(list(removes[0]), ["client", "remove", "--source-id", "fvt"])
 
     # ---- 分片通道（sing-box）
     def test_singbox_fragment_is_counted_then_removed(self):

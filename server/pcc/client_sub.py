@@ -87,6 +87,16 @@ class Source:
     last_sync: float | None = None
     last_result: str = ""
     last_kernels: list[str] = field(default_factory=list)
+    #: 内核里**真实登记**的 source id，按内核各存一份。
+    #: 内核在"同名/同前缀已存在"时会另起一条带数字后缀的订阅（xbd 实测：
+    #: `rv263` → `rv263-2` → `rv263-3`），节点记在**带后缀**的那条里；
+    #: 删除/回收必须用这个 id，否则内核回 `removed:false`
+    #: （reason="source not found (idempotent)"），节点回收不了
+    #: （2026-12-11 验收 ④）。
+    kernel_source_id: dict = field(default_factory=dict)
+    #: 首次向该内核导入**之前**客户端有几个节点（基线，按内核各存一份）。
+    #: 多次导入取最小值：回收后拿它判断"节点数有没有回落到导入前的基线"。
+    kernel_baseline: dict = field(default_factory=dict)
 
     def cfg(self) -> "SubConfig":
         return SubConfig(url=self.url, token=self.token, pin_sha256=self.pin_sha256,
@@ -103,7 +113,29 @@ class Source:
                 "pin_sha256": self.pin_sha256, "insecure": self.insecure,
                 "via_proxy": self.via_proxy, "enabled": self.enabled,
                 "saved_at": self.saved_at, "last_sync": self.last_sync,
-                "last_result": self.last_result, "last_kernels": self.last_kernels}
+                "last_result": self.last_result, "last_kernels": self.last_kernels,
+                "kernel_source_id": dict(self.kernel_source_id or {}),
+                "kernel_baseline": dict(self.kernel_baseline or {})}
+
+
+def _id_map(raw) -> dict:
+    """把落库的 dict 字段读成 `{str: str}`（坏数据一律当空，绝不抛）。"""
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if str(v or "").strip()}
+
+
+def _num_map(raw) -> dict:
+    """把落库的计数字段读成 `{str: int}`（坏值丢掉）。"""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        try:
+            out[str(k)] = int(v)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def _new_source_id() -> str:
@@ -132,6 +164,8 @@ def load_sources(db) -> list[Source]:
                     last_sync=d.get("last_sync"),
                     last_result=d.get("last_result", "") or "",
                     last_kernels=d.get("last_kernels") or [],
+                    kernel_source_id=_id_map(d.get("kernel_source_id")),
+                    kernel_baseline=_num_map(d.get("kernel_baseline")),
                 ))
         except ValueError:
             pass
@@ -703,14 +737,27 @@ def _serve_content_local(content: str, ctype: str = "application/json", *,
 
 
 def _apply_via_cli(source: "Source", kernel: str, content: str = "",
-                   ctype: str = "application/json") -> dict:
+                   ctype: str = "application/json", siblings=None) -> dict:
     """经内核自己的 kctl.sh 导入（**PCC 不再碰内核配置文件**）。
 
-    prefix 用来源的 prefix（没有就退回 source-id 清洗后的值），保证多来源隔离。
+    导入前先对齐 source id（见 `_align_import_prefix`）：
+      * 本来源以前登记过（含旧版本留下的 `prefix-2/-3`）→ 先清空再导入，
+        内核才会把同一个不带后缀的前缀重新登记回来（id 稳定、不再增生）；
+      * 前缀属于**别的** PCC 来源 → 改用 `pcc-<source.id>`，从根上避开撞名。
+    导入后再回读 `client list`，把内核**实际**登记的 id 记到 source 上
+    （`kernel_source_id`），删除/回收都改用它。
     """
-    prefix = (source.prefix or "").strip() or _safe_token(source)
+    align = _align_import_prefix(kernel, source, siblings)
+    prefix = align["prefix"]
     # 防御：走 CLI 前后都清掉 PCC 自己写过的同名片段，避免和内核产物并存
     _drop_pcc_fragment(prefix)
+    reset = list(align.get("reset") or [])
+    reset_error = ""
+    for old_id in reset:
+        try:
+            kernelcli.call(kernel, "client", "remove", "--source-id", old_id, timeout=60)
+        except kernelcli.CliError as e:
+            reset_error = f"清理旧登记 {old_id} 失败：{e.code}: {e.message}"
     url = source.url
     stop = None
     if content:
@@ -727,12 +774,30 @@ def _apply_via_cli(source: "Source", kernel: str, content: str = "",
         body = d.get("data") or {}
         before = body.get("node_count_before")
         after = body.get("node_count_after")
+        if isinstance(before, int):
+            _record_baseline(source, kernel, before)
+        # 回读真实 source id（内核在撞名时会另起 prefix-2/-3，节点记在那条里）
+        rb = _readback_source_id(kernel, prefix)
+        actual = rb.get("source_id") or prefix
+        _record_kernel_source_id(source, kernel, actual)
+        detail = dict(body)
+        detail.update({"kernel_source_id": actual, "source_id_readback": rb,
+                       "prefix_used": prefix,
+                       "prefix_aligned": bool(align.get("switched")),
+                       "reset_before_import": reset, "reset_error": reset_error})
+        message = (f"经 kctl.sh 导入（prefix={prefix}，"
+                   f"节点 {before if before is not None else '?'}→"
+                   f"{after if after is not None else '?'}）")
+        if actual != prefix:
+            message += f"；内核实际登记为 {actual}（已记下，删除/回收用它）"
+        if align.get("switched"):
+            message += f"；{align.get('reason') or '前缀已改用稳定值'}"
+        if reset_error:
+            message += f"；{reset_error}"
         out = {
             "ok": True, "stage": "done", "via": "cli",
-            "message": (f"经 kctl.sh 导入（prefix={prefix}，"
-                        f"节点 {before if before is not None else '?'}→"
-                        f"{after if after is not None else '?'}）"),
-            "detail": body,
+            "message": message,
+            "detail": detail,
         }
         # 内核报成功但节点数没增长：可能是"全部条目被跳过"，必须让调用方看见，
         # 否则表现就是"同步成功但没有任何节点"。
@@ -745,8 +810,13 @@ def _apply_via_cli(source: "Source", kernel: str, content: str = "",
             pass
         return out
     except kernelcli.CliError as e:
+        message = f"{e.code}: {e.message}"
+        if reset:
+            # 诚实提示：为了让 id 稳定，导入前已经清掉了旧登记；导入失败就要重新同步
+            message += (f"（注意：导入前已清掉本来源旧登记 {', '.join(reset)}，"
+                        "本次没有导入成功，请重新同步以恢复节点）")
         return {"ok": False, "stage": "cli", "via": "cli",
-                "message": f"{e.code}: {e.message}", "detail": e.detail}
+                "message": message, "detail": e.detail}
     finally:
         if stop:
             stop()
@@ -1042,6 +1112,231 @@ def _ledger_entries(doc) -> list[dict]:
     return []
 
 
+# --------------------------------------------------------------- 内核 source id 对齐
+#: 背景（2026-12-11 验收 ④，现场实测）：
+#:   内核按**前缀**登记订阅，同前缀再次导入时会另起一条带数字后缀的条目
+#:   （xbd：`rv263` → `rv263-2` → `rv263-3`；连 sync 两次得 `rvt9` + `rvt9-2`），
+#:   节点记在**带后缀**的那条里。PCC 以前导入完就忘了这件事，回收时仍拿
+#:   `--source-id rv263` 去删，内核答 `removed:false, nodes_deleted:0,
+#:   reason="source not found (idempotent)"`，节点留在盘上 —— 而且回执还写
+#:   `ok:true / reclaimed:0`（假成功）。
+#: 修法：导入后回读 `client list` 把真实 id 落库（`Source.kernel_source_id`），
+#:   导入前对齐（自己复用 / 撞别人就换稳定前缀），删除时用真实 id 并如实判定。
+
+
+def _kernel_list_state(kernel: str) -> dict | None:
+    """读内核 `client list`：真实 source id / prefix / 节点数（只读）。
+
+    返回 None 表示"内核不给我看"（没有 kctl.sh、命令不支持、返回形状不对）——
+    调用方必须退回旧办法（按 prefix 操作），**不能**把 None 当成"没有订阅"。
+    """
+    try:
+        doc = kernelcli.call(kernel, "client", "list", timeout=60)
+    except Exception:                      # noqa: BLE001 —— 回读失败只是少一层保护
+        return None
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    subs = data.get("subscriptions")
+    if not isinstance(subs, list):
+        return None
+    items: list[dict] = []
+    for s in subs:
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("source_id") or s.get("prefix") or s.get("id") or "").strip()
+        pre = str(s.get("prefix") or "").strip()
+        if not sid and not pre:
+            continue
+        item = dict(s)
+        item["source_id"] = sid or pre
+        item["prefix"] = pre or sid
+        items.append(item)
+    count = data.get("node_count")
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        count = None
+    return {"subscriptions": items, "node_count": count}
+
+
+def _kernel_node_count(kernel: str) -> int | None:
+    """内核客户端当前节点数（`client list` 的 node_count）；读不到返回 None。"""
+    state = _kernel_list_state(kernel)
+    return None if state is None else state.get("node_count")
+
+
+def _nodes_declared_of(rec: dict) -> int:
+    for key in ("nodes_declared", "nodes_found"):
+        try:
+            return int(rec.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def _same_source_family(ident: str, prefix: str) -> bool:
+    """`ident` 是否属于 `prefix` 的登记族（`prefix` 或 `prefix-2/-3/...`）。"""
+    ident = str(ident or "").strip()
+    prefix = str(prefix or "").strip()
+    if not ident or not prefix:
+        return False
+    if ident == prefix:
+        return True
+    return bool(re.fullmatch(re.escape(prefix) + r"-\d+", ident))
+
+
+def _family_index(ident: str, prefix: str) -> int:
+    """族内序号：`prefix`=1、`prefix-2`=2 ……（不是同族返回 0）。"""
+    ident = str(ident or "").strip()
+    prefix = str(prefix or "").strip()
+    if not prefix:
+        return 0
+    if ident == prefix:
+        return 1
+    m = re.fullmatch(re.escape(prefix) + r"-(\d+)", ident)
+    return int(m.group(1)) if m else 0
+
+
+def _recorded_source_id(source: "Source", kernel: str) -> str:
+    """该来源在这个内核里落库的真实 source id（没记录返回空串）。"""
+    ids = getattr(source, "kernel_source_id", None)
+    if not isinstance(ids, dict):
+        return ""
+    return str(ids.get(kernel) or ids.get("*") or "").strip()
+
+
+def _record_kernel_source_id(source: "Source", kernel: str, sid: str) -> None:
+    """把回读到的真实 source id 记到该 PCC source 上（供后续删除/回收）。"""
+    sid = str(sid or "").strip()
+    if not sid:
+        return
+    if not isinstance(getattr(source, "kernel_source_id", None), dict):
+        source.kernel_source_id = {}
+    source.kernel_source_id[kernel] = sid
+
+
+def _record_baseline(source: "Source", kernel: str, count) -> None:
+    """记录"导入前客户端节点数"（多次导入取最小值 = 真实基线）。"""
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(getattr(source, "kernel_baseline", None), dict):
+        source.kernel_baseline = {}
+    cur = source.kernel_baseline.get(kernel)
+    source.kernel_baseline[kernel] = count if not isinstance(cur, int) else min(cur, count)
+
+
+def _baseline_of(source: "Source", kernel: str) -> int | None:
+    bl = getattr(source, "kernel_baseline", None)
+    if not isinstance(bl, dict):
+        return None
+    try:
+        return int(bl.get(kernel))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stable_prefix(source: "Source") -> str:
+    """撞名时用的稳定前缀：`pcc-<source.id>`。
+
+    只在**自己的前缀已被别的 PCC 来源在内核里登记**时启用（正常来源继续用
+    自己的 prefix，节点名不变），换来的是"内核不会再另起 -2/-3"。
+    """
+    return _safe_token_text("pcc-" + (source.id or "source"))
+
+
+def _claimed_source_ids(siblings, kernel: str, *, exclude_id: str = "") -> dict:
+    """其它 PCC 来源在**这个内核**里已经登记的 source id → 所属 PCC source id。"""
+    out: dict[str, str] = {}
+    for s in (siblings or []):
+        if s is None or getattr(s, "id", "") == exclude_id:
+            continue
+        sid = _recorded_source_id(s, kernel)
+        if sid:
+            out[sid] = s.id
+    return out
+
+
+def _align_import_prefix(kernel: str, source: "Source", siblings=None) -> dict:
+    """导入前对齐：本来源复用同一个 id；前缀属于别人就换稳定前缀。
+
+    返回 `{prefix, wanted_prefix, readback, switched, reset, existing, reason}`：
+      * `prefix`   —— 本次真正交给内核的 group/source id；
+      * `reset`    —— 导入前要先删掉的本来源旧登记（不清就会另起 `-2/-3`）；
+      * `switched` —— 是否因为撞名改用了 `pcc-<source.id>`。
+
+    只有回读到内核台账（`client list`）才判断"前缀归谁"；读不到就原样用
+    `source.prefix` —— 宁可维持旧行为，也不猜、更不乱删别人的订阅。
+    """
+    wanted = (source.prefix or "").strip() or _safe_token(source)
+    info = {"prefix": wanted, "wanted_prefix": wanted, "readback": False,
+            "switched": False, "reset": [], "existing": [], "reason": ""}
+    state = _kernel_list_state(kernel)
+    if state is None:
+        return info
+    info["readback"] = True
+    subs = state["subscriptions"]
+    others = _claimed_source_ids(siblings, kernel, exclude_id=source.id)
+    mine = _recorded_source_id(source, kernel)
+    synced_before = bool(mine) or (kernel in (source.last_kernels or []))
+
+    def family_of(prefix: str) -> list[dict]:
+        return [s for s in subs
+                if _same_source_family(s["source_id"], prefix)
+                or _same_source_family(s.get("prefix") or "", prefix)]
+
+    family = family_of(wanted)
+    info["existing"] = [s["source_id"] for s in family]
+    owned = [s for s in family
+             if s["source_id"] == mine
+             or (s["source_id"] not in others and synced_before)]
+    # 前缀本身被别的 PCC 来源登记了（哪怕我们历史上也在这个族里）→ 必须换稳定前缀，
+    # 否则再导入一次只会把内核的 `-2/-3` 越堆越长，而且节点仍记不清归谁。
+    if (family and not owned) or wanted in others:
+        stable = _stable_prefix(source)
+        fam2 = family_of(stable)
+        info.update({
+            "prefix": stable, "switched": True,
+            "existing": [s["source_id"] for s in fam2],
+            "reset": [s["source_id"] for s in fam2 if s["source_id"] not in others],
+            "reason": (f"前缀 {wanted} 已被别的 PCC 来源在内核里登记"
+                       f"（{', '.join(sorted(s['source_id'] for s in family))}），"
+                       f"本次改用稳定前缀 {stable}，避免内核另起 -2/-3 条目"),
+        })
+        return info
+    info["reset"] = [s["source_id"] for s in owned]
+    if info["reset"]:
+        info["reason"] = ("导入前先清掉本来源的旧登记（"
+                          + ", ".join(info["reset"])
+                          + "）：内核按前缀登记，不清就会另起 -2/-3，回收时对不上号")
+    return info
+
+
+def _readback_source_id(kernel: str, prefix: str) -> dict:
+    """导入后回读内核里**实际**登记的 source id（可能是 `prefix-2`）。"""
+    out = {"ok": False, "prefix": prefix, "source_id": "", "candidates": [],
+           "reason": ""}
+    state = _kernel_list_state(kernel)
+    if state is None:
+        out["reason"] = ("内核不提供 `client list`，回读不到真实 source id"
+                         "（沿用请求的 prefix）")
+        return out
+    fam = [s for s in state["subscriptions"]
+           if _same_source_family(s["source_id"], prefix)
+           or _same_source_family(s.get("prefix") or "", prefix)]
+    if not fam:
+        out["reason"] = f"内核 `client list` 里没有前缀 {prefix} 的登记"
+        return out
+    # 优先"真的挂着节点"的那条，其次取序号最大的（内核新加的条目总是后者）
+    fam.sort(key=lambda s: (1 if _nodes_declared_of(s) > 0 else 0,
+                            _family_index(s["source_id"], prefix)))
+    best = fam[-1]
+    out.update({"ok": True, "source_id": best["source_id"],
+                "candidates": [s["source_id"] for s in fam],
+                "nodes_declared": _nodes_declared_of(best)})
+    return out
+
+
 def _native_relay_ports(name: str) -> list[int]:
     """由 prefix 派生一组稳定端口：重复同步时 URL 不变，台账才会原地更新。"""
     import zlib
@@ -1181,7 +1476,7 @@ def _native_xray_import(root: str, prefix: str, url: str, url_source: str) -> di
 
 
 def _apply_via_native_cli(source: "Source", kernel: str, content: str = "",
-                          ctype: str = "application/json") -> dict:
+                          ctype: str = "application/json", siblings=None) -> dict:
     """第三优先：直接调用内核自带的非交互客户端入口（不经过 kctl.sh）。
 
     严格预检（任一不满足就拒绝，绝不猜路径、绝不回落服务端根）：
@@ -1190,9 +1485,12 @@ def _apply_via_native_cli(source: "Source", kernel: str, content: str = "",
          （mihomo: src/client.sh + conf；xray: bin/xbd 可执行 + runtime/nodes），
          只找到服务端布局时直接拒绝（V-30 教训）；
       3. prefix 由 PCC 显式指定：source.prefix → _safe_token(source)；
+         撞到别的 PCC 来源时改用稳定前缀（同 `_align_import_prefix`）；
       4. 一律 argv 数组、subprocess 不走 shell、超时 240s；
       5. 不拼任何内核配置文件，只调内核入口；成功后必须在内核自己的
-         provider / 台账里复核到本次结果，否则判失败（防「假成功」）。
+         provider / 台账里复核到本次结果，否则判失败（防「假成功」）；
+      6. 复核到的**真实**分组名（内核可能加成 `prefix-2`）落库到
+         `kernel_source_id`，语义与 kctl 通道一致。
     """
     status = native_cli_status(kernel)
     if not status.get("available"):
@@ -1200,7 +1498,8 @@ def _apply_via_native_cli(source: "Source", kernel: str, content: str = "",
                 "message": status.get("reason") or "native-cli 预检未通过",
                 "detail": status}
     root = str(status.get("root") or "")
-    prefix = (source.prefix or "").strip() or _safe_token(source)
+    align = _align_import_prefix(kernel, source, siblings)
+    prefix = align["prefix"]
 
     url = source.url
     url_source = "direct"
@@ -1214,33 +1513,156 @@ def _apply_via_native_cli(source: "Source", kernel: str, content: str = "",
             url = source.url          # 中继起不来就退回直连
     try:
         if kernel == "mihomo":
-            return _native_mihomo_import(root, prefix, url, url_source)
-        if kernel == "xray":
-            return _native_xray_import(root, prefix, url, url_source)
-        return {"ok": False, "stage": "unsupported", "via": "native-cli",
-                "message": f"{kernel} 没有已验证的内核原生非交互导入入口"}
+            r = _native_mihomo_import(root, prefix, url, url_source)
+        elif kernel == "xray":
+            r = _native_xray_import(root, prefix, url, url_source)
+        else:
+            return {"ok": False, "stage": "unsupported", "via": "native-cli",
+                    "message": f"{kernel} 没有已验证的内核原生非交互导入入口"}
+        if isinstance(r, dict) and r.get("ok"):
+            detail = r.get("detail") if isinstance(r.get("detail"), dict) else {}
+            actual = str(detail.get("group") or detail.get("provider") or "").strip()
+            if actual:
+                _record_kernel_source_id(source, kernel, actual)
+                if actual != prefix:
+                    r["message"] = (f"{r.get('message') or ''}"
+                                    f"；内核实际登记为 {actual}（已记下，删除/回收用它）")
+        if align.get("switched") and isinstance(r, dict) and r.get("ok"):
+            r["message"] = (f"{r.get('message') or ''}；{align.get('reason') or ''}")
+        return r
     finally:
         if stop:
             stop()
 
 
-def remove_via_cli(source: "Source", kernel: str) -> dict:
-    """经 kctl.sh 按来源删除（供 API 调用）。"""
+def _manual_remove_hint(source: "Source", kernel: str, prefix: str) -> str:
+    """"内核没删到"时可照做的人工指引（客户端面板 / 命令行 / 手动删节点）。"""
+    sid = _recorded_source_id(source, kernel)
+    extra = f"（PCC 记录的真实 id：{sid}）" if sid and sid != prefix else ""
+    return ("在 " + kernel + " 客户端面板里删掉来源 " + prefix + extra + " 导入的订阅/节点；"
+            "或先查真实 id：bash kctl.sh client list --json，"
+            "再执行 bash kctl.sh client remove --source-id <真实 id>；"
+            "也可以直接在节点列表里删掉这些节点后重启该内核")
+
+
+def remove_via_cli(source: "Source", kernel: str, *, siblings=None) -> dict:
+    """经 kctl.sh 按来源删除（供回收用）—— **如实回报，不把没删到当成功**。
+
+    要删的 id 从 `Source.kernel_source_id`（导入后回读的真实 id，可能是
+    `prefix-2`）开始；先用它/没有记录就用 prefix 删一次，如果内核说
+    `removed:false`（或 0 个节点），再按内核台账把同族里属于本来源的旧条目
+    （`prefix` / `prefix-2` / `prefix-3`）一并清掉 —— 这正是旧版本留下的现场。
+
+    返回 `{ok, deleted, removed, reason, hint, source_ids, nodes_before,
+    nodes_after, nodes_expected, nodes_delta, verified, tried}`：
+      * `ok=false` 且 `reason` 有值 = **真的没删到**，调用方必须把回执也标成
+        失败并给 `hint`（人工指引），绝不能再报 `ok:true reclaimed:0`。
+    """
     prefix = (source.prefix or "").strip() or _safe_token(source)
-    try:
-        d = kernelcli.call(kernel, "client", "remove", "--source-id", prefix, timeout=180)
+    state = _kernel_list_state(kernel)
+    before = state.get("node_count") if state else None
+    others = _claimed_source_ids(siblings, kernel, exclude_id=source.id)
+
+    def attempt(sid: str) -> dict:
+        try:
+            d = kernelcli.call(kernel, "client", "remove",
+                               "--source-id", sid, timeout=180)
+        except kernelcli.CliError as e:
+            return {"id": sid, "error": True, "code": e.code, "message": e.message,
+                    "detail": e.detail, "removed": None, "deleted": 0,
+                    "missing": 0, "reason": f"{e.code}: {e.message}"}
         data = d.get("data") if isinstance(d.get("data"), dict) else {}
-        # 内核自己回报删了几个节点（xray `client remove` = subs.json 里该订阅的 nodes[]）
         try:
             deleted = int(data.get("nodes_deleted") or 0)
         except (TypeError, ValueError):
             deleted = 0
-        return {"ok": True, "stage": "done", "via": "cli",
-                "message": f"经 kctl.sh 删除来源 {prefix}",
-                "deleted": deleted, "detail": data}
-    except kernelcli.CliError as e:
-        return {"ok": False, "stage": "cli", "via": "cli",
-                "message": f"{e.code}: {e.message}", "detail": e.detail}
+        try:
+            missing = int(data.get("nodes_missing") or 0)
+        except (TypeError, ValueError):
+            missing = 0
+        return {"id": sid, "error": False,
+                "removed": data.get("removed"),
+                "deleted": deleted, "missing": missing,
+                "reason": str(data.get("reason") or ""),
+                "detail": data}
+
+    # ① 先用落库的真实 id；没有记录就先用请求时用的 prefix
+    mined = _recorded_source_id(source, kernel)
+    first = mined or prefix
+    tried: list[dict] = [attempt(first)]
+    if tried[0].get("error"):
+        return {"ok": False, "stage": "cli", "via": "cli", "deleted": 0,
+                "removed": None, "prefix": prefix, "source_ids": [first],
+                "reason": tried[0]["reason"], "hint": _manual_remove_hint(source, kernel, prefix),
+                "message": f"经 kctl.sh 删除来源 {first} 失败：{tried[0]['reason']}",
+                "nodes_before": before, "nodes_after": None,
+                "nodes_expected": None, "nodes_delta": None, "verified": None,
+                "tried": tried, "detail": tried[0].get("detail")}
+    # ② 没删到 / 只删到 0 个 → 按内核台账把同族里属于本来源的其它条目也删掉
+    #    （旧版本留下的 prefix-2/-3 的节点就在这些条目里）
+    if state is not None:
+        done = {first}
+        for rec in state["subscriptions"]:
+            sid = rec["source_id"]
+            if sid in done or sid in others:
+                continue
+            if not (_same_source_family(sid, prefix)
+                    or _same_source_family(sid, _stable_prefix(source))):
+                continue
+            done.add(sid)
+            tried.append(attempt(sid))
+    removed_any = any(t.get("removed") is not False for t in tried)
+    deleted_total = sum(int(t.get("deleted") or 0) for t in tried)
+    missing_total = sum(int(t.get("missing") or 0) for t in tried)
+    after = _kernel_node_count(kernel)
+    # 本次删除"应当"留下的节点数 = 删之前 - 删掉的（这是校验用的硬指标）；
+    # 导入前基线只作参考 —— 同一台机器上别的来源也会加减节点，拿基线硬判会误报。
+    expected_op = (before - deleted_total) if isinstance(before, int) else None
+    baseline = _baseline_of(source, kernel)
+    delta = ((after - expected_op) if isinstance(after, int)
+             and isinstance(expected_op, int) else None)
+    baseline_delta = ((after - baseline) if isinstance(after, int)
+                      and isinstance(baseline, int) else None)
+    base = {"via": "cli", "prefix": prefix,
+            "source_ids": [t["id"] for t in tried], "tried": tried,
+            "deleted": deleted_total, "removed": removed_any,
+            "nodes_before": before, "nodes_after": after,
+            "nodes_expected": expected_op, "nodes_delta": delta,
+            "expected_baseline": baseline,
+            "baseline_delta": baseline_delta}
+    if not removed_any:
+        detail_reason = "; ".join(
+            f"{t['id']}: {t.get('reason') or 'not removed'}"
+            for t in tried if t.get("removed") is False) or "source not found (idempotent)"
+        return {**base, "ok": False, "stage": "not_found",
+                "reason": f"内核没有找到该来源的登记（{detail_reason}）",
+                "hint": _manual_remove_hint(source, kernel, prefix),
+                "verified": None,
+                "message": f"内核没有删除来源 {', '.join(base['source_ids'])}：{detail_reason}",
+                "detail": (tried[-1] or {}).get("detail")}
+    if deleted_total <= 0:
+        reason = ("内核回报 removed=true，但 nodes_deleted=0"
+                  f"（{missing_total} 个节点已不存在）：没有回收任何节点")
+        return {**base, "ok": False, "partial": True, "stage": "empty",
+                "reason": reason,
+                "hint": _manual_remove_hint(source, kernel, prefix),
+                "verified": None,
+                "message": f"来源登记已移除，但没有删到节点：{reason}",
+                "detail": (tried[-1] or {}).get("detail")}
+    verified = (delta == 0) if delta is not None else None
+    out = {**base, "ok": True, "stage": "done", "verified": verified,
+           "message": (f"经 kctl.sh 删除来源 {', '.join(base['source_ids'])}，"
+                       f"回收 {deleted_total} 个节点"),
+           "detail": (tried[-1] or {}).get("detail")}
+    if verified is False:
+        out["ok"] = False
+        out["partial"] = True
+        out["reason"] = (f"节点数没有回落到基线：删除后客户端有 {after} 个节点，"
+                         f"按内核回报应剩 {expected_op} 个（差 {delta}）")
+        out["hint"] = _manual_remove_hint(source, kernel, prefix)
+    else:
+        out["reason"] = ""
+    return out
 
 
 def _fragment_nodes(prefix: str) -> int:
@@ -1263,24 +1685,31 @@ def reclaim_source(db, source: "Source") -> dict:
 
     现场：CC 上删掉临时订阅源后，已导入的 xray 节点还在（4 → 11 没回落），
     用户只能对着"空来源列表 + 11 个不知道哪来的节点"发呆。
+    第二现场（RV263 ④）：内核把重复前缀登记成 `rv263-2/-3`，节点记在后缀条目里，
+    而回收拿未加后缀的 `rv263` 去删 → `removed:false`，回执却写
+    `ok:true / reclaimed:0`（假成功）。
 
     口径（每条通道都走**内核自己的**入口，不猜文件布局、不手工拼配置）：
 
-      1. `cli_import_supported(k)` → `kctl.sh client remove --source-id <prefix>`：
+      1. `cli_import_supported(k)` → `kctl.sh client remove --source-id <真实 id>`：
+         id 取自 `Source.kernel_source_id`（导入后回读所得，可能是 `prefix-2`）；
          内核按自己 `subs.json` 里该订阅的 `nodes[]` **精确删除**并回报
-         `nodes_deleted`（xray 就是这个形状）。
+         `nodes_deleted`。`removed:false` / `nodes_deleted:0` **不算成功**。
       2. `k in FRAGMENT_SUPPORT`（sing-box）→ 先数 `90-pcc-<prefix>.json` 的
          outbounds，再删掉这个分片（PCC 自己写的，删它就是回收）。
       3. 内核原生 cli 导入（mihomo/xray 的 native 路径）**没有非交互回收入口**：
          如实写进 `manual`，不假装删了。
 
-    返回 `{ok, count, prefix, kernels:{k:详单}, manual:[...]}`；
+    返回 `{ok, count, prefix, kernels:{k:详单}, manual:[...], reason,
+    nodes_before, nodes_after, expected_baseline, delta, verified}`；
     `count` 就是回执里给用户看的 `reclaimed:N`。台账刷新（列表里不含它们）
     由调用方按真实清点完成 —— 见 `api_client.delete_source`。
     """
     prefix = (source.prefix or "").strip() or _safe_token(source)
     out: dict = {"ok": True, "count": 0, "prefix": prefix, "kernels": {},
-                 "manual": [], "reason": ""}
+                 "manual": [], "reason": "",
+                 "nodes_before": None, "nodes_after": None,
+                 "expected_baseline": None, "delta": None, "verified": None}
     if not prefix:
         out["ok"] = False
         out["reason"] = "该来源没有前缀，无法按来源回收（不知道哪些节点是它导入的）"
@@ -1290,18 +1719,27 @@ def reclaim_source(db, source: "Source") -> dict:
     if not kernels:
         out["reason"] = "该来源没有同步记录（last_kernels 为空），没有可回收的节点"
         return out
+    siblings = load_sources(db) if db is not None else []
+    warned: list[str] = []
     for k in kernels:
         if cli_import_supported(k):
-            r = remove_via_cli(source, k)
+            r = remove_via_cli(source, k, siblings=siblings)
             out["kernels"][k] = r
-            if r.get("ok"):
-                out["count"] += int(r.get("deleted") or 0)
-            else:
-                out["manual"].append({
+            # 回收数按内核真实回报的 nodes_deleted 记（即便校验没通过，删掉的也该算）
+            out["count"] += int(r.get("deleted") or 0)
+            if not r.get("ok"):
+                entry = {
                     "kernel": k, "prefix": prefix,
-                    "why": f"内核拒绝按来源删除：{r.get('message') or '未知原因'}",
-                    "hint": (f"在 {k} 的客户端入口按来源 {prefix} 删除，"
-                             f"或删掉它导入的节点文件后重启该内核")})
+                    "why": f"内核没有按来源删掉节点：{r.get('reason') or r.get('message') or '未知原因'}",
+                    "hint": r.get("hint") or _manual_remove_hint(source, k, prefix),
+                    "source_ids": r.get("source_ids") or [],
+                }
+                out["kernels"][k]["why"] = entry["why"]
+                out["manual"].append(entry)
+                if r.get("verified") is False:
+                    warned.append(r.get("reason") or f"{k}: 节点数未回落基线")
+                if not out["reason"]:
+                    out["reason"] = f"{k}: {r.get('reason') or r.get('message') or ''}"
             continue
         if k in FRAGMENT_SUPPORT:
             n = _fragment_nodes(prefix)
@@ -1321,7 +1759,38 @@ def reclaim_source(db, source: "Source") -> dict:
         out["kernels"][k] = {"ok": False, "stage": "manual", "via": "none",
                              "deleted": 0, "message": entry["why"]}
         out["manual"].append(entry)
+        if not out["reason"]:
+            out["reason"] = f"{k}: {entry['why']}"
     out["ok"] = not out["manual"]
+    # ---- 回收后校验：客户端节点数有没有回落到导入前基线（RV263 ④ 的第 4 条）
+    measured = [kr for kr in out["kernels"].values()
+                if isinstance(kr, dict) and isinstance(kr.get("nodes_expected"), int)]
+    if measured:
+        befores = [kr.get("nodes_before") for kr in measured
+                   if isinstance(kr.get("nodes_before"), int)]
+        afters = [kr.get("nodes_after") for kr in measured
+                  if isinstance(kr.get("nodes_after"), int)]
+        out["nodes_before"] = sum(befores) if befores else None
+        # "期望回到的基线"：优先用导入前记下的真实基线，没有就退回"删前 - 删掉"
+        out["expected_baseline"] = sum(
+            int(kr["expected_baseline"]) if isinstance(kr.get("expected_baseline"), int)
+            else int(kr["nodes_expected"]) for kr in measured)
+        if len(afters) == len(measured):
+            out["nodes_after"] = sum(afters)
+            out["delta"] = out["nodes_after"] - out["expected_baseline"]
+        flags = [kr.get("verified") for kr in measured]
+        out["verified"] = (False if any(f is False for f in flags)
+                           else True if all(f is True for f in flags) else None)
+        if out["verified"] is False and out["ok"]:
+            out["ok"] = False
+            warned.append(
+                f"节点数没有回落基线：删除后客户端 {out['nodes_after']} 个，"
+                f"期望 {out['expected_baseline']} 个"
+                + (f"（差 {out['delta']}）" if out.get("delta") is not None else ""))
+    if warned:
+        out["warnings"] = warned
+        if not out["reason"]:
+            out["reason"] = "；".join(warned)
     return out
 
 
@@ -1595,7 +2064,8 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
 
             # ① 首选：内核自己的 kctl.sh（PCC 完全不碰它的配置文件）
             if cli_import_supported(k):
-                r = _apply_via_cli(src, k, content, ctype or "application/json")
+                r = _apply_via_cli(src, k, content, ctype or "application/json",
+                                   siblings=all_sources)
                 _append({**base_row, **r})
                 continue
 
@@ -1613,7 +2083,8 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
             #    预检不通过时 _apply_via_native_cli 会返回明确的拒绝原因，
             #    这里绝不猜路径、也不试图手工拼配置。
             if k in NATIVE_CLI_KERNELS:
-                r = _apply_via_native_cli(src, k, content, ctype or "application/json")
+                r = _apply_via_native_cli(src, k, content, ctype or "application/json",
+                                          siblings=all_sources)
                 _append({**base_row, **r})
                 continue
 

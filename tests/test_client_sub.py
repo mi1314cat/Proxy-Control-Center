@@ -703,7 +703,7 @@ class NativeCliRoutingTests(Base):
         self._save_source(srv)
         calls = []
 
-        def fake_native(source, kernel, content="", ctype="application/json"):
+        def fake_native(source, kernel, content="", ctype="application/json", **kw):
             calls.append((kernel, ctype))
             return {"ok": True, "stage": "done", "via": "native-cli",
                     "message": "经 mihomo 原生入口导入", "detail": {}}

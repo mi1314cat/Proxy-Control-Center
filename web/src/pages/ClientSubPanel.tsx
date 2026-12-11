@@ -16,6 +16,11 @@ interface Source {
   saved_at: number | null
   last_sync: number | null
   last_result: string
+  /** 内核里**真实登记**的 source id（按内核各一份）。内核撞名时会加成 `prefix-2`，
+   *  删除/回收都用它；空 = 还没回读过（老来源）。 */
+  kernel_source_id?: Record<string, string>
+  /** 首次导入前该内核的节点数（基线），回收后拿它判断有没有回落。 */
+  kernel_baseline?: Record<string, number>
 }
 
 /** 内核台账里的一条来源（只读；来自 sing-box 自己的 subscriptions.json + nodes/） */
@@ -184,11 +189,34 @@ export default function ClientSubPanel() {
   }
 
   const removeSource = async (id: string, lbl: string) => {
-    if (!confirm(`删除来源「${lbl || id}」？已写入该来源的配置片段不会自动删除。`)) return
+    if (!confirm(`删除来源「${lbl || id}」？删除时会先按来源回收它导入的节点（结果会显示出来）。`)) return
     setBusy(id)
     try {
-      await api.del(`/api/client/subscriptions/${id}`)
-      push('ok', '已删除来源')
+      // 回执口径：ok=true 才代表"来源删了 + 节点真的回收了"；否则后端给
+      // reason + manual[].hint（怎么在客户端里手工删），必须显示出来，
+      // 不能像以前那样不管返回什么都报"已删除来源"（假成功）。
+      const r = await api.del<{
+        ok: boolean; source_removed?: boolean; partial?: boolean; reclaimed: number
+        reason?: string
+        manual?: { kernel?: string; why?: string; hint?: string }[]
+        nodes_after?: number | null; expected_baseline?: number | null; delta?: number | null
+      }>(`/api/client/subscriptions/${id}`)
+      if (r.ok) {
+        push('ok', r.reclaimed > 0
+          ? `已删除来源，回收 ${r.reclaimed} 个节点`
+          : '已删除来源（没有需要回收的节点）')
+      } else {
+        const parts: string[] = [r.reason || '节点没有回收干净']
+        if (r.nodes_after != null || r.expected_baseline != null) {
+          parts.push(`客户端节点数 ${r.nodes_after ?? '?'}，期望回到基线 ${r.expected_baseline ?? '?'}`)
+        }
+        const hints = (r.manual ?? []).map((m, i) => {
+          const who = m.kernel || `通道 ${i + 1}`
+          return m.hint || m.why ? `${who}：${m.hint || m.why}` : ''
+        }).filter(Boolean)
+        if (hints.length) parts.push(hints.join(' / '))
+        push('warn', `来源已删除，但回收未完成：${parts.join('；')}`)
+      }
       await load()
     } catch (e) {
       push('err', e instanceof Error ? e.message : String(e))
@@ -342,6 +370,11 @@ export default function ClientSubPanel() {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[12.5px] font-medium">{s.label || s.id}</span>
                     {s.prefix && <span className="tag">前缀 {s.prefix}</span>}
+                    {Object.entries(s.kernel_source_id ?? {}).filter(([, v]) => !!v).map(([k, v]) => (
+                      <span key={k} className="tag" title="内核里真实登记的 source id（删除/回收用它）">
+                        {k} · {v}
+                      </span>
+                    ))}
                     {s.pin_sha256
                       ? <Badge tone="ok">已信任证书</Badge>
                       : <Badge tone="warn">证书未信任</Badge>}
