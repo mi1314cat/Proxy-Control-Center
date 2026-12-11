@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-11T13:11:25Z",
+  "generated_at": "2026-12-11T14:09:56Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -74,16 +74,16 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "0233d6547649e2e6538630b08e6f957ae42dfcde",
-      "commit_short": "0233d65",
-      "commit_date": "2026-12-11T01:29:42+08:00",
-      "commit_subject": "fix(install,run,domain,kernel): 修 R1 真机暴露的 6 个安装缺陷",
+      "commit": "6a7ff41af8d6a5c5d23bc9b9dfc4e13029a390f3",
+      "commit_short": "6a7ff41",
+      "commit_date": "2026-12-11T22:09:32+08:00",
+      "commit_subject": "fix(tunnel): 429 限流要认出来；探测失败不再重启正常隧道（R3）",
       "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
       "files": [
         {
           "path": "install.sh",
-          "bytes": 17459,
-          "sha256": "138eb0e9a077ec655fb5d548070ed7c381c6d790a1961635cf8870e12dfe30bf"
+          "bytes": 18447,
+          "sha256": "c0b91c592da9fb6db78370fcef2ed70f02fbe865008ba43890cdddea220ec9ee"
         },
         {
           "path": "kctl.sh",
@@ -132,8 +132,8 @@
         },
         {
           "path": "lib/tunnel.sh",
-          "bytes": 34785,
-          "sha256": "7707c64103b90b2e2b8d3c20abf45f3ac408d82e283a50f28808c77e98d6b47d"
+          "bytes": 37319,
+          "sha256": "0adef89612b88630261cea45b04dc27d9252998a00e2710819a0c75cfcc77b45"
         },
         {
           "path": "lib/tunnels.sh",
