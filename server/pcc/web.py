@@ -301,6 +301,19 @@ def serve_static(root: str, path: str, method: str,
     if os.path.isdir(full):
         full = util.safe_join(root, rel, "index.html")
     if not os.path.isfile(full):
+        # 升级兼容：安装时把上一版 dist 的 assets 整体留在 dist/assets.old/
+        # （只留 1 个旧版本，加上当前版共 2 版）。浏览器若还拿着旧 index.html，
+        # 它引用的 Dashboard-<旧hash>.js 会在这里命中旧版本，200 返回而不是 404。
+        # 命中不到就维持原来的 SPA fallback / 404 语义，绝不把不存在的资源
+        # 伪装成 index.html（那会让 <script type=module> 拿到 HTML 报语法错）。
+        if rel.startswith("assets/"):
+            try:
+                old = util.safe_join(root, "assets.old", rel[len("assets/"):])
+            except ValueError:
+                old = ""
+            if old and os.path.isfile(old):
+                return _file_response(old, rel, method, cache=True,
+                                      inject=inject, mount=mount)
         # SPA fallback: unknown non-asset path renders the app shell
         if "." not in posixpath.basename(rel):
             idx = os.path.join(root, "index.html")

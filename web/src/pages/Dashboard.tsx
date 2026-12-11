@@ -149,17 +149,9 @@ export default function Dashboard() {
    *  上面那个 15s 轮询仍然保留，作为"没有事件时"的兜底。 */
   useEffect(() => onCoresChanged(() => { void load() }), [load])
 
-  if (!data && !err) {
-    return <DashboardSkeleton />
-  }
-
   const isServer = role === 'server'
-  const r = data?.resources
-  const byKernel = new Map<string, DashboardCore>()
-  for (const c of data?.cores ?? []) byKernel.set(c.project_id, c)
-
-  const hy2 = byKernel.get(SINGLE_PROTOCOL)
-  /** 分类计数：后端 `core_counts`（total 来自清单）优先；老接口没有时用纯函数兜底。 */
+  /** 分类计数（**必须在任何早退之前**：hook 顺序不能随 data 变）。
+   *  后端 `core_counts`（total 来自清单）优先；老接口没有时用纯函数兜底。 */
   const counts = useMemo(() => {
     const api = data?.core_counts
     if (api?.kernel) return api
@@ -172,6 +164,16 @@ export default function Dashboard() {
       tunnel: { label: '隧道', ...fb.tunnel },
     }
   }, [data, isServer])
+
+  if (!data && !err) {
+    return <DashboardSkeleton />
+  }
+
+  const r = data?.resources
+  const byKernel = new Map<string, DashboardCore>()
+  for (const c of data?.cores ?? []) byKernel.set(c.project_id, c)
+
+  const hy2 = byKernel.get(SINGLE_PROTOCOL)
   const alerts = data?.alerts ?? []
   const errors = data?.recent_errors ?? []
 

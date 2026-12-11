@@ -1426,6 +1426,65 @@ write_env() {
   chown root:root "$ENVFILE" 2>/dev/null || true
 }
 
+# ---------------------------------------------------------------- web 静态产物
+# 「升级后登录白屏」的根因之一：dist 里的文件名带内容 hash，而旧的安装逻辑
+# `rm -rf $ROOT/web` 后整体重铺 —— 旧版 index.html（浏览器缓存/另一个标签页）
+# 仍会去请求 Dashboard-<旧hash>.js，命中 404，React.lazy 加载失败后整树卸载。
+#
+# 现在的策略（三选一里的 **assets.old/ + 静态路由兜底**，理由见下）：
+#   * 铺新版之前，把当前 web/ 整个暂存到临时目录；
+#   * 铺好新版后，把旧 dist/assets 原样放到 dist/assets.old/；
+#   * assets.old 每次升级整体替换 —— 只保留「当前版 + 上一版」共 2 个版本，
+#     不会无限膨胀，也不需要额外的版本清单/清理任务；
+#   * server/pcc/web.py 的 serve_static 在 assets/<file> 未命中时回退到
+#     assets.old/<file>，旧 hash 依然 200（immutable 缓存，文件名即指纹）。
+# 为什么不用「合并进 assets/」：那需要记录每个版本的文件集合才能在第 3 次
+# 升级时清掉最老一版，一旦清单损坏就会累积或误删；独立目录的边界更清楚。
+install_web_dist() { # [$1=源 dist 目录] [$2=安装根]
+  local src="${1:-${SRC_DIR:-}/web/dist}"
+  local root="${2:-${ROOT:-}}"
+  if [[ -z "$root" ]]; then
+    warn "install_web_dist: 没有安装根，跳过前端产物安装"
+    return 1
+  fi
+  if [[ ! -d "$src" ]]; then
+    # 没有新前端时保留现有 UI —— 铺空目录等于把能用的面板弄没
+    warn "未找到已构建前端（web/dist），保留现有 Web UI 不动"
+    return 0
+  fi
+
+  local stash="" rc=0
+  if [[ -d "$root/web" ]]; then
+    stash="$(mktemp -d "${TMPDIR:-/tmp}/pcc-web-dist.XXXXXX")" || stash=""
+    if [[ -n "$stash" ]]; then
+      cp -a "$root/web/." "$stash/" 2>/dev/null || true
+    else
+      warn "无法创建临时目录，本次不保留旧版前端资源"
+    fi
+  fi
+
+  rm -rf "$root/web"
+  mkdir -p "$root/web"
+  if ! cp -a "$src" "$root/web/dist" 2>/dev/null; then
+    rc=1
+    rm -rf "$root/web"
+    if [[ -n "$stash" ]]; then
+      cp -a "$stash/." "$root/web/" 2>/dev/null || true
+      warn "复制前端产物失败，已恢复上一版前端"
+    else
+      warn "复制前端产物失败"
+    fi
+  elif [[ -n "$stash" && -d "$stash/dist/assets" ]]; then
+    # 只留最近一个旧版本：先删掉上一次的 assets.old 再整体放入
+    rm -rf "$root/web/dist/assets.old"
+    mkdir -p "$root/web/dist/assets.old"
+    cp -a "$stash/dist/assets/." "$root/web/dist/assets.old/" 2>/dev/null || true
+    info "已保留上一版前端资源：web/dist/assets.old（旧页面缓存仍可加载）"
+  fi
+  [[ -n "$stash" ]] && rm -rf "$stash"
+  return "$rc"
+}
+
 # ---------------------------------------------------------------- kctl 分发
 # 四内核的 kctl.sh 是 PCC 的 Core CLI 适配层，必须**留在内核安装根**上让
 # kernelcli 按路径找到。但内核自己的安装器不保证下发（hysteria2 完全不下发），
@@ -1553,14 +1612,11 @@ install_role() {
 
   install_log_phase_begin "copy_files"
   info "复制程序文件到 $ROOT"
-  rm -rf "$ROOT/server" "$ROOT/web"
+  rm -rf "$ROOT/server"
   cp -a "$SRC_DIR/server" "$ROOT/server"
   cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || mkdir -p "$ROOT/manifests"
-  if [[ -d "$SRC_DIR/web/dist" ]]; then
-    mkdir -p "$ROOT/web"; cp -a "$SRC_DIR/web/dist" "$ROOT/web/dist"
-  else
-    warn "未找到已构建前端（web/dist），Web UI 将不可用"
-  fi
+  # 前端产物单独处理：保留上一版 assets（升级后旧缓存仍能加载，见 install_web_dist）
+  install_web_dist "$SRC_DIR/web/dist" "$ROOT"
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
   # 把安装器自己也放到安装根：`proxyctl status|diag` 会调 `install.sh --mode ...`，
   # 必须用**本机这一份**，不能去 GitHub 拉 main（离线/版本不一致都会出事）。
@@ -1957,13 +2013,14 @@ update_role() {
   install_log_phase_end "backup_config"
 
   install_log_phase_begin "copy_files"
-  rm -rf "$ROOT/server" "$ROOT/web"
+  rm -rf "$ROOT/server"
   cp -a "$SRC_DIR/server" "$ROOT/server"
   # ★ 必须先删再拷：cp -a src dst 在 dst 存在时会变成 dst/src，
   #   导致 manifest 更新永远不生效（实测：协议清单一直停在旧版本）。
   rm -rf "$ROOT/manifests"
   cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || true
-  [[ -d "$SRC_DIR/web/dist" ]] && { mkdir -p "$ROOT/web"; cp -a "$SRC_DIR/web/dist" "$ROOT/web/dist"; }
+  # 前端产物单独处理：保留上一版 assets（升级后旧缓存仍能加载，见 install_web_dist）
+  install_web_dist "$SRC_DIR/web/dist" "$ROOT"
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
   # 把安装器自己也放到安装根：`proxyctl status|diag` 会调 `install.sh --mode ...`，
   # 必须用**本机这一份**，不能去 GitHub 拉 main（离线/版本不一致都会出事）。
