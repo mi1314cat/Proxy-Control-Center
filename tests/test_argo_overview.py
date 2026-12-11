@@ -351,5 +351,58 @@ class UnitStateTruthTests(unittest.TestCase):
                              "门控口径保持旧行为（正在 activating 的服务算 active），只改展示口径")
 
 
+
+
+class OriginCheckTests(unittest.TestCase):
+    """回源端口 vs 伪装页端口：错位必须**说出来**（否则公网 502 没法解释）。
+
+    2026-12-12 真机事故：landing 因为一次临时占用回退到 18081 并把设置也改成 18081，
+    Argo 仍指向 18080 → 公网域名持续 502，而 argo 自己的 status/tunnels 全部"正常"。
+    """
+
+    def _fake_landing(self, running, port):
+        from unittest import mock
+        from pcc import landing as lm
+        return mock.patch.object(lm, "status", return_value={"running": running, "port": port})
+
+    def test_mismatch_is_reported_with_actionable_note(self):
+        from pcc import api_argo
+        with self._fake_landing(True, 18081):
+            out = api_argo._origin_check([{"origin": {"port": 18080}}])
+        self.assertTrue(out["mismatch"], "18081 在跑而 origin 是 18080，必须判为错位")
+        self.assertIn("18081", out["note"])
+        self.assertIn("18080", out["note"])
+
+    def test_nothing_listening_is_reported(self):
+        from pcc import api_argo
+        with self._fake_landing(False, None):
+            out = api_argo._origin_check([{"origin": {"port": 18080}}])
+        self.assertFalse(out["listening"])
+        self.assertFalse(out["mismatch"])
+        self.assertIn("502", out["note"])
+
+    def test_no_origin_port_is_not_guessed(self):
+        from pcc import api_argo
+        out = api_argo._origin_check([{}])
+        self.assertIsNone(out["origin_port"])
+        self.assertEqual(out["note"], "隧道没有报回源端口")
+
+
+class LandingFallbackPersistTests(unittest.TestCase):
+    """端口**回退不落盘**：一次临时占用不许把 landing 永久挪走（会让 Argo 静默 502）。"""
+
+    def test_fallback_is_guarded_before_persist(self):
+        import inspect
+        from pcc import landing
+        src = inspect.getsource(landing.start)
+        self.assertIn("if not fallback_used:", src,
+                      "回写端口必须被 'if not fallback_used' 守住")
+        # 落盘那一行必须**缩进**在这个 if 里面（也就是被守卫）
+        idx = src.index("if not fallback_used:")
+        seg = src[idx:idx + 120]
+        self.assertIn("_write_setting(SETTING_PORT", seg,
+                      "写回端口要在这个守卫里面")
+
+
 if __name__ == "__main__":
     unittest.main()

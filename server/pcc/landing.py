@@ -1252,8 +1252,14 @@ def start(db, port: int | None = None) -> dict:
                       "fallback_used": fallback_used,
                       "occupied_by": occupied if fallback_used else None,
                       "port_source": source}
-        # 用户要求：成功后把**实际端口**写回设置（下次启动直接粘在能用的口上）
-        _write_setting(SETTING_PORT, str(_port))
+        # 端口回写**只在没有回退时**做。
+        # 为什么改（2026-12-12 真机事故）：以前"成功后把实际端口写回设置"，本意是
+        # "下次粘在能用的口上"；但 landing 的回源口是 Argo 的 ORIGIN_PORT（默认 18080），
+        # 一旦因为**一次临时占用**回退到 18081 并把设置改成 18081，就永久错位 ——
+        # Argo 还指向 18080，于是公网域名 502，而面板上一切显示"正常"。
+        # 现在：回退不落盘（只在 idle/status 里报告 fallback_used），首选端口保持稳定。
+        if not fallback_used:
+            _write_setting(SETTING_PORT, str(_port))
         _write_setting(SETTING_AUTOSTART, "1")
         out = {"ok": True, "running": True, "started": True,
                "already_running": False, "port": _port,

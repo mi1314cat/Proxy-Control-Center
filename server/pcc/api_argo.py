@@ -158,6 +158,53 @@ def _collect_install(ver: dict, kctl_path: str) -> dict:
     return block
 
 
+def _origin_check(tunnels: list) -> dict:
+    """Argo 的回源端口 vs 本机 landing（伪装页）实际监听的端口。
+
+    为什么要有这一块（2026-12-12 真机事故）：landing 的回源口就是 Argo 的 ORIGIN_PORT
+    （默认 127.0.0.1:18080）。两者一旦错位，公网域名会**一直 502**，而 argo 的
+    `tunnels`/`status` 全部显示正常 —— 用户只能看到"域名打不开"。这一块把错位**说出来**。
+    """
+    from . import landing as landing_mod
+    origin_port = None
+    for t in tunnels or []:
+        origin = t.get("origin") or {}
+        if origin.get("port"):
+            origin_port = int(origin["port"])
+            break
+    out: dict = {"origin_port": origin_port, "listening": False,
+                 "landing_running": False, "landing_port": None,
+                 "mismatch": False, "note": ""}
+    if origin_port is None:
+        out["note"] = "隧道没有报回源端口"
+        return out
+    try:
+        st = landing_mod.status(None)
+        out["landing_running"] = bool(st.get("running"))
+        out["landing_port"] = st.get("port")
+    except Exception:  # noqa: BLE001 - 读不到 landing 就只报"不知道"
+        pass
+    try:
+        import socket
+        with socket.socket() as sk:
+            sk.settimeout(0.4)
+            out["listening"] = sk.connect_ex(("127.0.0.1", origin_port)) == 0
+    except OSError:
+        out["listening"] = False
+    if not out["listening"]:
+        if out["landing_running"] and out["landing_port"] not in (None, origin_port):
+            out["mismatch"] = True
+            out["note"] = (f"伪装页在 {out['landing_port']} 上跑，而 Argo 回源指向 "
+                           f"{origin_port} —— 所以公网域名会 502。把伪装页换到 {origin_port}，"
+                           f"或把 Argo 的 origin 指到 {out['landing_port']}")
+        else:
+            out["note"] = (f"Argo 回源端口 {origin_port} 上没有服务在听 → 公网域名会 502；"
+                           f"先在「设置 → 伪装页」把它启动起来")
+    elif out["mismatch"]:
+        out["note"] = "回源端口与伪装页端口不一致"
+    return out
+
+
 def _collect_tunnels(doc: dict) -> tuple[list, dict]:
     """② 隧道列表：`kctl tunnels list --json` 的 `data.tunnels` **原样**返回。"""
     if not doc.get("ok"):
@@ -258,6 +305,7 @@ def overview(*, force: bool = False) -> dict:
         "install": install,
         "tunnels": tunnels,
         "tunnels_meta": tunnels_meta,
+        "origin_check": _origin_check(tunnels),
         "links": links,
         "links_meta": links_meta,
         "journal": journal,

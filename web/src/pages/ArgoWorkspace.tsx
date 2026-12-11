@@ -96,6 +96,14 @@ interface ArgoOverview {
     commands?: Record<string, { supported?: boolean; reason?: string }>
     notes?: string[]
   }
+  origin_check?: {
+    origin_port: number | null
+    listening: boolean
+    landing_running: boolean
+    landing_port: number | null
+    mismatch: boolean
+    note: string
+  }
   cached?: boolean
   cache_age?: number
 }
@@ -352,6 +360,16 @@ export default function ArgoWorkspace() {
 
       {err && (
         <div className="tone-danger tone-panel rounded-lg border px-3 py-2 text-[12px]">{err}</div>
+      )}
+
+      {/* 回源端口自检：Argo 把公网流量导到 origin_port，那个口上没人听就是 502。
+          用户视角最痛的就是"域名打不开但哪里都显示正常"，所以这条放在最上面。 */}
+      {ov?.origin_check && !ov.origin_check.listening && (
+        <div className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[12px]">
+          <b>隧道回源没接通：</b>{ov.origin_check.note}
+          <span className="text-faint">（回源端口 {ov.origin_check.origin_port ?? '—'}；
+            伪装页 {ov.origin_check.landing_running ? `${ov.origin_check.landing_port} 上在跑` : '未启动'}）</span>
+        </div>
       )}
 
       {/* ============================================================ ① 安装与版本 */}
