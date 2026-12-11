@@ -61,7 +61,13 @@ def _inbound_of(conn: dict) -> str:
 
 def mihomo_snapshot(include_connections: bool = True) -> dict:
     """mihomo 的实时快照：总量、内存、按入口聚合、以及活跃连接数。"""
+    # 粒度与另三个内核用同一套说法（mihomo 的 metadata.inboundName 能归到入口，
+    # 所以是 per-inbound）；不然四行并排时只有它没有粒度标签，用户会以为"它不权威"。
     out: dict = {"kernel": "mihomo", "supported": True,
+                 "granularity": "per-inbound",
+                 "scope": "按入口可归因（能看到每个节点的量）",
+                 "format": "mihomo-rest",
+                 "disable_action": None,
                  "source": "external-controller(127.0.0.1:9090)"}
     try:
         ver = _get("/version")

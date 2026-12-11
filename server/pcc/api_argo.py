@@ -124,14 +124,30 @@ def _collect_install(ver: dict, kctl_path: str) -> dict:
         },
         "reason": "",
     })
-    # 单元状态：systemd 的事实（argo 自己的 status 里也有 unit_state，但那是
+    # 单元状态：systemd 的**原始**事实（argo 自己的 status 里也有 unit_state，但那是
     # 隧道作用域；这里要的是"这台机器上这个单元现在怎么样"）。
+    #
+    # 必须用 `systemd_state_raw`：`systemd_state` 会把 activating 折成 active，
+    # 而 `Restart=always` 的单元在崩溃重启循环里报的正是 `activating (auto-restart)`
+    # —— 折叠后页面写"运行中"，实际在反复失败（2026-12-12 实测：reconnects 持续上涨）。
     try:
-        block["unit_state"] = readers.systemd_state(unit) or None
+        block["unit_state"] = readers.systemd_state_raw(unit) or None
+        block["unit_substate"] = readers.systemd_substate(unit) or None
     except Exception:  # noqa: BLE001 —— 判不了就留 None，不编一个状态
         block["unit_state"] = None
+        block["unit_substate"] = None
+    # 给 UI 一句人话：单元在重启循环里时，别让用户以为"运行中"
+    if block.get("unit_state") == "activating":
+        block["unit_state_note"] = ("单元正在启动/自动重启（Restart=always 的失败重试也会显示成这个），"
+                                    "配合「重连次数持续上涨」判断是不是在崩溃循环")
+    elif block.get("unit_state") == "failed":
+        block["unit_state_note"] = "单元已失败（failed）：需要看日志定位，点「日志」"
+    elif block.get("unit_state") == "active" and block.get("unit_substate") == "auto-restart":
+        block["unit_state_note"] = "单元在自动重启循环里"
+    else:
+        block["unit_state_note"] = ""
     try:
-        tstate = readers.systemd_state(HEALTH_TIMER_UNIT) or None
+        tstate = readers.systemd_state_raw(HEALTH_TIMER_UNIT) or None
         block["health_timer"] = {
             "unit": HEALTH_TIMER_UNIT, "state": tstate,
             "enabled": readers.systemd_enabled(HEALTH_TIMER_UNIT),

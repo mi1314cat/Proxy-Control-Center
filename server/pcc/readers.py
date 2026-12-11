@@ -81,6 +81,36 @@ def run(argv: list[str], timeout: int = 6) -> tuple[int, str]:
         return 1, str(e)
 
 
+def systemd_state_raw(unit: str) -> str:
+    """systemd 的**原始** ActiveState（不折叠）。
+
+    为什么需要它：`systemd_state()` 会把 `activating` 折成 `active`、`deactivating` 折成
+    `inactive`（对"服务起没起"的门控是有意义的：正在 activating 的服务马上就好）。
+    但**拿来显示就是撒谎**：`Restart=always` 的单元在崩溃重启循环里，systemd 报的正是
+    `activating (auto-restart)`，折叠后页面会写"运行中"，而它其实在反复失败
+    （2026-12-12 Argo 实测：reconnects 每分钟都在涨、单元一直是 activating）。
+    所以"展示口径"必须用这个不折叠的版本，门控口径继续用 `systemd_state`。
+    """
+    if not unit:
+        return ""
+    code, out = run([_systemctl_cmd(), "is-active", unit], timeout=4)
+    text = (out or "").strip()
+    if "not been booted with systemd" in text or "Failed to connect to bus" in text:
+        return "n/a"
+    state = text.splitlines()[0].strip() if text else ""
+    if not state or code == 127:
+        return "n/a"
+    return state[:32]
+
+
+def systemd_substate(unit: str) -> str:
+    """SubState（running/exited/auto-restart/dead/failed…），用来区分"在跑"和"在重启"。"""
+    if not unit:
+        return ""
+    _code, out = run([_systemctl_cmd(), "show", unit, "-p", "SubState", "--value"], timeout=4)
+    return ((out or "").strip().splitlines() or [""])[0].strip()[:32]
+
+
 def systemd_state(unit: str) -> str:
     if not unit:
         return ""

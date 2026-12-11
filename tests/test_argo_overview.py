@@ -314,5 +314,42 @@ class RegistrationTests(ArgoFake):
         self.assertFalse(handler(_FakeReq({"fresh": "1"}))["cached"])
 
 
+class UnitStateTruthTests(unittest.TestCase):
+    """单元状态必须报**原始** systemd 态，不许把 activating 折成 active。
+
+    2026-12-12 实测：Argo 的 `Restart=always` 单元在崩溃重启循环里报的是
+    `activating (auto-restart)`，而旧的 `readers.systemd_state()` 会折成 `active`，
+    页面于是写"运行中"—— 用户在面板上根本看不出隧道在反复失败。
+    """
+
+    def test_activating_is_not_flattened_to_active(self):
+        from unittest import mock
+        from pcc import api_argo, readers
+
+        def fake_run(argv, timeout=4):
+            if "is-active" in argv:
+                return 0, "activating\n"
+            return 0, "auto-restart\n"
+
+        # kctl 路径要给一个**真实存在**的文件：`_collect_install` 在"没装"时会提前返回，
+        # 压根走不到 systemd 那一段（第一版测试就是踩了这个，断言拿到 None）。
+        ver = {"ok": True, "data": {"unit": "argo-tunnel.service", "version": "0.2.0"}}
+        with mock.patch.object(readers, "run", side_effect=fake_run):
+            block = api_argo._collect_install(ver, "/bin/sh")
+        self.assertNotEqual(block.get("unit_state"), "active",
+                            "activating 不许被折成 active（那是撒谎）")
+        self.assertEqual(block.get("unit_state"), "activating")
+        self.assertIn("重启", (block.get("unit_state_note") or ""))
+        self.assertEqual(block.get("unit_substate"), "auto-restart")
+
+    def test_helper_raw_keeps_activating(self):
+        from unittest import mock
+        from pcc import readers
+        with mock.patch.object(readers, "run", side_effect=lambda a, timeout=4: (0, "activating\n")):
+            self.assertEqual(readers.systemd_state_raw("x.service"), "activating")
+            self.assertEqual(readers.systemd_state("x.service"), "active",
+                             "门控口径保持旧行为（正在 activating 的服务算 active），只改展示口径")
+
+
 if __name__ == "__main__":
     unittest.main()
