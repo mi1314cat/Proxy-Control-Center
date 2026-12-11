@@ -1,7 +1,9 @@
 """Projects, dashboard, cores, nodes, shares, backups, diagnostics."""
 from __future__ import annotations
 
-from . import actions as actions_mod, activity, lan, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
+import os
+
+from . import actions as actions_mod, categories, activity, lan, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -85,9 +87,14 @@ def register(router, ctx: Ctx) -> None:
         for c in ctx.db.q("SELECT * FROM cores WHERE host_id=? ORDER BY project_id, role",
                           (hid,)):
             st = (c["service_status"] or "").lower()
+            row_cat = categories.of_project(ctx.reg, c["project_id"])
             cores_out.append({
                 "project_id": c["project_id"],
                 "role": c["role"],
+                # 组件分类（显式）：内核 / 共享服务 / 隧道。仪表盘按它分块统计，
+                # 不再把隧道和服务一起算进"内核"。
+                "category": row_cat,
+                "category_label": categories.label(row_cat),
                 "installed": bool(c["installed"]),
                 # 隧道项目（argo）的当前域名；四内核为空。字段始终存在，
                 # 前端不必为了 argo 再走一次额外的请求。
@@ -105,7 +112,9 @@ def register(router, ctx: Ctx) -> None:
             # 也不会拉起它），把它们按 critical 报警会天天误报。它们的状态在
             # `/api/tunnel/status` 与各自的卡片里如实展示。
             proj = ctx.reg.project(c["project_id"])
-            kernel_project = proj is not None and proj.kind == "kernel"
+            kernel_project = (categories.normalize(getattr(proj, "category", None),
+                                                   getattr(proj, "kind", None))
+                              == categories.CATEGORY_KERNEL)
             if (kernel_project and c["installed"] and st
                     and st not in ("active", "running", "enabled", "n/a", "-")):
                 alerts.append({
@@ -164,6 +173,9 @@ def register(router, ctx: Ctx) -> None:
                 "uptime": snap.get("uptime"),
             },
             "cores": cores_out,
+            # 分开写：内核 N / 共享服务 M / 隧道 K（total 来自清单，installed/running
+            # 来自本机快照）。前端统计卡直接读它，**不再自己合并成一个数**。
+            "core_counts": categories.summarize(ctx.reg, cores_out, role.current()),
             "share_service": share,
             "alerts": alerts,
             "recent_errors": recent_errors,
@@ -203,26 +215,37 @@ def register(router, ctx: Ctx) -> None:
         host_rows = {h["id"]: h for h in ctx.db.q("SELECT * FROM hosts")}
         out = []
         for r in rows:
-            d = _core_public(r)
+            d = _core_public(r, ctx.reg)
             host = host_rows.get(r["host_id"])
             d["host_name"] = host["name"] if host else None
             d["online"] = util.host_reachable(host)[0] if host else False
             out.append(d)
-        return {"cores": out}
+        # 每条行都带 category/category_label；这里的 counts 只是**返回行**的分组计数
+        # （带了 host_id 参数时就是该主机的 4/1/1）。要看"本机全部组件"用 /api/dashboard
+        # 的 core_counts —— 它按清单算 total，没扫描时也不会变成 0。
+        counts = {cat: 0 for cat in categories.CATEGORIES}
+        for d in out:
+            cat = str(d.get("category") or "")
+            if cat in counts:
+                counts[cat] += 1
+        return {"cores": out, "counts": counts, "kernel_count": counts["kernel"]}
 
     @router.get("/api/hosts/{host_id}/cores")
     def host_cores(req: Request, host_id: str):
         ctx.host_or_404(host_id)
         rows = ctx.db.q("SELECT * FROM cores WHERE host_id=? ORDER BY project_id, role",
                         (host_id,))
-        return {"cores": [_core_public(r) for r in rows]}
+        return {"cores": [_core_public(r, ctx.reg) for r in rows]}
 
     # ================================================================== nodes
     @router.get("/api/nodes")
     def list_nodes(req: Request):
         # 节点只属于四个代理内核，且面板只管服务端；
         # 分享服务不是内核、没有节点，绝不出现在这里。
-        kernels = tuple(p.id for p in ctx.reg.projects() if p.kind == "kernel") or ("",)
+        kernels = tuple(p.id for p in ctx.reg.projects()
+                        if categories.normalize(getattr(p, "category", None),
+                                                getattr(p, "kind", None))
+                        == categories.CATEGORY_KERNEL) or ("",)
         where, args = [], []
         where.append("n.project_id IN (" + ",".join("?" for _ in kernels) + ")")
         args.extend(kernels)
@@ -243,7 +266,21 @@ def register(router, ctx: Ctx) -> None:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY h.name, n.project_id, n.role, n.name LIMIT ?"
         args.append(min(req.q_int("limit", 500), 2000))
-        return {"nodes": [to_dict(r) for r in ctx.db.q(sql, args)]}
+        rows = [to_dict(r) for r in ctx.db.q(sql, args)]
+        # 每个节点带一份"这里删不删得掉"的判定（审计 ❌-2 / P0-3）：
+        #   * delete_available —— 有可用的非交互入口（点删除会建任务）；
+        #   * native_delete    —— 没有的话，原生菜单（需终端）动作 id + 按钮文案。
+        # 按 (project, role) 缓存：同一页 45 个节点只算一次，不逐行跑 kctl。
+        views: dict[tuple[str, str], dict] = {}
+        for d in rows:
+            key = (str(d.get("project_id") or ""), str(d.get("role") or ""))
+            if key not in views:
+                views[key] = node_delete_view(ctx, key[0], key[1])
+            view = views[key]
+            d["delete_available"] = bool(view.get("available"))
+            d["delete_reason"] = "" if view.get("available") else str(view.get("reason") or "")
+            d["native_delete"] = view.get("native")
+        return {"nodes": rows}
 
     @router.get("/api/nodes/{node_id}")
     def get_node(req: Request, node_id: str):
@@ -254,15 +291,20 @@ def register(router, ctx: Ctx) -> None:
         d["shares"] = [to_dict(s) for s in ctx.db.q(
             "SELECT * FROM shares WHERE host_id=? AND node_id=?",
             (d["host_id"], d["node_key"]))]
-        # `delete` 只说"这个节点现在真的能删"：有非交互入口且内核能力满足。
-        # 只有 pty 菜单的内核（如 hysteria2）如实报 False，前端据此显示原因，
-        # 而不是让用户点一下再收到一个必然失败的任务。
-        _del_act, _del_why = _pick_node_delete(ctx, d["project_id"], d["role"])
+        # `delete` 只说"这个节点现在真的能删"：有非交互入口且能力/文件自检通过。
+        # 只有 pty 菜单的内核（如 hysteria2 / sing-box）如实报 False，并且给出
+        # `native_delete` —— 前端据此把按钮换成「打开原生菜单删除（需终端）」，
+        # 而不是让用户点一下再收到一个必然失败的任务（审计 ❌-2 / P0-3）。
+        _view = node_delete_view(ctx, d["project_id"], d["role"],
+                                 name=str(d.get("name") or d.get("node_key") or ""))
         d["capabilities"] = {
             "edit": False,  # real edits must go through the original project
-            "delete": _del_act is not None,
-            "delete_reason": ("" if _del_act is not None
-                              else NODE_DELETE_NO_ENTRY + (f"（{_del_why}）" if _del_why else "")),
+            "delete": bool(_view.get("available")),
+            "delete_reason": ("" if _view.get("available")
+                              else str(_view.get("reason") or NODE_DELETE_NO_ENTRY)),
+            "native_delete": _view.get("native"),
+            "delete_backend": _view.get("backend") or "task",
+            "delete_preflight": _view.get("preflight"),
             "share": bool(_action_for(ctx, d["project_id"], d["role"], "share.create")),
         }
         return d
@@ -400,6 +442,73 @@ def register(router, ctx: Ctx) -> None:
         refresh = (req.q("refresh") or "") in ("1", "true", "yes")
         return {"kernels": kernelcli.status_all(refresh=refresh),
                 "schema_supported": kernelcli.SCHEMA_SUPPORTED}
+
+    # ================================================================== kctl 根设置项
+    @router.get("/api/kernels/roots", auth="admin")
+    def kernel_roots(req: Request):
+        """kctl 根路径的**显式设置项** + 本机实际发现结果（审计 P0-3）。
+
+        每个内核一行：`setting`（设置项里的值，空=没设）、`root`/`source`/`valid`
+        （`kctlroot` 现算的实际发现）。安装动作会把实际落点写进设置项，用户也可以
+        在这里显式指定（改完立即生效，不用重启 PCC）。
+        """
+        from . import kernelcli, kctlroot, rootprefs
+        try:
+            stored = rootprefs.all()
+        except Exception:  # noqa: BLE001
+            stored = {}
+        rows = []
+        for pid in kernelcli.PROJECTS:
+            info: dict = {}
+            if pid in kctlroot.PROJECTS:
+                try:
+                    info = kctlroot.root_of(pid)
+                except Exception:  # noqa: BLE001
+                    info = {}
+            rows.append({
+                "project_id": pid,
+                "kctl": kernelcli.find_kctl(pid),
+                "setting": str(stored.get(pid) or ""),
+                "root": str(info.get("root") or ""),
+                "source": str(info.get("source") or ""),
+                "valid": info.get("valid"),
+            })
+        return {"roots": rows, "settings_file": "kctl-roots.json"}
+
+    @router.post("/api/kernels/roots", auth="admin")
+    def set_kernel_root(req: Request):
+        """写入/清除某个内核的 kctl 根（`{project_id, root}`；root 空串=清除）。
+
+        只接受**绝对路径且真实存在的目录**：填错了只会让 kctl 更难找根。写入后清空
+        能力/发现缓存，下一次调用立刻按新根走（不用重启）。
+        """
+        from . import kernelcli, kctlroot, rootprefs
+        body = req.json({}) or {}
+        pid = str(body.get("project_id") or "").strip()
+        if pid not in kernelcli.PROJECTS:
+            raise bad_request("project_id 必须是 " + "|".join(kernelcli.PROJECTS))
+        raw = str(body.get("root") or "").strip()
+        root = ""
+        if raw:
+            root = os.path.abspath(os.path.expanduser(raw))
+            if not os.path.isdir(root):
+                raise bad_request(f"根目录不存在：{root}（请填该内核的真实安装目录）")
+        try:
+            rootprefs.set(pid, root)
+        except Exception as e:  # noqa: BLE001
+            raise ApiError(500, "settings_write_failed",
+                           f"写设置项失败：{type(e).__name__}: {e}")
+        kernelcli.invalidate(pid)
+        try:
+            kctlroot.invalidate()
+        except Exception:  # noqa: BLE001
+            pass
+        ctx.db.audit(req.ctx["user"]["username"], "kctl.root.set", target=pid,
+                     ip=req.client_ip, detail={"root": root})
+        return {"ok": True, "project_id": pid, "root": root,
+                "kctl": kernelcli.find_kctl(pid),
+                "note": ("已清除" if not root
+                         else "已写入；kctl 调用会把它作为安装根注入")}
 
     # ================================================================== 简单操作（直连）
     @router.post("/api/kernels/{project_id}/service", auth="admin")
@@ -720,8 +829,13 @@ def _require_capability(cap: str) -> None:
     role_mod.require_capability(cap)
 
 
-def _core_public(row) -> dict:
+def _core_public(row, reg=None) -> dict:
     d = to_dict(row)
+    # 组件分类：真源在清单（`project.category`），这里只转述。不传 reg 时按
+    # categories.FALLBACK_BY_PROJECT 兜底（单测直接喂一行也能判对）。
+    row_cat = categories.of_project(reg, d.get("project_id"))
+    d["category"] = row_cat
+    d["category_label"] = categories.label(row_cat)
     d["installed"] = bool(d.get("installed"))
     d["config_valid"] = (None if d.get("config_valid") is None
                          else bool(d.get("config_valid")))
@@ -770,8 +884,17 @@ HY2_DELETE_BACKEND = "hy2-client-api"
 
 #: 没有非交互删除入口时的**用户能看懂**的一句话。
 #: 说清"哪里不行、去哪能做"，不出现 pty / exec.kind / kctl 这类内部词。
+#:
+#: 说明（2026-12-11 审计 P0-1/P0-3）：括号里保留"缺 conf/node.sh"是**历史口径的
+#: 兼容**（xray 的 409 文案一直这么写，前端与测试都按它断言）；真实缺失由调用方
+#: 追加的"自检："结论说清 —— mihomo 缺的是 `src/` 而不是 `conf/node.sh`，只信
+#: 这一句会误判。按钮文案统一用 `NATIVE_DELETE_LABEL`（打开原生菜单删除（需终端））。
 NODE_DELETE_NO_ENTRY = ("该内核没有非交互删除入口（缺 conf/node.sh），这里删不了："
-                        "请改用「删除节点（原生菜单·应急）」在控制台里执行")
+                        "请改用「打开原生菜单删除（需终端）」在控制台里执行")
+
+#: 不带括号的版本（给"原因已经足够具体"的调用方用，避免两句话互相打架）。
+NODE_DELETE_NO_ENTRY_WITHOUT_NAME = ("该内核没有非交互删除入口，这里删不了："
+                                     "请改用「打开原生菜单删除（需终端）」在控制台里执行")
 
 
 def _node_delete_family(proj, role: str | None):
@@ -831,6 +954,87 @@ def _pick_node_delete(ctx: Ctx, project_id: str | None, role: str | None):
     if has_pty:
         return None, "清单里只登记了交互式菜单入口，任务队列跑不了"
     return None, "清单里没有登记删节点动作"
+
+
+def _native_delete_action(ctx: Ctx, project_id: str | None, role: str | None):
+    """该内核在网页终端里**真的存在**的 pty 删节点动作（没有返回 None）。
+
+    审计 ❌-2 的修法：sing-box 的 kctl 根本没有 `server node remove`，原生删除
+    入口是菜单里的 `conf/vless.sh del`（本安装连 conf/ 都没有）。PCC 不再假装有
+    非交互删除，而是把按钮改成「打开原生菜单删除（需终端）」—— 按清单里登记的
+    pty 动作走控制台，不建必然失败的任务。
+    """
+    proj = ctx.reg.project(project_id) if project_id else None
+    if proj is None:
+        return None
+    for act in proj.actions():
+        if not str(act.id or "").startswith(NODE_DELETE_CONFIRM):
+            continue
+        if role and act.role not in ("any", role):
+            continue
+        if str((getattr(act, "exec", {}) or {}).get("kind") or "") == "pty":
+            return act
+    return None
+
+
+#: 原生菜单删除按钮的文案（后端与前端共用这一句，避免两处漂移）
+NATIVE_DELETE_LABEL = "打开原生菜单删除（需终端）"
+
+
+def node_delete_view(ctx: Ctx, project_id: str | None, role: str | None,
+                     name: str = "") -> dict:
+    """**一个节点现在到底能不能在这里删** + 不能删时该去哪。
+
+    三态（前端按它决定按钮，而不是按内核名猜）：
+
+      * `available=True`  —— 有非交互入口且能力/文件自检通过，点删除会建任务；
+      * `available=False` + `native` —— 没有非交互入口，但有原生菜单可删；
+      * `available=False` + 无 `native` —— 两条路都没有，如实说原因。
+
+    `name` 给定时额外做**按节点**的文件判据（mihomo 的删除脚本按协议不同）。
+    """
+    pid = str(project_id or "")
+    native_act = _native_delete_action(ctx, pid, role)
+    native = ({"action_id": native_act.id, "label": NATIVE_DELETE_LABEL,
+               "title": native_act.title}
+              if native_act is not None else None)
+    out = {"available": False, "reason": "", "native": native,
+           "backend": "task", "preflight": None}
+    # hysteria2：清单里只有 pty，但它有自己的非交互旁路（kctl server node.delete）
+    if pid == "hysteria2":
+        ok, why = _hy2_delete_availability()
+        if ok:
+            return {**out, "available": True, "backend": HY2_DELETE_BACKEND}
+        act, reason = _pick_node_delete(ctx, pid, role)
+        if act is not None:
+            return {**out, "available": True}
+        out["reason"] = (NODE_DELETE_NO_ENTRY_WITHOUT_NAME
+                         + (f"（{why or reason}）" if (why or reason) else ""))
+        return out
+    act, why = _pick_node_delete(ctx, pid, role)
+    if act is None:
+        out["reason"] = NODE_DELETE_NO_ENTRY_WITHOUT_NAME + (f"（{why}）" if why else "")
+        return out
+    # 派发前的真命令 / 文件自检：能力表说 supported ≠ 现在删得掉（审计 ❌-1）。
+    verdict = {}
+    try:
+        from . import preflight
+        if preflight.has_kctl(pid):
+            verdict = preflight.check(pid, "server.node.remove", name=name, probe=False)
+        else:
+            verdict = {"usable": True, "reason": ""}   # 没有 kctl：能力闸门已经拦了
+    except Exception as e:  # noqa: BLE001 —— 自检异常按不可用处理（宁可不派）
+        verdict = {"usable": False, "reason": f"自检异常：{type(e).__name__}: {e}"}
+    out["preflight"] = {"usable": bool(verdict.get("usable")),
+                        "reason": str(verdict.get("reason") or ""),
+                        "checked": verdict.get("checked") or []}
+    if not verdict.get("usable"):
+        out["reason"] = (NODE_DELETE_NO_ENTRY_WITHOUT_NAME
+                         + (f"（{verdict.get('reason')}）"
+                            if verdict.get("reason") else ""))
+        return out
+    out["available"] = True
+    return out
 
 
 def _hy2_delete_availability() -> tuple[bool, str]:
@@ -1001,12 +1205,34 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
                 {"count": len(group), "action_id": act.id,
                  "confirm": NODE_DELETE_CONFIRM})
         names: list[str] = []
+        # 派发前的"真命令自检"（审计 P0-1）：每个内核只跑一次 `kctl version --json`
+        # + 重读能力表（不吃 30s 缓存），再对每个节点做**按节点**的文件判据。
+        # 自检不过 → 不建任务（以前是"先派任务再失败"）。
+        from . import preflight as _pf
+        pf_base: dict = {}
         for node in group:
             # 内核只认 tag：xray 的 node_key 是片段文件名（`x-….json`），必须归一化。
             name, source = nodename.dispatch_name(node)
             if not name:
                 skipped.append({"project_id": project_id, "role": role,
                                 "reason": f"节点 {node.get('id')} 没有片段名，内核删不了"})
+                continue
+            if project_id not in pf_base:
+                pf_base[project_id] = (
+                    _pf.check(project_id, "server.node.remove", probe=True, refresh=True)
+                    if _pf.has_kctl(project_id)
+                    else {"usable": True, "reason": ""})   # 没有 kctl：能力闸门已拦
+            verdict = pf_base[project_id]
+            if verdict.get("usable") and _pf.has_kctl(project_id):
+                verdict = _pf.check(project_id, "server.node.remove", name=name)
+            if not verdict.get("usable"):
+                skipped.append({
+                    "project_id": project_id, "role": role,
+                    "node_id": node.get("id"), "name": name,
+                    "code": "preflight_failed",
+                    "reason": (NODE_DELETE_NO_ENTRY + "；自检："
+                               + str(verdict.get("reason") or "不可用")),
+                    "checked": verdict.get("checked") or []})
                 continue
             names.append(name)
             dispatched.append({"node_id": node.get("id"), "name": name,

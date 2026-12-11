@@ -3,6 +3,7 @@
   "project": {
     "id": "argo",
     "kind": "tunnel",
+    "category": "tunnel",
     "name": "Argo 隧道",
     "accent": "#f59e0b",
     "repository": "https://github.com/mi1314cat/argo",

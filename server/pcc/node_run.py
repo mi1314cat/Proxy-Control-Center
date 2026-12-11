@@ -27,6 +27,15 @@
   协议下拉里那三个内核只有「默认组合」，点单协议会被**明确拒绝并说明原因**
   （见 `resolve_protocol`），不假装支持。
 
+  ★ 2026-12-11 全新安装验收的 P0（判据从"内核说没说支持"改成"组合长度"）：
+    新版 kctl 把 xray/mihomo 的 `server.node.create` 也标成了 supported，
+    于是 `_execute()` 优先走单节点 create —— 计划 5 个协议、实际只建 1 个
+    （xray），mihomo 的 kctl 还去安装目录找只有源码缓存才有的
+    `src/conf/all.sh`，直接 UNSUPPORTED。现在由 `choose_dispatch()` 按
+    `len(COMBOS[kernel]["combo"])` 决定：>1 一律走 manifest 里声明的
+    `node.batch_create.batch`；批量入口不存在就**如实报错并指名缺哪个文件**，
+    绝不静默降级成单节点。
+
 复用而不是重写：端口规划 / 证书注入 / argv 组装 / 校验 / HY2 payload 解析全部走
 `batch.py` 里已经过测试的同一套实现（一键部署与一键建节点只有一份真源）。
 """
@@ -66,21 +75,21 @@ COMBOS: dict[str, dict] = {
                   "Hysteria2(UDP)"],
         "entry": "conf/batch.sh --auto",
         "why": ("xray 的原生入口 `conf/batch.sh` 只接受端口区间（整组创建）；"
-                "kctl 明确声明 server.node.create 不支持（conf/mknode.sh 是纯交互菜单）"),
+                "kctl 的一次 create 只建一个协议，代表不了这 5 个组合 → 走批量"),
     },
     "mihomo": {
         "protocols": ["default"],
         "combo": ["vmess", "trojan", "ss", "socks", "hysteria2(UDP)"],
         "entry": "src/conf/all.sh --quick",
-        "why": ("mihomo 的原生入口 `all.sh --quick` 整组创建；kctl 声明 "
-                "server.node.create 不支持（协议脚本为交互式）"),
+        "why": ("mihomo 的原生入口 `all.sh --quick` 整组创建（安装目录没有时用"
+                "源码缓存里那一份）；kctl 的 create 只建一个协议 → 走批量"),
     },
     "sing-box": {
         "protocols": ["default"],
         "combo": ["vless", "vmess", "trojan", "ss", "hysteria2(UDP)", "tuic(UDP)"],
         "entry": "conf/batch.sh batch",
-        "why": ("sing-box 的原生入口 `conf/batch.sh batch` 整组创建；kctl 声明 "
-                "server.node.create 不支持（协议模块为交互式菜单）"),
+        "why": ("sing-box 的原生入口 `conf/batch.sh batch` 整组创建；"
+                "kctl 的 create 只建一个协议 → 走批量"),
     },
     "hysteria2": {
         "protocols": ["hysteria2", "default"],
@@ -367,6 +376,9 @@ def machine_create_args(kernel: str, protocol: str, port: int | None,
 
     能力表由内核自己维护（`kctl.sh capabilities --json`）。PCC 不猜"这个内核能不能
     非交互建节点"：不支持就返回 []，调用方仍然走原来的入口/门控，并在日志里如实说明。
+
+    ★ 这条**只用于单协议内核**。见 `choose_dispatch()`：即使内核声明 supported，
+      只要它的默认组合不止一个协议，也不能走这里 —— 一次 create 只会建一个节点。
     """
     if kernel == "hysteria2":      # HY2 有自己的 create 路径，不用这条
         return []
@@ -382,6 +394,11 @@ def machine_create_args(kernel: str, protocol: str, port: int | None,
         caps.get("server.node.create") if isinstance(caps, dict) else None) or {}
     if not spec.get("supported"):
         return []
+    # ★ 注意：这里**只**回 argv，不再在这里读文件系统做派发自检。
+    #   函数契约是"内核声明支持就给出 argv"的**纯函数**（单测直接喂假能力表）；
+    #   而 mihomo 的能力表会撒谎（create 编排 `src/conf/all.sh`，没 src/ 必 UNSUPPORTED）。
+    #   那条"不建必败任务"的判定被放到 `plan()` 里（见 machine_gate_reason），
+    #   这样既保住审计 P0-1 的目标，又不让纯函数随宿主机文件系统漂移。
     proto = (protocol or "").strip()
     if not proto or proto == "default":
         proto = MACHINE_DEFAULT_PROTO.get(kernel, "")
@@ -393,6 +410,116 @@ def machine_create_args(kernel: str, protocol: str, port: int | None,
     if domain:
         args += ["--domain", domain]
     return args
+
+
+#: 允许走「kctl 单节点 create」的内核 = 默认组合里**只有一个协议**的内核。
+#:
+#: 2026-12-11 全新安装验收（run=task_xajdjanz08dgw1）：xray 计划 5 个协议、
+#: mihomo 计划 5 个，实际只出了 1 个 / 0 个 —— 因为新版 kctl 把
+#: `server.node.create` 标成了 supported，而 `_execute()` 优先走 machine_call，
+#: 于是"一键全协议"退化成了"建一个节点"，mihomo 的 kctl 还会去安装目录找
+#: `src/conf/all.sh`（只有源码缓存里有）从而直接 UNSUPPORTED。
+#: 判据改成**按组合长度**，而不是"kctl 说没说 supported"：
+#:   * 组合只有 1 个协议（HY2）→ 单节点 create 是正确语义；
+#:   * 组合有多个协议 → 必须走原生批量入口，一次把整组建出来。
+SINGLE_NODE_KERNELS = ("hysteria2",)
+
+#: manifest 里「非交互批量建节点」的动作 id（四核统一口径）。
+BATCH_ACTION_ID = "node.batch_create.batch"
+
+
+def batch_manifest_action(kernel: str) -> dict | None:
+    """从**真实 manifest** 读该内核的批量非交互动作 → 归一化描述。
+
+    返回值三态（区别很重要，别混成一种）：
+      * ``{}``   —— manifest 读到了，但**没有** `node.batch_create.batch`：
+        该内核不能整组批量建节点（hy2 只有交互式 pty 与单节点 create）；
+      * ``None`` —— 根本读不到 manifest（安装根缺清单 / 自定义布局）：
+        这时不能判"内核没有批量动作"，只能跳过这层声明检查；
+      * dict     —— 动作存在（{id, kind, name, path, rel, args, env, candidates}）。
+
+    "按其能力声明检查"就是这一层：动作在不在、指向哪个脚本，都由内核清单说，
+    PCC 不自己编一套。
+    """
+    import json as _json
+    from .config import CONFIG
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.dirname(os.path.dirname(here))
+    cands = []
+    env_dir = os.environ.get("PCC_MANIFESTS")
+    if env_dir:
+        cands.append(env_dir)
+    cands.append(CONFIG.manifests_dir)
+    cands.append(os.path.join(repo_root, "manifests"))
+    doc = None
+    for base in cands:
+        path = os.path.join(base, "projects", f"{kernel}.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = _json.load(fh)
+            break
+        except (OSError, ValueError):
+            continue
+    if not isinstance(doc, dict):
+        return None
+    for act in doc.get("actions") or []:
+        if not isinstance(act, dict) or act.get("id") != BATCH_ACTION_ID:
+            continue
+        ex = dict(act.get("exec") or {})
+        raw_path = str(ex.get("path") or "")
+        rel = ""
+        for marker in ("{_scripts}/", "{_install_dir}/", "{_scripts_base}/"):
+            if raw_path.startswith(marker):
+                rel = raw_path[len(marker):]
+                break
+        return {"id": BATCH_ACTION_ID, "kind": ex.get("kind", ""),
+                "name": ex.get("name", ""), "path": raw_path, "rel": rel,
+                "args": list(ex.get("args") or []),
+                "env": dict(ex.get("env") or {}),
+                "candidates": list(ex.get("path_candidates") or [])}
+    return {}
+
+
+def choose_dispatch(kernel: str, combo_len: int, machine_supported: bool) -> tuple[str, str]:
+    """选这次执行走哪条路 → (mode, reason)。mode ∈ {"machine", "batch"}。
+
+    batch = 内核自己的**批量非交互入口**（xray `conf/batch.sh --auto`、
+    mihomo `src/conf/all.sh --quick`、sing-box `conf/batch.sh batch`）。
+    """
+    if kernel in SINGLE_NODE_KERNELS:
+        return "machine" if combo_len <= 1 else "batch", ""
+    if machine_supported and combo_len <= 1:
+        return "machine", ""
+    if machine_supported:
+        return "batch", (f"{kernel} 的默认组合有 {combo_len} 个协议："
+                         "kctl 的 server node create 一次只建一个节点，"
+                         "不能代表整组 —— 走原生批量入口")
+    return "batch", ""
+
+
+def machine_gate_reason(kernel: str, protocol: str = "") -> str:
+    """走 kctl 单节点 create 之前的派发自检 → 不可用原因（"" = 可以用）。
+
+    mihomo 的 `kctl capabilities` 把 `server.node.create` 写成无条件 supported，
+    而它实际编排 `src/conf/all.sh --only <proto>`；没有 `src/` 的安装**一定**
+    UNSUPPORTED（审计 P0-1）。这种"建了必然失败"的任务不该发出去 ——
+    但判定必须发生在**计划阶段**（有上下文），不能塞进纯函数 `machine_create_args`。
+
+    只在真的装了 kctl 时才自检：没 kctl 的机器上能力表本来就为空，
+    重复判一次只会得到同一个结论，还会让单测跟着宿主机文件系统漂移。
+    """
+    try:
+        from . import preflight
+        if not preflight.has_kctl(kernel):
+            return ""
+        # create 没有节点名可判（name 只用于 remove 的按片段判据）；传协议当
+        # name 会让 mihomo 的按协议脚本判据误伤，这里不传。
+        verdict = preflight.check(kernel, "server.node.create", probe=False)
+        if verdict.get("usable"):
+            return ""
+        return str(verdict.get("reason") or "派发前自检未通过")
+    except Exception as e:        # noqa: BLE001 —— 自检异常不该阻断建节点
+        return ""
 
 
 def plan(params: dict) -> dict:
@@ -438,14 +565,23 @@ def plan(params: dict) -> dict:
            "cert_mode": params.get("cert_mode")}
     if not dp.ok:
         out["reason"] = dp.reason or "没有可执行的内核"
-        out["kernels"] = [{"kernel": k, "label": KERNEL_LABEL.get(k, k),
-                           "ok": False, "available": False,
-                           "reason": next((x.reason for x in dp.kernels
-                                           if x.kernel == k), ""),
-                           "gate": next((x.gate for x in dp.kernels
-                                         if x.kernel == k), {}),
-                           "protocol": "", "node_name": "", "argv": [],
-                           "combo": [], "notes": []} for k in kernels]
+        early = []
+        for k in kernels:
+            kp = next((x for x in dp.kernels if x.kernel == k), None)
+            gate = dict((kp.gate if kp else None) or {})
+            item = {"kernel": k, "label": KERNEL_LABEL.get(k, k),
+                    "ok": False, "available": False,
+                    "reason": (kp.reason if kp else ""), "gate": gate,
+                    "protocol": "", "node_name": "", "argv": [],
+                    "combo": [], "notes": []}
+            gcode = str(gate.get("code") or "")
+            if gcode in ("no_entry", "kctl_missing"):
+                item["code"] = "batch_entry_missing"
+                item["missing"] = batch.missing_entry_files(k)
+            elif gcode == "not_installed":
+                item["code"] = "not_installed"
+            early.append(item)
+        out["kernels"] = early
         return out
 
     want_proto = params.get("protocol") or DEFAULT_PROTOCOL
@@ -453,13 +589,23 @@ def plan(params: dict) -> dict:
         proto, reject = resolve_protocol(kp.kernel, want_proto)
         knotes = list(kp.notes)
         if not kp.available:
-            out["kernels"].append({
+            # 入口缺失 / 未安装：reason 由 batch.detect() 写成"缺哪个文件、找过哪两处"。
+            # 给一个机器可读的 code，前端与测试不必解析自然语言。
+            gate_code = str((kp.gate or {}).get("code") or "")
+            code = ("batch_entry_missing" if gate_code in ("no_entry", "kctl_missing")
+                    else ("not_installed" if gate_code == "not_installed" else ""))
+            item = {
                 "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
                 "ok": False, "available": False, "reason": kp.reason,
                 "gate": kp.gate or {}, "protocol": proto, "node_name": "",
                 "argv": [], "combo": list(COMBOS[kp.kernel]["combo"]),
                 "notes": knotes,
-            })
+            }
+            if code:
+                item["code"] = code
+            if code == "batch_entry_missing":
+                item["missing"] = batch.missing_entry_files(kp.kernel)
+            out["kernels"].append(item)
             continue
         if reject:
             out["kernels"].append({
@@ -478,19 +624,83 @@ def plan(params: dict) -> dict:
             batch._fill_hy2(kp, params["prefix"])
         name = kp.node_name if kp.kernel == "hysteria2" else clean_name(
             params["prefix"], kp.kernel, kp.port_start)
+        # 自签模式：批量入口不接收外部证书
         if params["cert_mode"] == "self" and kp.kernel != "hysteria2":
             knotes.append("自签模式：该内核的批量入口不接收外部证书；"
                           "sing-box 会自己签（SB_BATCH_CERT=self），"
                           "xray/mihomo 会跳过 TLS 类协议")
+        combo = list(COMBOS[kp.kernel]["combo"])
+        machine_call = machine_create_args(
+            kp.kernel, proto, kp.port_start, out.get("cert_domain") or "")
+        mode, mode_reason = choose_dispatch(kp.kernel, len(combo), bool(machine_call))
+        if mode_reason:
+            knotes.append(mode_reason)
+        if mode == "machine":
+            if kp.argv:
+                # HY2：create 的 argv 由 batch._fill_hy2 拼好（bash kctl.sh server node create …）
+                argv = list(kp.argv)
+                machine_call = []
+                entry = " ".join(argv)
+            else:
+                argv = []
+                machine_call = machine_call or []
+                entry = "kctl.sh " + " ".join(machine_call)
+            # 派发前自检：能力表说 supported、实际要用的文件却不在（mihomo 的
+            # create 编排 src/conf/all.sh）→ 不建必败任务，把缺什么写清楚。
+            gate_why = machine_gate_reason(kp.kernel, proto)
+            if gate_why:
+                out["kernels"].append({
+                    "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
+                    "ok": False, "available": False, "code": "machine_entry_unusable",
+                    "reason": "非交互建节点入口不可用（派发前自检未通过）：" + gate_why,
+                    "gate": kp.gate or {}, "protocol": proto, "node_name": "",
+                    "argv": [], "combo": combo, "notes": knotes,
+                })
+                continue
+        else:
+            # 批量非交互入口：**必须**真的有脚本。没有就如实报错并指出缺哪个
+            # 文件（不静默降级成"建一个节点"，也不假装整组建成了）。
+            machine_call = []
+            argv = list(kp.argv)
+            act = batch_manifest_action(kp.kernel)
+            if act == {}:
+                out["kernels"].append({
+                    "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
+                    "ok": False, "available": False, "code": "batch_action_missing",
+                    "reason": (f"{kp.kernel} 的 manifest 里没有「{BATCH_ACTION_ID}」"
+                               "（非交互批量动作）：该内核不能整组建节点，"
+                               "PCC 不会退化成单协议 create 冒充整组"),
+                    "gate": kp.gate or {}, "protocol": proto, "node_name": "",
+                    "argv": [], "combo": combo, "notes": knotes,
+                })
+                continue
+            if not argv:
+                miss = batch.missing_entry_files(kp.kernel)
+                out["kernels"].append({
+                    "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
+                    "ok": False, "available": False, "code": "batch_entry_missing",
+                    "reason": (f"批量建节点入口不存在：缺少 {' / '.join(miss['missing'])}"
+                               f"（找过 {miss['install_dir'] or '(无安装目录)'} 与 "
+                               f"{miss['source_cache']}）。{miss['hint']}"),
+                    "missing": miss, "gate": kp.gate or {}, "protocol": proto,
+                    "node_name": "", "argv": [], "combo": combo, "notes": knotes,
+                })
+                continue
+            if act.get("rel") if isinstance(act, dict) else False:
+                knotes.append(f"批量动作：{BATCH_ACTION_ID} → {act.get('rel')}")
+            elif act is None:
+                knotes.append("读不到内核 manifest：跳过批量动作声明检查"
+                              "（入口脚本存在与否仍然照查）")
+            entry = " ".join([os.path.basename(kp.script or "")] + argv[1:])
         out["kernels"].append({
             "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
             "ok": True, "available": True, "reason": "", "gate": kp.gate or {},
             "protocol": proto, "node_name": name,
             "port_start": kp.port_start, "port_end": kp.port_end,
-            "entry": COMBOS[kp.kernel]["entry"], "combo": list(COMBOS[kp.kernel]["combo"]),
-            "argv": list(kp.argv), "env": dict(kp.env),
-            "machine_call": machine_create_args(
-                kp.kernel, proto, kp.port_start, out.get("cert_domain") or ""),
+            "dispatch": mode, "entry": entry, "combo": combo,
+            "argv": argv, "env": dict(kp.env),
+            "machine_call": machine_call,
+            "batch_script": "" if mode == "machine" else (kp.script or ""),
             # 与 `batch.execute()` 同一口径：cwd 是脚本所在目录（脚本自己用
             # XRAY_BASE / SRV_ROOT / SB_ROOT 定位安装目录，cwd 只是兜底）
             "cwd": os.path.dirname(kp.script or "") or kp.install_dir,
@@ -675,7 +885,8 @@ class NodeRun:
             return
         self.set_state(kernel, state="running", progress=10, message="准备建节点")
         before = probe_nodes(kernel)
-        self.add_log(kernel, f"方式：{item.get('entry')}（组合："
+        mode = "单节点" if item.get("dispatch") == "machine" else "批量非交互"
+        self.add_log(kernel, f"方式（{mode}）：{item.get('entry')}（组合："
                              + "、".join(item.get("combo") or []) + "）", stream="meta")
         try:
             res = self._execute(kernel, item)
@@ -813,6 +1024,13 @@ class NodeRun:
         call = list(item.get("machine_call") or [])
         if call:
             return self._execute_machine(kernel, call)
+        script = str(item.get("batch_script") or "").strip()
+        if script and not os.path.isfile(script):
+            # 计划里选中的批量入口在执行前消失了（被同步覆盖/删除）：
+            # 如实报错并指出缺哪个文件，**绝不**退化成"建一个节点"。
+            return {"ok": False, "code": "batch_entry_missing",
+                    "message": (f"批量建节点入口不存在：{script} 已不存在"
+                                "（同步源码时被换掉/删掉了？重新点「同步内核源码」后再试）")}
         argv = list(item.get("argv") or [])
         if not argv:
             return {"ok": False, "message": "没有可执行的入口命令（探测结果为空）"}

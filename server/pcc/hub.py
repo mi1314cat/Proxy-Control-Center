@@ -56,6 +56,9 @@ class Hub:
         self._cv = threading.Condition()
         self._task_version = 0
         self._log_version: dict[str, int] = defaultdict(int)
+        #: 任务落终态后的收尾回调（审计 ❌-6：删节点/装卸内核后自动清行 + 清点）。
+        #: `server/main.py` 把它指到 `post_action.spawn(ctx, task)`；单测不装 = 不做事。
+        self.on_finish = None
 
     # ------------------------------------------------------------------ tasks
     def create_task(self, action: str, host_id: str | None, project_id: str | None,
@@ -135,6 +138,15 @@ class Hub:
         self.db.audit(row["created_by"] or "system", f"task.finish:{row['action']}",
                       target=task_id, result=state,
                       detail={"exit_code": exit_code, "error": error[:400]})
+        # 收尾钩子（审计 ❌-6 / P1）：删节点成功后清幽灵行 + 自动清点，内核装/卸后
+        # 自动清点并广播失效。回调自己负责起后台线程/吞异常 —— 这里绝不能因为
+        # 收尾失败而把"任务已完成"变成异常。
+        hook = self.on_finish
+        if hook is not None:
+            try:
+                hook(out)
+            except Exception:  # noqa: BLE001 —— 收尾是尽力而为，不影响任务结论
+                pass
         return out
 
     def cancel_task(self, task_id: str, actor: str = "") -> dict:

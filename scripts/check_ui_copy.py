@@ -13,6 +13,10 @@
      不受影响，路径文件名豁免）。
   4. 不允许把 Markdown 的 `**加粗**` 原样塞进 JSX：React 不会渲染它，
      用户看到的是字面星号。要强调就用 `<b>` / 语义色。
+  5. 三类组件不许混着叫（用户 2026-12-11）：「内核」**只**指四个代理内核
+     （Xray / Mihomo / Sing-box / Hysteria2）；分享服务一律叫**共享服务**，
+     Argo 一律叫**隧道**。出现「Argo 内核 / 隧道内核 / 分享服务内核 /
+     share-service 内核」这类叫法即硬违规。
 
 实现方式：把源码里"可能被渲染出来"的文本取出来再看 —— 字符串字面量
 （'…' / "…" / `…`）与 JSX 文本节点（`>` 与 `<` 之间的中文）。
@@ -55,6 +59,11 @@ VAGUE_KERNEL = ("这个内核", "该内核", "此内核")
 RETIRED_ALIAS = ("X 内核", "M 内核", "SB 内核", "HY2 内核")
 #: 裸写的 HY2（只允许出现在注释、组件名、变量名里，不许出现在用户看得见的文案里）
 HY2_WORD = re.compile(r"(?<![A-Za-z0-9_])HY2(?![A-Za-z0-9_])")
+#: 三类组件混着叫：把隧道 / 共享服务叫成「内核」即违规（只认紧邻的写法，
+#: 所以"隧道不是代理内核"这种如实澄清不会误报）。
+CATEGORY_MIXING = re.compile(
+    r"(?:Argo|argo|ARGO|隧道|分享服务|share-service|Share\s*Service|分享)"
+    r"\s*(?:的)?\s*内核")
 #: 裸 HY2 的豁免：文件名（`docs/XRAY-HY2-EXPORT.md` 是磁盘上真实的文件名，不许改名）
 FILE_TOKEN = re.compile(
     r"[\w./-]+\.(?:md|markdown|txt|ya?ml|json|conf|tsx?|py|sh|cfg|ini)\b", re.I)
@@ -62,7 +71,8 @@ FILE_TOKEN = re.compile(
 LITERAL_BOLD = re.compile(r"\*\*[^*\n]{1,60}\*\*")
 
 #: 硬门禁（必须为 0，否则非 0 退出）
-HARD_KINDS = ("dev-term", "vague-kernel", "retired-alias", "kernel-alias")
+HARD_KINDS = ("dev-term", "vague-kernel", "retired-alias", "kernel-alias",
+              "category-mixing")
 #: 欠账（整改中：只计数、不阻塞；`--strict` 时才当失败）
 DEBT_KINDS = ("literal-bold",)
 
@@ -170,6 +180,9 @@ def scan_file(path: str) -> list[dict]:
                              "text": chunk.strip()[:120]})
         if _bare_hy2_positions(chunk):
             hits.append({"kind": "kernel-alias", "word": "HY2",
+                         "text": chunk.strip()[:120]})
+        for m in CATEGORY_MIXING.finditer(chunk):
+            hits.append({"kind": "category-mixing", "word": m.group(0),
                          "text": chunk.strip()[:120]})
         for m in LITERAL_BOLD.finditer(chunk):
             hits.append({"kind": "literal-bold", "word": m.group(0)[:24],

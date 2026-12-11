@@ -11,7 +11,7 @@ import {
   KERNEL_NAMES, KERNEL_ORDER, buildCoreCards, installSummary, needsScan,
 } from '../lib/coreCards'
 import { actionTarget, consoleUrl } from '../lib/consoleNav'
-import { onNodesChanged } from '../lib/nodesChanged'
+import { onCoresChanged, onNodesChanged } from '../lib/nodesChanged'
 import { Badge, Card, CardHeader, ProjectMark, Spinner, StatusPill, useToast } from '../components/ui'
 import { ActionRunner, TaskDrawer } from './ActionRunner'
 
@@ -70,6 +70,11 @@ interface Row {
   /** 更新内核：`core.update_kernel`（没有就不给按钮，而是置灰写原因） */
   update: ActionDef | null
   uninstallId: string
+  /** 同步内核源码：`core.update_project`（清单标题「同步内核源码」）。
+   *
+   *  装失败/只能手动时，用户需要的那一步就是它 —— 报错文案也指这个名字。
+   *  后端在一键安装发现源码缓存缺失时已经会自动同步，这个按钮只是手动兜底。 */
+  sync: ActionDef | null
 }
 
 function terminalState(s: string): boolean {
@@ -147,6 +152,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
         // 更新内核是**另一个**动作（core.update_kernel），不是"重装"：
         // 用户原话"更新内核这个按钮我好像没找到" —— 所以它必须自己出现在行里。
         const update = (proj?.actions ?? []).find((a) => a.id === 'core.update_kernel') ?? null
+        const sync = (proj?.actions ?? []).find((a) => a.id === 'core.update_project') ?? null
         return {
           kernel: k,
           installed: Boolean(core?.installed),
@@ -161,6 +167,7 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
           actionId: want?.id ?? '',
           update,
           uninstallId: uninstall?.id ?? '',
+          sync,
         }
       })
       setRows(list)
@@ -195,6 +202,10 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
    *  这块还是旧数字（复验 §6.2，P3：工作区 Tab 已 `节点 9`、这里仍 `8 节点`）。
    *  扫描由**改动方**负责（见 `lib/nodesChanged.ts` 的约定），这里只重拉。 */
   useEffect(() => onNodesChanged(() => { void load() }), [load])
+
+  /** 内核装完了 / 卸载了 / 节点删了 → 这张卡上的 `installed / 版本 / N 节点`
+   *  都是 cores 快照，必须一起失效（审计 ❌-6 (b) / P1）。 */
+  useEffect(() => onCoresChanged(() => { void load() }), [load])
 
   const missing = rows.filter((r) => !r.installed && r.action)
 
@@ -363,6 +374,14 @@ export function KernelInstallPanel({ compact }: { compact?: boolean }) {
               <button className="btn-ghost btn-sm" onClick={() => openInConsole(r)}
                 title="在控制台里用内核自己的菜单安装">
                 <TerminalSquare size={11} /> 手动安装
+              </button>
+            )}
+            {r.sync && (
+              <button className="btn-ghost btn-sm" onClick={() => {
+                setRunnerKernel(r.kernel)
+                setRunner(r.sync)
+              }} title="git 同步原项目源码到源码缓存（安装脚本从这里取）；不动已装内核">
+                同步内核源码
               </button>
             )}
             <button className="btn-ghost btn-sm" onClick={() => void toggleLog(r.kernel)}>

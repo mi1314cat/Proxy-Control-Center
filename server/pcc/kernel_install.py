@@ -63,8 +63,14 @@ INSTALL_ROOTS: dict[tuple[str, str], str] = {
     ("mihomo", "client"): "/root/catmi/mihomo-client",
     ("sing-box", "server"): "/root/catmi/sing-box",
     ("sing-box", "client"): "/opt/sb-client",
-    ("hysteria2", "server"): "/etc/hysteria",
-    ("hysteria2", "client"): "/etc/hysteria",
+    # HY2 的**安装根**必须是 /root/catmi/hy2（面板与 kctl.sh 共同的生产默认，
+    # 也是 manifest 的 roles.<role>.install_dir）：`/etc/hysteria` 只是**配置目录**
+    # （kctl 的 `$HY2_ETC`），2026-12-11 验收里把它当安装根 → kctl 的
+    # `$INSTALL_DIR/*` 命令永远回「安装目录不存在」。新装落这里（
+    # `_ensure_install_root` 会建目录），老机器的 /etc/hysteria 由
+    # `kctlroot` 的探测兜住。
+    ("hysteria2", "server"): "/root/catmi/hy2",
+    ("hysteria2", "client"): "/root/catmi/hy2_client",
 }
 
 #: 单个内核的安装超时（下载内核二进制可能很慢；外部可用 PCC_INSTALL_TIMEOUT 覆盖）
@@ -198,6 +204,20 @@ PTY_FALLBACK: dict[tuple[str, str], dict] = {
                  "后续提问按 install_hysteria 的默认值回车",
     },
 }
+
+#: 安装完必须把**脚本树**铺到安装根的内核（安装器只下载二进制的那种组合）。
+#:
+#: sing-box 的 kctl.sh / 面板判定"安装根"用的是 `_is_root()`：根下必须有
+#: `sing-box.sh` / `src/client/client.sh` / `conf/`。PCC 的非交互入口
+#: `bash src/conf/core.sh install` 只下载内核二进制 → 安装根里没有脚本，
+#: 于是 `kctl sing-box ...` 一律回 `DEPENDENCY_MISSING`「找不到安装目录」，
+#: 能力表全 null（2026-12-11 全新安装验收现场原文）。内核自己的 `install.sh`
+#: 在 `do_server()` 里做的正是"把 src/conf/ 与 src/sing-box.sh 铺进安装根"，
+#: PCC 照同一份布局补齐（来源 = 源码缓存，不联网、不生成任何配置）。
+SCRIPT_TREES: dict[tuple[str, str], tuple[str, ...]] = {
+    ("sing-box", "server"): ("src/conf", "src/sing-box.sh"),
+}
+
 
 #: 探测函数映射（readers.py 只读探测：安装完必须能被 PCC 自己认出来）
 _PROBES: dict[str, Callable[[], "readers.CoreReport"]] = {
@@ -731,17 +751,157 @@ def _script_path(kernel: str, rel: str) -> str:
     return os.path.join(_source_root(kernel), rel)
 
 
+#: 源码同步钩子（等价动作 `core.update_project` 的 `project.sync`）。
+#:
+#: 抽成模块级 callable 是为了让**安装编排的测试**换成"造出安装脚本"的假同步：
+#: 单元测试不连外网、不真跑 git，也不会因为机器上没有 manifest 而失败。
+#: 生产环境恒为 None → 走 `builtins._project_sync`（与动作同一份实现）。
+SOURCE_SYNC: Callable[[str, Callable[[str, str], None]], dict] | None = None
+
+
+def _sync_project_source(kernel: str, log: Callable[[str, str], None]) -> dict:
+    """把某个内核的原项目源码同步到源码缓存，返回 project.sync 的结果。
+
+    * 显式 hook（测试）优先；
+    * 否则调用 `builtins._project_sync` —— 即动作 `core.update_project` 的**同一份**
+      实现（git clone/fetch 到源码缓存，绝不改内核文件），不复制第二套 git 逻辑。
+    """
+    if SOURCE_SYNC is not None:
+        return SOURCE_SYNC(kernel, log) or {}
+    # `builtins` 读 manifest 的默认路径是 /opt/proxy-control-center/manifests；
+    # 自定义安装根（PCC_ROOT）时用 CONFIG 的口径对齐，否则同步会因为
+    # "no repository recorded" 失败 —— 而那正是"同步失败"里最不该出现的一种。
+    os.environ.setdefault("PCC_MANIFESTS", CONFIG.manifests_dir)
+    from . import builtins as builtins_mod     # 延迟导入：避免模块级循环依赖
+    return builtins_mod._project_sync(
+        {"project_id": kernel},
+        lambda level, line: log(str(level), str(line)),
+        lambda pct, stage: log("meta", f"同步进度 {pct}%（{stage}）")) or {}
+
+
+#: 安装完成后的三项后置检查（单元安全字段合并 / kctl 根校验 / 分享服务自检 /
+#: 节点配置恢复）。做成模块级函数是为了单测能单独 patch，生产行为不变。
+def check_kctl_root(kernel: str, role: str) -> dict:
+    """装完校验 kctl 认不认这个安装根（审计 P0-3 的第一条要求）。
+
+    判据只看**这个内核自己安装根里的 kctl.sh**（`find_kctl` 可能找到 PCC 源码缓存
+    里的另一份，那份不依赖安装根，用它判会把"没装 kctl"误报成"根不对"）：
+
+      * 没有 kctl.sh                  → `checked=False`（如实说"没 kctl 可验"）；
+      * `kctl version --json` 失败     → `ok=False`（连版本都拿不到 = 根有问题）；
+      * `meta.root_valid=false`       → `ok=False`；
+      * `meta.root` 与安装落点不一致   → `ok=False`（kctl 认的是别的目录）。
+
+    返回 `{checked, ok, expected, root, reason, kctl}`。
+    """
+    expected = INSTALL_ROOTS.get((kernel, role), "")
+    out: dict = {"checked": False, "ok": None, "expected": expected, "root": "",
+                 "reason": "", "kctl": ""}
+    try:
+        from . import kernelcli
+        kctl = kernelcli.find_kctl(kernel)
+    except Exception as e:  # noqa: BLE001
+        kctl = ""
+        out["reason"] = f"定位 kctl 失败：{type(e).__name__}: {e}"
+    if not kctl:
+        out["reason"] = (f"没有找到 {kernel} 的 kctl.sh（PCC 未分发 kctl），"
+                         f"无法验证它是否认安装根（期望 {expected or '未知'}）")
+        return out
+    out["kctl"] = kctl
+    inside = bool(expected) and os.path.realpath(os.path.dirname(kctl)) == \
+        os.path.realpath(expected)
+    if not inside:
+        # 用的是别处（源码缓存 / 用户适配层）的 kctl：它不依赖本安装根，
+        # 不拿"认不认这个根"判它；如实记一条，不改变安装结论。
+        out["reason"] = (f"用的是 {os.path.dirname(kctl)} 下的 kctl.sh（不在安装根 "
+                         f"{expected or '未知'} 里），跳过根一致性判定")
+        return out
+    out["checked"] = True
+    try:
+        doc = kernelcli.call(kernel, "version", timeout=20)
+    except Exception as e:  # noqa: BLE001 —— 拿不到版本 = 根不可用
+        detail = f"{getattr(e, 'code', '')} {getattr(e, 'message', '') or e}".strip()
+        out["ok"] = False
+        out["reason"] = (f"安装了但 kctl 找不到根（期望 {expected}）："
+                         f"`kctl version --json` 失败（{detail}）")
+        return out
+    meta = doc.get("meta") or {}
+    root = str(meta.get("root") or "")
+    out["root"] = root
+    if meta.get("root_valid") is False or not root:
+        out["ok"] = False
+        out["reason"] = (f"安装了但 kctl 找不到根（期望 {expected}）："
+                         f"version 回 root={root or '(空)'}、root_valid="
+                         f"{meta.get('root_valid')}")
+        return out
+    if expected and os.path.realpath(root) != os.path.realpath(expected):
+        out["ok"] = False
+        out["reason"] = (f"kctl 认的安装根是 {root}，与本次安装落点 {expected} 不一致")
+        return out
+    out["ok"] = True
+    return out
+
+
+#: 公共分享服务单元（内核安装器可能顺手重装它 —— 审计 ❌-4）。
+SHARE_UNIT_FILE = "/etc/systemd/system/proxy-share-service.service"
+
+
+def share_unit_stamp() -> dict:
+    """分享服务单元文件的"指纹"（存在性 + mtime + size）。
+
+    只在**本次安装真的改过它**时才做自检：很多机器上分享服务是以前装的、这次
+    根本没动，拿它的历史状态去判本次安装会把"装成功了"误报成 degraded
+    （审计修复的回归：converge 用例里分享服务是宿主机既有的）。
+    """
+    try:
+        st = os.stat(SHARE_UNIT_FILE)
+        return {"present": True, "mtime": st.st_mtime, "size": st.st_size}
+    except OSError:
+        return {"present": False, "mtime": 0.0, "size": 0}
+
+
+def share_unit_touched(before: dict) -> bool:
+    """本次安装是否（重）写了分享服务单元：之前没有、现在有，或 mtime/size 变了。"""
+    now = share_unit_stamp()
+    if not now.get("present"):
+        return False
+    if not (before or {}).get("present"):
+        return True
+    return (now.get("mtime") != (before or {}).get("mtime")
+            or now.get("size") != (before or {}).get("size"))
+
+
+def _write_root_pref(kernel: str, install_dir: str) -> str:
+    """把本次安装的实际落点写进 kctl 根设置项（幂等；失败只记日志）。"""
+    root = str(install_dir or "").strip()
+    if not root or not os.path.isdir(root):
+        return ""
+    try:
+        from . import rootprefs
+        rootprefs.set(kernel, root)
+        return root
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def plan_one(kernel: str, role: str) -> dict:
     """给某个内核选安装方式（纯只读，不执行）。
-
-    返回 {kernel, mode, fragile, script, argv, install_dir, basis, note, reason}。
+    返回 {kernel, mode, fragile, script, argv, install_dir, basis, note, reason,
+          source_missing, missing_script, source_synced}。
     mode: exec | pty | manual
+
+    `source_missing=True` 表示**本机源码缓存里缺安装脚本**（全新机器 purge 之后
+    `/var/lib/proxy-control-center/projects/` 是空的，2026-12-11 现场四核全中）。
+    `_run_kernel` 看到它会先自动同步一次源码（等价 `core.update_project`）再重新
+    规划，而不是直接把内核标成 skipped/manual。
     """
     key = (kernel, role)
     out = {"kernel": kernel, "label": KERNEL_LABEL.get(kernel, kernel),
            "role": role, "mode": "manual", "fragile": False, "script": "",
            "argv": [], "install_dir": INSTALL_ROOTS.get(key, ""),
-           "basis": "", "note": "", "reason": ""}
+           "basis": "", "note": "", "reason": "",
+           "source_missing": False, "missing_script": "",
+           "source_synced": False}
     recipe = RECIPES.get(key)
     if recipe and recipe.get("download"):
         out.update(mode="exec", script="", fragile=False,
@@ -751,16 +911,20 @@ def plan_one(kernel: str, role: str) -> dict:
                          for a in recipe["argv"]])
         return out
     if recipe:
-        root = _source_root(kernel)
         script = _script_path(kernel, recipe["script"])
-        if recipe.get("download") or os.path.isfile(script):
+        if os.path.isfile(script):
             out.update(mode="exec", script=script, fragile=False,
                        basis=recipe.get("basis", ""), note=recipe.get("note", ""),
                        argv=[a.replace("{script}", script).replace(
                            "{root}", out["install_dir"]) for a in recipe["argv"]])
             return out
+        # 缺脚本 = 源码缓存没同步过（不是"这个内核只能手动"）。文案必须指向
+        # UI 上真实存在的按钮「同步内核源码」，并说明 PCC 会先自动替用户同步。
         out["reason"] = (f"源码缓存缺少非交互安装脚本：{script}"
-                         f"（先执行「同步原项目源码」）")
+                         f"（PCC 会先自动同步内核源码；失败才需要手动点"
+                         f"「同步内核源码」）")
+        out["source_missing"] = True
+        out["missing_script"] = script
     fallback = PTY_FALLBACK.get(key)
     if fallback:
         script = _script_path(kernel, fallback["script"])
@@ -770,10 +934,14 @@ def plan_one(kernel: str, role: str) -> dict:
                        reason="非交互入口缺失 → 退回 PTY 自动驱动（脆弱：内核改菜单就会失配）",
                        argv=[a.replace("{script}", script).replace(
                            "{root}", out["install_dir"]) for a in fallback["argv"]],
-                       steps=list(fallback["steps"]))
+                       steps=list(fallback["steps"]),
+                       source_missing=False, missing_script="")
             return out
         out["reason"] = (out["reason"] + "；" if out["reason"] else "") + \
             f"PTY 兜底脚本也不存在：{script}"
+        if not out["source_missing"]:
+            out["source_missing"] = True
+            out["missing_script"] = script
     if not out["reason"]:
         out["reason"] = "该内核/角色没有登记非交互安装入口"
     return out
@@ -804,6 +972,12 @@ class InstallRun:
                 #: 装完之后的服务收敛结果（installed/enabled/running/listening 四态）。
                 #: 空的 = 还没到那一步（或本机没有 systemd）。
                 "service": {},
+                #: "装好了但有警告"的原因（kctl 认不出根 / 分享服务未就绪）；
+                #: 非空时 state=degraded，UI 显示 warning 色。
+                "warning": "",
+                #: 后置检查的原始结果（给 UI/诊断看，不在 message 里重复整段）。
+                "kctl_root": {}, "share_service": {}, "restore": {},
+                "units_merged": [],
             }
 
     # ---- 日志：批量写 task_logs（每条一行，带 kernel 前缀），同时留内存环
@@ -843,6 +1017,10 @@ class InstallRun:
         ok = sum(1 for k in self.kernels.values() if k["state"] == "succeeded")
         degraded = sum(1 for k in self.kernels.values()
                        if k["state"] == "degraded")
+        # 带 `warning` 的 degraded = "装好了但有警告"（kctl 认不出根 / 分享服务未就绪），
+        # 与"装了没跑起来"是两回事，汇总文案要分开说。
+        warned = sum(1 for k in self.kernels.values()
+                     if k["state"] == "degraded" and k.get("warning"))
         failed = sum(1 for k in self.kernels.values() if k["state"] == "failed")
         skipped = sum(1 for k in self.kernels.values() if k["state"] in ("skipped", "manual"))
         total = len(self.kernels)
@@ -852,13 +1030,19 @@ class InstallRun:
         else:
             text = f"{total} 个内核：{ok} 成功"
             if degraded:
-                text += f" {degraded} 已安装但没跑起来"
+                if warned:
+                    text += f" {warned} 有警告"
+                    if degraded - warned:
+                        text += f" {degraded - warned} 已安装但没跑起来"
+                else:
+                    text += f" {degraded} 已安装但没跑起来"
             if failed:
                 text += f" {failed} 失败"
             if skipped:
                 text += f" {skipped} 跳过"
         return {"ok": ok, "failed": failed, "skipped": skipped,
-                "degraded": degraded, "total": total, "text": text}
+                "degraded": degraded, "warned": warned, "total": total,
+                "text": text}
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -927,10 +1111,75 @@ class InstallRun:
                     _ACTIVE["id"] = ""
             self.flush_logs(force=True)
 
+    def _sync_source_then_replan(self, kernel: str) -> bool:
+        """源码缓存缺失 → 自动同步一次（等价 `core.update_project`）→ 重新规划。
+
+        返回 True = 现在有了可执行的安装入口（调用方继续安装）；
+        False = 已把该内核置为 `manual`（同步失败 / 同步完脚本仍然不在），
+        并且日志与 message 里都写清**失败原因 + 手动入口在哪**。
+
+        为什么放在编排里而不是前端：报错文案让用户去点一个 UI 里不存在的按钮
+        是 2026-12-11 现场最直接的卡点（"同步原项目源码" vs "更新项目脚本"）。
+        现在默认路径是**不需要用户做任何事**：点「一键安装」→ 后台自动同步 → 继续装。
+        """
+        item = self.kernels[kernel]
+        missing = str(item.get("missing_script") or "") or _source_root(kernel)
+        self.set_state(kernel, state="running", progress=3,
+                       message="源码缓存缺失 → 正在同步内核源码")
+        self.add_log(kernel, f"源码缓存缺少安装脚本：{missing}", stream="meta")
+        self.add_log(kernel, "自动同步内核源码（等价 core.update_project：git 同步原项目"
+                             "源码到缓存；不修改内核文件）…", stream="meta")
+        t0 = time.time()
+        try:
+            info = _sync_project_source(kernel, self._make_level_logger(kernel))
+        except Exception as e:  # noqa: BLE001 - 同步失败要如实报，不能把内核标成功
+            why = f"{type(e).__name__}: {e}"
+            self.add_log(kernel, f"自动同步内核源码失败：{why}", stream="stderr")
+            label = KERNEL_LABEL.get(kernel, kernel)
+            self.add_log(kernel, f"手动入口：内核工作区 →「{label}」→ ① 卡里的"
+                                 f"「同步内核源码」按钮（同义动作 core.update_project）；"
+                                 f"命令行 `proxyctl kctl status` 可查看安装根与分发状态",
+                         stream="meta")
+            self.set_state(
+                kernel, state="manual", progress=0,
+                message=(f"自动同步内核源码失败：{why}；"
+                         f"请到「{label}」内核工作区点「同步内核源码」后重试"),
+                duration=round(time.time() - t0, 1))
+            return False
+        commit = str((info or {}).get("commit") or "")
+        self.add_log(kernel, "源码同步完成" + (f"：commit {commit}" if commit else ""),
+                     stream="meta")
+        plan = plan_one(kernel, self.role)
+        with self.lock:
+            self.kernels[kernel].update({
+                **plan, "source_synced": True,
+                "state": "pending", "progress": 0, "message": "",
+            })
+        self.persist()
+        if plan.get("mode") == "manual":
+            why = plan.get("reason") or "同步后仍没有可用的安装入口"
+            self.add_log(kernel, f"同步成功，但重新规划仍是「只能手动」：{why}",
+                         stream="stderr")
+            self.set_state(kernel, state="manual", progress=0, message=why,
+                           duration=round(time.time() - t0, 1))
+            return False
+        self.add_log(kernel, "重新规划安装方式："
+                             f"{'PTY 自动驱动（脆弱）' if plan.get('mode') == 'pty' else '非交互'}"
+                             f"；脚本：{plan.get('script') or plan.get('argv')}",
+                     stream="meta")
+        return True
+
     def _run_kernel(self, kernel: str) -> None:
         item = self.kernels[kernel]
         t0 = time.time()
         mode = item.get("mode")
+        if mode == "manual" and item.get("source_missing"):
+            # 全新机器（purge 后源码缓存为空）曾经在这里直接 skipped/manual。
+            # 现在先自动同步源码，成功就继续装 —— 用户不需要先点任何按钮。
+            if not self._sync_source_then_replan(kernel):
+                return
+            item = self.kernels[kernel]
+            mode = item.get("mode")
         if mode == "manual":
             self.set_state(kernel, state="manual", progress=0,
                            message=item.get("reason") or "没有可用的自动安装入口")
@@ -941,6 +1190,24 @@ class InstallRun:
         self.add_log(kernel, f"方式：{'PTY 自动驱动（脆弱）' if mode == 'pty' else '非交互'}"
                              f"；脚本：{item.get('script') or item.get('argv')}",
                      stream="meta")
+        self._ensure_install_root(kernel, item)
+        # 安装**前**快照既有单元文件（审计 ❌-5：内核安装器会用"精简版"覆盖单元，
+        # 丢掉 AmbientCapabilities / CapabilityBoundingSet / LimitNOFILE）。
+        unit_snap: dict = {}
+        share_before = share_unit_stamp()
+        try:
+            from . import unitfiles
+            if has_systemd():
+                unit_snap = unitfiles.snapshot(
+                    unit_candidates(kernel, self.role) + ["proxy-share-service.service"],
+                    dest_dir=unitfiles.snapshot_dir(
+                        kernel, base=os.path.join(CONFIG.data_dir, "tmp")))
+                if unit_snap.get("units"):
+                    self.add_log(kernel, "已快照既有 systemd 单元："
+                                 + "、".join(unit_snap["units"]), stream="meta")
+        except Exception as e:  # noqa: BLE001 - 快照失败不能阻断安装
+            self.add_log(kernel, f"单元快照失败（不影响安装）：{type(e).__name__}: {e}",
+                         stream="stderr")
         try:
             if mode == "pty":
                 res = self._exec_pty(kernel, item)
@@ -953,6 +1220,8 @@ class InstallRun:
                                duration=round(time.time() - t0, 1))
                 self.add_log(kernel, f"失败：{res.get('message')}", stream="stderr")
                 return
+            # 脚本树：kctl 的安装根判据要它（见 SCRIPT_TREES 的注释）
+            self._stage_script_tree(kernel, item)
             # 校验：让 PCC 自己的只读探测确认"装上了"
             self.set_state(kernel, progress=95, message="校验安装结果")
             probe_key = RECIPES.get((kernel, self.role), {}).get("probe")
@@ -971,6 +1240,52 @@ class InstallRun:
                 self.add_log(kernel, f"校验通过：installed={rep.installed} "
                                      f"version={ver or 'unknown'} "
                                      f"health={rep.state_health}", stream="meta")
+            # ---- 单元安全字段合并（审计 ❌-5）：安装器写的新单元如果缺了旧单元里的
+            # AmbientCapabilities / CapabilityBoundingSet / LimitNOFILE 等，按旧值补回，
+            # 并在日志里逐条写清（"内核想写什么、被保留成什么"）。必须在 start 之前做。
+            warnings: list[str] = []
+            if unit_snap.get("units"):
+                try:
+                    from . import unitfiles
+                    merged = unitfiles.merge_after_install(unit_snap,)
+                    if merged.get("merged"):
+                        for m in merged["merged"]:
+                            for ch in m.get("changes") or []:
+                                self.add_log(
+                                    kernel,
+                                    f"单元 {m['unit']} 保留安全字段 {ch['key']}="
+                                    f"{ch['old']}"
+                                    + (f"（安装器写成 {ch['new']}，已恢复基线值）"
+                                       if ch["action"] == "restored" else "（安装器没写，已补上）"),
+                                    stream="meta")
+                        if merged["merged"]:
+                            _systemctl("daemon-reload")
+                            self.add_log(kernel, "已 daemon-reload（单元合并后）",
+                                         stream="meta")
+                    with self.lock:
+                        self.kernels[kernel]["units_merged"] = merged.get("merged") or []
+                    if not merged.get("ok"):
+                        warnings.append("保留既有单元安全字段失败：" + str(merged.get("reason")))
+                        self.add_log(kernel, f"单元合并未完成：{merged.get('reason')}",
+                                     stream="stderr")
+                except Exception as e:  # noqa: BLE001
+                    warnings.append(f"单元安全字段合并异常：{type(e).__name__}: {e}")
+            # ---- 节点配置自动恢复（审计 P0-4 ④）：卸载前的备份还在就补回来，
+            # 只补缺失文件、绝不覆盖新装基线，并在日志里写清"检测到 N 个节点".
+            restore_res: dict = {}
+            try:
+                from . import restore as restore_mod
+                self.set_state(kernel, progress=96, message="检查卸载备份（节点配置）")
+                restore_res = restore_mod.restore_missing(
+                    kernel, self.role, log=self._make_logger(kernel))
+                with self.lock:
+                    self.kernels[kernel]["restore"] = restore_res
+                if restore_res.get("found") and restore_res.get("reason"):
+                    self.add_log(kernel, "节点配置恢复未完成：" + restore_res["reason"],
+                                 stream="stderr")
+            except Exception as e:  # noqa: BLE001
+                self.add_log(kernel, f"节点配置恢复失败（不影响安装）："
+                                     f"{type(e).__name__}: {e}", stream="stderr")
             # ---- 服务收敛：补 enable / start，轮询 active+MainPID+监听。
             # 这一步是"装了但没跑/没自启"的修复点：四个内核的安装器行为不一致
             # （sing-box 只 enable 不 start；HY2 官方安装器 enable/start 都不做），
@@ -997,10 +1312,57 @@ class InstallRun:
                                 if svc.get("suggestion") else "")),
                     version=ver, duration=round(time.time() - t0, 1))
                 return
+            # ---- kctl 根校验（审计 P0-3）：先落盘"实际安装根"设置项，再真跑一次
+            # `kctl version --json`。认不出根 → **警告**（不是静默的"安装成功"）：
+            # 用户装完 15 个 sing-box 节点却发现 kctl 全废，就是因为没人告诉他。
+            root_pref = _write_root_pref(kernel, str(item.get("install_dir") or ""))
+            if root_pref:
+                self.add_log(kernel, f"kctl 根设置项：{kernel} → {root_pref}", stream="meta")
+            self.set_state(kernel, progress=98, message="校验 kctl 是否认得安装根")
+            root_chk = check_kctl_root(kernel, self.role)
+            with self.lock:
+                self.kernels[kernel]["kctl_root"] = root_chk
+            if root_chk.get("checked") and root_chk.get("ok") is False:
+                warnings.append(str(root_chk.get("reason") or "kctl 认不出安装根"))
+                self.add_log(kernel, "**警告**：" + warnings[-1], stream="stderr")
+            elif root_chk.get("reason"):
+                self.add_log(kernel, "kctl 根校验：" + str(root_chk["reason"]), stream="meta")
+            # ---- 公共分享服务自检（审计 P0-4 ③）：重装内核会把分享服务一起重装，
+            # 它可能缺 /etc/proxy-share-service（unit 的 EnvironmentFile）→ 崩溃循环。
+            # 幂等补齐 + 验证 active；不通过就是**告警**，不许静默。
+            share_res: dict = {}
+            # 只在"分享服务已安装 且 本次安装真的重写过它的单元"时自检：
+            # 分享服务本来就是宿主机既有的、这次没动 → 它的历史状态与本次安装无关，
+            # 拿它判会把成功装好的内核误标成 degraded。
+            if has_systemd() and share_unit_touched(share_before):
+                try:
+                    from . import shareguard
+                    share_res = shareguard.ensure(log=self._make_logger(kernel))
+                    with self.lock:
+                        self.kernels[kernel]["share_service"] = share_res
+                    line = shareguard.summary_text(share_res)
+                    self.add_log(kernel, line,
+                                 stream="meta" if share_res.get("ok") else "stderr")
+                    if share_res.get("installed") and not share_res.get("ok"):
+                        warnings.append("公共分享服务未就绪：" + str(share_res.get("detail") or ""))
+                except Exception as e:  # noqa: BLE001
+                    self.add_log(kernel, f"分享服务自检失败：{type(e).__name__}: {e}",
+                                 stream="stderr")
+            summary = "安装成功" + (f"（{ver}）" if ver else "") \
+                + ("；" + detail if svc.get("judged") else "")
+            if warnings:
+                # "装了但有问题"：状态标 degraded（UI 是 warning 色），message 写清原因，
+                # 用户不必展开日志才知道 kctl/分享服务坏了。
+                self.set_state(kernel, state="degraded", progress=100,
+                               message="安装完成但有警告：" + "；".join(warnings)[:600],
+                               warning="；".join(warnings), version=ver,
+                               duration=round(time.time() - t0, 1))
+                self.add_log(kernel, f"完成（有警告），用时 {time.time() - t0:.1f}s",
+                             stream="meta")
+                return
             self.set_state(kernel, state="succeeded", progress=100,
-                           message="安装成功" + (f"（{ver}）" if ver else "")
-                                   + ("；" + detail if svc.get("judged") else ""),
-                           version=ver, duration=round(time.time() - t0, 1))
+                           message=summary, version=ver,
+                           warning="", duration=round(time.time() - t0, 1))
             self.add_log(kernel, f"完成，用时 {time.time() - t0:.1f}s", stream="meta")
         except Exception as e:  # noqa: BLE001
             self.set_state(kernel, state="failed", progress=100,
@@ -1137,6 +1499,82 @@ class InstallRun:
                     "message": f"PTY 自动驱动失败（退出码 {code}，"
                                f"剩余 {len(steps)} 步未匹配；内核可能改了菜单）"}
         return {"ok": True, "code": code}
+
+    def _ensure_install_root(self, kernel: str, item: dict) -> None:
+        """确保安装根目录存在（只对"内核安装器自己不建目录"的 Hysteria2）。
+
+        HY2 走官方 `get.hy2.sh`：只落二进制与 systemd 单元，从不建
+        `/root/catmi/hy2`；而 kctl.sh / 面板的所有 `$INSTALL_DIR/*` 命令都要求
+        这个目录在（relay-server.conf、certmeta/、面板查找…）。目录不在 →
+        现象就是验收里那句「安装目录不存在」。建目录是幂等的、不动任何内核文件。
+        """
+        root = str(item.get("install_dir") or "")
+        if kernel != "hysteria2" or not root or os.path.isdir(root):
+            return
+        try:
+            os.makedirs(root, mode=0o755, exist_ok=True)
+            self.add_log(kernel, f"安装根：{root}（kctl 与面板的期望路径，已就绪）",
+                         stream="meta")
+        except OSError as e:  # noqa: BLE001 - 建不了目录不该阻断安装
+            self.add_log(kernel, f"安装根创建失败：{root}（{e}）；"
+                                 f"kctl 的 $INSTALL_DIR 类命令可能报「安装目录不存在」",
+                         stream="stderr")
+
+    def _stage_script_tree(self, kernel: str, item: dict) -> None:
+        """把内核自己的脚本树铺到安装根（只对 `SCRIPT_TREES` 里登记的组合）。
+
+        为什么需要：`kctl.sh` 用 `_is_root()` 判"安装根"，判据是根下有没有
+        `conf/` / `sing-box.sh`。PCC 只装二进制的话，根目录"看着不像装的"，
+        kctl 就回「找不到安装目录」——这正是验收里 sing-box 那条的原样。
+        只复制内核仓库里现成的脚本（来源=源码缓存），不写任何配置、不改内核。
+        """
+        rels = SCRIPT_TREES.get((kernel, self.role))
+        dst = str(item.get("install_dir") or "")
+        if not rels or not dst or not os.path.isdir(dst):
+            return
+        src_root = _source_root(kernel)
+        copied: list[str] = []
+        for rel in rels:
+            src = os.path.join(src_root, rel)
+            if not os.path.exists(src):
+                self.add_log(kernel, f"脚本树缺失，跳过：{src}", stream="meta")
+                continue
+            target = os.path.join(dst, "conf" if rel.endswith("/conf")
+                                  else os.path.basename(rel))
+            try:
+                if os.path.isdir(src):
+                    shutil.copytree(src, target, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(src, target)
+                copied.append(rel)
+            except OSError as e:  # noqa: BLE001 - 铺脚本失败不该把"装上了"判成失败
+                self.add_log(kernel, f"脚本树复制失败：{rel} → {target}（{e}）",
+                             stream="stderr")
+        if not copied:
+            return
+        # 补执行位（kctl 会直接 exec 这些脚本；复制可能丢失 +x）
+        import glob as _glob
+        for f in _glob.glob(os.path.join(dst, "conf", "*.sh")) + [
+                os.path.join(dst, "sing-box.sh")]:
+            try:
+                if os.path.isfile(f):
+                    os.chmod(f, os.stat(f).st_mode | 0o111)
+            except OSError:
+                pass
+        self.add_log(kernel, f"脚本树已就绪：{', '.join(copied)} → {dst}",
+                     stream="meta")
+
+    def _make_level_logger(self, kernel: str) -> Callable[[str, str], None]:
+        """`builtins`/`proc.run_stream` 的 `log_cb(level, line)` 形态 → 任务日志。
+
+        与 `_make_logger` 的区别只是多一个 level：`stderr`/`error` 记成错误流，
+        前端展开日志时能一眼看出"这一步是报错还是普通输出"。
+        """
+        def log(level: str, line: str) -> None:
+            stream = "stderr" if str(level).lower() in ("stderr", "error") else "stdout"
+            for part in _strip_ansi(str(line)).splitlines():
+                self.add_log(kernel, part, stream=stream)
+        return log
 
     def _make_logger(self, kernel: str) -> Callable[[str], None]:
         def log(text: str) -> None:

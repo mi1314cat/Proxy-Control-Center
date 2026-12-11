@@ -118,15 +118,216 @@ def _unavailable(kernel: str, reason: str) -> dict:
             "generated_at": time.time(), "count": 0}
 
 
-def _ok(kernel: str, fmt: str, content: str, count: int, sources: list[str]) -> dict:
-    return {"kernel": kernel, "available": bool(content), "reason": "",
-            "content": content, "format": fmt,
-            "bytes": len(content.encode("utf-8")),
-            "generated_at": time.time(), "count": count,
-            "sources": [os.path.basename(s) for s in sources][:8]}
+def _ok(kernel: str, fmt: str, content: str, count: int, sources: list[str],
+        *, skipped: list[dict] | None = None, total: int | None = None) -> dict:
+    out = {"kernel": kernel, "available": bool(content), "reason": "",
+           "content": content, "format": fmt,
+           "bytes": len(content.encode("utf-8")),
+           "generated_at": time.time(), "count": count,
+           "sources": [os.path.basename(s) for s in sources][:8]}
+    if skipped:
+        out["skipped"] = skipped[:50]
+        out["skipped_count"] = len(skipped)
+    if total is not None:
+        out["total"] = total
+    return out
 
 
 # --------------------------------------------------------------------------- xray
+#: 从「mihomo 兼容 YAML 产物」推导 URI 时，这些 mihomo 字段名 → URI 查询参数。
+#: 依据是原项目 `conf/lib/to_mihomo.py` 的字段口径（不是我们另发明一套）。
+def _b64(s: str) -> str:
+    import base64
+    return base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _qs(pairs: list[tuple[str, str]]) -> str:
+    from urllib.parse import quote
+    return "&".join(f"{k}={quote(str(v), safe='')}" for k, v in pairs if str(v))
+
+
+def _uri_from_proxy(p: dict) -> tuple[str, str]:
+    """一条 mihomo proxies 条目 → 分享 URI。返回 (uri, 不能导出的原因)。
+
+    ★ 这不是"PCC 生成代理配置"：字段全部来自内核自己写的产物（xray 的
+      `out/<tag>.yaml` 由原项目 lib/to_mihomo.py 生成），这里只做**编码**。
+      推导不出来的（例如 mihomo 侧没有 REALITY-over-SS 的在 `to_mihomo`
+      就被拒发、根本没这个文件）如实返回原因，绝不猜。
+    """
+    if not isinstance(p, dict):
+        return "", "产物条目不是 YAML 映射"
+    typ = str(p.get("type") or "").strip().lower()
+    name = str(p.get("name") or p.get("tag") or "").strip()
+    server = str(p.get("server") or "").strip()
+    try:
+        port = int(p.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not server or not port:
+        return "", "产物缺少 server/port"
+    net = str(p.get("network") or "").strip().lower()
+    tls = bool(p.get("tls"))
+    sni = str(p.get("servername") or p.get("sni") or "").strip()
+    fp = str(p.get("client-fingerprint") or "").strip()
+    alpn = p.get("alpn")
+    alpn_s = ",".join(alpn) if isinstance(alpn, list) else str(alpn or "")
+    ws = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+    xh = p.get("xhttp-opts") if isinstance(p.get("xhttp-opts"), dict) else {}
+    ro = p.get("reality-opts") if isinstance(p.get("reality-opts"), dict) else {}
+    host = str((ws.get("headers") or {}).get("Host") if isinstance(ws.get("headers"), dict)
+               else "") or str(xh.get("host") or "").strip()
+    if not host:
+        host = sni
+
+    if typ == "vless":
+        uid = str(p.get("uuid") or "").strip()
+        if not uid:
+            return "", "VLESS 产物缺少 uuid"
+        q: list[tuple[str, str]] = [
+            ("encryption", str(p.get("encryption") or "none")),
+            ("security", "reality" if ro else ("tls" if tls else "none")),
+        ]
+        if sni:
+            q.append(("sni", sni))
+        if fp:
+            q.append(("fp", fp))
+        if net:
+            q.append(("type", "ws" if net in ("ws", "websocket") else net))
+        if net in ("xhttp",):
+            q += [("path", str(xh.get("path") or "/")),
+                  ("mode", str(xh.get("mode") or "auto"))]
+            if host:
+                q.append(("host", host))
+            q.append(("alpn", alpn_s or "h2"))
+        elif net in ("ws", "websocket"):
+            q += [("path", str(ws.get("path") or "/"))]
+            if host:
+                q.append(("host", host))
+            if alpn_s:
+                q.append(("alpn", alpn_s))
+        if ro.get("public-key"):
+            q.append(("pbk", str(ro["public-key"])))
+            if ro.get("short-id"):
+                q.append(("sid", str(ro["short-id"])))
+        if p.get("flow"):
+            q.append(("flow", str(p["flow"])))
+        ech = str((p.get("ech-opts") or {}).get("config") or "").strip() \
+            if isinstance(p.get("ech-opts"), dict) else ""
+        if ech:
+            q.append(("ech", ech))
+        if p.get("skip-cert-verify"):
+            q.append(("allowInsecure", "1"))
+        return f"vless://{uid}@{server}:{port}?{_qs(q)}#{name}", ""
+
+    if typ == "trojan":
+        pw = str(p.get("password") or "").strip()
+        if not pw:
+            return "", "Trojan 产物缺少 password"
+        q = [("security", "tls")]
+        if sni:
+            q.append(("sni", sni))
+        if fp:
+            q.append(("fp", fp))
+        if alpn_s:
+            q.append(("alpn", alpn_s))
+        if net in ("ws", "websocket"):
+            q += [("type", "ws"), ("path", str(ws.get("path") or "/"))]
+            if host:
+                q.append(("host", host))
+        if p.get("skip-cert-verify"):
+            q.append(("allowInsecure", "1"))
+        return f"trojan://{pw}@{server}:{port}?{_qs(q)}#{name}", ""
+
+    if typ == "ss":
+        method = str(p.get("cipher") or "").strip()
+        pw = str(p.get("password") or "").strip()
+        if not method or not pw:
+            return "", "Shadowsocks 产物缺少 cipher/password"
+        if tls or ro:
+            # mihomo 侧没有 REALITY/TLS-over-SS；xray 的分享链接里也没有这层，
+            # 说明该节点形态没有可编码的 URI（不猜、不伪造）。
+            return "", "Shadowsocks 产物带 TLS/REALITY 层，URI 无法表达"
+        userinfo = _b64(f"{method}:{pw}")
+        return f"ss://{userinfo}@{server}:{port}#{name}", ""
+
+    if typ in ("hysteria2", "hysteria"):
+        pw = str(p.get("password") or "").strip()
+        if not pw:
+            return "", "Hysteria2 产物缺少 password"
+        q = []
+        if sni:
+            q.append(("sni", sni))
+        if p.get("obfs"):
+            q += [("obfs", str(p["obfs"])),
+                  ("obfs-password", str(p.get("obfs-password") or ""))]
+        if p.get("skip-cert-verify"):
+            q.append(("insecure", "1"))
+        return f"hysteria2://{pw}@{server}:{port}?{_qs(q)}#{name}", ""
+
+    if typ == "vmess":
+        uid = str(p.get("uuid") or "").strip()
+        if not uid:
+            return "", "VMess 产物缺少 uuid"
+        doc = {"v": "2", "ps": name, "add": server, "port": str(port), "id": uid,
+               "aid": str(p.get("alterId") or 0), "scy": str(p.get("cipher") or "auto"),
+               "net": net or "tcp", "type": "none",
+               "host": host, "path": str(ws.get("path") or ""),
+               "tls": "tls" if tls else "", "sni": sni}
+        if ro:
+            doc["tls"] = "reality"
+            doc["pbk"] = str(ro.get("public-key") or "")
+            doc["sid"] = str(ro.get("short-id") or "")
+            doc["fp"] = fp
+        return "vmess://" + _b64(json.dumps(doc, ensure_ascii=False)), ""
+
+    return "", f"{typ or '未知协议'} 没有可编码成 URI 的分享格式"
+
+
+def _xray_yaml_proxies(d: str) -> tuple[list[tuple[str, dict]], list[str]]:
+    """读 xray 的 mihomo 兼容产物 → [(文件, 单条 proxy)] 与所用文件列表。
+
+    只看 `out/*.yaml`（`out/<tag>.yaml` 由原项目 products/to_mihomo 写出）；
+    跳过分享模板 `*_subscribe.yaml`（`- name:` 是空值、还混着 URI 行）。
+    """
+    out_dir = os.path.join(d, "out")
+    if _yaml is None:
+        return [], []
+    items: list[tuple[str, dict]] = []
+    used: list[str] = []
+    for f in (_glob_sorted(os.path.join(out_dir, "*.yaml"))
+              + _glob_sorted(os.path.join(out_dir, "*_client-*.yaml"))):
+        base = os.path.basename(f).lower()
+        if "subscribe" in base:
+            continue
+        try:
+            doc = _yaml.safe_load(_read(f))
+        except Exception:  # noqa: BLE001 —— 解析不了的产物由调用方记 skipped
+            continue
+        proxies = (doc or {}).get("proxies") if isinstance(doc, dict) else None
+        if not isinstance(proxies, list) or not proxies:
+            continue
+        used.append(f)
+        for pr in proxies:
+            items.append((f, pr))
+    return items, used
+
+
+def _share_uri_name(uri: str) -> str:
+    frag = uri.split("#", 1)[1] if "#" in uri else ""
+    from urllib.parse import unquote
+    return unquote(frag).strip()
+
+
+def _name_key(name: str) -> str:
+    """节点名的**归一化**键：只留字母数字并小写。
+
+    为什么不能直接比字符串：同一个节点，分享 txt 的 `#REALITY-01` 与
+    products.py 写的 `reality-01.yaml` 大小写/连字符常常不同。直接比会认为
+    "没有分享产物"，于是把同一个节点导出两次（两条 URI 争同一个端口）。
+    """
+    return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+
+
 def _collect_xray() -> dict:
     d = _root_for("xray")
     if not d:
@@ -135,20 +336,57 @@ def _collect_xray() -> dict:
              + _glob_sorted(os.path.join(d, "out", "share", "*.txt")))
     uris: list[str] = []
     seen: set[str] = set()
+    seen_names: set[str] = set()
+    skipped: list[dict] = []
     for f in files:
         for line in _read(f).splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "://" not in line:
                 continue
             if line.startswith("hysteria2://"):
-                continue      # 归 Hysteria2 通道，不混进 Xray
+                # 归 Hysteria2 通道，不混进 Xray —— 但**要留痕**，不能静默少一个
+                skipped.append({"file": os.path.basename(f),
+                                "node": _share_uri_name(line),
+                                "reason": "hysteria2 链接归「Hysteria2」通道"})
+                continue
             if line in seen:
                 continue
             seen.add(line)
+            nm = _share_uri_name(line)
+            if nm:
+                seen_names.add(_name_key(nm))
             uris.append(line)
+
+    # 回退：没有分享产物的节点（xhttp 变体走原项目 products.py，只写 *.yaml），
+    # 从内核自己写的 mihomo 兼容 YAML 里**编码**出 URI。
+    # 2026-12-11 验收现场：11 个节点里只有 3 个有 share txt，订阅只导出 3 条。
+    yaml_items, yaml_files = _xray_yaml_proxies(d)
+    exported_names = {n for n in seen_names if n}
+    for f, pr in yaml_items:
+        nm = str((pr or {}).get("name") or "").strip()
+        nkey = _name_key(nm)
+        if nkey and nkey in exported_names:
+            continue          # 分享 txt 是**真源**，同名的不再重复编码
+        uri, why = _uri_from_proxy(pr if isinstance(pr, dict) else {})
+        if not uri:
+            skipped.append({"file": os.path.basename(f), "node": nm or "?",
+                            "reason": why or "编码不出 URI"})
+            continue
+        if uri in seen:
+            continue
+        seen.add(uri)
+        if nkey:
+            exported_names.add(nkey)
+        uris.append(uri)
+    used = list(files) + [f for f in yaml_files if f not in files]
+
     if not uris:
         return _unavailable("xray", f"{d}/out 下没有找到 Xray 客户端产物（*share*.txt）")
-    return _ok("xray", "xray-uri-list", "\n".join(uris) + "\n", len(uris), files)
+    total = len(uris) + len(skipped)
+    if not (files or yaml_files):     # 只有不可导出产物时也要说清
+        return _unavailable("xray", f"{d}/out 下没有可用于订阅的 Xray 产物")
+    return _ok("xray", "xray-uri-list", "\n".join(uris) + "\n", len(uris), used,
+               skipped=skipped, total=total)
 
 
 # --------------------------------------------------------------------------- mihomo
@@ -577,14 +815,61 @@ _COLLECTORS: dict[str, Callable[[], dict]] = {
 }
 
 
+#: 每个通道**在客户端**能不能被直接导入，以及靠什么导入。
+#:
+#: 这不是"坏了"的清单，而是把"服务端有产物 / 客户端能消费"两件事分开说清：
+#: 2026-12-11 验收里 CC 侧报 hysteria2「没有可用的导入通道」，用户看到的是
+#: "订阅坏了"，实际是 Hysteria2 内核**根本没有**订阅/导入概念（见下面的 reason）。
+CLIENT_IMPORT: dict[str, dict] = {
+    "xray": {
+        "supported": True,
+        "via": "kctl.sh client import（客户端没有 kctl 时用 xbd node sub）",
+    },
+    "mihomo": {
+        "supported": True,
+        "via": "kctl.sh client import（客户端没有 kctl 时用 src/client.sh sub）",
+    },
+    "sing-box": {
+        "supported": True,
+        "via": "PCC 写 conf.d 片段（90-pcc-<prefix>.json，按来源隔离）",
+    },
+    "hysteria2": {
+        "supported": False,
+        "server_only": True,
+        "reason": ("hysteria2-core 的 kctl.sh 明确声明 client.import 不支持"
+                   "（原文：HY2 由 SSH 手工管理，PCC 仅只读；HY2 没有来源/订阅概念），"
+                   "客户端面板的「节点导入」是纯交互菜单、没有机器入口"),
+        "hint": ("该通道仅服务端可用：产物是**完整客户端 YAML**（不是订阅源），"
+                 "请在 hy2 客户端面板 2)客户端 → 1)节点导入 里手工导入"),
+    },
+    AGG_KERNEL: {
+        "supported": True,
+        "via": "mihomo 客户端订阅（一条完整 mihomo 配置）",
+    },
+}
+
+
+def client_import_info(kernel: str) -> dict:
+    """该通道在客户端的导入能力（未知通道按"没有验证过"处理）。"""
+    info = CLIENT_IMPORT.get(kernel)
+    if info is None:
+        return {"supported": False, "reason": f"未登记 {kernel} 的客户端导入能力"}
+    return dict(info)
+
+
 def content_for(kernel: str, *, use_cache: bool = True) -> dict:
     """返回某个通道的内容描述；永不抛异常（失败以 available=False 表达）。"""
     if kernel not in _COLLECTORS:
         return _unavailable(kernel, f"未知通道: {kernel}")
     try:
-        return _COLLECTORS[kernel]()
+        out = _COLLECTORS[kernel]()
     except Exception as e:  # noqa: BLE001
         return _unavailable(kernel, f"读取产物失败: {type(e).__name__}: {e}")
+    if isinstance(out, dict):
+        # 无论可用与否都带上：订阅页要能直接说"这个通道仅服务端可用"，
+        # 而不是让客户端点了才收到一句 unsupported。
+        out["client_import"] = client_import_info(kernel)
+    return out
 
 
 def all_available() -> list[str]:
@@ -592,11 +877,14 @@ def all_available() -> list[str]:
 
 
 def dump_status() -> dict:
-    """诊断用：给出每个通道是否可用及原因。"""
+    """诊断用：给出每个通道是否可用及原因（含客户端导入能力与 skipped 原因）。"""
     out = {}
     for k in CHANNELS:
         c = content_for(k)
         out[k] = {"available": c["available"], "format": c.get("format", ""),
                   "bytes": c.get("bytes", 0), "count": c.get("count", 0),
-                  "reason": c.get("reason", "")}
+                  "reason": c.get("reason", ""),
+                  "skipped_count": int(c.get("skipped_count", 0) or 0),
+                  "skipped": c.get("skipped") or [],
+                  "client_import": c.get("client_import") or client_import_info(k)}
     return out

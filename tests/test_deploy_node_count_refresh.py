@@ -66,3 +66,37 @@ class NodesChangedSignalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CoresChangedSignalTests(unittest.TestCase):
+    """P1（删除审计 ❌-6 (b)）：cores 也要有广播，不能只广播节点表。
+
+    卸载内核成功后 `/api/cores` 仍报 `installed=true`，就是因为没有任何人告诉
+    内核页/仪表盘"重拉"。约定与节点表同一套，只是事件名分开。
+    """
+
+    def test_signal_module_exports_cores_event(self):
+        src = _web("lib", "nodesChanged.ts")
+        self.assertIn("export const CORES_CHANGED_EVENT = 'pcc:cores-changed'", src)
+        self.assertIn("export function notifyCoresChanged", src)
+        self.assertIn("export function onCoresChanged", src)
+        self.assertIn("export function notifyInventoryChanged", src)
+
+    def test_task_completion_notifies_both_tables(self):
+        """任何任务落终态 → 两张表一起失效（后端已自动清点，前端只重拉）。"""
+        src = _web("lib", "store.tsx")
+        self.assertIn("notifyInventoryChanged()", src)
+        self.assertIn("['succeeded', 'failed', 'cancelled', 'timeout']", src)
+
+    def test_cores_page_subscribes(self):
+        self.assertIn("onCoresChanged", _web("pages", "Cores.tsx"))
+
+    def test_dashboard_subscribes(self):
+        self.assertIn("onCoresChanged", _web("pages", "Dashboard.tsx"))
+
+    def test_kernel_workspace_subscribes(self):
+        self.assertIn("onCoresChanged", _web("pages", "KernelWorkspace.tsx"))
+
+    def test_deploy_panel_subscribes(self):
+        src = _web("components", "KernelInstall.tsx")
+        self.assertIn("onCoresChanged", src)

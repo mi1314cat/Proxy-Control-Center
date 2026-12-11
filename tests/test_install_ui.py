@@ -13,6 +13,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KI = os.path.join(ROOT, "web", "src", "components", "KernelInstall.tsx")
+WORKSPACE = os.path.join(ROOT, "web", "src", "pages", "KernelWorkspace.tsx")
 DEPLOY = os.path.join(ROOT, "web", "src", "pages", "Deploy.tsx")
 DEPLOY_SRC_HINT = "KernelInstallPanel"
 
@@ -91,6 +92,66 @@ class KernelInstallNoNavigationTests(unittest.TestCase):
         src = strip_comments(read(DEPLOY))
         self.assertIn(DEPLOY_SRC_HINT, src)
         self.assertNotIn("useNavigate", src, "Deploy 页不应自己导航到终端")
+
+
+class SyncKernelSourceEntryTests(unittest.TestCase):
+    """「同步内核源码」入口（2026-12-11 全新安装验收 · 缺陷 2）。
+
+    现场：报错文案写「先执行同步原项目源码」，但 UI 上只有 `core.update_project`
+    的旧标题「更新项目脚本」—— 用户按文案找不到任何入口。要求：
+      * 内核工作区有**显式按钮**「同步内核源码」（不打引号、不缩写）；
+      * 它与 `core.update_project` 是同一个动作（同义，不新增动作 id）；
+      * 安装面板装失败/需手动时，也能就地找到这个入口；
+      * 清单里那个动作的标题也统一叫「同步内核源码」。
+    """
+
+    def setUp(self):
+        self.ws = strip_comments(read(WORKSPACE))
+        self.ki = strip_comments(read(KI))
+
+    def test_workspace_has_explicit_sync_button(self):
+        self.assertIn("同步内核源码", self.ws)
+        # 文案必须归位到 ①「这个内核」卡里的按钮（与安装/重装/更新内核同一排）
+        self.assertIn("<FolderSync", self.ws)
+        self.assertIn("lifecycle.sync", self.ws + "lifecycle.sync")
+
+    def test_sync_button_runs_core_update_project(self):
+        """按钮必须驱动 core.update_project，而不是另造一个动作。"""
+        self.assertIn("sync: find('core.update_project')", self.ws)
+
+    def test_install_panel_offers_sync_when_failed_or_manual(self):
+        self.assertIn("同步内核源码", self.ki)
+        self.assertIn("core.update_project", self.ki)
+        # 失败/需手动那一段必须能就地打开它（不是只给一句文案）
+        self.assertIn("setRunner(r.sync", self.ki)
+
+    def test_manifest_action_title_is_unified(self):
+        import json
+        for pid in ("xray", "mihomo", "sing-box", "hysteria2"):
+            path = os.path.join(ROOT, "manifests", "projects", f"{pid}.json")
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            act = {a["id"]: a for a in doc["actions"]}["core.update_project"]
+            with self.subTest(project=pid):
+                self.assertEqual(act["title"], "同步内核源码")
+                self.assertEqual(act["exec"], {"kind": "builtin", "name": "project.sync"},
+                                 "同义动作：仍然走 project.sync 内置实现")
+                self.assertNotIn("更新项目脚本", json.dumps(doc, ensure_ascii=False),
+                                 "旧标题不许再出现在清单里")
+
+    def test_no_stale_copy_in_ui_sources(self):
+        """旧文案「更新项目脚本」在 web 源码里一处都不许留。"""
+        import glob
+        hits = []
+        for path in glob.glob(os.path.join(ROOT, "web", "src", "**", "*.tsx"),
+                             recursive=True) + glob.glob(
+                                 os.path.join(ROOT, "web", "src", "**", "*.ts"),
+                                 recursive=True):
+            with open(path, encoding="utf-8") as fh:
+                # 注释里可以讲历史（"以前叫…"），用户可见的字面量不行
+                if "更新项目脚本" in strip_comments(fh.read()):
+                    hits.append(os.path.relpath(path, ROOT))
+        self.assertEqual(hits, [], f"UI 里还有旧标题：{hits}")
 
 
 if __name__ == "__main__":

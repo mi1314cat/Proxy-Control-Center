@@ -149,7 +149,10 @@ def common_actions(pid, service_verified=True):
                         exec_=builtin("config.restore"), backup=True,
                         description="Snapshots the current state first, then extracts the "
                                     "archive over the recorded paths"))
-    acts.append(act("core.update_project", "更新项目脚本", role="any", group="lifecycle",
+    # 标题统一叫「同步内核源码」：旧名「更新项目脚本」与用户看到的报错文案
+    # （"先执行同步原项目源码"）对不上，2026-12-11 全新安装验收里用户找不到入口。
+    # id 保持 core.update_project（同义动作，别改：动作 id 是审计/权限的稳定键）。
+    acts.append(act("core.update_project", "同步内核源码", role="any", group="lifecycle",
                     risk="medium", exec_=builtin("project.sync"),
                     description="git fetch of the original repository into the source cache; "
                                 "the project's own scripts are never modified"))
@@ -408,7 +411,7 @@ def xray():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "xray", "kind": "kernel", "name": "Xray", "accent": "#8b5cf6",
+            "id": "xray", "kind": "kernel", "category": "kernel", "name": "Xray", "accent": "#8b5cf6",
             "repository": "https://github.com/mi1314cat/xray--core",
             "summary": "Xray 服务端/客户端管理（XHTTP、Reality、Browser Dialer）",
             "script_roots": SCRIPT_ROOTS,
@@ -649,7 +652,7 @@ def mihomo():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "mihomo", "kind": "kernel", "name": "Mihomo", "accent": "#06b6d4",
+            "id": "mihomo", "kind": "kernel", "category": "kernel", "name": "Mihomo", "accent": "#06b6d4",
             "repository": "https://github.com/mi1314cat/mihomo--core",
             "summary": "Mihomo 服务端/客户端（YAML、节点分文件、合并与回滚）",
             "script_roots": SCRIPT_ROOTS,
@@ -893,7 +896,7 @@ def singbox():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "sing-box", "kind": "kernel", "name": "Sing-box", "accent": "#10b981",
+            "id": "sing-box", "kind": "kernel", "category": "kernel", "name": "Sing-box", "accent": "#10b981",
             "repository": "https://github.com/mi1314cat/sing-box-core",
             "summary": "Sing-box 服务端/客户端（JSON、-C 配置目录、批量生成）",
             "script_roots": roots,
@@ -1094,7 +1097,7 @@ def hysteria2():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "hysteria2", "kind": "kernel", "name": "Hysteria2", "accent": "#f59e0b",
+            "id": "hysteria2", "kind": "kernel", "category": "kernel", "name": "Hysteria2", "accent": "#f59e0b",
             "repository": "https://github.com/mi1314cat/hysteria2-core",
             "summary": "Hysteria2 服务端/客户端（多节点 hysteria-server@<name>）",
             "script_roots": SCRIPT_ROOTS,
@@ -1227,7 +1230,7 @@ def share_service():
     return {
         "manifest_version": 1,
         "project": {
-            "id": "share-service", "kind": "service", "name": "Share Service", "accent": "#ef4444",
+            "id": "share-service", "kind": "service", "category": "service", "name": "Share Service", "accent": "#ef4444",
             "repository": "https://github.com/mi1314cat/Share-Service",
             "summary": "独立分享服务（token / TTL / max_uses，按 provider 命名空间隔离）",
             "script_roots": SCRIPT_ROOTS,

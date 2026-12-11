@@ -429,6 +429,31 @@ install_log_adopt() {
   return 0
 }
 
+#: 静默 wait：进程**已退出/已被回收/不是本 shell 的子进程**时视为成功（返回 0）。
+#:
+#: 现场（2026-12-11 全新安装验收，安装其实是成功的）：
+#:     /dev/fd/63: line 488: wait_for: No record of process 345287
+#: 这行是 bash 内部的 job-control 噪音（`wait_for` 是 bash 自己的 C 函数名；
+#: 另一变体是 `wait: pid N is not a child of this shell`）。它被 tee 抄进安装
+#: 日志，用户看到"安装成功"旁边挂着一行 No record of process —— 以为装坏了。
+#:
+#: 所以所有 wait 一律走这里：先 kill -0 探活（已回收 → 直接成功，不调 wait），
+#: 非本 shell 子进程直接跳过，真子进程才 wait 且吞掉 stderr。
+#: 用法：wait_for <pid> [own=1|0]；返回：wait 得到的退出码，进程已不在 → 0。
+wait_for() { # $1=pid $2=是否本 shell 直接子进程（默认 1）
+  local pid="${1:-}" own="${2:-1}" rc=0
+  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
+  # 已退出且已被回收（或从来没有这个进程）：wait 只会让 bash 内部报警，直接成功。
+  kill -0 "$pid" 2>/dev/null || return 0
+  # 不是本 shell 的直接子进程（例如在后代 shell / 管道子进程里起的后台进程）：
+  # 本 shell 永远 wait 不到它，调 wait 只会打 "pid N is not a child of this shell"。
+  [[ "$own" == "1" ]] || return 0
+  wait "$pid" 2>/dev/null || rc=$?
+  # 127 = bash 认为它已不是本 shell 的子进程（已回收 / 已易主）：静默成功。
+  (( rc == 127 )) && rc=0
+  return "$rc"
+}
+
 #: 恢复终端、等 tee 落盘、搬文件（幂等）
 install_log_close() {
   [[ -n "${INSTALL_LOG:-}" ]] || return 0
@@ -444,9 +469,10 @@ install_log_close() {
       # 避免某些子进程继承 fd1 时把安装卡在这里。
       ( sleep 2; kill -TERM "$tee_pid" 2>/dev/null ) &
       killer=$!
-      wait "$tee_pid" 2>/dev/null || true
+      # 一律走 wait_for：tee 已退出/已被回收时静默成功（见函数注释里的现场原文）
+      wait_for "$tee_pid" || true
       kill "$killer" 2>/dev/null || true
-      wait "$killer" 2>/dev/null || true
+      wait_for "$killer" || true
     fi
   fi
   install_log_adopt

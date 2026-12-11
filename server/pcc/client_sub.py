@@ -775,11 +775,94 @@ def _native_env_key(kernel: str) -> str:
     return f"PCC_KERNEL_{kernel.upper().replace('-', '_')}_DIR"
 
 
+#: manifest 里各内核「服务端 / 客户端」安装目录的口径（真源）。
+#: 有 manifest 就以它为准；读不到才退回结构判据。
+_MANIFEST_ROLE_DIRS: dict[str, dict[str, str]] = {
+    "mihomo": {"server": "/root/catmi/mihomo", "client": "/root/catmi/mihomo-client"},
+    "xray": {"server": "/root/catmi/xray", "client": "/opt/xray-browser-dialer"},
+}
+
+
+def _manifest_role_dirs(kernel: str) -> dict[str, str]:
+    """读 manifest 里该内核两种角色的 install_dir → {server, client}。"""
+    out = dict(_MANIFEST_ROLE_DIRS.get(kernel) or {})
+    try:
+        from .config import CONFIG
+        here = os.path.dirname(os.path.abspath(__file__))
+        bases = [b for b in (os.environ.get("PCC_MANIFESTS", ""),
+                             CONFIG.manifests_dir,
+                             os.path.join(os.path.dirname(os.path.dirname(here)),
+                                          "manifests")) if b]
+        import json as _json
+        for base in bases:
+            p = os.path.join(base, "projects", f"{kernel}.json")
+            if not os.path.isfile(p):
+                continue
+            with open(p, encoding="utf-8") as fh:
+                doc = _json.load(fh)
+            roles = doc.get("roles") or doc.get("project", {}).get("roles") or {}
+            for role_name in ("server", "client"):
+                d = ((roles.get(role_name) or {}).get("install_dir") or "").strip()
+                if d:
+                    out[role_name] = d
+            break
+    except Exception:  # noqa: BLE001 —— 读不到 manifest 就只用内置口径
+        pass
+    return out
+
+
+def _same_dir(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return os.path.realpath(a) == os.path.realpath(b)
+    except OSError:
+        return False
+
+
+def _mihomo_client_markers(root: str) -> list[str]:
+    """mihomo **客户端**专属标记（服务端根不会有这些）。
+
+    ★ 2026-12-11 验收根因：原来的服务端判据是「有 `conf/config.d`」——
+      但 `core_install.sh:655` 对**两端**都建 `conf/config.d`，于是
+      `/root/catmi/mihomo-client` 被判成"服务端布局"，客户端根白白被拒。
+      现在改为看客户端专属物：
+        * `conf/providers/`  —— 订阅 provider（客户端拉订阅才生成）；
+        * `settings.env`     —— 客户端面板写的本地端口设置（src/client.sh:21）；
+        * 只有 src/client.sh 而没有 src/server.sh。
+    """
+    hits: list[str] = []
+    if os.path.isdir(os.path.join(root, "conf", "providers")):
+        hits.append("conf/providers")
+    if os.path.isfile(os.path.join(root, "settings.env")):
+        hits.append("settings.env")
+    cli = os.path.isfile(os.path.join(root, "src", "client.sh"))
+    srv = os.path.isfile(os.path.join(root, "src", "server.sh"))
+    if cli and not srv:
+        hits.append("src/client.sh(唯一面板)")
+    if str(os.path.basename(root.rstrip("/"))).endswith("-client"):
+        hits.append("目录名 *-client")
+    return hits
+
+
 def _is_server_layout(kernel: str, root: str) -> bool:
-    """该目录是否像**服务端**根（这正是 V-30 事故的形态）。"""
+    """该目录是否像**服务端**根（这正是 V-30 事故的形态）。
+
+    判据顺序：manifest 声明的角色目录 → 客户端专属标记 → 服务端结构特征。
+    客户端标记**优先**：服务端根不会有 `conf/providers` / `settings.env`。
+    """
+    dirs = _manifest_role_dirs(kernel)
+    if _same_dir(root, dirs.get("client", "")) and not _same_dir(root, dirs.get("server", "")):
+        return False
+    if _same_dir(root, dirs.get("server", "")):
+        return True
     if kernel == "mihomo":
+        if _mihomo_client_markers(root):
+            return False
         return (os.path.isfile(os.path.join(root, "src", "server.sh"))
-                or os.path.isdir(os.path.join(root, "conf", "config.d")))
+                or os.path.isdir(os.path.join(root, "conf", "config.d"))
+                or os.path.isdir(os.path.join(root, "listeners"))
+                or os.path.isdir(os.path.join(root, "out", "share")))
     if kernel == "xray":
         return (os.path.isfile(os.path.join(root, "xrayls"))
                 or os.path.isfile(os.path.join(root, "bin", "xray_install.sh")))
@@ -803,6 +886,40 @@ def _native_layout_ok(kernel: str, root: str) -> bool:
     return False
 
 
+def _native_layout_gap(kernel: str, root: str) -> dict:
+    """客户端根**认了**但入口还缺什么 → {recognized, missing}（给拒绝原因用）。
+
+    只说"不是客户端布局"是不够的：验收现场用户拿到的是一句"只找到服务端布局"，
+    而这台机器上那个目录其实就是客户端根。分清"根错了"和"根对了但缺文件"，
+    用户才知道下一步该做什么。
+    """
+    if not root or not os.path.isdir(root):
+        return {"recognized": False, "missing": []}
+    if _is_server_layout(kernel, root):
+        return {"recognized": False, "missing": []}
+    if kernel == "mihomo":
+        missing = []
+        if not os.path.isfile(os.path.join(root, "src", "client.sh")):
+            missing.append("src/client.sh")
+        if not os.path.isdir(os.path.join(root, "conf")):
+            missing.append("conf/")
+        markers = _mihomo_client_markers(root)
+        # 只有"确实是客户端根"（有客户端专属标记 / 入口齐）才说"缺文件"；
+        # 一个空目录不能被说成"客户端根缺文件"，那会把用户指错方向。
+        return {"recognized": bool(markers) or not missing, "missing": missing,
+                "markers": markers}
+    if kernel == "xray":
+        missing = []
+        xbd = os.path.join(root, "bin", "xbd")
+        if not (os.path.isfile(xbd) and os.access(xbd, os.X_OK)):
+            missing.append("bin/xbd(可执行)")
+        if not (os.path.isdir(os.path.join(root, "runtime"))
+                or os.path.isdir(os.path.join(root, "nodes"))):
+            missing.append("runtime/ 或 nodes/")
+        return {"recognized": True, "missing": missing}
+    return {"recognized": False, "missing": []}
+
+
 def _native_probe(kernel: str) -> tuple[str, str]:
     """找显式客户端根，返回 (root, 拒绝原因)。找不到或像服务端都返回空 root。"""
     if kernel not in NATIVE_CLI_KERNELS:
@@ -814,6 +931,7 @@ def _native_probe(kernel: str) -> tuple[str, str]:
     cands.extend(_NATIVE_CLIENT_ROOTS.get(kernel, ()))
     seen: list[str] = []
     server_like: list[str] = []
+    gaps: list[str] = []
     for raw in cands:
         root = os.path.abspath(os.path.expanduser(raw or ""))
         if not root or not os.path.isdir(root):
@@ -824,6 +942,13 @@ def _native_probe(kernel: str) -> tuple[str, str]:
             return root, ""
         if _is_server_layout(kernel, root):
             server_like.append(root)
+            continue
+        gap = _native_layout_gap(kernel, root)
+        if gap.get("recognized"):
+            gaps.append(f"{root} 缺 {' / '.join(gap.get('missing') or []) or '入口文件'}")
+    if gaps:
+        return "", (f"客户端根已识别但入口缺文件：{'；'.join(gaps)}"
+                    "（已按客户端根处理；不会回落到内核默认/服务端根）")
     if server_like:
         return "", (f"只找到服务端布局（{server_like[0]}），不是客户端根；"
                     "拒绝把服务端配置当客户端根执行（防 V-30 配置损坏）")
@@ -1270,16 +1395,26 @@ def summarize_results(src_results: list[dict], *, dry_run: bool = False) -> str:
     """
     total = len(src_results)
     ok_n = sum(1 for r in src_results if r.get("ok"))
+    # 「仅服务端可用」是设计口径，不是故障：从"应该被导入"的分母里扣除，
+    # 但必须**看得见**（否则用户以为悄悄少了一路）。
+    by_design = [r for r in src_results if r.get("by_design")]
+    attempted = total - len(by_design)
+    tail = (f"；{'、'.join(sorted({str(r.get('kernel')) for r in by_design}))}"
+            " 仅服务端可用（未导入）") if by_design else ""
     if total == 0:
         return "无可用通道（服务端没有该内核的内容）"
     if dry_run:
-        return f"预览（{ok_n}/{total} 个通道可应用，未写入）"
+        return (f"预览（{ok_n}/{total} 个通道可应用，未写入{tail}）")
     if ok_n == total:
         return f"已同步（{ok_n}/{total}）"
+    if attempted and ok_n == attempted:
+        return f"已同步（{ok_n}/{attempted} 个可导入通道{tail or ''}）"
     if ok_n:
-        return f"部分成功（{ok_n}/{total}，其余被拒绝或失败）"
+        return (f"部分成功（{ok_n}/{attempted or total}，其余被拒绝或失败{tail}）")
     first = next((r.get("message") for r in src_results if r.get("message")), "全部通道失败")
-    return f"失败：{str(first)[:80]}"
+    if by_design and len(by_design) == total:
+        return f"没有可导入的通道{tail}：{str(first)[:80]}"
+    return f"失败：{str(first)[:80]}{tail}"
 
 
 def sync(db, kernels: list[str], *, dry_run: bool = False,
@@ -1343,6 +1478,16 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
             if item and item.get("available") is False:
                 _append({**base_row, "ok": False, "stage": "unavailable",
                                 "message": item.get("reason") or "服务端没有该通道内容"})
+                continue
+            # 服务端明确声明"该通道仅服务端可用"（hy2：内核没有订阅/导入概念）：
+            # 根本不尝试导入，也不把它算成"坏了" —— 回执里单列，页面同步标注。
+            # 旧版服务端不带这个字段，行为保持原样（照旧尝试并在失败时如实报错）。
+            ci = item.get("client_import") if isinstance(item, dict) else None
+            if isinstance(ci, dict) and ci.get("supported") is False:
+                why = ci.get("hint") or ci.get("reason") or ""
+                _append({**base_row, "ok": False, "stage": "server_only",
+                         "by_design": True,
+                         "message": f"该通道仅服务端可用（不是故障）：{why}".strip()})
                 continue
             try:
                 content, ctype = fetch_channel(db, base, token, ticket, k)
@@ -1409,7 +1554,11 @@ def sync(db, kernels: list[str], *, dry_run: bool = False,
         first_err = next((r["message"] for r in results if r.get("stage") == "manifest"), "")
         raise ValueError(first_err or "所有订阅来源都拉取失败")
     ok_n = sum(1 for r in results if r.get("ok"))
-    return {"ok": ok_n == len(results) and not conflicts,
+    # 「仅服务端可用」的通道是设计口径：不算失败（用户没做错什么，也没有配置被拒绝）。
+    bad = [r for r in results if not r.get("ok") and not r.get("by_design")]
+    return {"ok": not bad and not conflicts,
+            "ok_count": ok_n,
+            "server_only_count": sum(1 for r in results if r.get("by_design")),
             "manifest": manifests[0],
             "manifests": manifests,
             "results": results,

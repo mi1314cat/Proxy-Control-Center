@@ -3,6 +3,7 @@
   "project": {
     "id": "sing-box",
     "kind": "kernel",
+    "category": "kernel",
     "name": "Sing-box",
     "accent": "#10b981",
     "repository": "https://github.com/mi1314cat/sing-box-core",
@@ -494,7 +495,7 @@
     },
     {
       "id": "core.update_project",
-      "title": "更新项目脚本",
+      "title": "同步内核源码",
       "role": "any",
       "group": "lifecycle",
       "risk": "medium",

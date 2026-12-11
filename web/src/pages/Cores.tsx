@@ -15,11 +15,14 @@ import {
   installSummary, listenRowLabel, missingCores, shouldAutoScan, unfinishedBanner,
 } from '../lib/coreCards'
 import { consoleUrl } from '../lib/consoleNav'
+import { onCoresChanged } from '../lib/nodesChanged'
 import {
   Badge, Card, CardHeader, EmptyState, Help, PageHeader, ProjectMark, StatusPill, useToast,
 } from '../components/ui'
 import { AsyncButton } from '../components/AsyncButton'
 import { CoresSkeleton } from '../components/Skeleton'
+import { SharedServiceBlock } from '../components/SharedServiceBlock'
+import { TunnelBlock } from '../components/TunnelBlock'
 
 /** 「内核管理」页。
  *
@@ -31,6 +34,11 @@ import { CoresSkeleton } from '../components/Skeleton'
  *       于是"四个内核"实际只剩三个，客户端角色下 HY2 客户端检测失败时更是直接少一个。
  *  现在四张卡由 `buildCoreCards()` 统一产出（纯函数，见 lib/coreCards.ts），
  *  页面只负责画：名称 / 角色 / 版本 / 安装状态 / 服务状态 / 入口。
+ *
+ *  ⚠️ 第三条硬规则（用户 2026-12-11）：**内核只指四个代理内核**。
+ *  这一页只有上半部分是"代理内核（4）"；分享服务叫**共享服务**、Argo 叫**隧道**，
+ *  各自是页面下方独立的一块（`category=service` / `category=tunnel`），
+ *  既不进内核计数，也不共用内核的安装/删除/更新文案。
  *
  *  ⚠️ 第二条硬规则（用户："Hysteria2 的样式和其他的还是有点不一致"）：**四张卡同一个模板**。
  *  字段顺序由 `CORE_CARD_FIELDS` 决定，内核之间的差异只允许是 `c.badges` 里的语义徽标
@@ -77,14 +85,21 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
 
   useEffect(() => { void load() }, [load])
 
+  /** 装/卸内核、删节点之后重拉（审计 ❌-6 (b) / P1）：后端 `post_action` 已自动
+   *  清点写库，这里只重拉，不重复触发扫描。 */
+  useEffect(() => onCoresChanged(() => { void load() }), [load])
+
   /** **四个内核，永远四个**——`buildCoreCards` 不看"装没装"，只看常量顺序。
    *
    *  ⚠️ 必须把**本机 host_id** 传下去：`/api/cores` 返回库里**所有 host** 的行
    *  （`ORDER BY host_id, project_id, role`），历史 host 的行会按 host_id 排序先到，
    *  于是「内核版本」画的是那台离线老主机的空行（HY2 只在 local 上有行 → 看起来正常）。
    *  这正是 3a2ee04 那次"内核管理只看本机"修过、重构时又丢掉的口径。 */
+  /** **内核区只渲染 category=kernel**：共享服务 / 隧道的行即便混在 /api/cores
+   *  里也进不来（它们有各自的区块）。所以「代理内核（4）」这个标题是数据保证的。 */
   const cards = useMemo(
-    () => buildCoreCards(cores, currentRole, { hostId: localHost?.id }),
+    () => buildCoreCards(cores, currentRole, { hostId: localHost?.id })
+      .filter((c) => c.category === 'kernel'),
     [cores, currentRole, localHost])
   const missing = useMemo(() => missingCores(cards), [cards])
   const summary = useMemo(() => installSummary(cards), [cards])
@@ -99,9 +114,16 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
     const id = localHost?.id ?? 'local'
     setScanning(true)
     try {
-      const r = await api.post<{ ok?: boolean; cores?: number; nodes?: number }>(
-        `/api/hosts/${id}/scan`)
-      if (!opts.auto) push('ok', `扫描完成：内核 ${r.cores ?? 0}，节点 ${r.nodes ?? 0}`)
+      const r = await api.post<{
+        ok?: boolean; cores?: number; nodes?: number
+        kernels?: number; services?: number; tunnels?: number
+      }>(`/api/hosts/${id}/scan`)
+      // 计数分开：`kernels` 只算 category=kernel；共享服务与隧道各自一个数，
+      // 不再合并成"内核 N 个"（`cores` 是组件行数，仅作老接口兜底）。
+      if (!opts.auto) {
+        push('ok', `扫描完成：内核 ${r.kernels ?? r.cores ?? 0}，`
+          + `共享服务 ${r.services ?? 0}，隧道 ${r.tunnels ?? 0}，节点 ${r.nodes ?? 0}`)
+      }
       await load()
       return r
     } catch (e) {
@@ -140,7 +162,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   return (
     <div className="space-y-4 fade-in-150">
       <PageHeader
-        title="内核管理"
+        title="代理内核（4）"
         subtitle={`${localHost?.name || '本机'} · ${roleLabel} · 上次清点 ${
           localHost?.last_scan_at ? fmtTime(localHost.last_scan_at) : '从未（进入本页会自动清点一次）'}${
           scanning ? ' · 正在清点…' : ''}`}
@@ -434,6 +456,18 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
       {missing.length > 0 && missing.length < cards.length && (
         <EmptyState icon={<Boxes size={18} />} title={`还缺 ${missing.length} 个内核`}
           hint={`${missing.map((c) => c.name).join('、')} 没在本机检测到；点卡片上的「安装」或去「一键安装」一次装齐。`} />
+      )}
+
+      {/* 内核区到此结束。下面两块**不是内核**，各自独立：
+          共享服务（category=service）与隧道（category=tunnel）。
+          它们只在服务端实例上有意义，所以客户端角色不渲染。 */}
+      {currentRole === 'server' && (
+        <>
+          <SharedServiceBlock cores={cores} hostId={localHost?.id}
+            onChanged={() => { void load() }} />
+          <TunnelBlock cores={cores} hostId={localHost?.id}
+            onChanged={() => { void load() }} />
+        </>
       )}
     </div>
   )

@@ -6,7 +6,7 @@ import {
   FileCode2, Info, Layers, ListTree, Play, Power, RefreshCw, RotateCw, ScrollText, ServerCog,
   Settings2, ShieldCheck, SlidersHorizontal, Square, Trash2, Plus, Search,
   TerminalSquare, Share2, ExternalLink, Wrench, Network, Route,
-  type LucideIcon, Archive, PackageCheck,
+  type LucideIcon, Archive, PackageCheck, FolderSync,
 } from 'lucide-react'
 import {
   api, ApiError, fmtBytes, fmtTime, timeAgo, KERNEL_LABEL, NODE_DELETE_CONFIRM, STATE_LABEL,
@@ -26,6 +26,7 @@ import {
   actionEffect, actionTier, TIER_META, type ActionTier,
 } from '../lib/actionTiers'
 import { pickNodeCreate } from '../lib/nodeCreateChoice'
+import { onCoresChanged } from '../lib/nodesChanged'
 
 import {
   Badge, BlankState, Card, CardHeader, EmptyState, Field, Help, KV, LoadingState, PageHeader,
@@ -96,6 +97,16 @@ interface KctlInfo {
   /** kctl.sh 的实际落点路径（后端 find_kctl 找到的第一个） */
   kctl: string
   role?: string
+  /** **实际安装根**与来源（hy2 / sing-box 由后端自动探测，见 kctlroot）。
+   *
+   *  2026-12-11 验收：Hysteria2 装在 /etc/hysteria 而 kctl 默认找
+   *  /root/catmi/hy2 → 永远"安装目录不存在"；sing-box 的 /opt/sing-box 布局
+   *  也不在 kctl 候选里。后端现在探到根后既注入给 kctl，也在这里回显 ——
+   *  用户第一次能看见"它到底在看哪个目录"。 */
+  root?: string
+  root_source?: string
+  root_valid?: boolean | null
+  root_probed?: string[]
   vendor?: {
     distributable?: boolean
     installed?: boolean
@@ -709,6 +720,14 @@ export default function KernelWorkspace() {
 
   useEffect(() => { void loadKctl() }, [loadKctl])
 
+  /** 内核装/卸、节点增删后（后端 `post_action` 已自动清点）→ 重拉本页快照。
+   *  审计 ❌-6 (b) / P1：以前只有"发起动作的那一方"会 onChanged，而任务几秒后
+   *  才真正落地，页面读到的还是旧快照（卸载成功仍显示 installed=true）。 */
+  useEffect(() => onCoresChanged(() => {
+    void load()
+    void loadKctl()
+  }), [load, loadKctl])
+
   /** ③ PCC 自身的版本。失败就显示"未知"，绝不影响内核那两块。 */
   useEffect(() => {
     api.get<{ server: { version: PccVersion } }>('/api/system')
@@ -764,6 +783,8 @@ export default function KernelWorkspace() {
       installBatch: find(`core.install.${currentRole}.batch`),
       update: find('core.update_kernel'),
       uninstall: find(`core.uninstall.${currentRole}`),
+      // 同义动作：id 仍是 core.update_project（清单里标题已改为「同步内核源码」）
+      sync: find('core.update_project'),
     }
   }, [actions, currentRole])
 
@@ -1043,7 +1064,13 @@ export default function KernelWorkspace() {
             <NodesTab nodes={nodes} readonly={readonly} kernelLabel={dangerCtx.name}
               onChanged={load}
               onAdd={() => openNodeCreate()}
-              onTask={setTaskId} />
+              onTask={setTaskId}
+              onNativeDelete={(n) => {
+                // 内核没有非交互删除入口（如 sing-box 的 kctl 根本没有
+                // `server node remove`）：不再假装能删，直接开原生菜单（需终端）。
+                const aid = n.native_delete?.action_id || 'node.delete'
+                navigate(consoleUrl({ hostId, projectId, role: currentRole, actionId: aid }))
+              }} />
           )
         )}
         {activeTab === 'hy2nodes' && showHy2ExtraTabs && <Hy2NodesRelayTab />}
@@ -1177,6 +1204,13 @@ interface LifecycleActions {
   /** 更新内核：`core.update_kernel`（服务端角色才有）。缺失时 ① 的按钮**置灰写原因**。 */
   update: ActionDef | null
   uninstall: ActionDef | null
+  /** 同步内核源码：`core.update_project`（动作 id 保持不变，是审计/权限的稳定键）。
+   *
+   *  2026-12-11 全新安装验收：源码缓存为空时一键安装会把四个内核全标成
+   *  "需手动"，报错却让用户去点「同步原项目源码」—— 界面上根本没有这个按钮
+   *  （只有「更新项目脚本」，同名不同词）。现在动作标题与这一页的按钮**统一**
+   *  叫「同步内核源码」，报错也指到这里。 */
+  sync: ActionDef | null
 }
 
 function OverviewTab({ project, core, nodes, readonly, onRun, currentRole, panel }:
@@ -1341,7 +1375,7 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
     onRun: (a: ActionDef) => void
     onAskDanger: (kind: DangerKind, a: ActionDef) => void
     onCheckKctl: () => void; onRedistribute: () => void; onUpdatePcc: () => void }) {
-  const { install, installBatch, update, uninstall } = lifecycle
+  const { install, installBatch, update, uninstall, sync } = lifecycle
   const version = core?.project_version || core?.engine_version || ''
   const engine = core?.engine_version || ''
   const unit = core?.service_name || ''
@@ -1391,6 +1425,17 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
                 <ArrowUpCircle size={12} /> 更新内核（当前 {version || '未知'} → 最新版本由内核脚本决定）
               </button>
             </span>
+            {/* 显式入口「同步内核源码」：报错文案会让用户来这里。
+                一键安装发现源码缓存缺失时后端也会**自动**做同一件事。 */}
+            {sync && (
+              <button className="btn-ghost btn-sm" disabled={readonly}
+                onClick={() => onRun(sync)}
+                title={sync.title
+                  ? `${sync.title}：git 同步原项目源码到源码缓存（安装脚本从缓存取；不改已装内核）`
+                  : '同步内核源码'}>
+                <FolderSync size={12} /> 同步内核源码
+              </button>
+            )}
             {uninstall && (
               <button className="btn-danger btn-sm" disabled={readonly}
                 onClick={() => onAskDanger('uninstall', uninstall)} title={uninstall.title}>
@@ -1398,6 +1443,12 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
               </button>
             )}
           </div>
+          {sync && (
+            <div className="text-[10.5px] leading-relaxed text-faint">
+              一键安装发现源码缓存缺失时会自动先做「同步内核源码」；手动点它只重新
+              git 同步原项目源码（安装脚本从缓存取），不动已装内核、不重启服务。
+            </div>
+          )}
           {updateReason && (
             <div className="text-[10.5px] leading-relaxed text-faint">
               「更新内核」置灰的原因：{updateReason}
@@ -1413,6 +1464,11 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
         <div className="space-y-2 p-3">
           <KV k="发布版修订" v={kctl?.vendor?.vendor_commit || '未知'} mono />
           <KV k="落点" v={kctl?.vendor?.installed_path || kctl?.kctl || '未找到 kctl.sh'} mono />
+          {kctl?.root
+            ? <KV k="实际安装根" v={`${kctl.root}${kctl.root_source ? ` · 来源 ${kctl.root_source}` : ''}`} mono />
+            : (kctl?.root_probed?.length
+              ? <KV k="实际安装根" v={`未找到（探测过 ${kctl.root_probed.length} 个路径）`} mono />
+              : null)}
           <KV k="与发布版" v={<Badge tone={ks.tone}>{ks.label}</Badge>} />
           <KV k="是否可用" v={kctl?.available
             ? <Badge tone="ok">可用</Badge>
@@ -1461,8 +1517,9 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
 }
 
 /* ------------------------------------------------------------------ 节点 */
-function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
+function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNativeDelete }:
   { nodes: NodeRow[]; readonly: boolean; kernelLabel: string; onChanged: () => void
+    onNativeDelete?: (n: NodeRow) => void
     onAdd: () => void; onTask: (id: string) => void }) {
   const { push } = useToast()
   const [q, setQ] = useState('')
@@ -1656,10 +1713,27 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask }:
                       操作默认藏在 hover 之后（.row-actions），红色图标按钮统一语义色。 */}
                   <td className="w-10 text-right">
                     <RowActions>
-                      <AsyncButton variant="ghost" size="sm" className="icon-action is-danger"
-                        title="删除这个节点" aria-label="删除这个节点"
-                        icon={<Trash2 size={14} />} disabled={busy}
-                        onAction={() => deleteOne(n)} />
+                      {n.delete_available === false && n.native_delete ? (
+                        // 审计 P0-3：这个内核没有非交互删除入口 → 按钮改成
+                        // 「打开原生菜单删除（需终端）」，不再让用户点了才发现删不掉。
+                        <button type="button" className="icon-action"
+                          title={`${n.native_delete.label}：将在控制台里打开原生菜单`}
+                          aria-label={n.native_delete.label}
+                          disabled={busy}
+                          onClick={() => onNativeDelete?.(n)}>
+                          <TerminalSquare size={14} />
+                        </button>
+                      ) : (
+                        <span title={n.delete_available === false
+                          ? (n.delete_reason || '这个节点在这里删不了')
+                          : '删除这个节点'}>
+                          <AsyncButton variant="ghost" size="sm" className="icon-action is-danger"
+                            title="删除这个节点" aria-label="删除这个节点"
+                            icon={<Trash2 size={14} />}
+                            disabled={busy || n.delete_available === false}
+                            onAction={() => deleteOne(n)} />
+                        </span>
+                      )}
                     </RowActions>
                   </td>
                 </tr>

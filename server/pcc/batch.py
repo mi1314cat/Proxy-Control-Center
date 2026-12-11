@@ -88,6 +88,32 @@ ENTRY_SPECS: dict[str, dict] = {
     },
 }
 
+#: 入口脚本的**环境变量逃生口**（按优先级）。
+#:
+#: 2026-12-11 全新安装验收的教训：`core_install.sh` 只装二进制 + 配置 + 单元，
+#: **不铺 `src/`**；而 `project.sync` 的缓存是"仓库根 → projects/<id>/"，两者
+#: 布局并不总是同一个相对位置（仓库可能被包一层、也可能换过目录名）。
+#: 所以除了"安装目录 / 源码缓存"两个固定落点，再给一个人能兜底的显式覆盖：
+#:
+#:     PCC_MIHOMO_ALL_SH=/path/to/all.sh      # mihomo 全协议入口
+#:     PCC_XRAY_BATCH_SH=/path/to/batch.sh    # xray 批量入口
+#:
+#: 覆盖值必须存在，否则不生效（不能因为设错环境变量就把"没有入口"变成
+#: "有一个不存在的入口"）。
+ENTRY_ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
+    "mihomo": ("PCC_MIHOMO_ALL_SH", "PCC_MIHOMO_ENTRY"),
+    "xray": ("PCC_XRAY_BATCH_SH", "PCC_XRAY_ENTRY"),
+    "sing-box": ("PCC_SINGBOX_BATCH_SH", "PCC_SINGBOX_ENTRY"),
+    "hysteria2": ("PCC_HY2_KCTL_SH", "PCC_HY2_ENTRY"),
+}
+
+#: 源码缓存里"再多找一层"的最大深度。
+#:
+#: 现场形态：`projects/mihomo/src/conf/all.sh`（仓库根直接克隆）与
+#: `projects/mihomo/<repo-name>/src/conf/all.sh`（包了一层）都出现过。
+#: 只认前者会在后者上误报"入口缺失"。深度限制是为了不在大缓存里乱翻。
+CACHE_NEST_DEPTH = 3
+
 #: 门控原因（前端按 severity 决定"能点 / 能点但带风险提示 / 不能点 + 写原因"）
 GATE_LABELS = {
     "ok": ("可探测", "ok"),
@@ -305,13 +331,82 @@ def _find_entry(install_dir: str, rels: list[str]) -> tuple[str, str]:
 
 
 def _find_cached(kernel: str, rels: list[str]) -> tuple[str, str]:
-    """在源码缓存里找入口脚本 → (path, source)。source = cache / ""。"""
+    """在源码缓存里找入口脚本 → (path, source)。source = cache / ""。
+
+    先试「缓存根 + 相对路径」（仓库根直接克隆，最常见），再在**有限深度**里
+    找同名相对路径（`<repo-name>/src/conf/all.sh` 这种被包了一层的布局）。
+    """
     root = os.path.join(source_cache(), kernel)
     for rel in rels:
         p = os.path.join(root, rel)
         if os.path.isfile(p):
             return p, "cache"
-    return "", ""
+    hit = _find_nested(root, rels, CACHE_NEST_DEPTH)
+    return (hit, "cache") if hit else ("", "")
+
+
+def _find_nested(root: str, rels: list[str], depth: int) -> str:
+    """在 root 下最多 depth 层里找「以 rels 之一结尾」的文件 → 绝对路径或 ""。
+
+    只按**相对路径后缀**匹配（不按文件名）：`all.sh` 在 mihomo 仓库里不止一个，
+    按文件名猜会挑到协议脚本。多个候选时取**路径最短**的那个（层次最浅，
+    最可能是仓库根），并在调用方的 notes 里把真实相对路径写出来。
+    """
+    if not root or not os.path.isdir(root) or depth <= 0:
+        return ""
+    hits: list[str] = []
+    base = os.path.abspath(root)
+    for dirpath, dirnames, filenames in os.walk(base):
+        rel_dir = os.path.relpath(dirpath, base)
+        level = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+        if level >= depth:
+            dirnames[:] = []
+        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+        for rel in rels:
+            want = rel.replace("/", os.sep)
+            for fn in filenames:
+                cand = os.path.join(dirpath, fn)
+                if cand.endswith(os.sep + want) or os.path.relpath(cand, base) == want:
+                    hits.append(cand)
+    if not hits:
+        return ""
+    hits.sort(key=lambda p: (len(os.path.relpath(p, base).split(os.sep)), len(p), p))
+    return hits[0]
+
+
+def _entry_override(kernel: str) -> str:
+    """环境变量显式指定的入口脚本（存在才生效，否则当没设）。"""
+    for key in ENTRY_ENV_OVERRIDES.get(kernel, ()):
+        v = (os.environ.get(key) or "").strip()
+        if v and os.path.isfile(v):
+            return os.path.abspath(os.path.expanduser(v))
+    return ""
+
+
+def missing_entry_files(kernel: str) -> dict:
+    """入口缺失时给「缺哪个文件、去哪找过」的机器可读报告（前端/日志直接用）。
+
+    不猜、"也没有别的路径"这件事必须说清楚：验收现场 mihomo 报的是一句
+    `UNSUPPORTED 找不到 /root/catmi/mihomo/src/conf/all.sh`，用户根本不知道
+    还有源码缓存这条路可走。
+    """
+    spec = ENTRY_SPECS.get(kernel) or {}
+    rels: list[str] = list(spec.get("rels") or [])
+    for group in spec.get("all_of") or []:
+        rels.extend(group)
+    install_dir = _dir_for(kernel)
+    cache_root = os.path.join(source_cache(), kernel)
+    checked = [p for p in (install_dir, cache_root) if p]
+    return {
+        "kernel": kernel,
+        "install_dir": install_dir,
+        "source_cache": cache_root,
+        "missing": rels,
+        "checked": checked,
+        "hint": (f"执行「同步内核源码」把 {kernel} 仓库快照取到 {cache_root}；"
+                 "或用环境变量 " + " / ".join(ENTRY_ENV_OVERRIDES.get(kernel, ()))
+                 + " 直接指定入口脚本"),
+    }
 
 
 def _detect_entry(kernel: str, install_dir: str) -> dict:
@@ -328,7 +423,11 @@ def _detect_entry(kernel: str, install_dir: str) -> dict:
     if spec.get("all_of"):
         # 多文件契约（HY2）：每个组都要命中，允许"一个在本地、一个在缓存"
         picked: dict[str, tuple[str, str]] = {}
+        override = _entry_override(kernel)
         for group in spec["all_of"]:
+            if override and group == ["kctl.sh"]:
+                picked[group[0]] = (override, "env")
+                continue
             path, src = _find_entry(install_dir, group)
             if not path:
                 path, src = _find_cached(kernel, group)
@@ -344,7 +443,7 @@ def _detect_entry(kernel: str, install_dir: str) -> dict:
                 "gate": _gate("kctl_missing" if missing == ["kctl.sh"] else "no_entry",
                               f"缺少 {' / '.join(missing)}：HY2 只有交互菜单，"
                               "没有 kctl 时 PCC 不能自己写 /etc/hysteria",
-                              "执行「同步原项目源码」把内核仓库快照取到 "
+                              "执行「同步内核源码」把内核仓库快照取到 "
                               f"{os.path.join(source_cache(), kernel)}"),
             }
         kctl, kctl_src = picked["kctl.sh"]
@@ -386,13 +485,23 @@ def _detect_entry(kernel: str, install_dir: str) -> dict:
                 "reason": "", "notes": notes, "gate": gate}
 
     rels = list(spec["rels"])
+    # ① 环境变量显式覆盖（人已经指了哪份脚本，就以它为准）
+    override = _entry_override(kernel)
+    if override:
+        if _is_wrapper(override):
+            return {"script": "", "source": "env", "state": "wrapper",
+                    "reason": f"环境变量指定的 {override} 是 curl 下载壳，拒绝执行",
+                    "notes": [], "gate": _gate("wrapper", f"{override} 是下载壳", "")}
+        return {"script": override, "source": "env", "state": "ready", "reason": "",
+                "notes": [f"入口由环境变量显式指定：{override}"], "gate": _gate("ok")}
+
     path, src = _find_entry(install_dir, rels)
     if path:
         if _is_wrapper(path):
             return {"script": "", "source": "local", "state": "wrapper",
                     "reason": f"{path} 是 curl 下载壳，不是本地脚本",
                     "notes": [], "gate": _gate("wrapper", f"{path} 是 curl 下载壳",
-                                               "用「同步原项目源码」把真脚本换进来")}
+                                               "用「同步内核源码」把真脚本换进来")}
         return {"script": path, "source": "local", "state": "ready",
                 "reason": "", "notes": [], "gate": _gate("ok")}
 
@@ -402,24 +511,34 @@ def _detect_entry(kernel: str, install_dir: str) -> dict:
             return {"script": "", "source": "cache", "state": "wrapper",
                     "reason": f"源码缓存里的 {cached} 是 curl 下载壳，拒绝执行",
                     "notes": [], "gate": _gate("wrapper", f"{cached} 是下载壳", "")}
+        cache_root = os.path.join(source_cache(), kernel)
+        rel_path = os.path.relpath(cached, cache_root).replace(os.sep, "/")
+        note = f"使用源码缓存里的 {os.path.basename(cached)}"
+        if rel_path not in rels:
+            # 命中的是"多包了一层"的布局：必须把真实相对路径写出来，
+            # 否则用户按 reason 里写的 `src/conf/all.sh` 去缓存里找会找不到。
+            note = (f"使用源码缓存里的 {rel_path}"
+                    f"（不在缓存根的 {' / '.join(rels)}，而在子目录里）")
         return {
             "script": cached, "source": "cache", "state": "ready", "reason": "",
-            "notes": [f"使用源码缓存里的 {os.path.basename(cached)}"
-                      "（安装目录中不存在；内核仓库不把入口脚本装进安装目录）"],
+            "notes": [note + "（安装目录中不存在；内核仓库不把入口脚本装进安装目录）"],
             "gate": _gate("cache", "本机安装目录里没有入口脚本，用源码缓存里的那一份",
                           f"想让本机自带脚本：把内核仓库放到 {install_dir or '(安装目录)'}"),
         }
 
+    env_hint = " / ".join(ENTRY_ENV_OVERRIDES.get(kernel, ()))
     return {
         "script": "", "source": "local", "state": "no_entry",
         "reason": (f"已安装但缺少全协议入口：安装目录 {install_dir} 里没有 "
-                   f"{' / '.join(rels)}，源码缓存也没有。"),
+                   f"{' / '.join(rels)}，源码缓存 {os.path.join(source_cache(), kernel)}"
+                   f"（含 {CACHE_NEST_DEPTH} 层子目录）里也没有。"),
         "notes": [],
         "gate": _gate(
             "no_entry",
             f"{' / '.join(rels)} 在本机安装目录与源码缓存里都找不到",
-            f"执行「同步原项目源码」把脚本取到 "
-            f"{os.path.join(source_cache(), kernel)}；或确认内核真的装在这个目录"),
+            f"执行「同步内核源码」把脚本取到 "
+            f"{os.path.join(source_cache(), kernel)}"
+            + (f"；或用环境变量 {env_hint} 直接指定入口脚本" if env_hint else "")),
     }
 
 

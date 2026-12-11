@@ -3,6 +3,7 @@
   "project": {
     "id": "share-service",
     "kind": "service",
+    "category": "service",
     "name": "Share Service",
     "accent": "#ef4444",
     "repository": "https://github.com/mi1314cat/Share-Service",

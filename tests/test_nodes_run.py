@@ -906,3 +906,255 @@ class NodeFormCertUiTests(unittest.TestCase):
     def test_dry_run_preview_present(self):
         self.assertIn("/api/nodes/run/plan", self.src)
         self.assertIn("预览", self.src)
+
+
+class BatchDispatchTests(unittest.TestCase):
+    """「一键建节点」必须派发到**批量非交互动作**，不能退化成单协议 create。
+
+    2026-12-11 全新安装验收（run=task_xajdjanz08dgw1）：
+      * xray 计划 5 协议、实际只建 1 个（走了 kctl server node create）；
+      * mihomo 直接 failed（kctl 去安装目录找 src/conf/all.sh，而只有源码缓存有）。
+    守的不变量：
+      1. 组合里不止一个协议 → 一律走 manifest 的 `node.batch_create.batch`；
+      2. 批量入口缺失/路径不存在 → **如实报错并指名缺哪个文件**，绝不静默降级；
+      3. xray 的批量入口真的会产出多个节点（不是"跑完只多一个"）。
+    """
+
+    def setUp(self):
+        from pcc import node_run, batch
+        self.nr = node_run
+        self.batch = batch
+        self.tmp = tempfile.mkdtemp(prefix="pcc-nodes-batch-")
+        self.kernels: dict[str, str] = {}
+        self._envs: list[str] = []
+        self.cache = os.path.join(self.tmp, "cache")
+        os.makedirs(self.cache, exist_ok=True)
+        self._set_env("PCC_SOURCE_CACHE", self.cache)
+        self._set_env("PCC_ROLE", "server")
+        from pcc.config import CONFIG
+        self._cfg = (CONFIG.role, CONFIG.data_dir, CONFIG.state_dir)
+        CONFIG.role = "server"
+        CONFIG.data_dir = os.path.join(self.tmp, "data")
+        CONFIG.state_dir = os.path.join(self.tmp, "state")
+        batch._CAPS_CACHE.clear()
+
+    def tearDown(self):
+        from pcc.config import CONFIG
+        CONFIG.role, CONFIG.data_dir, CONFIG.state_dir = self._cfg
+        for k in self._envs:
+            os.environ.pop(k, None)
+
+    def _set_env(self, key: str, value: str) -> None:
+        os.environ[key] = value
+        self._envs.append(key)
+
+    def _kernel(self, name: str, files: dict[str, str]) -> str:
+        d = os.path.join(self.tmp, name)
+        for rel, body in files.items():
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.chmod(p, 0o755)
+        os.makedirs(d, exist_ok=True)
+        self._set_env(f"PCC_KERNEL_{name.upper().replace('-', '_')}_DIR", d)
+        self.kernels[name] = d
+        return d
+
+    def _cache(self, kernel: str, rel: str, body: str) -> str:
+        p = os.path.join(self.cache, kernel, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(p, 0o755)
+        return p
+
+    # ------------------------------------------------------------ 派发判据
+    def test_choose_dispatch_prefers_batch_for_multi_protocol(self):
+        # 内核就算声明 server.node.create=supported，也不能代表 5 个协议
+        mode, why = self.nr.choose_dispatch("xray", 5, True)
+        self.assertEqual(mode, "batch")
+        self.assertIn("5", why)
+        self.assertEqual(self.nr.choose_dispatch("mihomo", 5, False)[0], "batch")
+        self.assertEqual(self.nr.choose_dispatch("sing-box", 6, True)[0], "batch")
+
+    def test_choose_dispatch_keeps_single_node_for_hy2(self):
+        self.assertEqual(self.nr.choose_dispatch("hysteria2", 1, True)[0], "machine")
+
+    def test_batch_action_comes_from_real_manifest(self):
+        """批量动作挑选走**真实 manifest**，不是 PCC 自己编的清单。"""
+        for kernel in ("xray", "mihomo", "sing-box"):
+            act = self.nr.batch_manifest_action(kernel)
+            self.assertIsInstance(act, dict, f"{kernel} 必须有 node.batch_create.batch")
+            self.assertEqual(act["id"], self.nr.BATCH_ACTION_ID)
+            self.assertIn(act["kind"], ("script", "builtin"))
+        # HY2 没有批量动作（只有交互式 pty + 单节点 create）
+        self.assertEqual(self.nr.batch_manifest_action("hysteria2"), {})
+
+    def test_plan_multi_protocol_never_uses_machine_create(self):
+        """plan 对三核必须给 batch 且 machine_call 为空（这是验收的 P0 根因）。"""
+        self._cache("xray", "conf/batch.sh", "#!/bin/bash\nexit 0\n")
+        self._cache("mihomo", "src/conf/all.sh", "#!/bin/bash\nexit 0\n")
+        self._kernel("xray", {"conf/00-base.json": "{}"})
+        self._kernel("mihomo", {"conf/config.yaml": "mixed-port: 7890\n"})
+        from pcc import kernelcli
+        with mock.patch.object(kernelcli, "capabilities", lambda k: {
+                "commands": {"server.node.create": {"supported": True}}}):
+            plan = self.nr.plan({"kernels": ["xray", "mihomo"], "prefix": "pcc",
+                                 "port_mode": "auto", "fixed_port": None,
+                                 "cert_mode": "self", "cert_cn": "example.com",
+                                 "protocol": "default"})
+        by = {k["kernel"]: k for k in plan["kernels"]}
+        for kernel in ("xray", "mihomo"):
+            self.assertTrue(by[kernel]["ok"], by[kernel].get("reason"))
+            self.assertEqual(by[kernel]["dispatch"], "batch")
+            self.assertEqual(by[kernel]["machine_call"], [])
+            self.assertTrue(by[kernel]["argv"])
+            self.assertTrue(by[kernel]["batch_script"].endswith(
+                "batch.sh" if kernel == "xray" else "all.sh"))
+
+    def test_missing_batch_entry_names_the_missing_file(self):
+        """批量入口不存在 → 明确错误 + 指名缺哪个文件（不降级成单节点）。"""
+        # 装好了（有 conf/），但没有 conf/batch.sh；缓存也空
+        self._kernel("xray", {"conf/00-base.json": "{}"})
+        plan = self.nr.plan({"kernels": ["xray"], "prefix": "pcc",
+                             "port_mode": "auto", "fixed_port": None,
+                             "cert_mode": "self", "cert_cn": "example.com",
+                             "protocol": "default"})
+        item = plan["kernels"][0]
+        self.assertFalse(item["ok"])
+        self.assertEqual(item.get("code"), "batch_entry_missing")
+        self.assertIn("conf/batch.sh", item["reason"])
+        self.assertIn("源码缓存", item["reason"])
+        self.assertEqual(item.get("machine_call", []), [])
+        self.assertEqual(plan.get("ok"), False)
+
+    def test_missing_batch_entry_is_reported_at_execute_time(self):
+        """计划生成后入口被删掉：执行时也必须报错，不偷偷改走单节点。"""
+        d = self._kernel("mihomo", {"src/conf/all.sh": "#!/bin/bash\nexit 0\n"})
+        run = self.nr.NodeRun.__new__(self.nr.NodeRun)
+        run.logs = {}
+        run.add_log = lambda kernel, line, stream="stdout": run.logs.setdefault(
+            kernel, []).append(line)
+        gone = os.path.join(d, "src", "conf", "all.sh")
+        os.remove(gone)
+        res = run._execute("mihomo", {"argv": ["bash", gone, "--quick"],
+                                      "batch_script": gone})
+        self.assertFalse(res["ok"])
+        self.assertIn("all.sh", res["message"])
+
+    def test_mihomo_entry_found_in_nested_cache_layout(self):
+        """源码同步后的真实布局可能多一层：缓存子目录里的 src/conf/all.sh 也要认。"""
+        p = self._cache("mihomo", "mihomo--core/src/conf/all.sh", "#!/bin/bash\nexit 0\n")
+        self._kernel("mihomo", {"conf/config.yaml": "mixed-port: 7890\n"})
+        det = self.batch.detect("mihomo")
+        self.assertTrue(det["available"], det["reason"])
+        self.assertEqual(det["script"], p)
+        self.assertIn("mihomo--core/src/conf/all.sh", " ".join(det["notes"]))
+
+    def test_entry_env_override_wins(self):
+        """允许环境变量覆盖入口（布局对不上时唯一的逃生口）。"""
+        self._kernel("mihomo", {"conf/config.yaml": "mixed-port: 7890\n"})
+        p = os.path.join(self.tmp, "custom-all.sh")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/bash\nexit 0\n")
+        os.chmod(p, 0o755)
+        self._set_env("PCC_MIHOMO_ALL_SH", p)
+        det = self.batch.detect("mihomo")
+        self.assertTrue(det["available"])
+        self.assertEqual(det["script"], p)
+        self.assertEqual(det["source"], "env")
+
+    def test_xray_batch_actually_produces_multiple_nodes(self):
+        """xray 批量入口跑完必须**真的**多出多个节点（验收时只出 1 个）。"""
+        d = self._kernel("xray", {"conf/00-base.json": "{}"})
+        script = os.path.join(d, "conf", "batch.sh")
+        body = """#!/bin/bash
+set -e
+for i in 1 2 3 4; do
+  cat > "$XRAY_BASE/conf/vless-0$i.json" <<EOF
+{"inbounds":[{"port": $((36020+i)), "protocol": "vless", "tag": "vless-0$i",
+ "streamSettings": {"network": "tcp", "security": "none"}}]}
+EOF
+done
+cat > "$XRAY_BASE/conf/trojan-01.json" <<EOF
+{"inbounds":[{"port": 36025, "protocol": "trojan", "tag": "trojan-01",
+ "streamSettings": {"network": "tcp", "security": "tls"}}]}
+EOF
+exit 0
+"""
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.chmod(script, 0o755)
+        from pcc import readers
+        plan = self.nr.plan({"kernels": ["xray"], "prefix": "pcc",
+                             "port_mode": "auto", "fixed_port": None,
+                             "cert_mode": "self", "cert_cn": "example.com",
+                             "protocol": "default"})
+        item = plan["kernels"][0]
+        self.assertTrue(item["ok"], item.get("reason"))
+        self.assertEqual(item["dispatch"], "batch")
+        run = self.nr.NodeRun.__new__(self.nr.NodeRun)
+        run.logs = {}
+        run.lock = __import__("threading").RLock()
+        run.kernels = {"xray": {"progress": 0}}
+        run.add_log = lambda kernel, line, stream="stdout": run.logs.setdefault(
+            kernel, []).append(line)
+        res = run._execute("xray", item)
+        self.assertTrue(res["ok"], res)
+        # 内核产物真的落盘了多个节点（不是"跑完只多一个"）
+        made = sorted(n for n in os.listdir(os.path.join(d, "conf"))
+                      if n.endswith(".json") and not n.startswith("00-"))
+        self.assertEqual(len(made), 5, made)
+        # 用 PCC 自己的节点清点再确认一次（同一套 readers）
+        with mock.patch.object(readers, "XRAY_SERVER_DIRS", [d]):
+            nodes = self.nr.probe_nodes("xray")
+        self.assertEqual(len(nodes), 5, nodes)
+        self.assertGreater(len(nodes), 1)
+
+
+class MachineGateTests(unittest.TestCase):
+    """plan 阶段的"派发前自检"门控（machine_entry_unusable）。
+
+    背景：`machine_create_args()` 必须是**纯函数**（内核说 supported 就给 argv）。
+    "能力表撒谎、实际文件不在"的判定放到 `plan()`：本机有 kctl 且
+    `preflight.check(..., probe=False)` 判 unusable → 该内核本次直接
+    失败（code=machine_entry_unusable），**不建必败任务**。
+    """
+
+    def setUp(self):
+        from pcc import node_run
+        self.nr = node_run
+        self.tmp = tempfile.mkdtemp(prefix="pcc-nodes-gate-")
+
+    def test_unusable_machine_entry_fails_plan_with_reason(self):
+        from pcc import preflight
+        hy2 = self.tmp
+        for name in ("kctl.sh", "hy2-panel-b.sh"):
+            with open(os.path.join(self.tmp, name), "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/bash\nexit 0\n")
+        plan = [{"kernel": "hysteria2", "label": "Hysteria2", "ok": True}]
+        with mock.patch.dict(os.environ, {"PCC_KERNEL_HYSTERIA2_DIR": hy2}), \
+                mock.patch.object(preflight, "has_kctl", lambda k: True), \
+                mock.patch.object(preflight, "check", lambda *a, **kw: {
+                    "usable": False,
+                    "reason": "kctl 的能力表声明 supported，但实际要用的文件不存在：/x/src/conf/all.sh"}):
+            got = self.nr.machine_gate_reason("hysteria2", "hysteria2")
+        self.assertIn("src/conf/all.sh", got)
+
+    def test_gate_is_skipped_when_no_kctl(self):
+        """没 kctl 的机器上不做这层判定：能力表本来就是空的，重复判只会漂移。"""
+        from pcc import preflight
+        with mock.patch.object(preflight, "has_kctl", lambda k: False):
+            self.assertEqual(self.nr.machine_gate_reason("mihomo", "vless-ws"), "")
+
+    def test_machine_create_args_stays_pure(self):
+        """纯函数契约：能力表说 supported 就给 argv，不去读文件系统。"""
+        from pcc import kernelcli
+        with mock.patch.object(kernelcli, "capabilities", lambda k: {
+                "commands": {"server.node.create": {"supported": True}}}), \
+                mock.patch("pcc.preflight.check",
+                           side_effect=AssertionError("纯函数里不许做派发自检")):
+            self.assertEqual(
+                self.nr.machine_create_args("mihomo", "vless-ws", 30001),
+                ["server", "node", "create", "--proto", "vless-ws", "--port", "30001"])

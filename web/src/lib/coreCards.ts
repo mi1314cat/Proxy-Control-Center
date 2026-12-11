@@ -15,11 +15,41 @@
  *  没有任何 React / DOM 依赖 → 测试可以直接用 node import 它跑真值断言
  *  （`tests/test_core_cards.py`）。
  */
-import type { CoreState, Role } from './api'
+import type { CoreCategory, CoreState, Role } from './api'
 
 /** 四个内核的固定顺序（与 README / 导航一致，不随"装没装"变化）。 */
 export const KERNEL_ORDER = ['xray', 'mihomo', 'sing-box', 'hysteria2'] as const
 export type KernelId = (typeof KERNEL_ORDER)[number]
+
+/** 组件分类的三个值 = 界面上分开的三块（稳定契约，与后端同值）。
+ *
+ *  用户原话（2026-12-11）：「这个内核指的是我们的主要的代理内核。那些服务应该叫
+ *  共享服务。Argo 也是单独的功能，我想要用的时候我才会用。」
+ *  所以："内核"只指四个代理内核；share-service 叫**共享服务**；Argo 叫**隧道**。
+ *  `category` 由后端 `/api/cores` 每行显式给出，前端**不按 project_id 猜**。 */
+export const CORE_CATEGORIES: readonly CoreCategory[] = ['kernel', 'service', 'tunnel']
+
+/** category → 中文标签（内核 / 共享服务 / 隧道）。与后端 `category_label` 同口径。 */
+export const CATEGORY_LABELS: Record<CoreCategory, string> = {
+  kernel: '内核',
+  service: '共享服务',
+  tunnel: '隧道',
+}
+
+/** 一行（或一个项目）的 category。
+ *
+ *  首选后端给的 `category`；只有老接口没带这个字段时才按已知 id 兜底
+ *  （四个内核 / argo / share-service），**不引入第二套事实**。 */
+export function categoryOf(
+  row: { category?: string | null; project_id?: string | null } | null | undefined,
+): CoreCategory {
+  const raw = String(row?.category ?? '').trim().toLowerCase()
+  if ((CORE_CATEGORIES as readonly string[]).includes(raw)) return raw as CoreCategory
+  const pid = String(row?.project_id ?? '').trim()
+  if (pid === 'argo') return 'tunnel'
+  if (pid === 'share-service') return 'service'
+  return 'kernel'
+}
 
 /** 四内核的显示名 —— **唯一真源**（Xray / Mihomo / Sing-box / Hysteria2）。
  *
@@ -58,6 +88,10 @@ export interface CoreCard {
   /** 内核 id（= 项目 id，路由 `/cores/<id>` 用它） */
   id: string
   name: string
+  /** 组件分类：内核卡恒为 `kernel`（页面按它过滤，"内核区"只有这四张）。
+   *  共享服务 / 隧道**不是** CoreCard，各自有独立区块（见 SharedServiceBlock /
+   *  TunnelBlock），所以它们不会出现在内核区里。 */
+  category: CoreCategory
   installed: boolean
   /** 卡片上「内核版本」显示的那个值 = `shortVersion(engine_version) || project_version`。
    *
@@ -346,6 +380,55 @@ export function shouldAutoScan(lastScanAt: number | null | undefined,
   return needsScan(lastScanAt, nowMs, maxAgeSec)
 }
 
+/** 按分类取出**本机、本角色**的行（每项目一行，口径与 `indexCores` 一致）。
+ *
+ *  内核页只画 category=kernel 的四张卡；共享服务 / 隧道各自一块，都用这个函数取行，
+ *  于是"隧道未安装不占内核区空间"是数据层保证的，不靠页面里写 if。
+ */
+export function rowsOfCategory(
+  cores: CoreState[] | null | undefined,
+  category: CoreCategory,
+  role: Role,
+  hostId?: string | null,
+): CoreState[] {
+  const rows = Array.from(indexCores(cores, role, hostId).values())
+    .filter((c) => categoryOf(c as { category?: string; project_id?: string }) === category)
+  return rows.sort((a, b) => {
+    const ai = (KERNEL_ORDER as readonly string[]).indexOf(a.project_id)
+    const bi = (KERNEL_ORDER as readonly string[]).indexOf(b.project_id)
+    if (ai !== bi) return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi)
+    return a.project_id.localeCompare(b.project_id)
+  })
+}
+
+/** 按分类数本机组件：`{category: {total, installed, running}}`。
+ *
+ *  仪表盘统计卡要「内核 4 / 共享服务 1 / 隧道 1」分开写。后端的 `core_counts`
+ *  是**首选**（total 来自清单，没扫描也不会变 0）；这个纯函数只是老接口的兜底，
+ *  以及给测试一个可直接跑的真值实现。 */
+export function categoryCounts(
+  cores: CoreState[] | null | undefined,
+  role: Role,
+  hostId?: string | null,
+): Record<CoreCategory, { total: number; installed: number; running: number }> {
+  const out = {
+    kernel: { total: 0, installed: 0, running: 0 },
+    service: { total: 0, installed: 0, running: 0 },
+    tunnel: { total: 0, installed: 0, running: 0 },
+  }
+  for (const cat of CORE_CATEGORIES) {
+    const rows = rowsOfCategory(cores, cat, role, hostId)
+    out[cat].total = rows.length
+    out[cat].installed = rows.filter((r) => Boolean(r.installed)).length
+    out[cat].running = rows.filter(
+      (r) => Boolean(r.installed) && ['active', 'running', 'enabled']
+        .includes(String(r.service_status ?? '').toLowerCase())).length
+  }
+  // 内核总数是**固定的四**：即使一行都没扫到（新机器），统计卡也写"内核 4"。
+  out.kernel.total = Math.max(out.kernel.total, KERNEL_ORDER.length)
+  return out
+}
+
 /** **四个内核永远都在**：没有探测行的内核按"未安装"渲染，而不是被过滤掉。 */
 export function buildCoreCards(
   cores: CoreState[] | null | undefined,
@@ -382,6 +465,7 @@ export function buildCoreCards(
     return {
       id,
       name: KERNEL_NAMES[id] ?? id,
+      category: categoryOf({ category: core?.category, project_id: id }),
       installed,
       version,
       engineVersion,

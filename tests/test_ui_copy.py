@@ -159,6 +159,45 @@ class LiteralBoldTests(unittest.TestCase):
 
 
 
+class CategoryNamingTests(unittest.TestCase):
+    """「内核」只指四个代理内核（2026-12-11 用户口径）。
+
+    用户原话：「这个内核指的是我们的主要的代理内核。那些服务应该叫共享服务。
+    Argo 也是单独的功能。」所以 `Argo 内核 / 隧道内核 / 分享服务内核` 这类
+    混叫是硬违规；"隧道不是代理内核"这种如实澄清不算。
+    """
+
+    def setUp(self):
+        import check_ui_copy
+        self.mod = check_ui_copy
+
+    def _kinds(self, source: str) -> list[str]:
+        with tempfile.NamedTemporaryFile("w", suffix=".tsx", encoding="utf-8",
+                                         delete=False) as fh:
+            fh.write(source)
+            path = fh.name
+        try:
+            return [h["kind"] for h in self.mod.scan_file(path)]
+        finally:
+            os.unlink(path)
+
+    def test_mixed_naming_is_a_hard_violation(self):
+        for text in ("Argo 内核", "隧道内核", "分享服务内核", "share-service 内核"):
+            self.assertIn("category-mixing",
+                          self._kinds(f"const A = () => <span>{text}</span>\n"), text)
+
+    def test_honest_disclaimer_passes(self):
+        kinds = self._kinds("const A = () => <span>隧道不是代理内核</span>\n")
+        self.assertNotIn("category-mixing", kinds)
+
+    def test_web_sources_do_not_mix_the_three_categories(self):
+        report = self.mod.scan([WEB])
+        bad = {p: [h for h in hits if h["kind"] == "category-mixing"]
+               for p, hits in report.items()}
+        bad = {p: h for p, h in bad.items() if h}
+        self.assertEqual(bad, {}, "隧道/共享服务不许叫成内核")
+
+
 #: 四内核显示名的**期望值**（2026-12-08 二次口径：全名，不再用缩写）
 EXPECT_NAMES = {"xray": "Xray", "mihomo": "Mihomo",
                 "sing-box": "Sing-box", "hysteria2": "Hysteria2"}

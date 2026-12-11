@@ -77,8 +77,17 @@ export interface ExecInfo {
   detail: string
   key?: string
 }
+/** 组件分类（与后端 `server/pcc/categories.py` 同一份取值）。
+ *  kernel = 四个代理内核 / service = 共享服务 / tunnel = 隧道（Argo）。
+ *  **前端只读后端给的 category，不按 project_id 猜。** */
+export type CoreCategory = 'kernel' | 'service' | 'tunnel'
+
 export interface CoreState {
   id?: number; host_id: string; project_id: string; role: Role; installed: boolean
+  /** 显式分类（`/api/cores` 每行都带；老接口没有时前端按 categoryOf() 兜底） */
+  category?: CoreCategory | string
+  /** 分类的中文标签（内核 / 共享服务 / 隧道） */
+  category_label?: string
   project_version: string | null; engine_version: string | null
   service_name: string | null; service_status: string | null
   install_dir: string | null; config_path: string | null
@@ -147,6 +156,11 @@ export interface NodeRow {
   port: number | null; status: string | null; config_state: string | null
   share_state: string | null; source_config_ref: string | null
   extra?: Record<string, unknown> | string | null; created_at: number; updated_at: number
+  /** 后端判定：这个节点现在能不能在 PCC 里**非交互**删除（审计 P0-1/P0-3）。
+   *  false 时前端把删除按钮换成 native_delete 的「打开原生菜单删除（需终端）」。 */
+  delete_available?: boolean
+  delete_reason?: string
+  native_delete?: { action_id: string; label: string; title?: string } | null
 }
 export interface ShareRow {
   id: string; share_id: string; host_id: string; host_name?: string
@@ -194,6 +208,9 @@ export interface ParamDef {
 export interface ProjectDef {
   /** kernel = 代理内核；service = 独立服务（分享服务）；tunnel = 隧道管理（Argo） */
   id: string; name: string; kind: 'kernel' | 'service' | 'tunnel'
+  /** 组件分类（显式）：内核 / 共享服务 / 隧道。分块与计数只认它。 */
+  category: CoreCategory
+  category_label: string
   repository: string; accent: string
   summary: string; notes: string
   roles: Record<Role, {
@@ -267,12 +284,34 @@ import { KERNEL_NAMES as _KERNEL_NAMES } from './coreCards'
 const KERNEL_LABEL = _KERNEL_NAMES
 
 /* ------------------------------------------------------------------ subscription */
+/** 通道在**客户端**能不能被导入（服务端有产物 ≠ 客户端能消费）。
+ *  hysteria2 目前是 server_only：内核没有订阅/导入概念，只能在其面板里手工导入。 */
+export interface ChannelClientImport {
+  supported: boolean
+  via?: string
+  server_only?: boolean
+  reason?: string
+  hint?: string
+}
+
+export interface ChannelSkipped {
+  file?: string
+  node?: string
+  reason: string
+}
+
 export interface ChannelStatus {
   available: boolean
   format: string
   bytes: number
   count: number
   reason: string
+  /** 导不出来的节点（不静默少）：每条都带原因 */
+  skipped?: ChannelSkipped[]
+  skipped_count?: number
+  /** 节点总数（导出的 + skipped） */
+  total?: number
+  client_import?: ChannelClientImport
 }
 
 export interface SubKernelStat {
@@ -315,6 +354,9 @@ export interface ResourceSnapshot {
 
 export interface DashboardCore {
   project_id: string; role: PccRole; installed: boolean
+  /** 组件分类（内核 / 共享服务 / 隧道）与标签 */
+  category?: CoreCategory | string
+  category_label?: string
   /** 隧道项目（argo）的当前域名；四内核为空串 */
   domain?: string
   service_status: string; config_valid: boolean | null
@@ -366,6 +408,11 @@ export interface Dashboard {
   }
   resources: ResourceSnapshot
   cores: DashboardCore[]
+  /** 按分类的统计：内核 N / 共享服务 M / 隧道 K（分开写，不再合并成一个数）。
+   *  total 来自清单（没扫描也不会变 0），installed/running 来自本机快照。 */
+  core_counts?: Record<CoreCategory, {
+    label: string; total: number; installed: number; running: number
+  }>
   share_service: { ok: boolean; reason?: string; detail?: unknown } | null
   alerts: DashboardAlert[]
   recent_errors: TaskRow[]

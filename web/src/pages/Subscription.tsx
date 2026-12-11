@@ -130,6 +130,8 @@ export default function Subscription() {
         <div className="grid gap-2 p-4 sm:grid-cols-2 lg:grid-cols-5">
           {SUB_CHANNELS.map((k) => {
             const c = channels[k]
+            const serverOnly = !!c?.client_import?.server_only
+            const skippedN = c?.skipped_count ?? 0
             return (
               <div key={k} className={clsx('rounded-lg border p-3',
                 c?.available ? 'tone-ok tone-panel' : 'border-line')}>
@@ -142,6 +144,21 @@ export default function Subscription() {
                 <div className="mt-1 truncate font-mono text-[10.5px] text-muted">
                   {c?.available ? `${c.format} · ${c.count} 个 · ${c.bytes} B` : (c?.reason || '无产物')}
                 </div>
+                {/* 服务端有产物 ≠ 客户端能导入：Hysteria2 内核没有订阅/导入概念，
+                    这里必须写清楚，否则用户会以为订阅坏了。 */}
+                {serverOnly && (
+                  <div className="mt-1 text-[10.5px] leading-relaxed text-amber-500"
+                    title={c?.client_import?.reason || ''}>
+                    仅服务端可用
+                    <div className="text-muted">{c?.client_import?.hint || '客户端需在内核面板里手工导入'}</div>
+                  </div>
+                )}
+                {skippedN > 0 && (
+                  <div className="mt-1 text-[10.5px] leading-relaxed text-amber-500"
+                    title={(c?.skipped ?? []).map((s) => `${s.node || s.file || '?'}: ${s.reason}`).join('\n')}>
+                    {skippedN} 个节点未导出（原因见悬停）
+                  </div>
+                )}
               </div>
             )
           })}

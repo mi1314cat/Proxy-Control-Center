@@ -1019,7 +1019,7 @@ def resolve_script(*args, project_id: str = "", exec_spec: dict | None = None,
     sync_note = ""
     if not hit and allow_sync and sync_fn is not None:
         s.log(log, "meta", f"{project_id}: 目标机上没有找到脚本，"
-                           f"先同步原项目源码到缓存后重试")
+                           f"先「同步内核源码」到缓存后重试")
         try:
             outcome = sync_fn(project_id)
         except Exception as e:  # noqa: BLE001 - 同步失败要变成可读的 ScriptNotFound

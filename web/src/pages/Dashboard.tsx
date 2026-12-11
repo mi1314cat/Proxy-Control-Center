@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import {
@@ -11,7 +11,10 @@ import {
 } from '../lib/api'
 import { consoleUrl, menuTarget } from '../lib/consoleNav'
 import { shortVersion } from '../lib/coreCards'
+import { categoryCounts } from '../lib/coreCards'
+import type { CoreCategory, CoreState } from '../lib/api'
 import { useStore } from '../lib/store'
+import { onCoresChanged } from '../lib/nodesChanged'
 import {
   Badge, BlankState, Card, CardHeader, LoadingState, PageHeader, ProjectMark, SectionTitle,
   Spinner, StatCard, StatusPill,
@@ -89,6 +92,27 @@ function TrafficCard() {
   )
 }
 
+/** 组件统计卡：内核 / 共享服务 / 隧道**分开写**（用户 2026-12-11）。
+ *
+ *  以前只有一个混在一起的"内核 5/6 个"：代理内核、分享服务、Argo 隧道全算进去。
+ *  现在每类一张卡，值是该分类的**总数**（来自清单，没扫描也不会变 0），
+ *  副标题写已安装 / 运行状态；用户名一眼能看出"隧道是按需启用的、现在没启用"。
+ */
+function CategoryStat({ category, label, icon, total, installed, running, to }:
+  { category: CoreCategory; label: string; icon: React.ReactNode
+    total: number; installed: number; running: number; to: string }) {
+  const sub = category === 'tunnel'
+    ? (!installed ? '未安装（需要时再装）' : (running ? '运行中' : '未启用'))
+    : category === 'service'
+      ? (!installed ? '未安装' : `${installed} 个已装${running ? ' · 运行中' : ' · 已停止'}`)
+      : `${installed} / ${total} 已安装${running ? ` · ${running} 个在跑` : ''}`
+  return (
+    <Link to={to} className="block" title={`${label}：${sub}`}>
+      <StatCard label={label} icon={icon} value={total} sub={sub} />
+    </Link>
+  )
+}
+
 export default function Dashboard() {
   const { role, can } = useStore()
   const [data, setData] = useState<DashboardData | null>(null)
@@ -121,6 +145,10 @@ export default function Dashboard() {
     return () => clearInterval(t)
   }, [load])
 
+  /** 装/卸内核、删节点之后立刻重拉（审计 ❌-6 (b) / P1）。
+   *  上面那个 15s 轮询仍然保留，作为"没有事件时"的兜底。 */
+  useEffect(() => onCoresChanged(() => { void load() }), [load])
+
   if (!data && !err) {
     return <DashboardSkeleton />
   }
@@ -131,6 +159,19 @@ export default function Dashboard() {
   for (const c of data?.cores ?? []) byKernel.set(c.project_id, c)
 
   const hy2 = byKernel.get(SINGLE_PROTOCOL)
+  /** 分类计数：后端 `core_counts`（total 来自清单）优先；老接口没有时用纯函数兜底。 */
+  const counts = useMemo(() => {
+    const api = data?.core_counts
+    if (api?.kernel) return api
+    const fb = categoryCounts(
+      (data?.cores ?? []) as unknown as CoreState[], isServer ? 'server' : 'client',
+      data?.host.id)
+    return {
+      kernel: { label: '内核', ...fb.kernel },
+      service: { label: '共享服务', ...fb.service },
+      tunnel: { label: '隧道', ...fb.tunnel },
+    }
+  }, [data, isServer])
   const alerts = data?.alerts ?? []
   const errors = data?.recent_errors ?? []
 
@@ -166,7 +207,7 @@ export default function Dashboard() {
       <section className="space-y-3">
         <SectionTitle
           right={<Link to="/cores" className="btn-ghost btn-sm">管理内核 <ChevronRight size={13} /></Link>}
-          help={{ what: '本机 CPU / 内存 / 磁盘 / 网络与运行时间，以及四个内核的安装与运行状态。' }}>
+          help={{ what: '本机 CPU / 内存 / 磁盘 / 网络与运行时间，以及四类状态分开看：内核（四个代理内核）、共享服务、隧道（Argo，按需启用）。' }}>
           状态
         </SectionTitle>
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
@@ -222,6 +263,24 @@ export default function Dashboard() {
           </Card>
         </div>
 
+        {/* 组件统计：内核 / 共享服务 / 隧道分开写（不再合并成一个数） */}
+        <div className="grid gap-3 sm:grid-cols-3">
+          <CategoryStat category="kernel" label="内核" icon={<Boxes size={14} />}
+            total={counts.kernel.total} installed={counts.kernel.installed}
+            running={counts.kernel.running} to="/cores" />
+          {/* 共享服务 / 隧道只有服务端实例才有意义：客户端不显示这两张卡（不虚报 0） */}
+          {isServer && (
+            <CategoryStat category="service" label="共享服务" icon={<Share2 size={14} />}
+              total={counts.service.total} installed={counts.service.installed}
+              running={counts.service.running} to="/cores#shared-service" />
+          )}
+          {isServer && (
+            <CategoryStat category="tunnel" label="隧道" icon={<Cloud size={14} />}
+              total={counts.tunnel.total} installed={counts.tunnel.installed}
+              running={counts.tunnel.running} to="/cores#tunnel" />
+          )}
+        </div>
+
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {MANAGED.map((k) => (
             <KernelStatusCard key={k} kernel={k} core={byKernel.get(k)} />
@@ -249,7 +308,7 @@ export default function Dashboard() {
               在控制台里操作 <ChevronRight size={13} />
             </Link>
           }
-          help={{ what: 'Argo 隧道：给本机加一条公网入口。它不是代理内核，装它不会生成任何节点。' }}>
+          help={{ what: 'Argo 隧道：按需启用，给本机加一条公网入口。它不是代理内核，装它不会生成任何节点，也不参与内核计数。' }}>
           隧道
         </SectionTitle>
         <TunnelCard hostId={data?.host.id} />
@@ -503,7 +562,7 @@ function TunnelCard({ hostId }: { hostId?: string }) {
           {t.installed ? (t.unit || 'argo-tunnel.service') : '未安装'}
         </span>
         {!t.installed && (
-          <Link to="/deploy" className="ml-auto font-medium text-accent-ink">去「部署」里装</Link>
+          <Link to="/cores#tunnel" className="ml-auto font-medium text-accent-ink">去「隧道」里按需安装</Link>
         )}
       </div>
     </div>

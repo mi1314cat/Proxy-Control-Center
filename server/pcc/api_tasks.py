@@ -87,7 +87,6 @@ def register(router, ctx: Ctx) -> None:
                         project_id, action, action_cap, cap_reason),
                     {"capability": action_cap, "project_id": project_id,
                      "reason": cap_reason, "supported": False})
-
         # 交互式动作不允许走任务队列：在派发阶段就拒绝，而不是入队后执行时才失败。
         from .pty.manager import ensure_runner_action
         from .pty.manager import PtyPolicyError
@@ -96,6 +95,27 @@ def register(router, ctx: Ctx) -> None:
                                  where=f"{project_id}/{action_id}")
         except PtyPolicyError as e:
             raise ApiError(409, "interactive_action_requires_pty", str(e))
+        # 派发前的**真命令自检**（审计 P0-1：mihomo 的能力表无条件写 supported，
+        # 实际要用的 src/conf/all.sh 不存在 → 任务必然失败）。这里真跑一次
+        # `kctl version --json` + 重读能力表 + stat 关键文件；不过就 409，不建任务。
+        # 只对**能进任务队列**的建/删节点族做（pty 动作在上面已经被拒；这里不再
+        # 对它们跑自检，否则会拿"kctl 认不出根"盖掉"请用终端"的正确文案）。
+        from . import preflight as _preflight
+        _pf_cmd = _preflight.command_for_action(action_id)
+        if _pf_cmd and _preflight.has_kctl(project_id):
+            _pf_name = (str((params or {}).get("name") or "").strip()
+                        if isinstance(params, dict) else "")
+            _pf = _preflight.check(project_id, _pf_cmd, name=_pf_name,
+                                   probe=True, refresh=True)
+            if not _pf.get("usable"):
+                raise ApiError(
+                    409, "preflight_failed",
+                    f"「{action.title}」现在不可用：{_pf.get('reason') or '自检未通过'}",
+                    {"capability": _pf_cmd, "project_id": project_id,
+                     "reason": _pf.get("reason") or "",
+                     "checked": _pf.get("checked") or [],
+                     "root": _pf.get("root") or ""})
+
 
         clean = action.validate_params(params)
         # bool 参数校验后是字符串 "0"/"1"，bool("0") 为真 —— 必须显式判断

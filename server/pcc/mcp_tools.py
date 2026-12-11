@@ -32,7 +32,8 @@ NODE_FIELDS = ("id", "node_key", "name", "project_id", "role", "protocol",
 #: 内核状态只回"人要看"的判定，不回安装目录/配置路径。
 #: `domain` 只有隧道项目（argo）会填：它和四内核共用同一行模型，所以同构地出现在这里，
 #: 不需要为"看一眼隧道域名"再调一次别的工具。
-CORE_FIELDS = ("project_id", "role", "installed", "version", "service_status",
+CORE_FIELDS = ("project_id", "role", "category", "category_label", "installed",
+               "version", "service_status",
                "enabled", "config_valid", "node_count", "state_health",
                "health_reason", "status_note", "domain", "last_error")
 
@@ -87,7 +88,15 @@ def core_status(ctx, args, token_row) -> dict:
     if where:
         sql += " WHERE " + " AND ".join(where)
     rows = [dict(r) for r in ctx.db.q(sql + " ORDER BY project_id, role", params)]
-    out = {"cores": [_row(r, CORE_FIELDS) for r in rows], "total": len(rows)}
+    from . import categories  # noqa: PLC0415 —— 与 /api/cores 同一份分类真源
+    reg = getattr(ctx, "reg", None)
+    for r in rows:
+        cat = categories.of_project(reg, r.get("project_id"))
+        r["category"] = cat
+        r["category_label"] = categories.label(cat)
+    out = {"cores": [_row(r, CORE_FIELDS) for r in rows], "total": len(rows),
+           # 组件数 ≠ 内核数：内核只算 category=kernel（隧道与服务单独计）
+           "kernels": sum(1 for r in rows if r.get("category") == categories.CATEGORY_KERNEL)}
     stamps = [r.get("last_check") for r in rows if r.get("last_check")]
     if stamps:
         out["scanned_at"] = max(stamps)

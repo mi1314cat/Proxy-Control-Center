@@ -57,6 +57,10 @@ def build() -> Ctx:
               content_provider=sub_content.content_for)
     # 订阅内容一律来自原项目产物；PCC 不生成任何代理配置
     ctx.subscriptions = SubscriptionManager(db, content_provider=sub_content.content_for)
+    # 破坏性动作收尾（审计 ❌-6）：删节点 / 内核装·卸成功后自动清幽灵行 + 自动清点 +
+    # 广播失效。回调内部起后台线程，绝不阻塞 runner 的任务完成回报。
+    from pcc import post_action
+    ctx.hub.on_finish = lambda task: post_action.spawn(ctx, task)
     selfhost.ensure(ctx)
     # 把历史遗留的 host 行并进本机 'local'，并清掉不属于当前角色的内核行。
     # 否则扫描结果会挂在旧 host_id 上，仪表盘/内核页只查 'local' 而"看不见内核"。

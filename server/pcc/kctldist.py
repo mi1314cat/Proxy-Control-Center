@@ -1014,6 +1014,21 @@ def _probe_revision(path: str, timeout: float = 40.0) -> int | None:
     return None
 
 
+def _root_info(pid: str) -> dict:
+    """发现到的安装根（只对需要探测的两个内核有意义，其余返回空 dict）。"""
+    try:
+        from . import kctlroot           # 延迟导入：kctlroot 也延迟 import 本模块
+        if pid not in kctlroot.PROJECTS:
+            return {}
+        info = kctlroot.root_of(pid)
+        return {"path": info.get("root") or "",
+                "source": info.get("source") or "",
+                "valid": bool(info.get("valid")),
+                "probed": [i.get("path") for i in (info.get("probed") or [])]}
+    except Exception:  # noqa: BLE001 - 探测失败只是少一段信息，不能让 status 500
+        return {}
+
+
 def status(manifests_dir: str | None = None, vendor_dir: str | None = None,
            *, probe: bool = False) -> dict:
     """四核 kctl 的分发状态（只读）。给 `proxyctl kctl status` 与诊断用。"""
@@ -1077,6 +1092,10 @@ def status(manifests_dir: str | None = None, vendor_dir: str | None = None,
             "installs": installs,
             "artifacts": _all_artifact_rows(pid, installs),
             "artifacts_ok": _artifacts_ok(pid, installs, art_sources, vdir),
+            # **实际安装根**（hy2 / sing-box 由 PCC 自动探测，见 pcc/kctlroot.py）。
+            # 2026-12-11 验收：面板把 HY2 落在 /etc/hysteria、kctl 默认找
+            # /root/catmi/hy2，用户只能靠猜；现在 `proxyctl kctl status` 直接写出来。
+            "root": _root_info(pid),
         }
     return {"schema": 1, "manifests": mdir, "vendor_dir": vdir, "projects": out,
             # 整目录项目单独一节：语义不同（一棵树 vs 一个文件），不能混进 projects
@@ -1314,6 +1333,15 @@ def format_status(doc: dict, *, probe: bool = False) -> list[str]:
                     anote = "（发布版与 sources.json 不一致）"
                 lines.append(f"      └ {_pad(aname, 20)}{_pad(alabel, 22)}"
                              f"{art.get('path') or '—'}{anote}")
+        # 实际安装根：hy2 / sing-box 由 PCC 自动探测（kctlroot），其余不适用
+        rt = item.get("root") or {}
+        if rt:
+            if rt.get("path"):
+                src = f"  来源 {rt['source']}" if rt.get("source") else ""
+                lines.append(f"    {'安装根':<8}{rt['path']}{src}")
+            else:
+                lines.append(f"    {'安装根':<8}未找到"
+                             f"（探测过 {len(rt.get('probed') or [])} 个路径）")
     trees = doc.get("trees") or {}
     if trees:
         lines.append("")

@@ -21,6 +21,8 @@ import os
 import subprocess
 import time
 
+from . import kctlroot
+
 SCHEMA_SUPPORTED = 1
 PROJECTS = ("xray", "mihomo", "sing-box", "hysteria2")
 
@@ -89,7 +91,7 @@ def find_kctl(project: str) -> str:
          找它才和分发机制同一套事实来源；
       3. `_CANDIDATES` 历史硬编码兜底（manifest 读不到 / 老机器布局不在 manifest 里时）；
       4. `~/.pcc/kernels/<project>/kctl.sh`（用户自放的适配层）；
-      5. **源码缓存** `<PCC_SOURCE_CACHE>/<project>/kctl.sh`（PCC「同步原项目源码」
+      5. **源码缓存** `<PCC_SOURCE_CACHE>/<project>/kctl.sh`（PCC「同步内核源码」
          的落点）。放在最后，只在前四步都落空时才用 —— 它救的正是真机那种布局：
          RN 2026-12-08 实测 kctl.sh 只在 `/var/lib/proxy-control-center/projects/
          hysteria2/kctl.sh`，前四步全都找不到，于是「原生入口探测」说可探测、
@@ -100,6 +102,18 @@ def find_kctl(project: str) -> str:
         if not v:
             continue
         p = v if v.endswith("kctl.sh") else os.path.join(v, "kctl.sh")
+        if os.path.isfile(p) and os.access(p, os.R_OK):
+            return p
+    # 1.5) 设置项里的显式根（`rootprefs`，安装动作写入 / 用户可改）。
+    #      审计 P0-3：kctl 认不出安装根时，所有非交互命令都会失败；把它做成
+    #      持久设置项，运维改一次就不必再动 systemd 的环境变量。
+    try:
+        from . import rootprefs
+        stored = rootprefs.get(project)
+    except Exception:  # noqa: BLE001
+        stored = ""
+    if stored:
+        p = os.path.join(stored, "kctl.sh")
         if os.path.isfile(p) and os.access(p, os.R_OK):
             return p
     for d in _manifest_dirs(project):
@@ -171,6 +185,13 @@ def call(project: str, *args: str, timeout: float = 120.0,
     if "--json" not in argv:
         argv.append("--json")
     env = os.environ.copy()
+    # 安装根发现（hy2 / sing-box）：把**实际**根交给 kctl.sh，避免它按自己的
+    # 默认值去 /root/catmi/hy2 找东西而回「安装目录不存在」（2026-12-11 验收）。
+    # 放在 env_extra 之前：调用方显式给的 env 永远最后落地、优先级最高。
+    try:
+        env.update({k: str(v) for k, v in kctlroot.env_for(project).items()})
+    except Exception:  # noqa: BLE001 - 发现失败只回退到 kctl 自己的默认
+        pass
     if env_extra:
         env.update({str(k): str(v) for k, v in env_extra.items()})
     started = time.time()
@@ -213,6 +234,18 @@ def call(project: str, *args: str, timeout: float = 120.0,
         raise CliError(project, "INTERNAL",
                        f"kctl.sh 返回 ok 但退出码为 {proc.returncode}")
     doc["_duration_ms"] = int((time.time() - started) * 1000)
+    # `version` 的回显里带**实际安装根**：用户不再需要猜 kctl 到底在看哪个目录
+    # （PCC 侧发现，见 kctlroot；vendor/kctl 是发布产物，不在 PCC 里改）。
+    if args and args[0] == "version" and project in kctlroot.PROJECTS:
+        try:
+            info = kctlroot.root_of(project)
+            meta = doc.setdefault("meta", {})
+            if info.get("root"):
+                meta.setdefault("root", info["root"])
+                meta["root_source"] = info.get("source") or ""
+                meta["root_valid"] = bool(info.get("valid"))
+        except Exception:  # noqa: BLE001 - 回显失败不影响 version 本身
+            pass
     return doc
 
 
@@ -239,12 +272,16 @@ def capabilities(project: str, *, refresh: bool = False) -> dict | None:
     return caps
 
 
-def command_spec(project: str, command: str) -> dict:
+def command_spec(project: str, command: str, *, refresh: bool = False) -> dict:
     """该内核能力表里 `commands.<command>` 的原始声明（读不到返回空 dict）。
 
     只做形状归一（`commands.*` 为主，兼容早期平铺版本），不判断业务语义。
+    `refresh=True` 时**不吃** 30s 缓存：派发前的自检必须看到此刻的真实能力表
+    （审计 ❌-1：缓存里那张表说 supported，实际要用的文件已经没了）。
     """
-    caps = capabilities(project)
+    # 只在真要刷新时才多传 refresh：调用方（含单测）常有 `capabilities = lambda k:…`
+    # 的单参数桩，无条件多传一个 kwarg 会把桩打崩、能力表变成"空"。
+    caps = capabilities(project, refresh=True) if refresh else capabilities(project)
     if not isinstance(caps, dict) or not command:
         return {}
     cmds = caps.get("commands") or {}
@@ -257,6 +294,36 @@ def command_spec(project: str, command: str) -> dict:
 def supports(project: str, command: str) -> bool:
     """该内核是否声明支持某命令（如 'client.import'）。"""
     return bool(command_spec(project, command).get("supported"))
+
+
+def install_root(project: str) -> str:
+    """该内核在本机的安装根（只读；找不到返回空串）。
+
+    顺序：
+      1. 需要"发现根"的两个内核（hy2 / sing-box）走 `kctlroot`（它才知道
+         `/etc/hysteria`、`/opt/sing-box` 这类真实布局）；
+      2. 有 kctl.sh 时取它所在目录（PCC 分发 kctl 的落点就是安装根）；
+      3. manifest 里声明的安装目录中**真实存在**的第一个。
+
+    只用于"这个路径下该有的文件在不在"这类本地判据，绝不用它改内核文件。
+    """
+    pid = str(project or "").strip()
+    if not pid:
+        return ""
+    if pid in kctlroot.PROJECTS:
+        try:
+            root = str(kctlroot.root_of(pid).get("root") or "")
+            if root:
+                return root
+        except Exception:  # noqa: BLE001
+            pass
+    kctl = find_kctl(pid)
+    if kctl:
+        return os.path.dirname(os.path.abspath(kctl))
+    for d in _manifest_dirs(pid):
+        if d and os.path.isdir(d):
+            return d
+    return ""
 
 
 def status_all(*, refresh: bool = False) -> dict:
@@ -286,9 +353,20 @@ def status_all(*, refresh: bool = False) -> dict:
             path = "native-cli"
         else:
             path = "unsupported"
+        root_info = {}
+        if p in kctlroot.PROJECTS:
+            try:
+                root_info = kctlroot.root_of(p)
+            except Exception:  # noqa: BLE001
+                root_info = {}
         out[p] = {
             "kctl": kctl,
             "available": bool(kctl),
+            # 实际安装根 + 来源（"这个内核在这台机器上到底在哪"的唯一可核实答案）
+            "root": root_info.get("root") or "",
+            "root_source": root_info.get("source") or "",
+            "root_valid": bool(root_info.get("valid")) if root_info else None,
+            "root_probed": [i.get("path") for i in (root_info.get("probed") or [])],
             # 与发布版（vendor/kctl）对不对得上：missing/stale 是"该有/该更新"的信号，
             # not-installed 是"这个内核在这台机器上本来就没装"，不该报警。
             "vendor": dist.get(p) or {},
@@ -301,7 +379,32 @@ def status_all(*, refresh: bool = False) -> dict:
             },
             "supported": sorted(k for k, v in cmds.items() if (v or {}).get("supported")),
             "unsupported": sorted(k for k, v in cmds.items() if not (v or {}).get("supported")),
+            # 能力表可能撒谎（审计 P0-1）：`node_ops` 是**按真实文件判据**收紧后的
+            # 结论，UI/诊断应读它而不是直接信 capabilities。只做本地 stat（不跑
+            # kctl），所以这个接口可以随便轮询。
+            "node_ops": _node_ops(p),
         }
+    return out
+
+
+def _node_ops(project: str) -> dict:
+    """建/删节点的"真能用吗"（能力表 + 关键文件；不跑 kctl）。"""
+    try:
+        from . import preflight
+    except Exception:  # noqa: BLE001
+        return {}
+    out = {}
+    for label, cmd in (("create", "server.node.create"),
+                       ("remove", "server.node.remove")):
+        try:
+            v = preflight.check(project, cmd, probe=False)
+        except Exception as e:  # noqa: BLE001
+            out[label] = {"usable": False, "reason": f"{type(e).__name__}: {e}"}
+            continue
+        out[label] = {"usable": bool(v.get("usable")),
+                      "reason": str(v.get("reason") or ""),
+                      "declared": v.get("declared"),
+                      "checked": v.get("checked") or []}
     return out
 
 

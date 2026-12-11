@@ -240,3 +240,227 @@ class UnknownKernelTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class XrayExportCoverageTests(Base):
+    """xray 通道必须把「没有 share txt」的节点也导出（验收时 11 个只出 3 条）。
+
+    2026-12-11 现场：`out/*share*.txt` 只有 vless/trojan/ss 三条；7 个 xhttp
+    变体走原项目 `products.py`，只写 `out/<tag>.yaml`（mihomo 兼容产物）；
+    `hysteria-01` 的分享链接是 hysteria2://（归 HY2 通道）。
+    守的不变量：
+      1. 有 share txt 的用 txt（真源优先）；
+      2. 没有的从**内核自己写的 yaml 产物**编码成 URI（vless/trojan/ss/xhttp 都能出）；
+      3. 出不了的进 `skipped` 且**带原因**，绝不静默少。
+    """
+
+    VLESS_YAML = """proxies:
+  - name: vless-xhttp-01
+    type: vless
+    server: 198.51.100.10
+    port: 36026
+    uuid: 11111111-2222-3333-4444-555555555555
+    udp: true
+    encryption: none
+    tls: true
+    servername: example.com
+    network: xhttp
+    alpn:
+      - h2
+    xhttp-opts:
+      path: /xh-01
+      mode: auto
+      host: example.com
+"""
+
+    def _dir(self) -> str:
+        d = os.path.join(self.tmp, "xray")
+        os.environ["PCC_CONTENT_XRAY_DIR"] = d
+        return d
+
+    def test_xhttp_node_without_share_txt_is_exported(self):
+        self.write("xray/out/vless-xhttp-01.yaml", self.VLESS_YAML)
+        self._dir()
+        res = sub_content.content_for("xray")
+        self.assertTrue(res["available"], res.get("reason"))
+        self.assertEqual(res["count"], 1)
+        uri = res["content"].strip()
+        self.assertTrue(uri.startswith("vless://"), uri)
+        self.assertIn("type=xhttp", uri)
+        self.assertIn("mode=auto", uri)
+        self.assertIn("path=%2Fxh-01", uri)
+        self.assertIn("security=tls", uri)
+        self.assertIn("36026", uri)
+
+    def test_eleven_nodes_export_count_matches_and_skipped_has_reason(self):
+        """11 个节点：3 个有 share txt、7 个只有 yaml、1 个是 hy2 → 导出 10 + skipped 1。"""
+        self.write("xray/out/vless-share-01.txt",
+                   "vless://u@198.51.100.10:36022?security=reality&type=tcp#REALITY-01\n")
+        self.write("xray/out/trojan-share-01.txt",
+                   "trojan://pw@198.51.100.10:36023?sni=example.com#TROJAN-01\n")
+        self.write("xray/out/ss2022-share-01.txt",
+                   "ss://YWVzLTI1Ni1nY206cHc@198.51.100.10:36024#SS2022-01\n")
+        self.write("xray/out/hy2_share-01.txt",
+                   "hysteria2://pw@198.51.100.10:36025?sni=example.com#hysteria-01\n")
+        for i in range(1, 8):
+            self.write(f"xray/out/vless-xhttp-{i:02d}.yaml",
+                       self.VLESS_YAML.replace("vless-xhttp-01", f"vless-xhttp-{i:02d}")
+                       .replace("36026", str(36025 + i))
+                       .replace("/xh-01", f"/xh-{i:02d}"))
+        self._dir()
+        res = sub_content.content_for("xray")
+        self.assertTrue(res["available"], res.get("reason"))
+        # 3 条 txt + 7 条 yaml 编码 = 10 条；hysteria-01 不静默消失
+        self.assertEqual(res["count"], 10)
+        listed = [l for l in res["content"].splitlines() if l.strip()]
+        self.assertEqual(len(listed), 10)
+        self.assertEqual(res["skipped_count"], 1)
+        self.assertIn("Hysteria2", res["skipped"][0]["reason"])
+        self.assertEqual(res["total"], 11)
+        # 四种协议形态都在
+        self.assertTrue(any(l.startswith("vless://") for l in listed))
+        self.assertTrue(any(l.startswith("trojan://") for l in listed))
+        self.assertTrue(any(l.startswith("ss://") for l in listed))
+        self.assertTrue(any("type=xhttp" in l for l in listed))
+
+    def test_share_txt_wins_over_same_name_yaml(self):
+        """同一节点既有 txt 又有 yaml：txt 是真源，不重复导出。"""
+        self.write("xray/out/vless-share-01.txt",
+                   "vless://u@198.51.100.10:36022?security=tls#vless-xhttp-01\n")
+        self.write("xray/out/vless-xhttp-01.yaml", self.VLESS_YAML)
+        self._dir()
+        res = sub_content.content_for("xray")
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res.get("skipped_count", 0), 0)
+
+    def test_unencodable_node_is_skipped_with_reason(self):
+        """ss 带 TLS 层（mihomo 侧没有等价物）→ 不能凭空造 URI，必须给原因。"""
+        self.write("xray/out/ss-tls-01.yaml", """proxies:
+  - name: ss2022-01
+    type: ss
+    server: 198.51.100.10
+    port: 36024
+    cipher: 2022-blake3-aes-128-gcm
+    password: cHcxMjM=
+    tls: true
+""")
+        self._dir()
+        res = sub_content.content_for("xray")
+        # 唯一产物导不出来 → 整通道不可用，但原因必须说清楚（不是静默空）
+        self.assertFalse(res["available"])
+        self.assertIn("share", res["reason"])
+
+    def test_manifest_exposes_skipped_and_client_import(self):
+        """订阅 manifest 的通道元数据要带 skipped 原因与客户端导入能力。"""
+        from pcc import subscriptions
+        self.write("xray/out/vless-share-01.txt",
+                   "vless://u@198.51.100.10:36022?security=tls#a\n")
+        self.write("xray/out/hy2_share-01.txt",
+                   "hysteria2://pw@198.51.100.10:36025#h\n")
+        self._dir()
+        old = os.environ.get("PCC_CONTENT_HYSTERIA2_NODES")
+        os.environ["PCC_CONTENT_HYSTERIA2_NODES"] = os.path.join(self.tmp, "no-nodes")
+        try:
+            mgr = subscriptions.SubscriptionManager(
+                _FakeDB(), content_provider=sub_content.content_for)
+            created = mgr.create(label="t", kernels=["xray", "hysteria2"], max_syncs=5)
+            import time
+            manifest = mgr.manifest(created["token"])
+        finally:
+            if old is None:
+                os.environ.pop("PCC_CONTENT_HYSTERIA2_NODES", None)
+            else:
+                os.environ["PCC_CONTENT_HYSTERIA2_NODES"] = old
+        by = {k["id"]: k for k in manifest["kernels"]}
+        self.assertEqual(by["xray"]["count"], 1)
+        self.assertEqual(by["xray"]["skipped_count"], 1)
+        self.assertIn("Hysteria2", by["xray"]["skipped"][0]["reason"])
+        # HY2 通道：服务端有产物但客户端没有导入通道 → 订阅页要能直接标"仅服务端可用"
+        self.assertTrue(by["hysteria2"]["client_import"]["server_only"])
+        self.assertIn("仅服务端可用", by["hysteria2"]["client_import"]["hint"])
+        self.assertFalse(by["xray"]["client_import"].get("server_only"))
+        self.assertTrue(by["xray"]["client_import"]["supported"])
+
+
+class _FakeDB:
+    """最小 DB 桩：SubscriptionManager 只需要 insert/q1/execute 与几行查询。"""
+
+    def __init__(self):
+        self.rows: dict[str, list[dict]] = {}
+
+    def insert(self, table, row):
+        row = dict(row)
+        self.rows.setdefault(table, []).append(row)
+        return row.get("id", "")
+
+    def q1(self, sql, args=()):
+        flat = " ".join(sql.split())
+        table = flat.split("FROM ")[1].split()[0]
+        for row in self.rows.get(table, []):
+            if "token_hash=?" in flat and row.get("token_hash") == args[0]:
+                return dict(row)
+            if " id=?" in flat and row.get("id") == args[0]:
+                return dict(row)
+            if "subscription_id=?" in flat and row.get("subscription_id") == args[0]:
+                return dict(row)
+        return None
+
+    def execute(self, sql, args=()):
+        flat = " ".join(sql.split())
+        if "UPDATE subscriptions SET sync_count=sync_count+1" in flat:
+            for row in self.rows.get("subscriptions", []):
+                if row.get("id") == args[1]:
+                    if (row.get("max_syncs") or 0) and (row.get("sync_count") or 0) >= row["max_syncs"]:
+                        return 0
+                    row["sync_count"] = int(row.get("sync_count") or 0) + 1
+                    return 1
+        if flat.startswith("UPDATE subscriptions SET token_hash"):
+            for row in self.rows.get("subscriptions", []):
+                if row.get("id") == args[-1]:
+                    row["token_hash"] = args[0]
+                    return 1
+        if flat.startswith("UPDATE subscriptions SET state"):
+            for row in self.rows.get("subscriptions", []):
+                if row.get("id") == args[-1]:
+                    row["state"] = args[0]
+                    return 1
+        return 0
+
+    def query(self, sql, args=()):
+        return []
+
+
+class XrayDedupeCaseTests(unittest.TestCase):
+    """同名节点（大小写/连字符不同）不能被导出两次。"""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="pcc-dedupe-")
+        os.environ["PCC_CONTENT_XRAY_DIR"] = os.path.join(self.tmp, "xray")
+
+    def tearDown(self):
+        os.environ.pop("PCC_CONTENT_XRAY_DIR", None)
+
+    def test_uppercase_share_name_matches_lowercase_yaml(self):
+        d = os.path.join(self.tmp, "xray", "out")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "reality-share-01.txt"), "w", encoding="utf-8") as fh:
+            fh.write("vless://u@198.51.100.10:36022?security=reality&pbk=k&sid=s"
+                     "&type=tcp#REALITY-01\n")
+        with open(os.path.join(d, "reality-01.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("""proxies:
+  - name: reality-01
+    type: vless
+    server: 198.51.100.10
+    port: 36022
+    uuid: u
+    tls: true
+    servername: example.com
+    network: tcp
+    reality-opts:
+      public-key: k
+      short-id: s
+""")
+        res = sub_content.content_for("xray")
+        self.assertEqual(res["count"], 1, res.get("content"))
+        self.assertEqual(res.get("skipped_count", 0), 0)

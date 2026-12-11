@@ -64,11 +64,20 @@ class _FakeServer:
                 if not token_ok:
                     self.send_response(404); self.end_headers(); return
                 if self.path.rstrip("/").endswith("/sub/tok123"):
+                    kernels = [{"id": k, "available": True, "count": 1}
+                               for k in ("xray", "mihomo", "sing-box")]
+                    # 新版服务端会声明"该通道仅服务端可用"（hy2 内核没有订阅概念）
+                    kernels.append({
+                        "id": "hysteria2", "available": True, "count": 1,
+                        "client_import": {
+                            "supported": False, "server_only": True,
+                            "reason": "hysteria2-core 的 kctl.sh 声明 client.import 不支持",
+                            "hint": "该通道仅服务端可用：请在 hy2 客户端面板手工导入",
+                        }})
                     body = json.dumps({
                         "sync_ticket": "tk_abc",
                         "syncs_used": 1, "syncs_max": 0,
-                        "kernels": [{"id": k, "available": True, "count": 1}
-                                    for k in ("xray", "mihomo", "sing-box", "hysteria2")],
+                        "kernels": kernels,
                     }).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -371,6 +380,32 @@ class SyncTests(Base):
         self.assertTrue(channel_calls)
         self.assertFalse(any("ticket=" in p for p in channel_calls))
 
+    def test_server_only_channel_is_not_attempted_and_not_a_failure(self):
+        """HY2 通道：服务端声明「仅服务端可用」→ 不尝试导入，也不算失败。
+
+        2026-12-11 验收现场：CC 侧报 hysteria2「没有可用的导入通道」，用户以为订阅坏了。
+        真相是内核没有订阅/导入概念 —— 现在服务端在 manifest 里说清，客户端据此跳过。
+        """
+        from pcc import client_sub
+        cfg = client_sub.load(self.db)
+        cfg.url = self.url
+        cfg.token = client_sub.parse_url(self.url)[1]
+        client_sub.save(self.db, cfg)
+        out = client_sub.sync(self.db, ["xray", "hysteria2"], dry_run=False)
+        by = {r["kernel"]: r for r in out["results"]}
+        self.assertEqual(by["hysteria2"]["stage"], "server_only")
+        self.assertTrue(by["hysteria2"]["by_design"])
+        self.assertIn("仅服务端可用", by["hysteria2"]["message"])
+        self.assertFalse(by["hysteria2"]["ok"])
+        # 数字上：一个可导入成功 + 一个设计内跳过 → 整体不算失败
+        self.assertEqual(out["server_only_count"], 1)
+        saved = client_sub.load_sources(self.db)
+        self.assertTrue(saved, "来源必须落库")
+        # 回执里必须看得见"hy2 是设计内跳过"，而不是只留一句失败让人以为全坏了
+        self.assertIn("仅服务端可用", saved[0].last_result or "")
+        # 且**没有**去拉 hy2 通道内容（不该浪费一次请求/一次扣额度）
+        self.assertFalse(any(p.endswith("/hysteria2") for p in self.srv.seen_paths))
+
     def test_404_token_reports_clearly(self):
         from pcc import client_sub
         cfg = client_sub.load(self.db)
@@ -428,16 +463,34 @@ class NativeCliTests(Base):
                                  url="https://srv.example/sub/tok")
 
     def _fake_mihomo(self, *, server_layout: bool = False) -> str:
-        root = os.path.join(self.tmp, "mihomo-client")
+        """造一个 mihomo 根（两种角色的**真实**布局）。
+
+        ★ 2026-12-11 验收根因：真机上 `core_install.sh` 对**两端**都建
+          `conf/config.d`，`src/client.sh` 与 `src/server.sh` 也两边都在
+          （同一个仓库、同一份 manifest.txt）。真正的差别是客户端专属物：
+          `conf/providers/`（订阅 provider）与 `settings.env`（本地端口设置）。
+          所以"服务端布局"必须造**真实的服务端形态**（没有客户端专属物），
+          而不是"在客户端根上加 server.sh"——那种目录在真机上不存在。
+        """
+        name = "mihomo" if server_layout else "mihomo-client"
+        root = os.path.join(self.tmp, name)
         os.makedirs(os.path.join(root, "src"))
-        os.makedirs(os.path.join(root, "conf", "providers"))
         with open(os.path.join(root, "src", "client.sh"), "w", encoding="utf-8") as fh:
             fh.write("# fake mihomo client entry\n")
+        with open(os.path.join(root, "src", "server.sh"), "w", encoding="utf-8") as fh:
+            fh.write("# fake mihomo server entry\n")
+        os.makedirs(os.path.join(root, "conf", "config.d"), exist_ok=True)
         if server_layout:
-            # 服务端根的真实形态：有 src/client.sh，但也有 server.sh / conf/config.d
-            with open(os.path.join(root, "src", "server.sh"), "w", encoding="utf-8") as fh:
-                fh.write("# fake mihomo server entry\n")
-            os.makedirs(os.path.join(root, "conf", "config.d"), exist_ok=True)
+            # 服务端真的会有的东西：节点片段 + 分享产物；没有 providers/settings.env
+            with open(os.path.join(root, "conf", "config.d", "vless-01.yaml"),
+                      "w", encoding="utf-8") as fh:
+                fh.write("listeners:\n  - name: vless-01\n")
+            os.makedirs(os.path.join(root, "out", "share"), exist_ok=True)
+            os.makedirs(os.path.join(root, "listeners"), exist_ok=True)
+        else:
+            os.makedirs(os.path.join(root, "conf", "providers"))
+            with open(os.path.join(root, "settings.env"), "w", encoding="utf-8") as fh:
+                fh.write("PORT_MIXED=7890\n")
         return root
 
     def _fake_xray(self) -> str:
@@ -697,3 +750,75 @@ class SummaryEdgeCaseTests(unittest.TestCase):
         src = __import__("inspect").getsource(client_sub._apply_via_cli)
         self.assertIn("after < before", src)
         self.assertNotIn("after <= before", src)
+
+
+class MihomoClientRootLayoutTests(unittest.TestCase):
+    """CC 侧客户端根探测：必须分清 mihomo **服务端**根与**客户端**根。
+
+    2026-12-11 验收：`/root/catmi/mihomo-client` 被判成"服务端布局"而拒绝导入。
+    根因是判据写成「有 conf/config.d 就是服务端」，而 `core_install.sh:655` 对
+    **两端**都建 conf/config.d。真正的差别是客户端专属物。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-root-")
+        _setup("client", self.tmp)
+        from pcc import client_sub
+        self.cs = client_sub
+        self._roots = dict(client_sub._NATIVE_CLIENT_ROOTS)
+
+    def tearDown(self):
+        self.cs._NATIVE_CLIENT_ROOTS = self._roots
+        _restore()
+
+    def _mk(self, name: str, *, role: str) -> str:
+        root = os.path.join(self.tmp, name)
+        os.makedirs(os.path.join(root, "src"))
+        os.makedirs(os.path.join(root, "conf", "config.d"))
+        for panel in ("client.sh", "server.sh"):     # 真机两端都有这两个面板
+            with open(os.path.join(root, "src", panel), "w", encoding="utf-8") as fh:
+                fh.write("# fake\n")
+        if role == "client":
+            os.makedirs(os.path.join(root, "conf", "providers"))
+            with open(os.path.join(root, "settings.env"), "w", encoding="utf-8") as fh:
+                fh.write("PORT_MIXED=7890\n")
+        else:
+            with open(os.path.join(root, "conf", "config.d", "vless-01.yaml"),
+                      "w", encoding="utf-8") as fh:
+                fh.write("listeners:\n  - name: vless-01\n")
+            os.makedirs(os.path.join(root, "out", "share"))
+            os.makedirs(os.path.join(root, "listeners"))
+        return root
+
+    def test_client_root_with_config_d_is_accepted(self):
+        root = self._mk("mihomo-client", role="client")
+        self.assertFalse(self.cs._is_server_layout("mihomo", root))
+        self.assertTrue(self.cs._native_layout_ok("mihomo", root))
+        self.cs._NATIVE_CLIENT_ROOTS["mihomo"] = (root,)
+        got, why = self.cs._native_probe("mihomo")
+        self.assertEqual(got, root, why)
+
+    def test_server_root_is_still_rejected(self):
+        root = self._mk("mihomo", role="server")
+        self.assertTrue(self.cs._is_server_layout("mihomo", root))
+        self.assertFalse(self.cs._native_layout_ok("mihomo", root))
+        self.cs._NATIVE_CLIENT_ROOTS["mihomo"] = (root,)
+        got, why = self.cs._native_probe("mihomo")
+        self.assertEqual(got, "")
+        self.assertIn("服务端", why)
+
+    def test_client_root_missing_entry_names_the_file(self):
+        """根对了但缺入口：要说"缺 src/client.sh"，不是"只找到服务端布局"。"""
+        root = self._mk("mihomo-client", role="client")
+        os.remove(os.path.join(root, "src", "client.sh"))
+        self.cs._NATIVE_CLIENT_ROOTS["mihomo"] = (root,)
+        got, why = self.cs._native_probe("mihomo")
+        self.assertEqual(got, "")
+        self.assertIn("src/client.sh", why)
+        self.assertNotIn("服务端布局", why)
+
+    def test_manifest_role_dirs_are_used(self):
+        """manifest 里声明的角色目录是真源：客户端目录直接认，服务端目录直接拒。"""
+        dirs = self.cs._manifest_role_dirs("mihomo")
+        self.assertEqual(dirs.get("server"), "/root/catmi/mihomo")
+        self.assertEqual(dirs.get("client"), "/root/catmi/mihomo-client")

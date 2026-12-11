@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-from . import transport, util
+from . import categories, transport, util
 from .context import Ctx
 from .db import to_dict
 from .util import ApiError
@@ -205,10 +205,45 @@ def persist_snapshot(ctx: Ctx, host: dict, snap: dict) -> dict:
     # 返回**落库后的真实数量**，不要返回循环计数器（会因重叠 scope 重复计数）
     final_nodes = int(ctx.db.scalar(
         "SELECT COUNT(*) FROM nodes WHERE host_id=?", (hid,), 0) or 0)
-    final_cores = int(ctx.db.scalar(
+    # 内核数**只算 category=kernel**：探测本身包含 share-service 与 argo，
+    # 旧实现把 6 行都叫"内核"，于是界面上出现"内核 5/6 个"。
+    reg = getattr(ctx, "reg", None)   # 单测可能只给一个最小 ctx（没有注册表）
+    kernel_ids = tuple(
+        p.id for p in (reg.projects() if reg is not None else [])
+        if categories.normalize(getattr(p, "category", None),
+                                getattr(p, "kind", None)) == categories.CATEGORY_KERNEL
+    )
+    if not kernel_ids:
+        # 注册表不可用：用 categories 的兜底表（真源仍是清单）保证"内核计 4"
+        kernel_ids = tuple(pid for pid, cat in categories.FALLBACK_BY_PROJECT.items()
+                           if cat == categories.CATEGORY_KERNEL)
+    kernel_ids = kernel_ids or ("",)
+    ph = ",".join("?" for _ in kernel_ids)
+    final_kernels = int(ctx.db.scalar(
+        "SELECT COUNT(*) FROM cores WHERE host_id=? AND installed=1 "
+        f"AND project_id IN ({ph})", (hid, *kernel_ids), 0) or 0)
+    # 旧键口径（所有组件行）：保留给既有调用方，**不是**"内核数"
+    final_installed = int(ctx.db.scalar(
         "SELECT COUNT(*) FROM cores WHERE host_id=? AND installed=1", (hid,), 0) or 0)
-    return {"cores": len(cores), "nodes": final_nodes, "written": written,
-            "installed_cores": final_cores, "certs": len(certs)}
+    by_category = {cat: 0 for cat in categories.CATEGORIES}
+    for c in cores:
+        cat = categories.of_project(reg, c.get("project_id"))
+        if cat in by_category:
+            by_category[cat] += 1
+    return {
+            # `cores` 保留旧口径 = 这次探测到的**组件行数**（四内核 + 服务 + 隧道），
+            # 与 argo/share-service 同构；"内核数"必须读 `kernels`（只算 category=kernel）。
+            "cores": len(cores),
+            # 明确的分组计数：内核 / 共享服务 / 隧道（前端 toast 与统计卡用）
+            "kernels": by_category[categories.CATEGORY_KERNEL],
+            "services": by_category[categories.CATEGORY_SERVICE],
+            "tunnels": by_category[categories.CATEGORY_TUNNEL],
+            "counts": by_category,
+            "components": len(cores),
+            # 已安装：`installed_kernels` 只算内核；`installed_cores` 是旧口径（全部组件）
+            "installed_kernels": final_kernels,
+            "installed_cores": final_installed,
+            "nodes": final_nodes, "written": written, "certs": len(certs)}
 
 
 def _upsert_node(ctx: Ctx, host_id: str, project_id: str, role: str, key: str,

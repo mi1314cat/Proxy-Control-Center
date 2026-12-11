@@ -312,6 +312,9 @@ def _worker(job: dict, args: list[str], actor: str, ip: str, db, timeout: float)
     """后台跑 kctl；成功/失败都把**内核原文**留在 job 里（不吞）。"""
     project = job["project"]
     full = list(args) + ["--progress-file", job["progress_file"]]
+    # 终态**最后**才对外可见（见 finally 里的注释）：先在本地算出 final_state，
+    # 审计落库之后才写回 job["state"]。
+    final_state = "error"
     try:
         doc = kernelcli.call(project, *full, timeout=timeout)
         job["result"] = _result(doc)
@@ -321,7 +324,7 @@ def _worker(job: dict, args: list[str], actor: str, ip: str, db, timeout: float)
         job["label"] = label
         job["tone"] = tone
         job["message"] = doc.get("message") or ""
-        job["state"] = _state_of(job["kernel_state"])
+        final_state = _state_of(job["kernel_state"])
     except kernelcli.CliError as e:
         # 失败**不吞**：code/message/data 全部留下，前端按 kctl_code 分档显示
         job["error"] = e.message or str(e.code)
@@ -336,29 +339,33 @@ def _worker(job: dict, args: list[str], actor: str, ip: str, db, timeout: float)
         job["label"] = job["result"]["label"]
         job["tone"] = job["result"]["tone"]
         job["message"] = e.message or ""
-        job["state"] = _state_of(str(e.code))
+        final_state = _state_of(str(e.code))
     except Exception as e:                     # noqa: BLE001 - 兜底也要如实记
         job["error"] = f"{type(e).__name__}: {e}"
         job["kernel_state"] = "INTERNAL"
         job["label"] = "失败"
         job["tone"] = "bad"
-        job["state"] = "error"
+        final_state = "error"
     finally:
         job["ended_at"] = util.now()
         job["pct"] = 100
         job["stage"] = job["result"]["kernel_state"] if job["result"] else "error"
         _drain_progress(job)                   # 收尾再读一次，进度条走到 100
+        # 审计**先落库**，终态**后**对外可见。理由：轮询方（Web 前端、测试）
+        # 一看 job["state"] 是终态就会去查审计，而审计写库在同一个线程的下一步 ——
+        # 顺序反了就会出现"终态有了、终态审计行还没有"的偶发失败（机器忙时必现）。
         _audit(db, actor, f"kernel.upgrade.{job['kernel_state'].lower() or 'unknown'}",
                target=f"{project}/{job['id']}",
-               result=("ok" if job["state"] in ("succeeded", "noop") else "failed"),
+               result=("ok" if final_state in ("succeeded", "noop") else "failed"),
                ip=ip,
-               detail={"label": job["label"], "state": job["state"],
+               detail={"label": job["label"], "state": final_state,
                        "from_version": _safe_result(job, "from_version"),
                        "to_version": _safe_result(job, "to_version"),
                        "rolled_back": _safe_result(job, "rolled_back"),
                        "rollback_verified": _safe_result(job, "rollback_verified"),
                        "binary_backup": _safe_result(job, "binary_backup"),
                        "kernel_error": (_safe_result(job, "kernel_error") or "")[:400]})
+        job["state"] = final_state             # 审计已落库 → 现在才允许外部看见终态
         print(f"[pcc] kernel upgrade job {job['id']} finished: {job['state']} "
               f"({job['kernel_state']})", flush=True)
 

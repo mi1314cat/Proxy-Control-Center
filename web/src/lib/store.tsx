@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError, setCsrf, type Appearance, type Host, type ProjectDef, type PccRole, type SiteInfo } from './api'
 import { withBase } from './base'
+import { notifyInventoryChanged } from './nodesChanged'
 import {
   DEFAULT_BRAND, FALLBACK_APPEARANCE, applyAppearance, readOverride, resolveMode,
   watchSystemMode, writeOverride, type ModeOverride, type ResolvedMode,
@@ -260,7 +261,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setEvents((v) => [...v.slice(-60), { seq: Date.now(), event: 'task', data }])
           // a task finishing changes inventory shortly after
           if (['succeeded', 'failed', 'cancelled', 'timeout'].includes(data.state)) {
-            setTimeout(() => { void refreshHosts() }, 1200)
+            setTimeout(() => {
+              void refreshHosts()
+              // 审计 ❌-6 / P1：装/卸内核、删节点后 `/api/cores` 与 `/api/nodes`
+              // 都要失效重拉。后端 `post_action` 已在任务终态后自动清点，
+              // 这里只是**通知**订阅方（内核卡 / 节点页 / 仪表盘）重拉 DB 快照。
+              notifyInventoryChanged()
+            }, 1200)
           }
         } catch { /* ignore */ }
       }

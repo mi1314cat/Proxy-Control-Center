@@ -217,7 +217,8 @@ systemd 状态、节点列表、分享索引、资源指标。
 
 区分两类更新，UI 上是两个独立按钮：
 
-- **更新项目脚本**（`core.update_project`）：`git fetch` 原仓库到 Agent 缓存
+- **同步内核源码**（`core.update_project`）：`git fetch` 原仓库到 Agent 缓存（内核页
+  「同步内核源码」按钮；一键安装发现源码缓存缺失时会自动先做这一步）
 - **更新内核二进制**（`core.update_kernel`）：调用原项目的内核更新入口
 
 也区分四类「安装」：

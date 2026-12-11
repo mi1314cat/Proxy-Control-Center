@@ -326,6 +326,16 @@ class SubscriptionManager:
                     info["bytes"] = int(res.get("bytes", 0) or 0)
                     info["generated_at"] = res.get("generated_at", now)
                     info["count"] = int(res.get("count", 0) or 0)
+                    # 导不出的节点**不许静默少**：把 skipped 原因随通道元数据一起给出去
+                    # （2026-12-11 验收：xray 11 个节点只导出 3 条，客户端看不出少了什么）。
+                    if int(res.get("skipped_count", 0) or 0) or res.get("skipped"):
+                        info["skipped"] = res.get("skipped") or []
+                        info["skipped_count"] = int(
+                            res.get("skipped_count") or len(info["skipped"]))
+                    if res.get("total") is not None:
+                        info["total"] = int(res.get("total") or 0)
+                    if res.get("client_import"):
+                        info["client_import"] = res.get("client_import")
                     if "content" in res and not info["bytes"]:
                         try:
                             info["bytes"] = len(str(res.get("content", "")).encode("utf-8"))
@@ -471,6 +481,8 @@ class SubscriptionManager:
             "content_type": ct,
             "generated_at": res.get("generated_at", self.now()),
             "count": int(res.get("count", 0) or 0),
+            "skipped": res.get("skipped") or [],
+            "skipped_count": int(res.get("skipped_count", 0) or 0),
         }
 
     # aliases

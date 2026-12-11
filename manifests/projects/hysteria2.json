@@ -3,6 +3,7 @@
   "project": {
     "id": "hysteria2",
     "kind": "kernel",
+    "category": "kernel",
     "name": "Hysteria2",
     "accent": "#f59e0b",
     "repository": "https://github.com/mi1314cat/hysteria2-core",
@@ -455,7 +456,7 @@
     },
     {
       "id": "core.update_project",
-      "title": "更新项目脚本",
+      "title": "同步内核源码",
       "role": "any",
       "group": "lifecycle",
       "risk": "medium",

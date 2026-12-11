@@ -17,7 +17,7 @@ import os
 import threading
 from typing import Any
 
-from . import util
+from . import categories, util
 from .config import CONFIG
 
 RISK_LEVELS = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -178,8 +178,17 @@ class Action:
 def capability_gate(project_id: str, capability: str) -> tuple[bool, str]:
     """动作声明的内核能力满不满足。
 
-    真值只看内核自己维护的 `kctl capabilities`（`commands.<capability>`）；
-    PCC 不按内核名/动作名写死。未声明该字段的动作永远满足（兼容旧清单）。
+    两层判据（审计 ❌-1：只信能力表会被 mihomo 骗）：
+
+      1. 内核自己维护的 `kctl capabilities`（`commands.<capability>`）—— 真源；
+      2. **能 stat 的关键文件**（`preflight`，只登记真机取证过的条目）。
+         mihomo 的 capabilities 无条件写 supported=true，而 create/remove 实际
+         依赖 `src/conf/…`；文件不在 → 这里就判不支持，不按内核名写死。
+
+    本函数只做**纯本地**判断（能力表有 30s 缓存、文件判断是几次 stat），
+    所以动作列表/能力卡可以每行调；派发前那次"真命令自检"（`kctl version`）
+    由 `api_tasks`/`api_system`/`builtins` 再跑一次（见 `preflight.check`）。
+
     返回 `(satisfied, kernel_reason)`；读不到能力表按"不满足"处理。
     """
     cap = str(capability or "").strip()
@@ -190,9 +199,21 @@ def capability_gate(project_id: str, capability: str) -> tuple[bool, str]:
         spec = kernelcli.command_spec(project_id, cap)
     except Exception:  # noqa: BLE001 —— 读不到能力表时宁可拒绝，也不假执行
         spec = {}
-    if spec.get("supported") is True:
+    if spec.get("supported") is not True:
+        return False, str(spec.get("reason") or "").strip()
+    # 文件判据（没登记的 (project, command) 直接放行 → 不改变既有行为）。
+    # 只在**真有 kctl** 时做：没有 kctl 时能力表本来就为空（上面已判不支持），
+    # 拿文件系统再判一次只会让"能力表桩 + 宿主文件系统"的测试互相打架。
+    try:
+        from . import preflight
+        if not preflight.has_kctl(project_id):
+            return True, ""
+        verdict = preflight.check(project_id, cap, probe=False)
+    except Exception:  # noqa: BLE001 - 自检本身出错不该把能力门搞崩
         return True, ""
-    return False, str(spec.get("reason") or "").strip()
+    if not verdict.get("usable"):
+        return False, str(verdict.get("reason") or "").strip()
+    return True, ""
 
 
 #: 能力 → 用户能看懂的一句话（说的是"能做什么/为什么不能"，不是说的字段名）
@@ -250,6 +271,11 @@ class Project:
         # kernel = 代理内核（有节点/协议）；service = 独立服务（如分享服务）；
         # tunnel = 隧道管理（argo：一条公网隧道，无节点/协议，但同样有 kctl 动作面）
         self.kind = p.get("kind") or "kernel"      # kernel | service | tunnel
+        # 用户可见的组件分类（内核 / 共享服务 / 隧道）。**显式声明**在清单里，
+        # 不许前端按 project_id 猜：`/api/cores` 的每条行、仪表盘计数都读它。
+        # 没写时回退到 kind（老清单仍能加载）；两个都不认识才是内核（历史默认）。
+        self.category = categories.normalize(p.get("category"), self.kind)
+        self.category_label = categories.label(self.category)
         self.name = p.get("name") or self.id
         self.repository = p.get("repository", "")
         self.accent = p.get("accent", "#64748b")
@@ -294,6 +320,8 @@ class Project:
     def to_public(self) -> dict:
         return {
             "id": self.id, "name": self.name, "kind": self.kind,
+            # 组件分类（显式）：内核 / 共享服务 / 隧道。前端据此分块，不靠猜。
+            "category": self.category, "category_label": self.category_label,
             "repository": self.repository,
             "accent": self.accent, "summary": self.summary, "notes": self.notes,
             "roles": {

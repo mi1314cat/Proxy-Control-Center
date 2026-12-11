@@ -133,6 +133,11 @@ class KernelInstallRunTests(unittest.TestCase):
         self._probes.start()
         from pcc import kernel_install as ki
         self.ki = ki
+        # 装完会写 kctl 根**设置项**（rootprefs，进程内缓存 + 数据目录 JSON）。
+        # 单元测试不落这种跨用例的全局状态：否则后续 kctlroot 的探测用例会
+        # 读到上一个用例的临时根（source=settings），看起来像探测坏了。
+        self._rootprefs = mock.patch("pcc.rootprefs.set", lambda *a, **k: {})
+        self._rootprefs.start()
         # 服务收敛层要机器无关：没有 systemd 的机器上"判不了"→ 不影响安装结论。
         # （真正验证 enable/start/监听 的用例在 test_install_service_converge.py）
         self._nosystemd = mock.patch.object(ki, "has_systemd", lambda: False)
@@ -142,6 +147,8 @@ class KernelInstallRunTests(unittest.TestCase):
         self._probes.stop()
         if getattr(self, "_nosystemd", None) is not None:
             self._nosystemd.stop()
+        if getattr(self, "_rootprefs", None) is not None:
+            self._rootprefs.stop()
         for k, v in self._saved.items():
             setattr(self.CONFIG, k, v)
 
@@ -258,6 +265,142 @@ class KernelInstallRunTests(unittest.TestCase):
         self.assertEqual(snap["run_id"], run_id)
         self.assertEqual(snap["state"], "succeeded")
         self.assertEqual(snap["kernels"][0]["state"], "succeeded")
+
+
+class KernelInstallSourceCacheTests(KernelInstallRunTests):
+    """全新安装验收的**头号体验问题**（2026-12-11）：
+
+    purge 之后 `/var/lib/proxy-control-center/projects/` 是空目录，点「一键安装」
+    四核全部 `skipped/manual`，报错还让用户去点一个 UI 里**不存在**的按钮
+    （"同步原项目源码" vs 实际只有 "更新项目脚本"）。
+
+    正确行为：源码缓存缺失 → **自动**同步一次源码（等价 `core.update_project`）
+    → 重新规划 → 继续安装；只有同步本身失败才报错，且必须说清"原因 + 手动入口"。
+    这里用假同步（造出安装脚本 / 抛错），不连外网。
+    """
+
+    def _no_scripts(self):
+        """清空源码缓存（模拟 purge 后的机器）。"""
+        base = self.CONFIG.local_scripts_base
+        for name in os.listdir(base) if os.path.isdir(base) else []:
+            import shutil as _sh
+            _sh.rmtree(os.path.join(base, name), ignore_errors=True)
+
+    def test_missing_source_cache_syncs_then_installs(self):
+        self._no_scripts()
+        plan = self.ki.plan_one("xray", "server")
+        self.assertEqual(plan["mode"], "manual")
+        self.assertTrue(plan["source_missing"], "缺脚本必须标 source_missing")
+        self.assertIn("同步内核源码", plan["reason"])
+        calls = []
+
+        def fake_sync(kernel, log):
+            calls.append(kernel)
+            log("stdout", f"$ git clone --depth 1 <repo> {self.CONFIG.local_scripts_base}/{kernel}")
+            self._script(kernel, "bin/xray_install.sh",
+                         "#!/bin/bash\necho synced-and-installed\n")
+            return {"project_id": kernel, "commit": "abc1234"}
+
+        with mock.patch.object(self.ki, "SOURCE_SYNC", fake_sync):
+            run_id, _ = self.ki.start(self.ctx, ["xray"], "server", "tester")
+            snap = self._wait(run_id)
+        self.assertEqual(calls, ["xray"], "源码缺失时必须自动同步一次")
+        self.assertEqual(snap["state"], "succeeded", snap)
+        k = snap["kernels"][0]
+        self.assertEqual(k["state"], "succeeded")
+        self.assertTrue(k["source_synced"])
+        log = self.ki.log_text(self.ctx, run_id, "xray")
+        # 分步可见：缺什么 → 开始同步 → 同步结果 → 重新规划 → 真的装上了
+        self.assertIn("源码缓存缺少安装脚本", log)
+        self.assertIn("自动同步内核源码", log)
+        self.assertIn("源码同步完成", log)
+        self.assertIn("abc1234", log)
+        self.assertIn("重新规划安装方式", log)
+        self.assertIn("synced-and-installed", log)
+
+    def test_sync_failure_reports_reason_and_manual_entry(self):
+        self._no_scripts()
+
+        def boom(kernel, log):
+            raise RuntimeError("git clone failed (128) for https://example.invalid/x.git")
+
+        with mock.patch.object(self.ki, "SOURCE_SYNC", boom):
+            run_id, _ = self.ki.start(self.ctx, ["mihomo"], "server", "tester")
+            snap = self._wait(run_id)
+        k = snap["kernels"][0]
+        self.assertEqual(k["state"], "manual", snap)
+        self.assertIn("自动同步内核源码失败", k["message"])
+        self.assertIn("git clone failed (128)", k["message"])
+        # 手动入口必须指向界面上真实存在的那个按钮
+        self.assertIn("同步内核源码", k["message"])
+        log = self.ki.log_text(self.ctx, run_id, "mihomo")
+        self.assertIn("自动同步内核源码失败", log)
+        self.assertIn("手动入口", log)
+        self.assertIn("同步内核源码", log)
+
+    def test_singbox_install_stages_script_tree_into_root(self):
+        """sing-box 装完必须有脚本树：否则 kctl 的 `_is_root()` 判"没装"。
+
+        2026-12-11 现场：安装根 /root/catmi/sing-box 只有二进制，`kctl sing-box`
+        回 `DEPENDENCY_MISSING 找不到安装目录`、能力表全 null。内核自己的
+        install.sh 在 do_server() 里铺 src/conf + src/sing-box.sh，PCC 照同一份。
+        """
+        self._script("sing-box", "src/conf/core.sh",
+                     "#!/bin/bash\n"
+                     "mkdir -p \"$SB_ROOT\"/{conf,config,out}\n"
+                     "echo installed > \"$SB_ROOT/sing-box\"\n")
+        self._script("sing-box", "src/conf/vless.sh", "#!/bin/bash\n")
+        self._script("sing-box", "src/sing-box.sh", "#!/bin/bash\n")
+        root = os.path.join(self.tmp, "sb-root")
+        with mock.patch.dict(self.ki.INSTALL_ROOTS,
+                             {("sing-box", "server"): root}):
+            run_id, _ = self.ki.start(self.ctx, ["sing-box"], "server", "tester")
+            snap = self._wait(run_id)
+        self.assertEqual(snap["state"], "succeeded", snap)
+        self.assertTrue(os.path.isfile(os.path.join(root, "conf", "vless.sh")),
+                        "脚本树没铺到安装根 → kctl 会判「找不到安装目录」")
+        self.assertTrue(os.path.isfile(os.path.join(root, "sing-box.sh")))
+        self.assertTrue(os.access(os.path.join(root, "sing-box.sh"), os.X_OK),
+                        "补执行位：kctl 会直接 exec 它")
+        log = self.ki.log_text(self.ctx, run_id, "sing-box")
+        self.assertIn("脚本树已就绪", log)
+
+    def test_hysteria2_install_creates_expected_root(self):
+        """HY2 的安装根是 /root/catmi/hy2（kctl/面板共同默认），装完必须存在。"""
+        root = os.path.join(self.tmp, "hy2-root")
+        self.assertFalse(os.path.isdir(root))
+        from pcc import kernel_install as ki
+        fake = {"ok": True, "code": 0}
+
+        def fake_exec(kernel, item):
+            return fake
+
+        with mock.patch.dict(ki.INSTALL_ROOTS,
+                             {("hysteria2", "server"): root}):
+            run = self.ki.InstallRun("task-test-hy2", ["hysteria2"], "server",
+                                     "tester")
+            run._ctx = self.ctx
+            with mock.patch.object(run, "_exec_noninteractive", fake_exec), \
+                    mock.patch.object(run, "_exec_pty", fake_exec):
+                run._run_kernel("hysteria2")
+        self.assertTrue(os.path.isdir(root),
+                        "kctl 的 $INSTALL_DIR 命令会回「安装目录不存在」")
+        log = "\n".join(run._lines.get("hysteria2") or [])
+        self.assertIn("安装根", log)
+
+    def test_sync_ok_but_script_still_missing_is_manual_with_reason(self):
+        self._no_scripts()
+
+        with mock.patch.object(self.ki, "SOURCE_SYNC",
+                               lambda kernel, log: {"commit": "deadbee"}):
+            run_id, _ = self.ki.start(self.ctx, ["xray"], "server", "tester")
+            snap = self._wait(run_id)
+        k = snap["kernels"][0]
+        self.assertEqual(k["state"], "manual", snap)
+        self.assertIn("源码缓存缺少非交互安装脚本", k["message"])
+        log = self.ki.log_text(self.ctx, run_id, "xray")
+        self.assertIn("源码同步完成", log)
+        self.assertIn("只能手动", log)
 
 
 class KernelInstallApiTests(unittest.TestCase):

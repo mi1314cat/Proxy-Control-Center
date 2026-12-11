@@ -129,9 +129,15 @@ export default function Settings() {
               <div className="flex min-w-0 flex-1 items-center gap-2.5">
                 <ProjectMark projectId={p.id} name={p.name} size="md" />
                 <div className="min-w-0">
-                  <Link to={`/cores/${p.id}`} className="text-[12.5px] font-medium hover:text-accent">
-                    {p.name}
-                  </Link>
+                  {/* 只有四个代理内核有「内核工作区」；共享服务 / 隧道不往 /cores/<id> 链，
+                      免得把隧道点成内核页。分类来自清单的 category（不靠 id 猜）。 */}
+                  {p.category === 'kernel' ? (
+                    <Link to={`/cores/${p.id}`} className="text-[12.5px] font-medium hover:text-accent">
+                      {p.name}
+                    </Link>
+                  ) : (
+                    <span className="text-[12.5px] font-medium">{p.name}</span>
+                  )}
                   <div className="truncate font-mono text-[10px] text-muted">{p.repository}</div>
                 </div>
               </div>
@@ -141,6 +147,9 @@ export default function Settings() {
                     {r === 'server' ? '服务端' : '客户端'} {p.roles[r]?.supported ? '✓' : '✕'}
                   </Badge>
                 ))}
+                <Badge tone={p.category === 'kernel' ? 'accent' : 'neutral'}>
+                  {p.category_label || (p.category === 'kernel' ? '内核' : p.category)}
+                </Badge>
                 <Badge tone="info">{p.actions.length} 动作</Badge>
               </div>
             </div>

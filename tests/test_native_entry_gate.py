@@ -141,7 +141,7 @@ class GateReasonTests(GateBase):
         self.assertEqual(gate["code"], "no_entry")
         self.assertIn("src/conf/all.sh", gate["reason"])
         self.assertIn("源码缓存", gate["reason"])
-        self.assertIn("同步原项目源码", gate["fix"])
+        self.assertIn("同步内核源码", gate["fix"])
 
     def test_reason_3_curl_wrapper_is_refused(self):
         """③ 入口是 curl 下载壳：拒绝执行，原因写清"壳 ≠ 审计过的脚本"。"""

@@ -1145,6 +1145,11 @@ def _node_create_machine(params, log_cb, progress_cb):
     domain = str(params.get("domain") or "").strip()
     if not proto:
         raise RuntimeError("参数 proto 必填（例如 mihomo: vless-ws / reality；xray: vless）")
+    # 派发前的文件/能力自检**不在这里做**（审计 P0-1 的判定统一收在两处）：
+    #   * 任务队列派发：`api_tasks` 用 `preflight.check(probe=True)` 拦（409 不建任务）；
+    #   * 建节点计划：`node_run.plan()` 用 `machine_gate_reason()` 拦。
+    # 本函数是执行体（任务已经建好），再起一次 kctl 只会重复调用、还会让
+    # 只实现 remove 的测试桩 kctl 挂掉。
     args = ["server", "node", "create", "--proto", proto]
     if port not in (None, ""):
         try:
@@ -1194,6 +1199,9 @@ def _node_delete_machine(params, log_cb, progress_cb):
         raise RuntimeError(
             "这套内核没有提供「非交互删节点」的入口，只能在原生菜单里删"
             + (f"（内核说明：{spec.get('reason')}）" if spec.get("reason") else ""))
+    # 派发前自检已在上游完成（审计 P0-1：`api_tasks` 的 409 / `api_system` 的
+    # `_dispatch_node_delete` 都在建任务前跑 `preflight.check`）。这里是执行体，
+    # 不再重复跑 kctl —— 否则存量任务/其它调用方会多一次子进程与失败面。
 
     def _remove(attempt_name: str) -> dict:
         log_cb("meta", f"$ kctl.sh server node remove --name {attempt_name} --json")

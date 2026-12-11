@@ -262,6 +262,19 @@ class EmojiNodeDeleteEndToEndTests(unittest.TestCase):
         CONFIG.role = "server"          # nodes.manage 只在 server 角色上有
         self.tmp = tempfile.mkdtemp(prefix="pcc-name-unicode-")
         # ---- fake kctl：用环境变量指定，绝不碰宿主机上真正的 /root/catmi
+        #
+        # 2026-12-11 删除审计 P0-1：PCC 派发前会按**真实判据**自检（mihomo 的
+        # remove 要 `conf/config.d` 与 `src/conf/<面板脚本>.sh`）。这里补一份
+        # "完整安装"的最小布局，否则被测的就不是"emoji 名字能否派发"，而是
+        # "缺组件的安装能不能删"（后者已被 PreflightTests 覆盖）。
+        os.makedirs(os.path.join(self.tmp, "conf", "config.d"), exist_ok=True)
+        os.makedirs(os.path.join(self.tmp, "src", "conf"), exist_ok=True)
+        with open(os.path.join(self.tmp, "src", "conf", "Reality.sh"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("#!/bin/bash\n")
+        with open(os.path.join(self.tmp, "src", "conf", "all.sh"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("#!/bin/bash\n")
         self.kctl_log = os.path.join(self.tmp, "kctl-argv.log")
         kctl = os.path.join(self.tmp, "kctl.sh")
         with open(kctl, "w", encoding="utf-8") as fh:
