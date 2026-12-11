@@ -14,9 +14,14 @@
  *  再拦一次（API 可以被直接调用，不能只靠前端）。
  */
 
-/** 内核契约里的 `type` 封闭集（出现别的值按 text 画）。 */
+/** 内核契约里的 `type` 封闭集（出现别的值按 text 画）。
+ *
+ *  `json` 是 R2 契约 §3.3/§4.1 新增的类型（xray `fallbacks` 数组）：
+ *  允许对象 / 数组 / 合法 JSON 字符串，**合法后原样提交**（PCC 不改写结构）。
+ */
 export type NodeFieldType =
   | 'text' | 'int' | 'enum' | 'bool' | 'port' | 'domain' | 'path' | 'secret' | 'duration'
+  | 'json'
 
 /** 一个字段（形状 = 内核 `fields[]` 的一项，原样保留未知键）。 */
 export interface NodeSchemaField {
@@ -37,6 +42,9 @@ export interface NodeSchemaField {
   secret?: boolean
   /** 仅 enum：白名单，必须由内核给 */
   values?: string[]
+  /** 仅 port：内核说这个字段吃 `a-b` 区间（R2 契约 §2.2：mihomo `port: "a-b"`）。
+   *  没有 `range:true` 的 port 字段行为**完全不变**（仍是 1-65535 的单个整数）。 */
+  range?: boolean
   group?: string
   help?: string
   /** enum 的可读标签（内核给的 `{值: 标签}`，例如预置档的 ①…） */
@@ -129,11 +137,27 @@ export function fieldLabel(f: NodeSchemaField): string {
   return label && label !== f.name ? label : f.name
 }
 
-/** 值 → 表单里的文本（bool → 'true' / 'false'；其余 String()）。 */
+/** 值 → 表单里的文本（bool → 'true' / 'false'；其余 String()）。
+ *
+ *  注意：`json` 字段的对象/数组默认值要先 `JSON.stringify` 才画得出来（见
+ *  `fieldDefaultText`）——`String({})` 只会得到 `[object Object]`。
+ */
 export function toText(value: unknown): string {
   if (value === null || value === undefined) return ''
   if (typeof value === 'boolean') return value ? 'true' : 'false'
   return String(value)
+}
+
+/** 某个字段的内核默认值 → 输入框里的文本（json 的对象/数组按 2 空格缩进展开）。 */
+function fieldDefaultText(f: NodeSchemaField, value: unknown): string {
+  if (f.type === 'json' && value !== null && typeof value === 'object') {
+    try {
+      return JSON.stringify(value, null, 2)
+    } catch {
+      return toText(value)
+    }
+  }
+  return toText(value)
 }
 
 export function isEmptyValue(value: string | undefined | null): boolean {
@@ -202,7 +226,7 @@ export function initialValues(doc: NodeSchemaDoc | null | undefined): FormValues
     if (f.derived || f.secret || f.type === 'secret') continue
     const d = f.default
     if (d === null || d === undefined || d === '') continue
-    out[f.name] = toText(d)
+    out[f.name] = fieldDefaultText(f, d)
   }
   return out
 }
@@ -221,7 +245,7 @@ export function applyPreset(doc: NodeSchemaDoc | null | undefined,
     if (!f || f.derived) continue
     if (f.secret || f.type === 'secret') continue
     if (value === null || value === undefined) continue
-    out[key] = toText(value)
+    out[key] = fieldDefaultText(f, value)
   }
   return out
 }
@@ -265,26 +289,116 @@ export function toParams(doc: NodeSchemaDoc | null | undefined,
     const raw = values[f.name]
     // 空串 = 没填：交给内核默认值（secret 留空就是"由内核自动生成"）
     if (isEmptyValue(raw)) continue
-    out[f.name] = coerce(f, String(raw))
+    // 解析失败时 coerce 会把原串交出去（后端仍会拦并回 400），**不静默丢字段**
+    out[f.name] = coerce(f, String(raw)).value
   }
   return out
 }
 
-function coerce(f: NodeSchemaField, raw: string): unknown {
+/** `coerce()` 的结果：解析成功 → 值；失败 → 原串 + 错误（错误由 localValidate 标回控件）。 */
+export interface CoerceResult {
+  value: unknown
+  error: string
+}
+
+/** 这个字段是不是"允许 `a-b` 区间"的 `port`（= 内核写了 `range: true`）。
+ *
+ *  只有它才画文本输入、才接受 `30500-30510`；**没有 `range` 的 port 行为完全不变**
+ *  （数字输入 + 1-65535 的单端口校验）。对齐后端 `node_schema.is_range_port()`。
+ */
+export function isRangePort(f: NodeSchemaField | null | undefined): boolean {
+  return !!f && f.type === 'port' && !!f.range
+}
+
+/** 端口区间写法：`a-b`（两端允许空白）。口径与后端 `_PORT_RANGE_RE` 一致。 */
+const PORT_RANGE_RE = /^(\d+)\s*-\s*(\d+)$/
+
+const PORT_RANGE_MIN = 1024
+const PORT_RANGE_MAX = 65535
+const PORT_RANGE_MAX_SPAN = 200
+
+/** `range:true` 的 port：单个端口（1-65535）或区间 `a-b`；返回 '' = 通过。
+ *
+ *  口径固定（R2 契约 §2.2/§4.1）：`1024 <= a <= b <= 65535` 且 `b-a <= 200`；
+ *  文案必须含"区间"与两端数值，用户才知道是哪一头错了。
+ */
+export function rangePortIssue(f: NodeSchemaField, text: string): string {
+  const label = fieldLabel(f)
+  const hit = PORT_RANGE_RE.exec(text)
+  if (!hit) {
+    if (/^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= PORT_RANGE_MAX) return ''
+    return `${label} 必须是整数端口或端口区间 a-b（例如 30500-30510）：${text}`
+  }
+  const a = Number(hit[1])
+  const b = Number(hit[2])
+  if (a > b) {
+    return `${label} 的端口区间 ${a}-${b} 倒置：起始端口不能大于结束端口（当前 ${a}-${b}）`
+  }
+  if (a < PORT_RANGE_MIN || b > PORT_RANGE_MAX) {
+    return `${label} 的端口区间 ${a}-${b} 越界：两端必须在 `
+      + `${PORT_RANGE_MIN}-${PORT_RANGE_MAX} 之间（当前 ${a}-${b}）`
+  }
+  if (b - a > PORT_RANGE_MAX_SPAN) {
+    return `${label} 的端口区间 ${a}-${b} 跨度超限：跨度 ${b - a} 不能超过 `
+      + `${PORT_RANGE_MAX_SPAN}（当前 ${a}-${b}）`
+  }
+  return ''
+}
+
+/** `json` 字段的文本 → 错误文案（'' = 合法）。
+ *
+ *  失焦校验与提交前校验共用这一条，所以文案只有一处（不会各说各话）。
+ */
+export function jsonFieldIssue(f: NodeSchemaField, text: string): string {
+  const raw = (text ?? '').trim()
+  if (!raw) return ''
+  try {
+    JSON.parse(raw)
+    return ''
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e)
+    return `${fieldLabel(f)} 必须是合法 JSON：${why}`
+  }
+}
+
+/** 表单文本 → 提交值。返回值 + 错误（**失败返回原串**，绝不悄悄换成别的东西）。
+ *
+ *  * `json`：`JSON.parse` 成功 → 结构（对象/数组/标量）；失败 → 原串 + 错误；
+ *  * `port + range:true`：`a-b` 原样当字符串交给内核（它就是字符串区间），
+ *    单个端口仍规范成数字；没有 `range` 的 port 与以前完全一致；
+ *  * 其余类型沿用原口径（bool → true/false；int/port → 数字；其它 → 文本）。
+ */
+export function coerce(f: NodeSchemaField, raw: string): CoerceResult {
   const text = raw.trim()
   const t = f.type || 'text'
-  if (t === 'bool') return text === 'true'
+  if (t === 'bool') return { value: text === 'true', error: '' }
+  if (t === 'json') {
+    if (!text) return { value: text, error: '' }
+    try {
+      return { value: JSON.parse(text), error: '' }
+    } catch (e) {
+      return { value: raw, error: jsonFieldIssue(f, text) }
+    }
+  }
+  if (t === 'port' && isRangePort(f)) {
+    const bad = rangePortIssue(f, text)
+    if (bad) return { value: raw, error: bad }
+    // 区间原样（字符串）交给内核：它就是 `port: "a-b"`；只把两端数字写成规范形式
+    // （`1024 - 1224` → `1024-1224`），不换成列表/两个整数。单个端口仍规范成数字。
+    const hit = PORT_RANGE_RE.exec(text)
+    return { value: hit ? `${Number(hit[1])}-${Number(hit[2])}` : Number(text), error: '' }
+  }
   if (t === 'int' || t === 'port') {
     const n = Number(text)
-    return Number.isFinite(n) && text !== '' ? n : text
+    return { value: Number.isFinite(n) && text !== '' ? n : text, error: '' }
   }
-  return text
+  return { value: text, error: '' }
 }
 
 /** 轻量域名校验（与后端同一套口径：只挡明显非法，合法性由内核判）。 */
 const DOMAIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/
 
-/** 提交前的本地校验（必填 / 类型 / 枚举 / 端口范围）。
+/** 提交前的本地校验（必填 / 类型 / 枚举 / 端口范围 / 端口区间 / JSON）。
  *
  *  目的只有一个：不发那个**必然被内核 exit 2 拒绝**的请求，并把错误标回控件。
  *  内核仍然是唯一权威 —— 它拒了以后后端会把 `errors[].field` 原样带回。
@@ -305,8 +419,15 @@ export function localValidate(doc: NodeSchemaDoc | null | undefined,
       continue
     }
     const t = f.type || 'text'
-    if (t === 'port') {
-      if (!/^\d+$/.test(text) || Number(text) < 1 || Number(text) > 65535) {
+    if (t === 'json') {
+      const bad = jsonFieldIssue(f, text)
+      if (bad) issues.push({ field: f.name, message: bad })
+    } else if (t === 'port') {
+      if (isRangePort(f)) {
+        // `30500` 与 `30500-30510` 都合法；越界/倒置/跨度过大/非数字都在这里拦
+        const bad = rangePortIssue(f, text)
+        if (bad) issues.push({ field: f.name, message: bad })
+      } else if (!/^\d+$/.test(text) || Number(text) < 1 || Number(text) > 65535) {
         issues.push({ field: f.name,
           message: `${fieldLabel(f)} 必须在 1-65535 之间：${text}` })
       }

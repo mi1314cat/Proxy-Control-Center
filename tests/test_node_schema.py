@@ -624,5 +624,85 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "conflict")
 
 
+class FieldLabelTests(unittest.TestCase):
+    """字段名在用户可见文案里**只出现一次**。
+
+    为什么值得单测：内核的 `label` 本来就常自带字段名（R2-3 契约里
+    `fallbacks` 的 label 就写作 `回落 (fallbacks)`）。`_label()` 再拼一次
+    就成了「回落 (fallbacks)（fallbacks） 必须是合法 JSON」——字段名出现两遍，
+    报错看着像程序拼接漏了。这条规则曾经没有测试，改一次就可能悄悄复发。
+    """
+
+    def test_label_containing_name_is_not_duplicated(self):
+        for name, label in (
+            ("fallbacks", "回落 (fallbacks)"),
+            ("port", "端口 (port)"),
+            ("ech", "ECH (加密 ClientHello)"),
+        ):
+            got = node_schema._label({"name": name, "label": label})
+            self.assertEqual(got, label,
+                             f"{name}: label 已含字段名，不许再拼一次（得到 {got!r}）")
+
+    def test_label_without_name_still_gets_name(self):
+        for name, label, want in (
+            ("port", "监听端口", "监听端口（port）"),
+            ("tr_path", "路径 (transport)", "路径 (transport)（tr_path）"),
+            ("qr", "二维码", "二维码（qr）"),
+        ):
+            got = node_schema._label({"name": name, "label": label})
+            self.assertEqual(got, want, f"{name}: {got!r}")
+
+    def test_bare_label_falls_back_to_name(self):
+        self.assertEqual(node_schema._label({"name": "uuid", "label": ""}), "uuid")
+        self.assertEqual(node_schema._label({"name": "uuid", "label": "uuid"}), "uuid")
+
+    def test_json_error_text_shows_name_once(self):
+        _, err = node_schema._check_type(
+            {"name": "fallbacks", "label": "回落 (fallbacks)", "type": "json"}, "{bad")
+        self.assertIn("必须是合法 JSON", err)
+        self.assertEqual(err.count("fallbacks"), 1, f"字段名出现了不止一次：{err!r}")
+
+
+class GenAliasPassthroughTests(unittest.TestCase):
+    """内核声明的 `gen` / `proto_alias` 必须原样透传到面板。
+
+    mihomo 的 `--proto` 既认协议名（`vless`）也认 gen 档位（`vless-ws`），
+    真正落盘的是 gen。PCC 不透传，用户就会"选 vless、建出来是 vless-ws"而毫不知情。
+    真源仍在内核：PCC 不推导映射，只搬运它给的两个键。
+    """
+
+    def _fake(self, data):
+        return lambda *a, **kw: {"ok": True, "code": "OK", "message": "ok",
+                                "data": data, "_duration_ms": 1}
+
+    def test_gen_and_alias_are_passed_through(self):
+        data = {"kernel": "mihomo", "priority": 1,
+                "fields": [{"name": "port", "label": "端口", "type": "port",
+                            "range": True, "default": None}],
+                "gen": "vless-ws", "proto_alias": True}
+        orig = kernelcli.call
+        kernelcli.call = self._fake(data)
+        try:
+            doc = node_schema.get("mihomo", "vless")
+        finally:
+            kernelcli.call = orig
+        self.assertTrue(doc["supported"])
+        self.assertEqual(doc.get("gen"), "vless-ws")
+        self.assertIs(doc.get("proto_alias"), True)
+
+    def test_absent_gen_is_not_invented(self):
+        data = {"kernel": "xray",
+                "fields": [{"name": "port", "label": "端口", "type": "port",
+                            "default": None}]}
+        orig = kernelcli.call
+        kernelcli.call = self._fake(data)
+        try:
+            doc = node_schema.get("xray", "vless")
+        finally:
+            kernelcli.call = orig
+        self.assertNotIn("gen", doc, "内核没给 gen，PCC 不许自己编一个")
+        self.assertNotIn("proto_alias", doc)
+
+
 if __name__ == "__main__":
     unittest.main()

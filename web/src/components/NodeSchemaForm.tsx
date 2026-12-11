@@ -5,8 +5,8 @@ import { api, ApiError } from '../lib/api'
 import { notifyNodesChanged } from '../lib/nodesChanged'
 import { Field, Help, Spinner, useToast } from './ui'
 import {
-  applyPreset, fieldLabel, isRequired, issuesByField, localValidate, presetsOf,
-  toParams, toText, initialValues, visibleGroups,
+  applyPreset, fieldLabel, isRangePort, isRequired, issuesByField, jsonFieldIssue,
+  localValidate, presetsOf, toParams, toText, initialValues, visibleGroups,
   type FieldIssue, type FormValues, type NodeSchemaDoc, type NodeSchemaField,
   type NodeSchemaPreset,
 } from '../lib/nodeSchema'
@@ -16,9 +16,14 @@ import {
  *  只做四件事，一件都不多做：
  *    1. 按 `group` 分卡片、`advanced:true` 折进「高级」、`show_if` 联动显隐；
  *    2. `enum` 画下拉（选项来自内核）、`bool` 画勾选、`port/int` 只收数字；
+ *       `json` 画等宽 `<textarea>`（失焦/提交前校验，错误就地显示）；
+ *       `port` 且内核标了 `range:true` 的才画**文本**输入（收 `30500-30510` 区间）；
  *    3. `secret` 字段用密码框且**不回显默认值**：留空 = 由内核自动生成；
- *    4. 提交前本地拦一次（必填 / 类型 / 端口范围），提交后把内核回执照实展示
- *       （节点名 / 端口 / `used_defaults` 告诉用户哪些是内核自动决定的）。
+ *    4. 提交前本地拦一次（必填 / 类型 / 端口范围 / 端口区间 / JSON），提交后把内核
+ *       回执照实展示（节点名 / 端口 / `used_defaults` 告诉用户哪些是内核自动决定的）。
+ *
+ *  ⚠ **hook 顺序红线**：本组件与 `Row` 都有早退（`return <X/>`）。所有 hook 必须在
+ *  第一个早退**之前**无条件调用完 —— 早退之后加 hook 曾直接导致生产白屏（React #310）。
  *
  *  预设是"字段集的一个子集"：点一下只预填，不提交（用户能继续改）。
  *
@@ -364,13 +369,22 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
   )
 }
 
-/** 一个字段 → 一个控件（类型决定画什么；`derived` 只读）。 */
+/** 一个字段 → 一个控件（类型决定画什么；`derived` 只读）。
+ *
+ *  ⚠ hook 顺序红线：本函数下面有多个早退（`return <X/>`）。**所有 hook 一律写在
+ *  这里、早退之前、无条件调用**；早退之后再调 hook 会让渲染次数一变就抛 React #310
+ *  （曾导致生产白屏）。新增 `useState` / `useEffect` 只能加在这一段。
+ */
 function Row({ field, values, error, onChange }: {
   field: NodeSchemaField
   values: FormValues
   error?: string
   onChange: (value: string) => void
 }) {
+  // `json` 字段的失焦错误（就地显示）。hook 必须在任何早退之前无条件调用。
+  const [jsonError, setJsonError] = useState('')
+  useEffect(() => { setJsonError('') }, [field.name])
+
   const value = values[field.name] ?? ''
   const label = fieldLabel(field)
   const required = isRequired(field, values)
@@ -445,15 +459,51 @@ function Row({ field, values, error, onChange }: {
     )
   }
 
-  const numeric = field.type === 'port' || field.type === 'int'
+  // `json`（xray `fallbacks` 那类）：等宽 textarea，失焦校验 + 提交前校验（localValidate）。
+  // 值原样存字符串；真正 JSON.parse 在 `coerce()`（提交时）做，失败回原串让后端再拦。
+  if (field.type === 'json') {
+    return (
+      <div className="min-w-0 sm:col-span-2">
+        <Field label={label} required={required}
+          hint={help || '填一段 JSON（对象或数组）；不确定就先留空，走内核默认。'}>
+          <textarea
+            className="input w-full resize-y font-mono text-[11.5px] leading-relaxed"
+            rows={5}
+            spellCheck={false}
+            value={value}
+            placeholder={field.default === null || field.default === undefined
+              ? '留空 = 内核自动（JSON，例如 [{"dest": 80}]）'
+              : `默认 ${toText(field.default)}`}
+            onChange={(e) => { setJsonError(''); onChange(e.target.value) }}
+            onBlur={(e) => setJsonError(jsonFieldIssue(field, e.target.value))} />
+        </Field>
+        {error
+          ? <ErrLine text={error} />
+          : jsonError ? <ErrLine text={jsonError} /> : null}
+      </div>
+    )
+  }
+
+  const rangedPort = isRangePort(field)
+  const numeric = (field.type === 'port' && !rangedPort) || field.type === 'int'
+  const placeholder = rangedPort
+    ? '30500 或 30500-30510'
+    : numeric
+      ? '留空 = 内核自动挑'
+      : (field.default === null || field.default === undefined
+        ? '留空 = 内核自动' : `默认 ${toText(field.default)}`)
   return (
     <div className="min-w-0">
-      <Field label={label} required={required} hint={hint}>
+      <Field label={label} required={required}
+        hint={rangedPort
+          ? (help ? `${help}（单个端口，或 30500-30510 这样的区间）`
+            : '单个端口，或 30500-30510 这样的区间（跨度不超过 200）')
+          : hint}>
         <input className="input" value={value}
           inputMode={numeric ? 'numeric' : undefined}
-          placeholder={numeric ? '留空 = 内核自动挑' : (field.default === null || field.default === undefined
-            ? '留空 = 内核自动' : `默认 ${toText(field.default)}`)}
-          onChange={(e) => onChange(numeric ? e.target.value.replace(/[^\d]/g, '') : e.target.value)} />
+          placeholder={placeholder}
+          onChange={(e) => onChange(
+            numeric ? e.target.value.replace(/[^\d]/g, '') : e.target.value)} />
       </Field>
       {error && <ErrLine text={error} />}
     </div>

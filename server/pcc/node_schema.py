@@ -35,8 +35,11 @@ from . import kernelcli, util
 PROJECTS = kernelcli.PROJECTS
 
 #: 契约里 `type` 的封闭集（schema 里出现别的值不算错，按 text 画）
+#:
+#: `json` 是 R2 契约 §3.3/§4.1 新增的类型（xray `fallbacks` 数组）：
+#: 允许 dict / list / 合法 JSON 字符串，**合法后原样提交**（PCC 不改写结构）。
 FIELD_TYPES = ("text", "int", "enum", "bool", "port", "domain",
-               "path", "secret", "duration")
+               "path", "secret", "duration", "json")
 
 #: 命令级参数：协议是 `--proto <p>`，不是 `--params` 里的字段。
 #: 有的内核（xray）会把 `proto` 也列进 fields（方便表单自描述），但 PCC 的
@@ -259,6 +262,13 @@ def _fetch(project: str, proto: str) -> dict:
         "meta": data.get("meta") if isinstance(data.get("meta"), dict) else {},
         "duration_ms": doc.get("_duration_ms"),
     })
+    # mihomo 的 `--proto` 既认协议名（vless）也认 gen 档位（vless-ws），落盘的是 gen。
+    # 名字和落盘形态不一致时，面板必须能说出来（否则用户选 vless、建出来是 vless-ws）。
+    # 真源在内核：这里只透传它自己给的 `gen` / `proto_alias`，PCC 不推导、不硬编码映射。
+    if str(data.get("gen") or "").strip():
+        out["gen"] = str(data["gen"]).strip()
+    if isinstance(data.get("proto_alias"), bool):
+        out["proto_alias"] = data["proto_alias"]
     return out
 
 
@@ -325,7 +335,16 @@ def is_required(field: dict, values: dict) -> bool:
 def _label(field: dict) -> str:
     name = str(field.get("name") or "")
     label = str(field.get("label") or "").strip()
-    return f"{label}（{name}）" if label and label != name else name
+    if not label or label == name:
+        return name
+    # 内核的 label 本来就常常自带字段名（如 `回落 (fallbacks)`、`端口 (port)`）。
+    # 再拼一次就成了「回落 (fallbacks)（fallbacks） 必须是合法 JSON」——
+    # 用户看到的报错里字段名出现两遍。已含 name 就不再拼（用词边界匹配，
+    # 避免 name 恰好是 label 里某个更长单词的子串时误判）。
+    if re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(name.lower()),
+                 label.lower()):
+        return label
+    return f"{label}（{name}）"
 
 
 def _as_int(value):
@@ -339,6 +358,105 @@ def _as_int(value):
     return None
 
 
+def _short(value, limit: int = 40) -> str:
+    """错误文案里回显用户输入用的短串（不整段贴回去，也不吞掉是哪一段错了）。"""
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+#: 端口区间写法：`a-b`（允许两端空白，例如 `"30500 - 30510"`）。
+#: 只在字段带 `range:true` 时才用；不带 range 的 port 字段**看不到这个正则**。
+_PORT_RANGE_RE = re.compile(r"^(\d+)\s*-\s*(\d+)$")
+
+#: 端口区间上限（R2 契约 §2.2/§4.1：每个端口一个 socket，跨度不许无限大）。
+PORT_RANGE_MAX_SPAN = 200
+PORT_RANGE_MIN = 1024
+PORT_RANGE_MAX = 65535
+
+
+def is_range_port(field: dict) -> bool:
+    """这个字段是不是"允许 `a-b` 区间"的端口字段（= 内核写了 `range: true`）。"""
+    return (str(field.get("type") or "text") == "port"
+            and bool(field.get("range")))
+
+
+def _check_plain_port(label: str, value, *, ranged: bool = False) -> tuple[object, str]:
+    """单个端口的老口径（1-65535，数字字符串规范化成 int）——**行为不变**。"""
+    num = _as_int(value)
+    if num is None:
+        if ranged:
+            # 带 range 的字段：文案同时说清"也接受区间"，否则用户不知道还有 a-b 这种写法
+            return value, (f"{label} 必须是整数端口或端口区间 a-b"
+                           f"（例如 30500-30510）：当前 {value!r}")
+        return value, f"{label} 必须是整数（1-65535）：当前 {value!r}"
+    if not 1 <= num <= 65535:
+        return num, f"{label} 必须在 1-65535 之间：{num}"
+    return num, ""
+
+
+def _check_port(field: dict, value) -> tuple[object, str]:
+    """`port` 类型：默认只收整数；**只有** `range: true` 时才额外收字符串 `"a-b"`。
+
+    区间口径（与内核 R2 契约一致）：`1024 <= a <= b <= 65535` 且 `b-a <= 200`；
+    合法后**原样（字符串）提交** —— PCC 不把它改写成列表/两个整数，内核才是权威
+    （只去掉两端空白，写成 `a-b` 的规范形式，避免把 `1024 - 1224` 这种带空格的串
+    交给内核自己再猜）。错误文案必须含"区间"与两端数值，前端据此标回控件。
+    """
+    label = _label(field)
+    ranged = is_range_port(field)
+    if ranged and isinstance(value, str) and "-" in value:
+        text = value.strip()
+        m = _PORT_RANGE_RE.match(text)
+        if not m:
+            return value, (f"{label} 的端口区间必须是 a-b 两段数字"
+                           f"（例如 30500-30510）：当前 {value!r}")
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > b:
+            return text, (f"{label} 的端口区间 {a}-{b} 倒置："
+                          f"起始端口不能大于结束端口（当前 {a}-{b}）")
+        if a < PORT_RANGE_MIN or b > PORT_RANGE_MAX:
+            return text, (f"{label} 的端口区间 {a}-{b} 越界："
+                          f"两端必须在 {PORT_RANGE_MIN}-{PORT_RANGE_MAX} 之间"
+                          f"（当前 {a}-{b}）")
+        if b - a > PORT_RANGE_MAX_SPAN:
+            return text, (f"{label} 的端口区间 {a}-{b} 跨度超限："
+                          f"跨度 {b - a} 不能超过 {PORT_RANGE_MAX_SPAN}"
+                          f"（当前 {a}-{b}）")
+        # 合法：原样按 `a-b` 字符串提交（只把两端数字规范化，不换成列表/两个整数）
+        return f"{a}-{b}", ""
+    return _check_plain_port(label, value, ranged=ranged)
+
+
+def _check_json(field: dict, value) -> tuple[object, str]:
+    """`json` 类型（R2 契约 §3.3/§4.1）：dict / list / 合法 JSON 字符串。
+
+    **合法后原样提交**：字符串仍是字符串、数组仍是数组、键顺序不变 —— PCC 不替
+    内核理解结构（`fallbacks` 的顺序就是优先级，改写即出错）。对象/数组本身合法，
+    只有"看起来像 JSON 但 `json.loads` 失败"的字符串才拒，文案固定含"必须是合法 JSON"。
+    """
+    label = _label(field)
+    if isinstance(value, (dict, list)):
+        return value, ""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return value, ""            # 空串 = 交给内核（上层已按"没填"处理）
+        try:
+            json.loads(text)
+        except (TypeError, ValueError) as e:
+            return value, (f"{label} 必须是合法 JSON：{_short(text)}"
+                           f"（{str(e).splitlines()[0] if str(e) else '解析失败'}）")
+        return value, ""               # 原样提交，不换成解析后的对象
+    return value, (f"{label} 必须是合法 JSON（对象 / 数组 / JSON 字符串）："
+                   f"当前 {type(value).__name__}")
+
+
 def _check_type(field: dict, value) -> tuple[object, str]:
     """按 `type` 做类型/范围检查；返回 (可能被规范化的值, 错误文案)。"""
     name = str(field.get("name") or "")
@@ -349,12 +467,9 @@ def _check_type(field: dict, value) -> tuple[object, str]:
             return value, f"{label} 只能是 true / false（当前 {value!r}）"
         return value, ""
     if ftype == "port":
-        num = _as_int(value)
-        if num is None:
-            return value, f"{label} 必须是整数（1-65535）：当前 {value!r}"
-        if not 1 <= num <= 65535:
-            return num, f"{label} 必须在 1-65535 之间：{num}"
-        return num, ""
+        return _check_port(field, value)
+    if ftype == "json":
+        return _check_json(field, value)
     if ftype == "int":
         num = _as_int(value)
         if num is None:

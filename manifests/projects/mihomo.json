@@ -829,12 +829,11 @@
             "vless-ws",
             "reality",
             "trojan",
-            "vless-ws",
             "hysteria2",
             "tuicv5",
             "anytls"
           ],
-          "hint": "内核的协议 id（不是显示名）"
+          "hint": "内核的 gen 档位名（不是显示名）。`--proto` 也接受协议名（如 vless → vless-ws、tuic → tuicv5），实际落盘形态见 create 回执的 `proto_alias`。"
         },
         "port": {
           "kind": "port",

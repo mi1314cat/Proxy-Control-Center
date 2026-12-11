@@ -845,15 +845,20 @@
       "role": "server",
       "group": "nodes",
       "risk": "medium",
-      "description": "直接调用内核的非交互入口（kctl server node create --json）创建**一个**节点，不需要打开网页终端。协议 id 见参数列表；端口留空则由内核自动分配。",
+      "description": "直接调用内核的非交互入口（kctl server node create --json）创建**一个**节点，不需要打开网页终端。协议 id 见参数列表；端口留空则由内核自动分配。 支持 6 个协议：vless / trojan / shadowsocks / hysteria2 / tuic / anytls（以 kctl 能力表为准）。",
       "params": {
         "proto": {
           "kind": "enum",
           "default": "vless",
           "values": [
-            "vless"
+            "vless",
+            "trojan",
+            "shadowsocks",
+            "hysteria2",
+            "tuic",
+            "anytls"
           ],
-          "hint": "内核的协议 id（不是显示名）"
+          "hint": "内核的协议 id（不是显示名）。本清单跟 `kctl capabilities` 的 `server.node.create.protocols` 一致；其它协议（vmess/naive/shadowtls/snell）目前只能开终端建。"
         },
         "port": {
           "kind": "port",
