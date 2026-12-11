@@ -150,6 +150,26 @@ def start_reaper(ctx: Ctx) -> threading.Thread:
 
 
 # --------------------------------------------------------------------------- commands
+def _maybe_autostart_landing(ctx) -> None:
+    """`landing.autostart=1` 时，服务启动后把伪装页拉起来。
+
+    为什么必须做：面板上那个「开机自动拉起」开关如果只是**存了个值**、没人执行，
+    就是假成功 —— 而 landing 是 pcc-server 的**子进程**，每次升级/重启 PCC 都会把它带走；
+    Argo 的回源端口（默认 127.0.0.1:18080）随即变成没人听，公网域名立刻 502。
+    （2026-12-12 真机就是这样：升级到 v0.2.69 后隧道从 200 变 502，直到手点一次"启动"。）
+
+    失败不阻塞启动：只打一行日志（面板的 landing 卡片会显示 last_error）。
+    """
+    try:
+        from pcc import landing
+        if landing._read_setting(landing.SETTING_AUTOSTART, "0", db=ctx.db) != "1":
+            return
+        out = landing.start(ctx.db)
+        print(f"[pcc] landing autostart: {out.get('bind') or out.get('reason') or out}", flush=True)
+    except Exception as e:  # noqa: BLE001 —— 自动拉起失败不许影响控制台启动
+        print(f"[pcc] landing autostart failed: {type(e).__name__}: {e}", flush=True)
+
+
 def cmd_serve(args) -> int:
     ctx = build()
     if ctx.auth.user_count() == 0 and not args.allow_no_admin:
@@ -170,6 +190,7 @@ def cmd_serve(args) -> int:
     app = build_app(ctx)
     start_reaper(ctx)
     start_runner(ctx)
+    _maybe_autostart_landing(ctx)
 
     tls = None
     if CONFIG.tls_cert and CONFIG.tls_key:
