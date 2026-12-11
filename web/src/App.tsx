@@ -15,6 +15,9 @@ const Layout = lazy(() => import('./components/Layout'))
 const Dashboard = lazy(() => import('./pages/Dashboard'))
 const Cores = lazy(() => import('./pages/Cores'))
 const KernelWorkspace = lazy(() => import('./pages/KernelWorkspace'))
+/** Argo 不是代理内核：它有自己的工作区（四块：安装与版本 / 隧道 / 新建 / 挂载与路由），
+ *  不再套内核模板 —— 内核模板里那个「添加节点」对 Argo 从来就没有对应动作（P3）。 */
+const ArgoWorkspace = lazy(() => import('./pages/ArgoWorkspace'))
 const Deploy = lazy(() => import('./pages/Deploy'))
 const Subscription = lazy(() => import('./pages/Subscription'))
 const Sharing = lazy(() => import('./pages/Sharing'))
@@ -46,6 +49,8 @@ export default function App() {
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/cores" element={<Cores />} />
+          {/* 静态段优先于动态段：/cores/argo 走 Argo 自己的工作区 */}
+          <Route path="/cores/argo" element={<ArgoWorkspace />} />
           <Route path="/cores/:projectId" element={<KernelWorkspace />} />
           <Route path="/setup" element={<Setup />} />
           <Route path="/subscription" element={<Subscription />} />

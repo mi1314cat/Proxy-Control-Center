@@ -303,6 +303,10 @@ class ManifestTests(unittest.TestCase):
             "tunnel.domain": "argv", "tunnel.status": "argv",
             "tunnel.journal": "argv", "tunnel.rollback": "argv",
             "tunnel.route.static": "argv",
+            # R3-A（2026-12-12）：多隧道/挂载/ingress 动作。argo 的 kctl 早就有
+            # `route add|remove` 与 `tunnel attach`，这里把它们登记成 PCC 动作。
+            "route.add": "argv", "route.remove": "argv",
+            "tunnel.attach.node": "argv", "tunnel.attach.service": "argv",
             "argo.install": "argv", "argo.uninstall": "argv",
             "panel.open": "pty", "system.ping": "builtin", "system.diag": "builtin",
         }
@@ -339,7 +343,7 @@ class ManifestTests(unittest.TestCase):
     def test_start_argv_expansion_keeps_token_out_of_argv(self):
         act = self.proj.action("tunnel.start")
         spec = pccspec.ActionSpec("argo", act.raw)
-        params = dict(mode="named", token="tok-SECRET-123", creds="",
+        params = dict(mode="named", token="tok-SECRET-123", name="default",
                       domain="tunnel.example.com", port=8080,
                       proto="http2", timeout=45)
         clean = pccspec.validate_params(spec, params)
@@ -364,7 +368,9 @@ class ManifestTests(unittest.TestCase):
             pccspec.validate_params(spec, {"bogus": 1})             # 未知参数
         with self.assertRaises(Exception):
             pccspec.validate_params(spec, {"port": 70000})          # 端口越界
-        clean = pccspec.validate_params(spec, {})
+        # R3-A：`port` 按契约 §1.3 标了 required（必须给一个要暴露的端口），
+        # 所以这里带上端口再看其余参数的默认值。
+        clean = pccspec.validate_params(spec, {"port": 8080})
         self.assertEqual(clean["mode"], "quick")
         # spec.validate_params 不转型默认值（面板会传字符串）→ 只断言"落到了 8080"
         self.assertEqual(str(clean["port"]), "8080")

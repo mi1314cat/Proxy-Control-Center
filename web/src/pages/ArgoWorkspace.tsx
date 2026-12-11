@@ -1,0 +1,811 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
+import clsx from 'clsx'
+import {
+  Activity, AlertTriangle, ArrowLeftRight, ChevronLeft, CircleSlash, ExternalLink, Globe2,
+  Link2, ListTree, Package, Play, Plus, RefreshCw, RotateCw, ScrollText, ShieldCheck,
+  Square, Stethoscope, Trash2, Waypoints, Zap,
+} from 'lucide-react'
+import {
+  api, fmtDuration, type ActionDef, type Host, type ProjectDef,
+} from '../lib/api'
+import { autoTunnelName } from '../lib/actionParams'
+import { useStore } from '../lib/store'
+import {
+  Badge, BlankState, Card, CardHeader, CopyButton, EmptyState, KV, LoadingState, Modal,
+  PageHeader, ProjectMark, Spinner, useToast,
+} from '../components/ui'
+import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
+
+/* ====================================================================== 数据形状
+ * 全部来自 `/api/argo/overview`（= argo `kctl tunnels list / links list / journal /
+ * version / capabilities` 的转述）。前端**不推导**隧道状态：`state` 与 `stale`
+ * 是 argo 的原值，这里只负责翻成一句人话。
+ */
+
+interface ArgoInstall {
+  available: boolean
+  installed: boolean
+  kctl: string
+  version: string | null
+  schema?: number | null
+  supervisor: string | null
+  cloudflared: { installed: boolean; version: string | null; path: string | null }
+  unit: string
+  unit_state: string | null
+  unit_state_source?: string
+  health_timer?: { unit: string; state: string | null; enabled: boolean | null }
+  reason: string
+}
+
+interface ArgoOrigin { port: number; proto: string; host: string; url?: string }
+
+interface ArgoTunnel {
+  name: string
+  mode: string | null
+  domain: string | null
+  state: string
+  running?: boolean
+  unit?: string
+  uptime_s: number
+  reconnects: number
+  stale: boolean
+  origin: ArgoOrigin
+  hosts?: string[]
+  routes: number
+}
+
+interface ArgoLink {
+  kind: string
+  ref: string
+  tunnel: string
+  host: string
+  path: string
+  origin_port: number
+  origin?: { proto?: string; host?: string; url?: string }
+  service?: string | null
+  static_dir?: string | null
+  synced_domain?: string | null
+  domain?: string | null
+  updated_at?: string | null
+}
+
+interface ArgoEvent {
+  ts?: string
+  event?: string
+  code?: string
+  message?: string
+  from?: string
+  to?: string
+}
+
+interface BlockMeta { available: boolean; reason: string; count?: number; [k: string]: unknown }
+
+interface ArgoOverview {
+  ok: boolean
+  installed: boolean
+  kctl: string
+  install: ArgoInstall
+  tunnels: ArgoTunnel[]
+  tunnels_meta: BlockMeta
+  links: ArgoLink[]
+  links_meta: BlockMeta
+  journal: ArgoEvent[]
+  journal_meta: BlockMeta
+  capabilities: BlockMeta & {
+    commands?: Record<string, { supported?: boolean; reason?: string }>
+    notes?: string[]
+  }
+  cached?: boolean
+  cache_age?: number
+}
+
+interface ArgoRouteRow {
+  host: string
+  path: string
+  origin_port: number
+  origin_proto: string
+  origin_host: string
+  service: string
+  static?: boolean
+  static_dir?: string | null
+  updated_at?: string | null
+}
+
+interface ArgoRoutesResp {
+  available: boolean
+  reason: string
+  tunnel: string
+  count: number
+  routes: ArgoRouteRow[]
+  ingress_managed?: string | null
+}
+
+interface ArgoHealthRow {
+  name: string
+  running?: boolean
+  domain?: string | null
+  domain_changed?: boolean
+  restarted?: boolean
+  actions?: string
+}
+
+interface ArgoHealthResp {
+  available: boolean
+  reason: string
+  count: number
+  tunnels: ArgoHealthRow[]
+}
+
+/* ====================================================================== 人话
+ * 旧面板的口味（§5.1#5）：状态用人话，不把 `inactive` / `stale=true` 甩给用户。 */
+const UNIT_STATE_LABEL: Record<string, string> = {
+  active: '运行中', inactive: '已停止', failed: '失败', activating: '启动中',
+  'n/a': '未知（这台机器读不到 systemd）',
+  deactivating: '停止中', reloading: '重载中', unknown: '未知',
+}
+
+function unitStateLabel(state: string | null | undefined): string {
+  const s = String(state ?? '').toLowerCase()
+  if (!s) return '未知'
+  return UNIT_STATE_LABEL[s] ?? state ?? '未知'
+}
+
+function unitStateTone(state: string | null | undefined): 'ok' | 'warn' | 'bad' | 'neutral' {
+  const s = String(state ?? '').toLowerCase()
+  if (s === 'active') return 'ok'
+  if (s === 'failed') return 'bad'
+  if (s === 'inactive' || s === 'deactivating') return 'warn'
+  return 'neutral'
+}
+
+/** 隧道状态：argo 的 `state` 只有 running/stopped；`stale` 是"域名可能过期"的
+ *  中性说明（不是错误）。 */
+function tunnelStateLabel(t: ArgoTunnel): { label: string; tone: 'ok' | 'warn' | 'neutral' } {
+  if (String(t.state) === 'running') return { label: '运行中', tone: 'ok' }
+  if (String(t.state) === 'stopped') return { label: '已停止', tone: 'warn' }
+  return { label: t.state || '未知', tone: 'neutral' }
+}
+
+function modeLabel(mode: string | null | undefined): string {
+  if (mode === 'named') return 'named · 固定域名'
+  if (mode === 'quick') return 'quick · 临时域名'
+  return mode || '模式未知'
+}
+
+function linkKindLabel(kind: string): string {
+  if (kind === 'local-service') return '本机服务'
+  if (kind === 'kernel-node') return '内核对象'
+  return kind || '—'
+}
+
+/** 页面上的动作名：**不让内核模板那套词进 Argo 页面**（P3：那个点了会报
+ *  "清单未登记" 的按钮就是内核模板的残留）。清单里动作的 `title` 仍按 argo 语义写，
+ *  页面按 id 换成这里的口径 —— Argo 没有"往内核里加东西"这件事。 */
+const ACTION_LABELS: Record<string, string> = {
+  'argo.install': '安装 / 更新',
+  'argo.uninstall': '卸载 Argo',
+  'tunnel.start': '启动',
+  'tunnel.stop': '停止',
+  'tunnel.restart': '重启',
+  'tunnel.sync': '同步域名',
+  'tunnel.rollback': '回滚域名',
+  'tunnel.domain': '查当前域名',
+  'tunnel.status': '查状态',
+  'tunnel.journal': '日志',
+  'route.add': '新增路由',
+  'route.remove': '删除路由',
+  'tunnel.attach.node': '把服务挂到隧道',
+  'tunnel.attach.service': '挂载本机服务',
+  'tunnel.route.static': '绑定根路径到 Landing',
+  'panel.open': '打开原生面板',
+}
+
+function actionLabel(a: ActionDef): string {
+  return ACTION_LABELS[a.id] ?? a.title
+}
+
+/* ====================================================================== 页面 */
+export default function ArgoWorkspace() {
+  const { hosts } = useStore()
+  const { push } = useToast()
+  const [ov, setOv] = useState<ArgoOverview | null>(null)
+  const [project, setProject] = useState<ProjectDef | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  const [taskId, setTaskId] = useState<string | null>(null)
+  /** 打开哪个动作（卡片上的按钮 = 这条动作 + 把隧道名预填进去） */
+  const [runner, setRunner] = useState<{ action: ActionDef | null; values: Record<string, unknown> }>(
+    { action: null, values: {} })
+  const [routesTunnel, setRoutesTunnel] = useState('')
+  const [routes, setRoutes] = useState<ArgoRoutesResp | null>(null)
+  const [routesBusy, setRoutesBusy] = useState(false)
+  const [health, setHealth] = useState<ArgoHealthResp | null>(null)
+  const [healthBusy, setHealthBusy] = useState(false)
+  const [journalOpen, setJournalOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+
+  const localHost = useMemo<Host | null>(
+    () => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
+  const hostId = localHost?.id ?? 'local'
+
+  const load = useCallback(async (fresh = false) => {
+    setLoading(true)
+    try {
+      const [o, p] = await Promise.all([
+        api.get<ArgoOverview>(`/api/argo/overview${fresh ? '?fresh=1' : ''}`),
+        api.get<ProjectDef>('/api/projects/argo').catch(() => null),
+      ])
+      setOv(o)
+      if (p) setProject(p)
+      setErr('')
+      const first = (o.tunnels ?? [])[0]?.name ?? ''
+      setRoutesTunnel((cur) => cur || first)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])
+
+  const actions = useMemo<ActionDef[]>(() => project?.actions ?? [], [project])
+  const byId = useCallback((id: string) => actions.find((a) => a.id === id) ?? null, [actions])
+
+  const tunnels = ov?.tunnels ?? []
+  const links = ov?.links ?? []
+
+  /** 每条隧道挂了几个东西（links 按 tunnel 名聚合，页面不自己算 argo 的语义）。 */
+  const linksByTunnel = useMemo(() => {
+    const out: Record<string, ArgoLink[]> = {}
+    for (const l of links) {
+      const key = String(l.tunnel || 'default')
+      out[key] = [...(out[key] ?? []), l]
+    }
+    return out
+  }, [links])
+
+  const nextNamedName = useMemo(
+    () => autoTunnelName(tunnels.map((t) => String(t.name)), 'named'),
+    [tunnels])
+
+  const run = useCallback((id: string, values: Record<string, unknown> = {}) => {
+    const act = byId(id)
+    if (!act) {
+      push('err', `清单里没有动作 ${id}`)
+      return
+    }
+    setRunner({ action: act, values })
+  }, [byId, push])
+
+  const loadRoutes = useCallback(async (name: string) => {
+    if (!name) { setRoutes(null); return }
+    setRoutesBusy(true)
+    try {
+      setRoutes(await api.get<ArgoRoutesResp>(`/api/argo/routes?name=${encodeURIComponent(name)}`))
+    } catch (e) {
+      setRoutes({ available: false, reason: e instanceof Error ? e.message : String(e),
+        tunnel: name, count: 0, routes: [] })
+    } finally {
+      setRoutesBusy(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (routesTunnel) void loadRoutes(routesTunnel)
+  }, [routesTunnel, loadRoutes])
+
+  const runHealth = useCallback(async () => {
+    setHealthBusy(true)
+    try {
+      setHealth(await api.get<ArgoHealthResp>('/api/argo/health'))
+    } catch (e) {
+      setHealth({ available: false, reason: e instanceof Error ? e.message : String(e),
+        count: 0, tunnels: [] })
+    } finally {
+      setHealthBusy(false)
+    }
+  }, [])
+
+  /** 任务落地后重新拉一次 overview（`fresh=1` 绕过去抖缓存：刚执行完动作要看到真状态）。 */
+  const onSettled = useCallback(() => { void load(true) }, [load])
+
+  if (loading && !ov) {
+    return <LoadingState label="正在读取 Argo 的安装与隧道状态…" />
+  }
+
+  const install = ov?.install
+  const installed = Boolean(install?.installed)
+  const tunnelsAvailable = ov?.tunnels_meta?.available !== false
+  const canDeleteTunnel = false // argo 当前版本没有 tunnels remove；UI 如实说明
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-2 text-[12px] text-muted">
+        <Link to="/cores" className="btn-ghost btn-sm -ml-2"><ChevronLeft size={14} /> 内核与隧道</Link>
+      </div>
+
+      <PageHeader
+        title={<span className="flex items-center gap-2.5"><ProjectMark projectId="argo" name="Argo 隧道" size="md" /> Argo 隧道</span>}
+        subtitle={
+          <span className="flex flex-wrap items-center gap-2">
+            <span>cloudflared 公网入口：一条隧道 → 多个域名 → 多个本地服务</span>
+            {ov?.cached && <span className="text-faint">· 读数为 {ov.cache_age ?? 0}s 前的缓存</span>}
+          </span>
+        }
+        badge={install?.available
+          ? <Badge tone={unitStateTone(install.unit_state)} dot>{unitStateLabel(install.unit_state)}</Badge>
+          : <Badge tone="neutral" dot>{installed ? '半可用' : '未安装'}</Badge>}
+        actions={
+          <>
+            <button className="btn-outline btn-sm" onClick={() => void load(true)} title="重新读 argo（不走缓存）">
+              <RefreshCw size={13} /> 刷新
+            </button>
+            <button className="btn-outline btn-sm" onClick={() => void runHealth()} disabled={healthBusy || !installed}
+              title="跑 kctl health --all：逐条探测隧道与域名，把 argo 自己给出的处理建议列出来">
+              {healthBusy ? <Spinner size={13} /> : <Stethoscope size={13} />} 自愈检查
+            </button>
+          </>
+        }
+      />
+
+      {err && (
+        <div className="tone-danger tone-panel rounded-lg border px-3 py-2 text-[12px]">{err}</div>
+      )}
+
+      {/* ============================================================ ① 安装与版本 */}
+      <Card>
+        <CardHeader
+          title={<span className="flex items-center gap-2"><Package size={15} className="text-accent" /> 安装与版本</span>}
+          subtitle="Argo 自己的代码、cloudflared 二进制与 systemd 单元（装没装都能看见这一块）"
+          right={
+            <div className="flex flex-wrap items-center gap-2">
+              <button className="btn-outline btn-sm" onClick={() => run('argo.install')}>
+                <Package size={13} /> {installed ? '更新' : '安装'}
+              </button>
+              <button className="btn-outline btn-sm" onClick={() => setJournalOpen(true)}>
+                <ScrollText size={13} /> 查看日志
+              </button>
+            </div>
+          }
+        />
+        <div className="px-3 pb-3">
+          {!installed ? (
+            <BlankState
+              icon={<Package size={18} />}
+              title="这台机器还没有 Argo"
+              reason={install?.reason || `没有找到 ${ov?.kctl || '/opt/argo/kctl.sh'}`}
+              next="点上面的「安装」会装 cloudflared 并落 argo-tunnel.service（装完这里就有版本与单元状态）"
+            />
+          ) : (
+            <div className="grid gap-x-6 gap-y-0 sm:grid-cols-2">
+              <KV k="Argo 版本" v={<span className="font-mono">{install?.version || '—'}</span>} />
+              <KV k="cloudflared" v={
+                install?.cloudflared?.installed
+                  ? <span className="font-mono" title={install?.cloudflared?.path || ''}>
+                    {install?.cloudflared?.version || '已安装（版本读不到）'}
+                  </span>
+                  : <Badge tone="bad">未安装</Badge>
+              } />
+              <KV k="单元" v={
+                <span className="flex items-center justify-end gap-1.5">
+                  <span className="font-mono text-[11px]">{install?.unit || '—'}</span>
+                  <Badge tone={unitStateTone(install?.unit_state)} dot>{unitStateLabel(install?.unit_state)}</Badge>
+                </span>
+              } />
+              <KV k="自愈定时器" v={
+                install?.health_timer?.state
+                  ? <span className="flex items-center justify-end gap-1.5">
+                    <span className="font-mono text-[11px]">{install?.health_timer?.unit}</span>
+                    <Badge tone={unitStateTone(install?.health_timer?.state)} dot>
+                      {unitStateLabel(install?.health_timer?.state)}
+                    </Badge>
+                    {install?.health_timer?.enabled ? <Badge tone="ok">已启用</Badge>
+                      : <Badge tone="warn">未启用</Badge>}
+                  </span>
+                  : <span className="text-faint">{install?.health_timer?.unit || 'argo-health.timer'} 读不到</span>
+              } />
+              <KV k="安装根" v={<span className="font-mono text-[11px]">{install?.kctl || ov?.kctl || '—'}</span>} />
+              <KV k="单元状态来源" v={<span className="text-faint">systemd（不是 PCC 猜的）</span>} />
+            </div>
+          )}
+          {install && !install.available && installed && (
+            <div className="tone-warn tone-panel mt-2 flex items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px]">
+              <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+              <div>{install.reason || '安装块读不到（argo 的 version 没有正常返回）'}</div>
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* ============================================================ ② 隧道卡片 */}
+      <Card>
+        <CardHeader
+          title={<span className="flex items-center gap-2"><Waypoints size={15} className="text-accent" /> 隧道</span>}
+          subtitle="一条隧道一张卡：状态 / 域名 / 回源端口 / 路由数 / 保活 —— 按钮只作用于这一条"
+          right={<div className="flex items-center gap-2">
+            <span className="text-[11.5px] text-faint">{tunnels.length} 条</span>
+            {!canDeleteTunnel && (
+              <span className="text-[11px] text-faint" title="argo 当前版本的 kctl 只有 tunnels list，没有 remove">
+                当前版本不支持删除隧道，用停止
+              </span>
+            )}
+          </div>}
+        />
+        <div className="px-3 pb-3">
+          {!tunnelsAvailable ? (
+            <BlankState
+              icon={<CircleSlash size={18} />}
+              title="隧道列表读不到"
+              reason={String(ov?.tunnels_meta?.reason || 'argo 的 tunnels list 没有正常返回')}
+              next="安装块与能力表仍然可用；修好 kctl 后点「刷新」"
+            />
+          ) : tunnels.length === 0 ? (
+            <EmptyState icon={<Waypoints size={18} />} title="还没有隧道"
+              hint="下面「新建隧道」只需要一个端口：名字留空就是 default" />
+          ) : (
+            <div className="grid gap-3 lg:grid-cols-2">
+              {tunnels.map((t) => {
+                const st = tunnelStateLabel(t)
+                const mine = linksByTunnel[String(t.name)] ?? []
+                return (
+                  <div key={t.name} className="rounded-lg border border-line bg-elevated/40 p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[13px] font-semibold">{t.name}</span>
+                      <Badge tone={t.mode === 'named' ? 'ok' : 'info'}>{modeLabel(t.mode)}</Badge>
+                      <Badge tone={st.tone} dot>{st.label}</Badge>
+                      {t.stale && <Badge tone="warn">域名可能已过期</Badge>}
+                    </div>
+
+                    <div className="mt-2 space-y-1.5 text-[11.5px]">
+                      <div className="flex items-start gap-2">
+                        <Globe2 size={12} className="mt-0.5 shrink-0 text-muted" />
+                        <div className="min-w-0 flex-1">
+                          {t.domain ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <a className="break-all font-mono text-[11.5px] text-accent hover:underline"
+                                href={`https://${t.domain}`} target="_blank" rel="noreferrer">
+                                {t.domain}
+                              </a>
+                              <CopyButton text={t.domain} label="复制" />
+                            </div>
+                          ) : (
+                            <span className="text-faint">还没有域名（启动后由 cloudflared 分配）</span>
+                          )}
+                          {t.mode === 'quick' && (
+                            <div className="mt-0.5 text-[11px] text-faint">
+                              quick 域名每次重建都会变；要固定域名请用 named（需要 Cloudflare token）
+                            </div>
+                          )}
+                          {t.stale && (
+                            <div className="mt-0.5 text-[11px] text-warn">
+                              这条域名是上一次拿到的，可能已经失效 —— 重启一次或点「同步域名」再确认
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted">
+                        <span className="flex items-center gap-1">
+                          <ArrowLeftRight size={11} /> 回源 {t.origin?.proto || 'http'}://
+                          {t.origin?.host || '127.0.0.1'}:{t.origin?.port ?? '—'}
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <Activity size={11} /> 已运行 {t.uptime_s ? fmtDuration(t.uptime_s) : '—'}
+                        </span>
+                        <span>重连 {t.reconnects ?? 0} 次</span>
+                        <span className="flex items-center gap-1">
+                          <ListTree size={11} /> 路由 {t.routes ?? 0}
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <Link2 size={11} /> 挂载 {mine.length}
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <ShieldCheck size={11} /> 保活 {install?.health_timer?.state
+                            ? unitStateLabel(install?.health_timer?.state)
+                            : '未知'}
+                        </span>
+                      </div>
+
+                      {(t.hosts?.length ?? 0) > 0 && (
+                        <div className="text-[11px] text-faint">
+                          ingress 域名：<span className="font-mono">{(t.hosts ?? []).join('、')}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      {String(t.state) === 'running' ? (
+                        <button className="btn-outline btn-sm" onClick={() => run('tunnel.stop', { name: t.name })}>
+                          <Square size={12} /> 停止
+                        </button>
+                      ) : (
+                        <button className="btn-outline btn-sm"
+                          onClick={() => run('tunnel.start', { name: t.name, mode: t.mode || 'quick' })}>
+                          <Play size={12} /> 启动
+                        </button>
+                      )}
+                      <button className="btn-outline btn-sm" onClick={() => run('tunnel.restart', { name: t.name })}>
+                        <RotateCw size={12} /> 重启
+                      </button>
+                      <button className="btn-outline btn-sm" onClick={() => run('tunnel.sync', { name: t.name })}>
+                        <RefreshCw size={12} /> 同步域名
+                      </button>
+                      <button className="btn-outline btn-sm" onClick={() => run('tunnel.rollback', { name: t.name })}>
+                        <Zap size={12} /> 回滚
+                      </button>
+                      <button className="btn-outline btn-sm" onClick={() => run('tunnel.journal', { name: t.name })}>
+                        <ScrollText size={12} /> 日志
+                      </button>
+                      <button className="btn-ghost btn-sm" onClick={() => setRoutesTunnel(String(t.name))}
+                        title="在下面「挂载与路由」里看这条隧道的 ingress">
+                        <ListTree size={12} /> 路由表
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* ============================================================ ③ 新建 */}
+      <Card>
+        <CardHeader
+          title={<span className="flex items-center gap-2"><Plus size={15} className="text-accent" /> 新建隧道</span>}
+          subtitle="默认只要一个端口：名字留空就用 default；其余参数都收在「高级」里"
+          right={<div className="flex flex-wrap items-center gap-2">
+            <button className="btn-primary btn-sm" onClick={() => run('tunnel.start', { name: 'default', mode: 'quick' })}>
+              <Plus size={13} /> 新建隧道
+            </button>
+            <button className="btn-outline btn-sm" onClick={() => run('tunnel.start', { name: nextNamedName, mode: 'named' })}
+              title="named 隧道用固定域名：名字自动编号，token 在「高级」里填">
+              <Plus size={13} /> 新建 named 隧道（自动编号 {nextNamedName}）
+            </button>
+          </div>}
+        />
+        <div className="space-y-1.5 px-3 pb-3 text-[11.5px] leading-relaxed text-muted">
+          <div>
+            点「新建隧道」后只有<b className="text-ink">名字 + 端口</b>两个框；模式 / token / 域名 /
+            传输 / 超时都在「高级参数」里，折叠起来也能执行（默认值照常提交）。
+          </div>
+          <div>
+            名字的规矩来自 argo 本身：<b className="text-ink">default 只能有一条</b>（quick 的域名是随机的，
+            挂不了第二个域名）；要多条就用 named，名字留空时页面会自动编号为
+            <span className="font-mono"> tunnel-01、tunnel-02…</span>
+          </div>
+          <div className="text-faint">
+            新建 = kctl tunnel start：会先停掉同名进程再拉起（一次重启，短暂断流），所以要求确认。
+          </div>
+        </div>
+      </Card>
+
+      {/* ============================================================ ④ 挂载与路由 */}
+      <Card>
+        <CardHeader
+          title={<span className="flex items-center gap-2"><Link2 size={15} className="text-accent" /> 挂载与路由</span>}
+          subtitle="本机服务 ↔ 隧道 ↔ 域名：挂载关系（links）与这条隧道的 ingress（routes）"
+          right={<div className="flex flex-wrap items-center gap-2">
+            <button className="btn-outline btn-sm" onClick={() => run('tunnel.attach.service', { name: routesTunnel || 'default' })}>
+              <Plus size={13} /> 新增挂载
+            </button>
+            <button className="btn-outline btn-sm" onClick={() => run('route.add', { name: routesTunnel || 'default' })}>
+              <Plus size={13} /> 新增路由
+            </button>
+          </div>}
+        />
+        <div className="space-y-3 px-3 pb-3">
+          {ov?.links_meta?.available === false ? (
+            <BlankState icon={<CircleSlash size={18} />} title="挂载关系读不到"
+              reason={String(ov?.links_meta?.reason || 'argo 的 links list 没有正常返回')}
+              next="点上面「刷新」重试；路由表仍然可以单独看" />
+          ) : links.length === 0 ? (
+            <EmptyState icon={<Link2 size={18} />} title="还没有挂载"
+              hint="点『新增挂载』把某个本机服务挂到隧道域名下（argo 会同时补一条 ingress 路由）" />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>类型</th><th>对象</th><th>隧道</th><th>域名</th>
+                    <th>路径</th><th>回源</th><th>同步</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {links.map((l, i) => (
+                    <tr key={`${l.kind}-${l.ref}-${l.host}-${i}`}>
+                      <td><Badge tone={l.kind === 'local-service' ? 'info' : 'accent'}>{linkKindLabel(l.kind)}</Badge></td>
+                      <td className="font-mono text-[11px]">{l.ref || '—'}</td>
+                      <td className="font-mono text-[11px]">{l.tunnel || '—'}</td>
+                      <td className="font-mono text-[11px]">{l.host || l.domain || '—'}</td>
+                      <td className="font-mono text-[11px]">{l.path || '/'}</td>
+                      <td className="font-mono text-[11px]">{l.origin?.url || l.service || `127.0.0.1:${l.origin_port}`}</td>
+                      <td className="text-[11px] text-muted">{l.synced_domain || l.updated_at || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* ---- 路由表（单条隧道） ---------------------------------------- */}
+          <div className="rounded-lg border border-line">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ListTree size={13} className="text-muted" />
+                <span className="text-[12px] font-medium">ingress 路由</span>
+                {tunnels.map((t) => (
+                  <button key={t.name}
+                    className={clsx('btn-sm rounded-md px-2 py-0.5 text-[11px]',
+                      String(t.name) === routesTunnel ? 'btn-primary' : 'btn-ghost')}
+                    onClick={() => setRoutesTunnel(String(t.name))}>
+                    {t.name}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-faint">
+                {routesBusy && <Spinner size={12} />}
+                {routes?.ingress_managed && <span>ingress：{routes.ingress_managed}</span>}
+                <button className="btn-ghost btn-sm" onClick={() => void loadRoutes(routesTunnel)}>刷新</button>
+              </div>
+            </div>
+            <div className="px-3 py-2">
+              {routes && !routes.available ? (
+                <div className="tone-warn tone-panel rounded-md border px-2.5 py-2 text-[11.5px]">{routes.reason}</div>
+              ) : !routes || (routes.routes ?? []).length === 0 ? (
+                <div className="py-2 text-[11.5px] text-muted">
+                  这条隧道还没有 ingress 路由。quick 隧道只有一个随机域名，没有第二个可挂的域名；
+                  要多域名请用 named 隧道。
+                </div>
+              ) : (
+                <table className="table">
+                  <thead>
+                    <tr><th>域名</th><th>路径</th><th>回源</th><th>更新</th><th /></tr>
+                  </thead>
+                  <tbody>
+                    {(routes.routes ?? []).map((r) => (
+                      <tr key={`${r.host}${r.path}`}>
+                        <td className="font-mono text-[11px]">{r.host}</td>
+                        <td className="font-mono text-[11px]">{r.path || '/'}</td>
+                        <td className="font-mono text-[11px]">
+                          {r.service || `${r.origin_proto}://${r.origin_host}:${r.origin_port}`}
+                        </td>
+                        <td className="text-[11px] text-muted">{r.updated_at || '—'}</td>
+                        <td className="text-right">
+                          <button className="btn-ghost btn-sm tone-danger"
+                            onClick={() => run('route.remove', { name: routesTunnel, host: r.host })}>
+                            <Trash2 size={12} /> 删除
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      {/* ============================================================ 高级 / 逃生门 */}
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+          <button className="flex items-center gap-1.5 text-[12px] font-medium text-muted"
+            onClick={() => setAdvancedOpen((v) => !v)}>
+            <ShieldCheck size={14} />
+            {advancedOpen ? '收起高级 / 逃生门' : '高级 / 逃生门（原生面板、卸载）'}
+            <span className="text-[11px] text-faint">{advancedOpen ? '▾' : '▸'}</span>
+          </button>
+          <span className="text-[11px] text-faint">
+            页面上的按钮都在网页里执行；这里只放"确实要离开网页"的两件事
+          </span>
+        </div>
+        {advancedOpen && (
+          <div className="grid gap-2 px-3 pb-3 sm:grid-cols-2">
+            <div className="rounded-lg border border-line p-3">
+              <div className="text-[12px] font-medium">原生面板（逃生门）</div>
+              <div className="mt-1 text-[11.5px] leading-relaxed text-muted">
+                argo 自带的原生面板。日常不需要它 —— 上面的按钮走的是同一个 kctl 入口。
+              </div>
+              <button className="btn-outline btn-sm mt-2" onClick={() => run('panel.open')}>
+                <ExternalLink size={13} /> 打开原生面板
+              </button>
+            </div>
+            <div className="rounded-lg border border-line p-3">
+              <div className="text-[12px] font-medium">卸载 Argo</div>
+              <div className="mt-1 text-[11.5px] leading-relaxed text-muted">
+                停止隧道并删单元/代码；默认保留 /etc/argo 与状态目录（勾选 purge 才一起删）。
+              </div>
+              <button className="btn-outline btn-sm mt-2" onClick={() => run('argo.uninstall')}>
+                <Trash2 size={13} /> 卸载
+              </button>
+            </div>
+          </div>
+        )}
+      </Card>
+
+      {/* ============================================================ 自愈检查结果 */}
+      {health && (
+        <Card>
+          <CardHeader
+            title={<span className="flex items-center gap-2"><Stethoscope size={15} className="text-accent" /> 自愈检查</span>}
+            subtitle="kctl health --all：argo 自己逐条探测后给出的判断与处理建议"
+            right={<button className="btn-ghost btn-sm" onClick={() => setHealth(null)}>关闭</button>}
+          />
+          <div className="px-3 pb-3">
+            {!health.available ? (
+              <div className="tone-warn tone-panel rounded-md border px-2.5 py-2 text-[11.5px]">{health.reason}</div>
+            ) : (health.tunnels ?? []).length === 0 ? (
+              <div className="text-[11.5px] text-muted">没有可检查的隧道。</div>
+            ) : (
+              <div className="space-y-2">
+                {(health.tunnels ?? []).map((h) => (
+                  <div key={h.name} className="rounded-lg border border-line px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[12px] font-medium">{h.name}</span>
+                      <Badge tone={h.running ? 'ok' : 'warn'} dot>{h.running ? '运行中' : '已停止'}</Badge>
+                      {h.domain_changed && <Badge tone="info">域名变了</Badge>}
+                      {h.restarted && <Badge tone="info">已自动拉起</Badge>}
+                      {h.domain && <span className="font-mono text-[11px] text-muted">{h.domain}</span>}
+                    </div>
+                    {h.actions && (
+                      <div className="mt-1 text-[11.5px] leading-relaxed text-muted">建议：{h.actions}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {/* ============================================================ 日志（最近 20 条） */}
+      <Modal open={journalOpen} onClose={() => setJournalOpen(false)} title="Argo 事件日志" width="lg"
+        footer={<button className="btn-outline" onClick={() => setJournalOpen(false)}>关闭</button>}>
+        <div className="space-y-2">
+          <div className="text-[11.5px] text-muted">
+            最近 {(ov?.journal ?? []).length} 条（argo 保留最近 {String(ov?.journal_meta?.keep ?? 200)} 条）；
+            来源是 argo 自己的 journal，不是 PCC 记的。
+          </div>
+          {ov?.journal_meta?.available === false ? (
+            <div className="tone-warn tone-panel rounded-md border px-2.5 py-2 text-[11.5px]">
+              {String(ov?.journal_meta?.reason || '日志读不到')}
+            </div>
+          ) : (ov?.journal ?? []).length === 0 ? (
+            <div className="text-[11.5px] text-muted">还没有事件。</div>
+          ) : (
+            <div className="code-block max-h-[420px] overflow-auto scroll-thin px-3 py-2 text-[11.5px] leading-[1.6]">
+              {(ov?.journal ?? []).slice().reverse().map((e, i) => (
+                <div key={i} className="whitespace-pre-wrap break-all">
+                  <span className="mr-2 text-code-dim">{e.ts || '—'}</span>
+                  <span className={clsx('mr-2',
+                    e.code && /^(OK|SYNCED|STARTED|RUNNING)$/i.test(e.code)
+                      ? 'text-code-ok' : e.code ? 'text-code-err' : 'text-code-meta')}>
+                    {e.event || e.code || 'event'}
+                  </span>
+                  {e.message && <span className="text-code-ink">{e.message}</span>}
+                  {e.to && <span className="ml-1 text-code-dim">→ {e.to}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      <ActionRunner
+        open={Boolean(runner.action)}
+        onClose={() => setRunner({ action: null, values: {} })}
+        action={runner.action}
+        projectId="argo"
+        role="server"
+        hosts={hosts}
+        defaultHostId={hostId}
+        initialValues={runner.values}
+        onDispatched={(id) => setTaskId(id)}
+      />
+      <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)} onSettled={onSettled} />
+    </div>
+  )
+}

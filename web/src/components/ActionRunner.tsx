@@ -1,14 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
-import { AlertTriangle, CheckCircle2, CircleSlash, Play, Terminal, Trash2, X } from 'lucide-react'
 import {
-  api, fmtTime, type ActionDef, type Host, type ParamDef, type TaskRow,
+  AlertTriangle, CheckCircle2, CircleSlash, Play, SlidersHorizontal, Terminal, Trash2, X,
+} from 'lucide-react'
+import {
+  api, fmtTime, type ActionDef, type Host, type TaskRow,
 } from '../lib/api'
 import {
   Badge, ConfidenceBadge, Field, Help, Modal, Progress, RiskBadge,
   Toggle, useToast,
 } from './ui'
 import { AsyncButton } from './AsyncButton'
+import {
+  collectParams, PARAM_LABELS as PARAM_LABELS_BASE, splitParams, type ParamSpec,
+} from '../lib/actionParams'
 
 /* ================================================================ shared states */
 /** 任务 state → 中文/色调的**唯一**映射（`/api/tasks` 的 state 字段）。
@@ -224,6 +229,7 @@ export function TaskDrawer({ taskId, onClose, onSettled }: {
 /* ================================================================ action runner */
 export function ActionRunner({
   open, onClose, action, projectId, role, hosts, defaultHostId, onDispatched,
+  initialValues,
 }: {
   open: boolean
   onClose: () => void
@@ -233,6 +239,9 @@ export function ActionRunner({
   hosts: Host[]
   defaultHostId?: string
   onDispatched?: (taskId: string) => void
+  /** 打开时预填的参数（例：Argo 卡片上的「停止」要把这条隧道的 name 带进来）。
+   *  用 JSON 做依赖键：父组件每次渲染新建一个对象不会把用户已经改的值冲掉。 */
+  initialValues?: Record<string, unknown>
 }) {
   const { push } = useToast()
   const [hostId, setHostId] = useState(defaultHostId ?? '')
@@ -240,15 +249,20 @@ export function ActionRunner({
   const [confirmed, setConfirmed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  /** 「高级参数」是否展开：默认折叠 —— 用户日常只该看见 2 个框。 */
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const initKey = JSON.stringify(initialValues ?? {})
 
   useEffect(() => {
     if (!open) return
-    setValues({})
+    setValues(initKey && initKey !== '{}' ? JSON.parse(initKey) : {})
     setConfirmed(false)
     setErr('')
     setBusy(false)
+    setShowAdvanced(false)
     setHostId(defaultHostId ?? hosts.find((h) => h.online)?.id ?? hosts[0]?.id ?? '')
-  }, [open, action?.id, defaultHostId, hosts])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, action?.id, defaultHostId, hosts, initKey])
 
   const targetHosts = useMemo(() => {
     if (!action) return hosts
@@ -261,7 +275,9 @@ export function ActionRunner({
 
   if (!open || !action) return null
 
-  const params = Object.entries(action.params ?? {})
+  // manifest 声明的参数（advanced / show_if 由 `lib/actionParams.ts` 的统一口径算）
+  const paramSpec = (action.params ?? {}) as Record<string, ParamSpec>
+  const parts = splitParams(paramSpec, values)
   const needsConfirm = action.requires_confirm
   const capState = actionCapabilityState(action)
   /** 能不能点：host 选好、需要确认的已勾选、内核能力不缺。
@@ -278,7 +294,9 @@ export function ActionRunner({
     setBusy(true)
     setErr('')
     try {
-      const payload: Record<string, unknown> = { ...values }
+      // 默认值**照常提交**：折叠在「高级」里、或被 show_if 藏起来的参数，
+      // 它的清单默认值仍然要出现在 payload 里（契约 §1.4）。
+      const payload: Record<string, unknown> = collectParams(paramSpec, values)
       const res = await api.post<{ task_id: string; backup?: { path: string } | null }>('/api/actions', {
         host_id: hostId,
         project_id: projectId,
@@ -378,13 +396,51 @@ export function ActionRunner({
           </select>
         </Field>
 
-        {params.length > 0 && (
+        {(parts.main.length > 0 || parts.advanced.length > 0) && (
           <div className="space-y-3 rounded-lg border border-line p-3">
-            <div className="label">参数</div>
-            {params.map(([name, def]) => (
-              <ParamInput key={name} name={name} def={def}
-                value={values[name]} onChange={(v) => setValues((s) => ({ ...s, [name]: v }))} />
-            ))}
+            {parts.main.length > 0 && (
+              <>
+                <div className="label">参数</div>
+                {parts.main.map(([name, def]) => (
+                  <ParamInput key={name} name={name} def={def}
+                    value={values[name]} onChange={(v) => setValues((s) => ({ ...s, [name]: v }))} />
+                ))}
+              </>
+            )}
+            {parts.hasAdvanced && (
+              <div className={parts.main.length ? 'border-t border-line pt-3' : ''}>
+                <button type="button" className="flex w-full items-center justify-between gap-2 text-left"
+                  onClick={() => setShowAdvanced((v) => !v)}>
+                  <span className="flex items-center gap-1.5 text-[12px] font-medium text-muted">
+                    <SlidersHorizontal size={13} />
+                    {showAdvanced ? '收起高级参数' : `高级参数（${parts.advanced.length} 项，不用展开也能执行）`}
+                  </span>
+                  <span className="text-[11px] text-faint">{showAdvanced ? '▾' : '▸'}</span>
+                </button>
+                {showAdvanced && (
+                  <div className="mt-3 space-y-3">
+                    {parts.advanced.length === 0 && (
+                      <div className="text-[11.5px] text-faint">
+                        这一项此刻没有可调的参数（有些参数只在特定模式下出现）。
+                      </div>
+                    )}
+                    {parts.advanced.map(([name, def]) => (
+                      <ParamInput key={name} name={name} def={def}
+                        value={values[name]} onChange={(v) => setValues((s) => ({ ...s, [name]: v }))} />
+                    ))}
+                    <div className="text-[11px] text-faint">
+                      默认值会照常提交；折叠起来不会改变执行结果。
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+            {parts.hasHidden && showAdvanced && (
+              <div className="text-[11px] text-faint">
+                还有 {parts.hidden.map(([n]) => PARAM_LABELS[n] ?? n).join('、')} 当前不显示
+                （由其它参数的取值决定，例如 mode=named 才需要 token）。
+              </div>
+            )}
           </div>
         )}
 
@@ -476,8 +532,11 @@ export function ImpactPreview({ action }: { action: ActionDef }) {
 }
 
 /* ------------------------------------------------------------------ param widgets */
-/** 常见参数的中文名；未登记的保留原始 key（不让用户猜） */
+/** 常见参数的中文名；未登记的保留原始 key（不让用户猜）。
+ *  argo 那套（name/port/mode/token/domain/proto/timeout/host/path/node/project/service）
+ *  的标签与纯逻辑放在 `lib/actionParams.ts`，这里只补内核动作的历史词表。 */
 const PARAM_LABELS: Record<string, string> = {
+  ...PARAM_LABELS_BASE,
   protocol: '协议',
   port: '端口',
   port_start: '起始端口',
@@ -511,7 +570,7 @@ const PARAM_LABELS: Record<string, string> = {
 }
 
 function ParamInput({ name, def, value, onChange }:
-  { name: string; def: ParamDef; value: unknown; onChange: (v: unknown) => void }) {
+  { name: string; def: ParamSpec; value: unknown; onChange: (v: unknown) => void }) {
   const label = PARAM_LABELS[name] ?? name
   const rawHint = PARAM_LABELS[name] ? name : undefined
   if (def.kind === 'enum') {

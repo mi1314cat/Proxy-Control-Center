@@ -1367,7 +1367,32 @@ def probe_argo() -> CoreReport:
         rep.engine_version = str(cf.get("version"))
 
     sdata = st.get("data") if isinstance(st.get("data"), dict) else {}
+    # F-1（R3-A，2026-12-12）：**status 读不到 ≠ 隧道已停止**。
+    #
+    # 老实现无论 `status` 成没成功都往下走 `"active" if running else "inactive"`，
+    # 于是 `version` 成功、`status` 失败时 running=None → 写出
+    # `service_status="inactive"`，面板显示"已停止"，而 systemd 里单元明明是
+    # active（用户实测复现）。契约要求：只有 status 读不到时 → `state_health`
+    # 半可用 + `health_reason` 写清原因，**不许**写 inactive；上一轮的
+    # domain/last_error 也不许留着冒充这一次的读数。
+    if not st.get("ok"):
+        rep.service_status = ""           # 不知道，不是"已停止"（前端显示「未知」）
+        rep.domain = ""
+        rep.state_health = HEALTH_HALF
+        rep.health_reason = ("argo status 读不到："
+                             + str(st.get("message") or st.get("code") or "未知原因"))
+        rep.last_error = ""
+        rep.note = ("「跑没跑」看 systemd 的 "
+                    f"{rep.unit or ARGO_DEFAULT_UNIT}；隧道自身的域名/重连数这次没读出来")
+        return rep
+
     running = sdata.get("running")
+    if running is None:
+        # status 回了、但没有 running 字段（老版本 / 半截回执）：同样不编"已停止"。
+        rep.service_status = ""
+        rep.state_health = HEALTH_HALF
+        rep.health_reason = "argo status 回执里没有 running 字段，隧道状态判不了"
+        return rep
     rep.service_status = "active" if running else "inactive"
     rep.domain = str(sdata.get("domain") or "")
     err = sdata.get("last_error")

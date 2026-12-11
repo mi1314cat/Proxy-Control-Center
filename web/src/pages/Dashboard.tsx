@@ -42,17 +42,29 @@ const MANAGED = ['xray', 'mihomo', 'sing-box'] as const
 /** HY2：单协议内核（2026-12-05 解除只读后不再是"只读"，但也没有客户端订阅） */
 const SINGLE_PROTOCOL = 'hysteria2'
 
-/** 用量卡（读 /api/traffic）：有真实数据的内核显示读数，其余显示"为什么读不到"。 */
+/** 用量卡（读 /api/traffic）：有真实数据的内核显示读数，其余显示"为什么读不到"。
+ *
+ *  `scope` / `granularity` 由**内核自报**（2026-12-12 起）：整机聚合和"能看到每个节点"
+ *  是两回事，混在一行里用户会把整机数字当成某个节点的。所以有粒度就标出来。 */
 type TrafficKernel = {
-  kernel: string; supported: boolean; reason?: string
+  kernel: string; supported: boolean; reason?: string; detail?: string
   version?: string | null; upload_total?: number; download_total?: number
   memory_bytes?: number; active_connections?: number; note?: string
+  granularity?: string; scope?: string; source?: string | null
+  /** 内核有这个命令、只是没开 → 面板直接给个「开启」按钮（不用进终端） */
+  can_enable?: boolean; enable_action?: string; disable_action?: string
 }
 type TrafficResp = { kernels: TrafficKernel[]; note?: string }
 
 function TrafficCard() {
   const [rows, setRows] = useState<TrafficKernel[]>([])
   const [err, setErr] = useState('')
+  /** 正在开启读数的内核（按名字记，避免整卡一起转圈） */
+  const [busy, setBusy] = useState('')
+  const load = useCallback(async () => {
+    const d = await api.get<TrafficResp>('/api/traffic')
+    setRows(d.kernels ?? [])
+  }, [])
   useEffect(() => {
     let alive = true
     api.get<TrafficResp>('/api/traffic')
@@ -60,6 +72,25 @@ function TrafficCard() {
       .catch((e) => { if (alive) setErr(e instanceof Error ? e.message : String(e)) })
     return () => { alive = false }
   }, [])
+  /** 开一个内核的读数：走标准动作通道（任务 + 日志 + 能力门控都复用），完了重拉一次。 */
+  const enable = async (r: TrafficKernel) => {
+    if (!r.enable_action) return
+    setBusy(r.kernel)
+    setErr('')
+    try {
+      await api.post('/api/actions', {
+        host_id: 'local', project_id: r.kernel, action_id: r.enable_action,
+        role: 'server', params: {}, title: `打开 ${r.kernel} 用量读数`,
+      })
+      // 内核写完配置要重启一次才有数据，给一点时间再重拉
+      await new Promise((res) => setTimeout(res, 2500))
+      await load()
+    } catch (e) {
+      setErr(`${r.kernel}：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setBusy('')
+    }
+  }
   const ok = rows.filter((r) => r.supported)
   return (
     <Card>
@@ -77,10 +108,30 @@ function TrafficCard() {
                 <span className="text-muted">↑{fmtBytes(r.upload_total)}</span>
                 <span className="text-muted">↓{fmtBytes(r.download_total)}</span>
                 <span className="text-faint">内存 {fmtBytes(r.memory_bytes)}</span>
+                {/* 粒度由内核自报：整机数字别让用户当成单节点的 */}
+                {r.scope && (
+                  <span className="text-faint" title={r.source ? `数据源 ${r.source}` : undefined}>
+                    {r.granularity === 'per-inbound' ? '按入口' : '整机'}
+                  </span>
+                )}
                 <span className="ml-auto text-faint">活跃 {r.active_connections ?? 0}</span>
               </>
             ) : (
-              <span className="text-faint">未接入：{r.reason}</span>
+              <>
+                <span className="text-faint" title={r.detail || undefined}>
+                  未接入：{r.reason}
+                  {r.detail ? <span className="ml-1 opacity-60">（为什么？）</span> : null}
+                </span>
+                {r.can_enable && r.enable_action && (
+                  <button
+                    className="ml-auto shrink-0 rounded border border-line px-2 py-0.5 text-[11px] text-muted hover:text-ink disabled:opacity-50"
+                    disabled={busy === r.kernel}
+                    title="让内核自己把读数端点开起来（只绑 127.0.0.1）"
+                    onClick={() => void enable(r)}>
+                    {busy === r.kernel ? '正在开启…' : '开启读数'}
+                  </button>
+                )}
+              </>
             )}
           </div>
         ))}

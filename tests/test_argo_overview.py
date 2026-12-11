@@ -1,0 +1,318 @@
+"""`/api/argo/*` —— Argo 工作区的后端读数（R3-A §1.2）。
+
+这份测试钉住四件事，每条都对应一次真机踩过的坑：
+
+1. **一次取齐**：`overview` 同时给出 install / tunnels / links / journal / capabilities，
+   页面不必打五发请求（少了就会"刷新三次才对得上"）。
+2. **不撒谎**：kctl 缺失、某条子命令坏掉 → 对应那一块 `available:false` + 人话
+   `reason`，**不 500**、也不拿旧值冒充（`tunnels` 返回空列表，不是上一次的隧道）。
+3. **原样透传**：`tunnels[]` / `links[]` / `events[]` 的字段与 argo 的 JSON **逐字段
+   相同**（PCC 不重算 name/mode/domain/state/reconnects/origin）。
+4. **缓存 ≤ 5s**：页面刷新要能立刻看到真状态，`?fresh=1` 还必须能强制穿透。
+
+不碰真实 argo / 不碰 /opt/argo：全部用临时目录里的一棵假安装树（假 kctl.sh）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+
+from pcc import api_argo, readers  # noqa: E402
+from pcc.web import Router  # noqa: E402
+
+#: 假 kctl：只回单行 JSON 信封，行为由 `FAKE_ARGO_MODE` 决定。
+#:   full              ← 全部子命令正常
+#:   no-tunnels        ← `tunnels list` 坏掉，其余正常（验证"只坏一块"）
+#:   broken            ← 连 version 都跑不起来（kctl 在、装坏了）
+#:   no-status         ← `status` 坏掉（F-1：探测侧不许写 inactive）
+#:   status-no-running ← status 回了但没有 running 字段
+FAKE_KCTL = r'''#!/usr/bin/env bash
+set -uo pipefail
+MODE="${FAKE_ARGO_MODE:-full}"
+[ -n "${FAKE_ARGV_LOG:-}" ] && printf '%s\n' "$*" >>"$FAKE_ARGV_LOG"
+JSON=0; _a=()
+for a in "$@"; do if [ "$a" = "--json" ]; then JSON=1; else _a+=("$a"); fi; done
+emit(){ printf '%s\n' "$1"; }
+fail(){ printf 'fake kctl: boom\n' >&2; exit 1; }
+cmd="${_a[0]:-}"; sub="${_a[1]:-}"
+[ "$MODE" = "broken" ] && fail
+case "$cmd" in
+  version)
+    emit '{"ok":true,"code":"OK","message":"argo version","data":{"name":"argo","version":"0.2.0","schema":1,"project":"argo","unit":"argo-tunnel.service","supervisor":"systemd","cloudflared":{"installed":true,"path":"/opt/argo/bin/cloudflared","version":"cloudflared version 2026.12.0"}}}'
+    ;;
+  status)
+    [ "$MODE" = "no-status" ] && fail
+    if [ "$MODE" = "status-no-running" ]; then
+      emit '{"ok":true,"code":"OK","message":"argo status","data":{"domain":"tunnel.example.com","mode":"quick","stale":false,"reconnects":2,"uptime_s":60}}'
+    else
+      emit '{"ok":true,"code":"OK","message":"argo status","data":{"running":true,"domain":"tunnel.example.com","mode":"quick","stale":false,"reconnects":2,"uptime_s":3600}}'
+    fi
+    ;;
+  tunnels)
+    [ "$MODE" = "no-tunnels" ] && fail
+    emit '{"ok":true,"code":"OK","message":"tunnels","data":{"count":1,"default_name":"default","model":"one-tunnel-many-hostnames","tunnels":[{"name":"default","mode":"quick","domain":"tunnel.example.com","state":"running","running":true,"unit":"argo-tunnel.service","uptime_s":3600,"reconnects":2,"stale":false,"pid":123,"origin":{"port":8080,"proto":"http","host":"127.0.0.1","url":"http://127.0.0.1:8080"},"hosts":[],"routes":0}]}}'
+    ;;
+  links)
+    emit '{"ok":true,"code":"OK","message":"links","data":{"count":1,"links":[{"kind":"local-service","ref":"svc","tunnel":"default","host":"svc.example.com","path":"/","origin_port":30001,"origin":{"proto":"http","host":"127.0.0.1","url":"http://127.0.0.1:30001"},"service":"http://127.0.0.1:30001","static_dir":null,"synced_domain":null,"domain":"tunnel.example.com","updated_at":"2026-12-12T00:00:00Z"}],"path":"/var/lib/argo/links.json"}}'
+    ;;
+  journal)
+    emit '{"ok":true,"code":"OK","message":"argo journal","data":{"tunnel":"default","keep":200,"total":2,"count":2,"events":[{"ts":"2026-12-12T00:00:00Z","event":"start","code":"OK","message":"tunnel started"},{"ts":"2026-12-12T00:01:00Z","event":"reconnect","code":"OK","message":"reconnected"}]}}'
+    ;;
+  capabilities)
+    emit '{"ok":true,"code":"OK","message":"argo capabilities","data":{"supervisor":"systemd","unit_installed":true,"commands":{"tunnel.start":{"supported":true},"tunnel.route":{"supported":true},"tunnel.attach":{"supported":false,"reason":"未发现内核 kctl"}},"limits":{"tunnel_name_max":32},"notes":["临时隧道域名每次重建都可能变化"]}}'
+    ;;
+  route)
+    [ "$sub" = "list" ] || fail
+    emit '{"ok":true,"code":"OK","message":"routes","data":{"tunnel":"default","mode":"quick","count":1,"routes":[{"host":"svc.example.com","path":"/","origin_port":30001,"origin_proto":"http","origin_host":"127.0.0.1","service":"http://127.0.0.1:30001","static":false,"static_dir":null,"updated_at":"2026-12-12T00:00:00Z"}],"config":null,"ingress_managed":"remote"}}'
+    ;;
+  health)
+    emit '{"ok":true,"code":"OK","message":"argo health (all)","data":{"all":true,"count":1,"tunnels":[{"name":"default","running":true,"domain":"tunnel.example.com","domain_changed":false,"restarted":false,"actions":"无需处理"}]}}'
+    ;;
+  *) fail ;;
+esac
+exit 0
+'''
+
+
+class ArgoFake(unittest.TestCase):
+    """一棵临时 argo 安装树（假 kctl）。"""
+
+    mode = "full"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pcc-r3a-argo-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = os.path.join(self.tmp, "argo")
+        os.makedirs(self.root, exist_ok=True)
+        self.kctl = os.path.join(self.root, "kctl.sh")
+        with open(self.kctl, "w", encoding="utf-8") as fh:
+            fh.write(FAKE_KCTL)
+        os.chmod(self.kctl, 0o755)
+        self._env = {k: os.environ.get(k) for k in
+                     ("ARGO_ROOT", "ARGO_PREFIX", "FAKE_ARGO_MODE", "FAKE_ARGV_LOG")}
+
+        def restore():
+            for k, v in self._env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.addCleanup(restore)
+        os.environ["ARGO_ROOT"] = self.root
+        os.environ.pop("ARGO_PREFIX", None)
+        os.environ["FAKE_ARGO_MODE"] = self.mode
+        api_argo.reset_cache()
+
+    def set_mode(self, mode: str) -> None:
+        os.environ["FAKE_ARGO_MODE"] = mode
+        api_argo.reset_cache()
+
+    def remove_kctl(self) -> None:
+        os.remove(self.kctl)
+        api_argo.reset_cache()
+
+
+# =========================================================================== 1. overview
+class OverviewTests(ArgoFake):
+    def test_overview_returns_every_block_in_one_call(self):
+        doc = api_argo.overview()
+        self.assertTrue(doc["ok"])
+        self.assertTrue(doc["installed"])
+        for key in ("install", "tunnels", "tunnels_meta", "links", "links_meta",
+                    "journal", "journal_meta", "capabilities"):
+            self.assertIn(key, doc, key)
+        self.assertTrue(doc["install"]["available"])
+        self.assertEqual(doc["install"]["unit"], "argo-tunnel.service")
+        self.assertEqual(doc["install"]["version"], "0.2.0")
+        self.assertIn("2026.12.0", str(doc["install"]["cloudflared"]["version"]))
+        self.assertTrue(doc["tunnels_meta"]["available"])
+        self.assertTrue(doc["links_meta"]["available"])
+        self.assertTrue(doc["journal_meta"]["available"])
+        self.assertTrue(doc["capabilities"]["available"])
+
+    def test_tunnels_are_passed_through_field_by_field(self):
+        """tunnels[] 必须与 argo 的 JSON 逐字段相同（契约 §1.6-2 的机器侧一半）。"""
+        doc = api_argo.overview()
+        self.assertEqual(len(doc["tunnels"]), 1)
+        t = doc["tunnels"][0]
+        self.assertEqual(t["name"], "default")
+        self.assertEqual(t["mode"], "quick")
+        self.assertEqual(t["domain"], "tunnel.example.com")
+        self.assertEqual(t["state"], "running")
+        self.assertEqual(t["reconnects"], 2)
+        self.assertEqual(t["uptime_s"], 3600)
+        self.assertEqual(t["stale"], False)
+        self.assertEqual(t["origin"], {"port": 8080, "proto": "http",
+                                       "host": "127.0.0.1", "url": "http://127.0.0.1:8080"})
+        self.assertEqual(t["hosts"], [])
+        self.assertEqual(t["routes"], 0)
+
+    def test_links_and_journal_are_passed_through(self):
+        doc = api_argo.overview()
+        link = doc["links"][0]
+        self.assertEqual(link["kind"], "local-service")
+        self.assertEqual(link["tunnel"], "default")
+        self.assertEqual(link["host"], "svc.example.com")
+        self.assertEqual(link["origin_port"], 30001)
+        self.assertEqual([e["event"] for e in doc["journal"]], ["start", "reconnect"])
+        self.assertEqual(doc["journal_meta"]["total"], 2)
+
+    def test_journal_is_limited_to_the_recent_20(self):
+        """contract：`journal --limit 20`。limit 常量与 argv 都要对得上。"""
+        log = os.path.join(self.tmp, "argv.log")
+        os.environ["FAKE_ARGV_LOG"] = log
+        api_argo.reset_cache()
+        api_argo.overview()
+        with open(log, encoding="utf-8") as fh:
+            calls = [line.strip() for line in fh if line.strip()]
+        self.assertIn(f"journal --limit {api_argo.JOURNAL_LIMIT} --json", calls)
+        self.assertIn("tunnels list --json", calls)
+        self.assertIn("links list --json", calls)
+        self.assertIn("capabilities --json", calls)
+
+    def test_missing_kctl_is_reported_not_500(self):
+        self.remove_kctl()
+        doc = api_argo.overview()
+        self.assertTrue(doc["ok"], "接口本身不能因为没装就报错")
+        self.assertFalse(doc["installed"])
+        self.assertFalse(doc["install"]["available"])
+        self.assertIn("没有 Argo", doc["install"]["reason"])
+        self.assertEqual(doc["tunnels"], [])
+        self.assertFalse(doc["tunnels_meta"]["available"])
+        self.assertTrue(doc["tunnels_meta"]["reason"])
+        self.assertFalse(doc["links_meta"]["available"])
+        self.assertFalse(doc["capabilities"]["available"])
+
+    def test_one_broken_subcommand_only_kills_its_own_block(self):
+        """`tunnels list` 坏了，安装块 / 挂载 / 能力表仍然要如实可用。"""
+        self.set_mode("no-tunnels")
+        doc = api_argo.overview()
+        self.assertTrue(doc["install"]["available"])
+        self.assertEqual(doc["tunnels"], [])
+        self.assertFalse(doc["tunnels_meta"]["available"])
+        self.assertTrue(doc["tunnels_meta"]["reason"])
+        self.assertTrue(doc["links_meta"]["available"])
+        self.assertTrue(doc["capabilities"]["available"])
+
+    def test_broken_kctl_marks_install_unavailable_with_reason(self):
+        self.set_mode("broken")
+        doc = api_argo.overview()
+        self.assertTrue(doc["installed"])      # 文件在
+        self.assertFalse(doc["install"]["available"])
+        self.assertTrue(doc["install"]["reason"])
+
+    def test_no_stale_values_after_a_failure(self):
+        """先成功、再坏掉：第二次必须回空列表 + 原因，**不许**拿上一次的隧道冒充。"""
+        first = api_argo.overview()
+        self.assertEqual(len(first["tunnels"]), 1)
+        self.set_mode("no-tunnels")
+        second = api_argo.overview(force=True)
+        self.assertEqual(second["tunnels"], [])
+        self.assertFalse(second["tunnels_meta"]["available"])
+
+    def test_cache_is_short_and_fresh_bypasses_it(self):
+        a = api_argo.overview()
+        self.assertFalse(a["cached"])
+        self.assertLessEqual(a["cache_ttl"], 5.0, "契约：不许缓存 > 5s")
+        b = api_argo.overview()
+        self.assertTrue(b["cached"])
+        c = api_argo.overview(force=True)
+        self.assertFalse(c["cached"], "?fresh=1 必须穿透缓存")
+
+
+# =========================================================================== 2. routes / health
+class RoutesHealthTests(ArgoFake):
+    def test_routes_are_passed_through(self):
+        doc = api_argo.routes("default")
+        self.assertTrue(doc["available"])
+        self.assertEqual(doc["count"], 1)
+        r = doc["routes"][0]
+        self.assertEqual((r["host"], r["path"], r["origin_port"]), ("svc.example.com", "/", 30001))
+        self.assertEqual(doc["ingress_managed"], "remote")
+
+    def test_routes_failure_is_honest(self):
+        self.remove_kctl()
+        doc = api_argo.routes("default")
+        self.assertFalse(doc["available"])
+        self.assertEqual(doc["routes"], [])
+        self.assertTrue(doc["reason"])
+
+    def test_routes_rejects_a_bogus_name_before_touching_argo(self):
+        doc = api_argo.routes("bad name with spaces")
+        self.assertFalse(doc["available"])
+        self.assertEqual(doc["routes"], [])
+        self.assertIn("不合法", doc["reason"])
+
+    def test_health_all_passes_each_tunnel_through(self):
+        doc = api_argo.health()
+        self.assertTrue(doc["available"])
+        self.assertEqual(doc["count"], 1)
+        self.assertEqual(doc["tunnels"][0]["name"], "default")
+        self.assertEqual(doc["tunnels"][0]["actions"], "无需处理")
+
+    def test_health_failure_is_honest(self):
+        self.remove_kctl()
+        doc = api_argo.health()
+        self.assertFalse(doc["available"])
+        self.assertEqual(doc["tunnels"], [])
+        self.assertTrue(doc["reason"])
+
+
+# =========================================================================== 3. 路由注册
+class _FakeReq:
+    def __init__(self, query: dict | None = None):
+        self.query = {k: [v] for k, v in (query or {}).items()}
+
+    def q(self, name, default=None):
+        vals = self.query.get(name)
+        return vals[0] if vals else default
+
+    def q_int(self, name, default=0):
+        try:
+            return int(self.q(name, str(default)) or default)
+        except Exception:
+            return default
+
+    def q_bool(self, name, default=False):
+        v = (self.q(name) or '').lower()
+        return default if not v else v in ('1', 'true', 'yes', 'on')
+
+
+class RegistrationTests(ArgoFake):
+    def test_three_endpoints_are_registered_and_callable(self):
+        router = Router()
+        api_argo.register(router, ctx=None)          # 处理器不依赖 ctx（纯只读）
+        patterns = {(r.method, r.pattern) for r in router.routes}
+        self.assertEqual(patterns, {
+            ("GET", "/api/argo/overview"),
+            ("GET", "/api/argo/routes"),
+            ("GET", "/api/argo/health"),
+        })
+        handlers = {r.pattern: r.handler for r in router.routes}
+        ov = handlers["/api/argo/overview"](_FakeReq())
+        self.assertTrue(ov["ok"])
+        self.assertTrue(ov["installed"])
+        routes = handlers["/api/argo/routes"](_FakeReq({"name": "default"}))
+        self.assertTrue(routes["available"])
+        health = handlers["/api/argo/health"](_FakeReq())
+        self.assertTrue(health["available"])
+
+    def test_overview_handler_honours_fresh_query(self):
+        router = Router()
+        api_argo.register(router, ctx=None)
+        handler = {r.pattern: r.handler for r in router.routes}["/api/argo/overview"]
+        handler(_FakeReq())
+        self.assertTrue(handler(_FakeReq())["cached"])
+        self.assertFalse(handler(_FakeReq({"fresh": "1"}))["cached"])
+
+
+if __name__ == "__main__":
+    unittest.main()

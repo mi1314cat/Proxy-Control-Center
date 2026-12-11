@@ -1129,6 +1129,50 @@ def _core_uninstall(params, log_cb, progress_cb):
     return _run_uninstall(params, log_cb, progress_cb)
 
 
+# ---------------------------------------------------------------- 用量读数开关
+@builtin("stats.enable")
+def _stats_enable(params, log_cb, progress_cb):
+    """打开内核自己的用量读数端点（`kctl server stats enable --json`）。
+
+    为什么是一个"动作"而不是 PCC 自己写配置：配置的真源在内核（xray 要写 api/stats 片段、
+    hy2 要写 trafficStats、sing-box 要写 experimental.clash_api）。PCC 只发这一条命令，
+    写什么、绑哪个回环端口、失败怎么回滚，全由内核自己决定 —— 这也是"能力表不许撒谎"
+    的同一条原则：内核做不到就报错，PCC 不伪造成功。
+    """
+    return _stats_toggle(params, log_cb, progress_cb, "enable")
+
+
+@builtin("stats.disable")
+def _stats_disable(params, log_cb, progress_cb):
+    """关掉用量读数端点（幂等；只删内核自己写的那一段/那个文件）。"""
+    return _stats_toggle(params, log_cb, progress_cb, "disable")
+
+
+def _stats_toggle(params, log_cb, progress_cb, verb: str):
+    from . import kernelcli
+    pid = _project(params)
+    if not pid:
+        raise RuntimeError("缺少 project_id")
+    args = ["server", "stats", verb]
+    log_cb("meta", "$ kctl.sh " + " ".join(args) + " --json")
+    progress_cb(20)
+    try:
+        doc = kernelcli.call(pid, *args, timeout=180)
+    except kernelcli.CliError as exc:
+        # 内核没这个命令 / 缺依赖 → 如实报，不假装成功
+        raise RuntimeError(f"内核拒绝（{exc.code}）：{exc.message}") from None
+    log_cb("stdout", json.dumps(doc, ensure_ascii=False, default=str))
+    progress_cb(100)
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    if not doc.get("ok", True):
+        raise RuntimeError(doc.get("message") or f"内核拒绝 stats {verb}")
+    log_cb("meta", f"stats {verb} 完成：enabled={data.get('enabled')} "
+                   f"endpoint={data.get('endpoint')} 粒度={data.get('granularity')}")
+    return {"exit_code": 0, "verb": verb,
+            "enabled": data.get("enabled"), "endpoint": data.get("endpoint"),
+            "granularity": data.get("granularity"), "format": data.get("format")}
+
+
 # ---------------------------------------------------------------- 无终端建/删节点
 @builtin("node.create.machine")
 def _node_create_machine(params, log_cb, progress_cb):

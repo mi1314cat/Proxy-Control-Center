@@ -171,8 +171,21 @@
       "role": "server",
       "group": "tunnel",
       "risk": "medium",
-      "description": "kctl tunnel start：quick（临时域名，重建就变）或 named（域名稳定，需 token/creds）。启动会先停旧进程 = 一次重启，会短暂断流，所以要求确认。token 只经环境变量 ARGO_TUNNEL_TOKEN 传给 kctl，不进 argv（进程列表里看不到凭据）。能力表说 tunnel.start 不可用（如未装 cloudflared）时 argo 会如实拒绝，PCC 不伪造成功。",
+      "description": "kctl tunnel start：quick（临时域名，重建就变）或 named（域名稳定，需 token）。启动会先停旧进程 = 一次重启，会短暂断流，所以要求确认。现在默认只需要两个框：隧道名 + 端口（port 与 argo 的 --origin-port 同义）。mode/token/domain/proto/timeout 折进「高级」：quick 不需要它们，named 才展开 token/domain。非 default 的隧道必须是 named（quick 的域名是随机的，挂不了 hostname）。token 只经环境变量 ARGO_TUNNEL_TOKEN 传给 kctl，不进 argv（进程列表里看不到凭据）。能力表说 tunnel.start 不可用（如未装 cloudflared）时 argo 会如实拒绝，PCC 不伪造成功。",
       "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（同一条隧道用同名；default 就是现有那条；留空也回 default）"
+        },
+        "port": {
+          "kind": "port",
+          "default": 8080,
+          "required": true,
+          "hint": "要暴露的本机端口（argo 里 --port 与 --origin-port 同义）"
+        },
         "mode": {
           "kind": "enum",
           "values": [
@@ -180,29 +193,32 @@
             "named"
           ],
           "default": "quick",
-          "hint": "quick=临时隧道（域名每次重建都变，无可用性保证）；named=稳定域名（推荐长期使用）"
+          "advanced": true,
+          "hint": "quick=临时域名（重建就变）；named=稳定域名（需要 CF token）"
         },
         "token": {
           "kind": "string",
           "default": "",
           "maxlen": 512,
-          "hint": "named 模式的隧道 token（与 creds 二选一）；只走环境变量，不落 argv"
-        },
-        "creds": {
-          "kind": "path",
-          "default": "",
-          "hint": "named 模式的凭据 JSON 绝对路径（与 token 二选一）"
+          "advanced": true,
+          "show_if": {
+            "mode": [
+              "named"
+            ]
+          },
+          "hint": "named 隧道的 Cloudflare token（必填）；只走环境变量，不落 argv"
         },
         "domain": {
           "kind": "string",
           "default": "",
           "maxlen": 253,
+          "advanced": true,
+          "show_if": {
+            "mode": [
+              "named"
+            ]
+          },
           "hint": "named 模式绑定的域名（可选；必须是 Cloudflare 侧已配置 ingress 的域名）"
-        },
-        "port": {
-          "kind": "port",
-          "default": 8080,
-          "hint": "隧道指向的本机端口（默认 8080）"
         },
         "proto": {
           "kind": "enum",
@@ -210,13 +226,16 @@
             "http2",
             "quic"
           ],
-          "default": "http2"
+          "default": "http2",
+          "advanced": true,
+          "hint": "cloudflared 到 Cloudflare 的传输（默认 http2；quic 走 UDP）"
         },
         "timeout": {
           "kind": "int",
           "min": 10,
           "max": 600,
           "default": 45,
+          "advanced": true,
           "hint": "等 quick 隧道出域名的秒数；超时退出码 6（隧道在跑、域名未出）"
         }
       },
@@ -226,18 +245,18 @@
         "args": [
           "tunnel",
           "start",
-          "--tunnel",
-          "{mode}",
+          "--name",
+          "{name}",
           "--port",
           "{port}",
+          "--tunnel",
+          "{mode}",
           "--proto",
           "{proto}",
           "--timeout",
           "{timeout}",
           "--domain",
           "{domain}",
-          "--creds",
-          "{creds}",
           "--json"
         ],
         "env": {
@@ -258,13 +277,23 @@
       "group": "tunnel",
       "risk": "low",
       "description": "kctl tunnel stop：幂等（没在跑也算成功）。停止后公网域名立刻失效，但订阅里的上一个域名不会被 PCC 改写 —— 恢复用 tunnel.start。",
-      "params": {},
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        }
+      },
       "exec": {
         "kind": "argv",
         "program": "{_install_dir}/kctl.sh",
         "args": [
           "tunnel",
           "stop",
+          "--name",
+          "{name}",
           "--json"
         ]
       },
@@ -282,13 +311,23 @@
       "group": "tunnel",
       "risk": "medium",
       "description": "kctl tunnel restart：接管当前隧道并重新拉起（quick 隧道会换域名并自动 sync）。会短暂断流，且可能改变公网域名，所以要求确认。",
-      "params": {},
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        }
+      },
       "exec": {
         "kind": "argv",
         "program": "{_install_dir}/kctl.sh",
         "args": [
           "tunnel",
           "restart",
+          "--name",
+          "{name}",
           "--json"
         ]
       },
@@ -306,13 +345,388 @@
       "group": "tunnel",
       "risk": "medium",
       "description": "kctl tunnel sync：把当前域名原子写进 /var/lib/argo/subscription/argo-domain.json（幂等；同域名不写盘）。失败时 argo 自己回滚到上一份可用快照，不会把订阅写坏，所以不需要确认。",
-      "params": {},
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        }
+      },
       "exec": {
         "kind": "argv",
         "program": "{_install_dir}/kctl.sh",
         "args": [
           "tunnel",
           "sync",
+          "--name",
+          "{name}",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.rollback",
+      "title": "回滚域名快照",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "high",
+      "description": "kctl tunnel rollback：把域名/订阅回滚到上一份可用快照（新域名上线后客户端连不上时的逃生口）。会改变公网域名，要求确认。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "rollback",
+          "--name",
+          "{name}",
+          "--json"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.domain",
+      "title": "查看当前域名",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "low",
+      "description": "kctl tunnel domain：当前公网域名（quick 隧道会变，必须现查；argo 顺带从日志补抓）。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "domain",
+          "--name",
+          "{name}",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 120,
+      "scope": "core",
+      "supports_progress": false
+    },
+    {
+      "id": "tunnel.status",
+      "title": "查看隧道状态",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "low",
+      "description": "kctl status：运行/域名/守护/重连次数/last_error/sync 读数（只读）。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "status",
+          "--name",
+          "{name}",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 120,
+      "scope": "core",
+      "supports_progress": false
+    },
+    {
+      "id": "tunnel.journal",
+      "title": "查看隧道事件",
+      "role": "server",
+      "group": "tunnel",
+      "risk": "low",
+      "description": "kctl journal：最近 N 条事件（域名变更/重连/失败原因；保留最近 200 条）。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        },
+        "limit": {
+          "kind": "int",
+          "min": 1,
+          "max": 200,
+          "default": 20,
+          "hint": "最近多少条（argo 保留最近 200 条）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "journal",
+          "--limit",
+          "{limit}",
+          "--name",
+          "{name}",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 120,
+      "scope": "core",
+      "supports_progress": false
+    },
+    {
+      "id": "route.add",
+      "title": "新增 ingress 路由（域名 → 本机端口）",
+      "role": "server",
+      "group": "route",
+      "risk": "medium",
+      "description": "kctl route add：把「公网域名 → 本机端口」写进这条隧道的 ingress；同一 host+path 再写一次 = 覆盖（幂等）。只有 named 隧道才有意义：quick 隧道只有一个随机域名，没有第二个可挂的 hostname；纯 token 的隧道 ingress 在 Cloudflare 侧（remote），本地路由会被忽略，argo 会如实说明。PCC 不写 ingress 文件，只转述 argo 的结果。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        },
+        "host": {
+          "kind": "string",
+          "required": true,
+          "maxlen": 253,
+          "hint": "公网域名（如 app.example.com；必须是 Cloudflare 侧已接入的域名）"
+        },
+        "port": {
+          "kind": "port",
+          "default": 30001,
+          "hint": "这个域名要转到哪个本机端口（如某个内核的本地入站）"
+        },
+        "path": {
+          "kind": "string",
+          "default": "/",
+          "advanced": true,
+          "hint": "路径前缀（默认 /；必须是 / 开头）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "route",
+          "add",
+          "--name",
+          "{name}",
+          "--host",
+          "{host}",
+          "--origin-port",
+          "{port}",
+          "--path",
+          "{path}",
+          "--json"
+        ]
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "route.remove",
+      "title": "删除 ingress 路由",
+      "role": "server",
+      "group": "route",
+      "risk": "medium",
+      "description": "kctl route remove：按域名删掉一条 ingress（host 级，同一 host 下的 path 一起消失）。删的是这条隧道的本地路由表；纯 token 隧道（remote ingress）要回 Cloudflare 侧改。只有 named 隧道才有意义（quick 只有一个随机域名）。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        },
+        "host": {
+          "kind": "string",
+          "required": true,
+          "maxlen": 253,
+          "hint": "要删除的 ingress 域名"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "route",
+          "remove",
+          "--name",
+          "{name}",
+          "--host",
+          "{host}",
+          "--json"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.attach.node",
+      "title": "把内核节点挂到隧道上",
+      "role": "server",
+      "group": "attach",
+      "risk": "medium",
+      "description": "kctl tunnel attach --node … --project …：让**内核自己**把这个节点的 server/sni 改成当前 Argo 域名（Argo 不直接改内核配置，只调内核自己的 server node set-endpoint）。只有 named 隧道才有意义：quick 的域名每次重建都变，挂上去很快就失效。hysteria2 / tuic 是 UDP/QUIC，Cloudflare CDN 不转发 UDP，argo 会如实拒绝。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        },
+        "node": {
+          "kind": "string",
+          "required": true,
+          "maxlen": 64,
+          "hint": "内核里的节点名（kctl server nodes 里的名字）"
+        },
+        "project": {
+          "kind": "enum",
+          "values": [
+            "xray",
+            "mihomo",
+            "sing-box"
+          ],
+          "default": "xray",
+          "hint": "节点属于哪个内核；hysteria2 是 UDP，不能走 CDN"
+        },
+        "host": {
+          "kind": "string",
+          "default": "",
+          "maxlen": 253,
+          "advanced": true,
+          "hint": "可选：只为核对（内核节点的域名以 argo 当前域名为准）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "attach",
+          "--node",
+          "{node}",
+          "--project",
+          "{project}",
+          "--name",
+          "{name}",
+          "--host",
+          "{host}",
+          "--json"
+        ]
+      },
+      "requires_confirm": true,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 600,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "tunnel.attach.service",
+      "title": "把本机服务挂到隧道上",
+      "role": "server",
+      "group": "attach",
+      "risk": "medium",
+      "description": "kctl tunnel attach --kind local-service：把任意本机 HTTP 服务挂到这条隧道的域名下，argo 会同时补一条 ingress 路由。只有 named 隧道才有意义（quick 只有一个随机域名，挂不了第二个 hostname；argo 会如实返回 rc=3）。",
+      "params": {
+        "name": {
+          "kind": "string",
+          "default": "default",
+          "maxlen": 32,
+          "pattern": "^[A-Za-z0-9._-]{1,32}$",
+          "hint": "隧道名（卡片上的按钮会自动带上这条隧道的名字）"
+        },
+        "service": {
+          "kind": "string",
+          "required": true,
+          "maxlen": 200,
+          "hint": "本机服务地址（如 http://127.0.0.1:18080）"
+        },
+        "host": {
+          "kind": "string",
+          "required": true,
+          "maxlen": 253,
+          "hint": "这个服务对外的公网域名（必须是这条隧道可用的 hostname）"
+        },
+        "path": {
+          "kind": "string",
+          "default": "/",
+          "advanced": true,
+          "hint": "路径前缀（默认 /）"
+        }
+      },
+      "exec": {
+        "kind": "argv",
+        "program": "{_install_dir}/kctl.sh",
+        "args": [
+          "tunnel",
+          "attach",
+          "--kind",
+          "local-service",
+          "--service",
+          "{service}",
+          "--host",
+          "{host}",
+          "--name",
+          "{name}",
+          "--path",
+          "{path}",
           "--json"
         ]
       },
@@ -366,115 +780,12 @@
       "supports_progress": true
     },
     {
-      "id": "tunnel.domain",
-      "title": "查看当前域名",
-      "role": "server",
-      "group": "tunnel",
-      "risk": "low",
-      "description": "kctl tunnel domain：当前公网域名（quick 隧道会变，必须现查；argo 顺带从日志补抓）。",
-      "params": {},
-      "exec": {
-        "kind": "argv",
-        "program": "{_install_dir}/kctl.sh",
-        "args": [
-          "tunnel",
-          "domain",
-          "--json"
-        ]
-      },
-      "requires_confirm": false,
-      "requires_backup": false,
-      "confidence": "verified",
-      "timeout": 120,
-      "scope": "core",
-      "supports_progress": false
-    },
-    {
-      "id": "tunnel.status",
-      "title": "查看隧道状态",
-      "role": "server",
-      "group": "tunnel",
-      "risk": "low",
-      "description": "kctl status：运行/域名/守护/重连次数/last_error/sync 读数（只读）。",
-      "params": {},
-      "exec": {
-        "kind": "argv",
-        "program": "{_install_dir}/kctl.sh",
-        "args": [
-          "status",
-          "--json"
-        ]
-      },
-      "requires_confirm": false,
-      "requires_backup": false,
-      "confidence": "verified",
-      "timeout": 120,
-      "scope": "core",
-      "supports_progress": false
-    },
-    {
-      "id": "tunnel.journal",
-      "title": "查看隧道事件",
-      "role": "server",
-      "group": "tunnel",
-      "risk": "low",
-      "description": "kctl journal：最近 N 条事件（域名变更/重连/失败原因；保留最近 200 条）。",
-      "params": {
-        "limit": {
-          "kind": "int",
-          "min": 1,
-          "max": 200,
-          "default": 20
-        }
-      },
-      "exec": {
-        "kind": "argv",
-        "program": "{_install_dir}/kctl.sh",
-        "args": [
-          "journal",
-          "--limit",
-          "{limit}",
-          "--json"
-        ]
-      },
-      "requires_confirm": false,
-      "requires_backup": false,
-      "confidence": "verified",
-      "timeout": 120,
-      "scope": "core",
-      "supports_progress": false
-    },
-    {
-      "id": "tunnel.rollback",
-      "title": "回滚域名快照",
-      "role": "server",
-      "group": "tunnel",
-      "risk": "high",
-      "description": "kctl tunnel rollback：把域名/订阅回滚到上一份可用快照（新域名上线后客户端连不上时的逃生口）。会改变公网域名，要求确认。",
-      "params": {},
-      "exec": {
-        "kind": "argv",
-        "program": "{_install_dir}/kctl.sh",
-        "args": [
-          "tunnel",
-          "rollback",
-          "--json"
-        ]
-      },
-      "requires_confirm": true,
-      "requires_backup": false,
-      "confidence": "verified",
-      "timeout": 300,
-      "scope": "core",
-      "supports_progress": true
-    },
-    {
       "id": "panel.open",
       "title": "进入 Argo 原生面板",
       "role": "server",
       "group": "system",
       "risk": "low",
-      "description": "打开 argo 仓库自带的终端面板 panel/menu.sh（启动/停止/域名/同步/事件），与 PCC 走的是同一个 kctl 入口。",
+      "description": "打开 argo 仓库自带的终端面板 panel/menu.sh。**逃生门**：页面上的按钮都在网页里直接执行（走 /api/actions），只有这一步是进原生菜单；放在「高级」里，不占主视线。",
       "params": {},
       "exec": {
         "kind": "pty",

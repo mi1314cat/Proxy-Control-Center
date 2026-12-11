@@ -727,6 +727,46 @@
       }
     },
     {
+      "id": "core.stats.enable",
+      "title": "打开用量读数",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "low",
+      "description": "让内核自己把用量读数端点开起来（`kctl server stats enable`）：xray 写 api/stats 片段、hysteria2 写 trafficStats、sing-box 写 experimental.clash_api，都只绑 127.0.0.1。内核做不到（缺依赖/老版本）会如实报错，PCC 不伪造成功；关掉用「关闭用量读数」。",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "stats.enable"
+      },
+      "requires_capability": "server.stats",
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
+      "id": "core.stats.disable",
+      "title": "关闭用量读数",
+      "role": "server",
+      "group": "lifecycle",
+      "risk": "low",
+      "description": "把上一项开的读数端点关掉（幂等；只删内核自己写的那一段/那个文件，别的字段一个字都不动）。",
+      "params": {},
+      "exec": {
+        "kind": "builtin",
+        "name": "stats.disable"
+      },
+      "requires_capability": "server.stats",
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 300,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "node.create",
       "title": "创建 Hysteria2 节点（交互菜单）",
       "role": "server",
