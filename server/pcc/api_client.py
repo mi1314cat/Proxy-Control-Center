@@ -191,12 +191,50 @@ def register(router, ctx: Ctx) -> None:
 
     @router.delete("/api/client/subscriptions/{source_id}", auth="admin")
     def delete_source(req: Request, source_id: str):
+        """删订阅来源 —— 同时**回收它导入的节点**（RN 2026-12-11 ❌-3 / C11）。
+
+        现场：删掉临时来源后 `sources` 回到基线，但已导入的 xray 节点还在
+        （4 → 11 没回落）。所以删除动作要成对做两件事：
+
+          1. `client_sub.reclaim_source()`：按来源标记调内核自己的删除入口
+             （kctl `client remove --source-id` / 删 PCC 的 sing-box 分片）；
+             内核没有非交互回收入口时如实写 `manual` 指引，不假装删了；
+          2. 立刻按真实清点刷新节点台账，保证 `/api/nodes` 不再含这些节点。
+
+        回执给 `reclaimed:N`；`?reclaim=0`（或 body `{"reclaim": false}`）可跳过
+        回收只删来源 —— 给"这条来源的节点我想留着"的场景。
+        """
         _require_client(req)
+        src = client_sub.get_source(ctx.db, source_id)
+        if src is None:
+            raise not_found("订阅来源不存在")
+        want = (req.json(default={}) or {}).get("reclaim", None)
+        if want is None:
+            want = (req.q("reclaim") or "").strip().lower() not in ("0", "false", "no", "off")
+        reclaim: dict = {"ok": True, "count": 0, "skipped": "未要求回收"}
+        if want:
+            reclaim = client_sub.reclaim_source(ctx.db, src)
         if not client_sub.remove_source(ctx.db, source_id):
             raise not_found("订阅来源不存在")
+        # 台账刷新：内核侧删掉的节点必须立刻从列表里消失（不等 2 分钟自动清点）。
+        rescan: dict = {}
+        row = ctx.db.q1("SELECT * FROM hosts WHERE id='local'")
+        if row is not None:
+            try:
+                from .db import to_dict as _to_dict
+                from . import inventory as _inv
+                rescan = _inv.scan_host(ctx, _to_dict(row)) or {}
+            except Exception as e:               # noqa: BLE001 —— 清点失败不影响删除回执
+                rescan = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
         ctx.db.audit(req.ctx["user"]["username"], "client.subscription.remove",
-                     target=source_id, ip=req.client_ip)
-        return {"ok": True}
+                     target=source_id, ip=req.client_ip,
+                     detail={"reclaimed": int(reclaim.get("count") or 0),
+                             "reclaim": {k: v for k, v in reclaim.items()
+                                         if k in ("ok", "prefix", "manual", "reason")},
+                             "labels": src.label})
+        return {"ok": True, "reclaimed": int(reclaim.get("count") or 0),
+                "reclaim": reclaim, "nodes": rescan.get("nodes"),
+                "rescanned": bool(rescan)}
 
     @router.post("/api/client/subscriptions/{source_id}/accept-cert", auth="admin")
     def accept_cert_for(req: Request, source_id: str):

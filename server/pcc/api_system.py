@@ -1170,6 +1170,10 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
     skipped: list[dict] = []
     dispatched: list[dict] = []
     hy2_deleted = 0
+    #: 走"无任务"分支（hy2 旁路，同步直连内核 API）却真的删成功的行。
+    #: 这些行**不会**有任务终态来触发 `post_action`，必须在这里自己收尾，
+    #: 否则 DB 留下幽灵行，用户要手动 scan 才能看到少一行（A4/C11 ❌-3）。
+    synced: list[tuple[str, list[dict]]] = []
     for (host_id, project_id, role), group in grouped.items():
         act, why = _pick_node_delete(ctx, project_id, role)
         if act is None and project_id == "hysteria2":
@@ -1180,6 +1184,9 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
                 skipped.extend(hy2_out["skipped"])
                 dispatched.extend(hy2_out["dispatched"])
                 hy2_deleted += int(hy2_out["deleted"])
+                if int(hy2_out["deleted"]):
+                    synced.append((host_id, [
+                        d for d in hy2_out["dispatched"] if d.get("node_id")]))
                 continue
             # 旁路也不可用（未安装 / 旧 kctl 没有 server.node.delete）：
             # 仍然如实 409，并把旁路的原因一并说清。
@@ -1254,6 +1261,25 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
                          target=host_id, ip=req.client_ip,
                          detail={"nodes": names, "task_ids": task_ids[-len(names):],
                                  "action_id": act.id, "dispatched": dispatched})
+    # ---- 无任务分支的收尾（A4/C11 ❌-3）：任务式删除由 `post_action` 在终态后
+    # 清幽灵行 + 自动清点；hy2 旁路是**同步**直连内核 API、不建任务，所以这里必须
+    # 自己补一次同样的收尾 —— `inventory.scan_host` 会按本次真正枚举到的节点
+    # 对齐 `nodes` 表（内核侧已删的行随之消失），并广播 `inventory` 事件让前端重拉。
+    # 不做这一步，内核侧删了、DB 仍留着那一行，用户得手动 scan 才看到少一行。
+    rescan_info: dict = {}
+    for host_id, _rows in synced:
+        _h = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
+        if _h is None:
+            continue
+        from .db import to_dict as _to_dict
+        try:
+            from . import post_action as _pa
+            out = _pa.rescan(ctx, _to_dict(_h))
+            rescan_info[host_id] = {"ok": bool(out.get("ok")),
+                                    "counts": out.get("counts") or {},
+                                    "reason": out.get("reason") or ""}
+        except Exception as e:               # noqa: BLE001 —— 收尾失败不改删除结论
+            rescan_info[host_id] = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
     if not task_ids and not hy2_deleted and skipped:
         # 一条都派不出去：用 409 把"为什么"写清楚（前端据此显示人话，不建空任务）
         first = skipped[0]
@@ -1261,4 +1287,6 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
                        str(first.get("reason") or NODE_DELETE_NO_ENTRY),
                        {"skipped": skipped})
     return {"ok": True, "task_ids": task_ids, "skipped": skipped,
-            "count": len(nodes), "dispatched": dispatched}
+            "count": len(nodes), "dispatched": dispatched,
+            # 无任务分支的收尾结果（任务式分支为空 —— 那边的收尾在任务终态跑）
+            "rescan": rescan_info}

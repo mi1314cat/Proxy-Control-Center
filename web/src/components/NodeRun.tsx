@@ -109,7 +109,7 @@ interface RunKernel {
   entry?: string
   combo?: string[]
   notes?: string[]
-  state: 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped'
+  state: 'pending' | 'running' | 'succeeded' | 'degraded' | 'failed' | 'skipped'
   progress: number
   message: string
   duration: number
@@ -126,7 +126,8 @@ interface RunKernel {
 interface NodeRun {
   run_id: string
   state: string
-  summary: { ok: number; failed: number; skipped: number; total: number; text: string }
+  summary: { ok: number; failed: number; skipped: number; degraded?: number;
+    total: number; text: string }
   kernels: RunKernel[]
   notes?: string[]
   base_port?: number
@@ -729,10 +730,12 @@ export function NodeRunPanel() {
         <Card className="overflow-hidden">
           <div className={clsx('flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5',
             run.state === 'running' ? 'bg-accent-soft/20'
-              : run.summary.failed ? 'bg-danger-soft/20' : 'bg-ok-soft/30')}>
+              : run.summary.failed ? 'bg-danger-soft/20'
+                : run.summary.degraded ? 'bg-warn-soft/20' : 'bg-ok-soft/30')}>
             {run.state === 'running' ? <Spinner />
               : run.summary.failed ? <XCircle size={14} className="text-danger" />
-                : <CheckCircle2 size={14} className="text-ok" />}
+                : run.summary.degraded ? <AlertTriangle size={14} className="text-warn" />
+                  : <CheckCircle2 size={14} className="text-ok" />}
             <b className="text-ink">{run.summary.text}</b>
             {run.base_port ? (
               <span className="ml-auto text-[11px] text-muted">基础端口 {run.base_port}</span>
@@ -762,6 +765,11 @@ export function NodeRunPanel() {
                     {st === 'succeeded' && (
                       <span className="inline-flex items-center gap-1 tone-ok">
                         <CheckCircle2 size={12} /> 成功
+                      </span>
+                    )}
+                    {st === 'degraded' && (
+                      <span className="inline-flex items-center gap-1 tone-warn">
+                        <AlertTriangle size={12} /> 降级（0 新增）
                       </span>
                     )}
                     {st === 'failed' && (

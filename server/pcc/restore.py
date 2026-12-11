@@ -18,8 +18,13 @@ PCC 明明有备份、也知道落点，却没做这一步。
   2. 有备份 → 解到临时目录，**只补缺失的文件**：
      * 目标不存在 → 整棵搬过去；
      * 目标已存在 → 只补目标里没有的文件（新装的基线配置一个字都不覆盖）；
-  3. 统计恢复了多少个"节点配置片段"（排除 `00-*` / `config.yaml` 这类基线），
-     把数字 + 备份路径写进安装任务日志（要求里"自动恢复并记日志"的那条）。
+     * **`out/` 产物目录单独一条分支**：递归恢复，并把备份里的 `out/out/*`
+       摊平到目标 `out/` 顶层（撞名时保留较新/较全的一份并记日志）——
+       否则重装后 sing-box 的 `out/sb_client-*.json` 永远缺席，四合一订阅该通道
+       0 字节（RN 2026-12-11 最终验收 P0-1，见 `OUT_DIR_NAME` 的注释）；
+  3. 统计恢复了多少个"节点配置片段"（排除 `00-*` / `config.yaml` 这类基线，
+     且**不含** `out/` 里的产物文件——那里与 `config/` 是同源重复，算进来会把
+     "15 个节点/14 个配置文件"报成"45 个"），把数字 + 备份路径写进安装任务日志。
 
 安全边界：只恢复 `MANIFEST.json items` 里列过的路径（就是当初从安装目录里
 打包的那些），解包目标固定在临时目录、文件级拷贝时拒绝 `..`，不执行包里任何
@@ -175,15 +180,123 @@ def _restore_tree(src: str, dst: str) -> tuple[list[str], list[dict], int]:
     return restored, skipped, nodes
 
 
+# --------------------------------------------------------------------------- out/ 产物
+#: 内核安装目录下的**产物目录**名（客户端 outbounds / 分享 txt / mihomo client yaml）。
+#:
+#: 为什么要单独一条分支（RN 2026-12-11 最终验收 P0-1，C10/C11 同源）：
+#
+#   * 重装前备份里 `out/` 有 51 个条目，客户端产物实际上在 `out/out/sb_client-*.json`；
+#   * 老实现只把备份里的 `out/` 整棵搬回来 → 产物仍旧叠在 `out/out/` 下；
+#   * 而 `sub_content._collect_singbox()` 读的是 `out/` 顶层 → 四合一订阅
+#     `available=false count=0 bytes=0`（现场把产物拷回顶层后立刻 `count=17 bytes=7577`，
+#     与该订阅历史 `last_bytes` 完全吻合）。
+#
+# 所以恢复 `out/` 时**多走一步**：把备份里的 `out/out/*` 摊平到目标 `out/` 顶层，
+# 让"产物在顶层"这个内核自己的布局约定成立；同时顶层原有的同名文件不无脑覆盖
+# —— 两份都在时保留**较新/较全**的那一份并记日志。
+OUT_DIR_NAME = "out"
+
+
+def _file_rank(path: str) -> tuple[int, float]:
+    """(大小, mtime)：摊平撞名时判断"哪一份更全/更新"的口径。"""
+    try:
+        st = os.stat(path)
+        return int(st.st_size), float(st.st_mtime)
+    except OSError:
+        return -1, 0.0
+
+
+def _flatten_rel(rel: str) -> str:
+    """`out/out/x.json` → `x.json`；`out/out/share/x.txt` → `share/x.txt`。
+
+    只摊平**一层**（备份里那一层 `out/out`），更深的相对结构原样保留：
+    例如 `out/out/share/` 里的分享 txt 仍然落在 `out/share/`（收集器也读那里）。
+    """
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p and p != "."]
+    if parts and parts[0] == OUT_DIR_NAME:
+        parts = parts[1:]
+    return os.path.join(*parts) if parts else ""
+
+
+def _restore_out(src: str, dst: str) -> tuple[list[str], list[dict], list[dict], int]:
+    """恢复 `out/` 产物目录，并把 `out/out/*` 摊平到 `out/` 顶层。
+
+    返回 `(restored, skipped, flattened, out_files)`：
+      * `restored` —— 本次真的落盘的目标路径（绝对路径）；
+      * `skipped`  —— 没动的项 + 原因（目标已有新装文件 / 拷贝失败）；
+      * `flattened`—— 撞名取舍的记录（`{path, action, kept, dropped, why}`）；
+      * `out_files`—— 本次恢复的产物文件数（**不计入"节点配置片段"**，
+        修掉验收报告里"N=45 与实际 15 节点/14 配置文件不符"那个文案缺陷）。
+    """
+    restored: list[str] = []
+    skipped: list[dict] = []
+    flattened: list[dict] = []
+    out_files = 0
+    if not os.path.isdir(src):
+        return restored, skipped, flattened, out_files
+    written: set[str] = set()      # 本次已经写过的目标（区分"新装文件"与"备份内部撞名"）
+    for dirpath, _dirs, files in os.walk(src):
+        rel_dir = os.path.relpath(dirpath, src)
+        for name in files:
+            s = os.path.join(dirpath, name)
+            rel = _flatten_rel(os.path.join("" if rel_dir == "." else rel_dir, name))
+            if not rel:
+                continue
+            d = os.path.join(dst, rel)
+            try:
+                os.makedirs(os.path.dirname(d) or dst, mode=0o755, exist_ok=True)
+            except OSError as e:  # noqa: BLE001
+                skipped.append({"path": d, "why": f"建目录失败：{e}"})
+                continue
+            if os.path.exists(d):
+                if d not in written:
+                    # 目标里原本就有（新装自己写的产物/上一次恢复）→ 不覆盖
+                    skipped.append({"path": d, "why": "已存在（不覆盖新装文件）"})
+                    continue
+                # 备份内部两份撞名（`out/x` 与 `out/out/x`）：保留较新/较全的那份
+                cur_size, cur_mtime = _file_rank(d)
+                new_size, new_mtime = _file_rank(s)
+                keep_new = (new_size, new_mtime) > (cur_size, cur_mtime)
+                flattened.append({
+                    "path": d, "action": "replaced" if keep_new else "kept",
+                    "kept": s if keep_new else d,
+                    "dropped": d if keep_new else s,
+                    "why": (f"摊平撞名，保留较新/较全的一份（"
+                            f"{new_size}B {new_mtime:.0f} vs {cur_size}B {cur_mtime:.0f}）")})
+                if not keep_new:
+                    continue
+            try:
+                shutil.copy2(s, d)
+            except OSError as e:  # noqa: BLE001
+                skipped.append({"path": d, "why": f"拷贝失败：{e}"})
+                continue
+            written.add(d)
+            restored.append(d)
+            out_files += 1
+    return restored, skipped, flattened, out_files
+
+
+def _is_out_item(item: str) -> bool:
+    """这个备份项是不是"产物目录"（`<安装目录>/out`，不含 `out/xxx` 这种子路径）。"""
+    text = str(item or "").rstrip("/")
+    return os.path.basename(text) == OUT_DIR_NAME
+
+
 def restore_missing(project: str, role: str, *, root: str = BACKUP_ROOT,
                     log=None, max_age: float | None = None) -> dict:
     """恢复最近一份卸载备份里**缺失**的配置（幂等、不覆盖、不执行脚本）。
 
-    返回 `{found, dir, archive, restored[], skipped[], nodes, reason}`。
+    返回 `{found, dir, archive, restored[], skipped[], nodes, out_files,
+          flattened[], reason}`：
+      * `nodes`     —— 恢复的**节点配置片段**数（只数 `config/` 那类，不含 out/ 产物，
+        否则 `config/` 与 `out/` 的同源片段会被重复累加，出现"45 个节点"这种虚数）；
+      * `out_files` —— 恢复的客户端产物文件数（`out/` 分支，含从 `out/out/` 摊平上来的）；
+      * `flattened` —— 摊平撞名时的取舍记录（保留较新/较全的一份）。
     """
     say = log or (lambda _line: None)
     out: dict = {"found": False, "dir": "", "archive": "", "restored": [],
-                 "skipped": [], "nodes": 0, "reason": "", "temp": ""}
+                 "skipped": [], "nodes": 0, "out_files": 0, "flattened": [],
+                 "reason": "", "temp": ""}
     hit = find(project, role, root=root)
     if hit is None:
         out["reason"] = "没有找到该内核的卸载备份"
@@ -218,7 +331,14 @@ def restore_missing(project: str, role: str, *, root: str = BACKUP_ROOT,
         src = os.path.join(tmp, rel)
         try:
             _safe_join(tmp, rel)
-            restored, skipped, nodes = _restore_tree(src, item)
+            if _is_out_item(item) and os.path.isdir(src):
+                # out/ 产物：递归恢复 + 把备份里的 `out/out/*` 摊平到顶层
+                restored, skipped, flattened, out_files = _restore_out(src, item)
+                out["out_files"] += out_files
+                out["flattened"].extend(flattened)
+                nodes = 0        # 产物不是"节点配置片段"，不并进 nodes 计数
+            else:
+                restored, skipped, nodes = _restore_tree(src, item)
         except Exception as e:  # noqa: BLE001
             out["skipped"].append({"path": item, "why": f"{type(e).__name__}: {e}"})
             continue
@@ -229,7 +349,11 @@ def restore_missing(project: str, role: str, *, root: str = BACKUP_ROOT,
     out["temp"] = ""
     if out["restored"]:
         say(f"检测到 {out['nodes']} 个节点配置备份（{hit['dir']}），已自动恢复 "
-            f"{len(out['restored'])} 项；新装已有文件不覆盖（跳过 {len(out['skipped'])} 项）")
+            f"{len(out['restored'])} 项（其中客户端产物 {out['out_files']} 个）；"
+            f"新装已有文件不覆盖（跳过 {len(out['skipped'])} 项）")
+        if out["flattened"]:
+            say(f"out/ 产物摊平：{len(out['flattened'])} 处顶层与 out/out 撞名，"
+                "已按「较新/较全」保留一份（明细见 flattened 字段）")
     else:
         say(f"检测到卸载备份（{hit['dir']}），但没有需要补的文件"
             f"（新装已包含全部配置；跳过 {len(out['skipped'])} 项）")

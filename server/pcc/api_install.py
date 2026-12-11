@@ -101,6 +101,12 @@ def register(router, ctx: Ctx) -> None:
             port_mode    auto | fixed（fixed 时用 fixed_port）
             cert_mode    existing | self
             protocol     default（每核默认组合）| hysteria2（仅 HY2 接受）
+            force        true = 强制覆盖重建：只传各内核自己文档化的开关
+                         （sing-box `SB_BATCH_OVERWRITE=1`、mihomo `all.sh --force`）；
+                         xray/HY2 没有覆盖开关 → 如实说明，不传假参数
+
+        每核 `state`：`succeeded`（真的多出节点）/ `degraded`（0 新增：已存在的
+        节点被幂等跳过，**不算成功**）/ `failed` / `skipped`。
         """
         _require_admin(req)
         if not role_mod.is_server():

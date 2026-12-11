@@ -176,13 +176,22 @@ class ProtocolWhitelistTests(unittest.TestCase):
             ]}
         run = self.nr.NodeRun("task-x", plan, "tester")
         calls: list[str] = []
+        seen: dict[str, int] = {}
 
         def fake_exec(_self, kernel, item):
             calls.append(kernel)
             return {"ok": True, "code": 0, "stdout": "ok"}
 
+        def fake_probe(kernel, role="server"):
+            # 建完后内核真的写出了节点（P1-2 之后"0 新增"不再算成功，
+            # 所以这里要让 mihomo 真的多出一个节点，才能断言"succeeded"）
+            seen[kernel] = seen.get(kernel, 0) + 1
+            if seen[kernel] == 1:
+                return []
+            return [{"name": "pcc-mihomo", "protocol": "vmess", "port": 30002}]
+
         with mock.patch.object(self.nr.NodeRun, "_execute", fake_exec), \
-                mock.patch.object(self.nr, "probe_nodes", lambda k, role="server": []), \
+                mock.patch.object(self.nr, "probe_nodes", fake_probe), \
                 mock.patch.object(self.nr.batch, "_validate",
                                   lambda *a, **kw: {"ok": None, "detail": "test"}):
             run.run()
@@ -296,9 +305,15 @@ class RunStateMachineTests(unittest.TestCase):
         self.assertIn("pcc-xray", by["xray"]["message"])
 
     def test_gated_kernel_is_skipped_not_failed(self):
+        """被门控挡住的内核 → skipped（不是 failed）。
+
+        注意：另一边 xray 必须**真的多出节点**才算 succeeded —— 0 新增是 degraded
+        （RN 2026-12-11 P1-2），见 `DegradedOnNoNewNodesTests`。
+        """
         plan = self._plan(["xray", "mihomo"], ok_map={"mihomo": False})
         run = self.nr.NodeRun("task-2", plan, "tester")
-        self._run(run, self._patch())
+        self._run(run, self._patch(
+            nodes={"xray": [{"name": "pcc-xray", "protocol": "vless", "port": 30001}]}))
         by = {k["kernel"]: k for k in run.snapshot()["kernels"]}
         self.assertEqual(by["mihomo"]["state"], "skipped")
         self.assertIn("被门控挡住", by["mihomo"]["message"])
@@ -1111,6 +1126,160 @@ exit 0
             nodes = self.nr.probe_nodes("xray")
         self.assertEqual(len(nodes), 5, nodes)
         self.assertGreater(len(nodes), 1)
+
+
+class ForceRebuildTests(BatchDispatchTests):
+    """force（强制覆盖重建）→ 只传**内核自己文档化**的开关（RN 2026-12-11 P1-2）。
+
+    现场：已铺过节点的机器上点「一键建节点」，xray/sing-box 产出 0，日志
+    「已存在(跳过)」，而结果记成"4 内核 4 成功"。两个修法各测一半：
+      * 0 新增 → `degraded`（见 `DegradedOnNoNewNodesTests`）；
+      * 要重建 → `force=true` 把内核的覆盖开关传下去（本类）。
+    """
+
+    def _params(self, kernels, force=None):
+        p = {"kernels": kernels, "prefix": "pcc", "port_mode": "auto",
+             "fixed_port": None, "cert_mode": "self", "cert_cn": "example.com",
+             "protocol": "default"}
+        if force is not None:
+            p["force"] = force
+        return p
+
+    def _plan_for(self, kernel, force):
+        self._cache(kernel, "conf/batch.sh", "#!/bin/bash\nexit 0\n")
+        self._cache(kernel, "src/conf/all.sh", "#!/bin/bash\nexit 0\n")
+        self._kernel(kernel, {"conf/00-base.json": "{}"})
+        return self.nr.plan(self._params([kernel], force=force))
+
+    def test_singbox_force_sets_overwrite_env(self):
+        plan = self._plan_for("sing-box", True)
+        item = plan["kernels"][0]
+        self.assertTrue(item["ok"], item.get("reason"))
+        self.assertTrue(plan["force"])
+        self.assertEqual(item["env"].get("SB_BATCH_OVERWRITE"), "1")
+        self.assertTrue(item["force_supported"])
+        self.assertTrue(any("强制覆盖" in n for n in item["notes"]), item["notes"])
+
+    def test_mihomo_force_appends_flag(self):
+        plan = self._plan_for("mihomo", True)
+        item = plan["kernels"][0]
+        self.assertTrue(item["ok"], item.get("reason"))
+        self.assertIn("--force", item["argv"])
+        self.assertIn("--force", item["entry"])
+        self.assertTrue(item["force_supported"])
+
+    def test_xray_force_is_honest_not_faked(self):
+        """xray 的 `--auto` 没有覆盖开关：不许传没人认识的变量冒充"已强制"。"""
+        plan = self._plan_for("xray", True)
+        item = plan["kernels"][0]
+        self.assertTrue(item["ok"], item.get("reason"))
+        self.assertFalse(item["force_supported"])
+        self.assertNotIn("--force", item["argv"])
+        for key in item["env"]:
+            self.assertNotIn("FORCE", key.upper())
+        self.assertTrue(any("没有覆盖/重建开关" in n for n in item["notes"]),
+                        item["notes"])
+
+    def test_no_force_means_no_switch(self):
+        plan = self._plan_for("sing-box", None)
+        item = plan["kernels"][0]
+        self.assertFalse(plan["force"])
+        self.assertNotIn("SB_BATCH_OVERWRITE", item["env"])
+        self.assertFalse(item["force"])
+
+    def test_make_params_accepts_truthy_variants(self):
+        for raw in (True, 1, "1", "true", "yes", "on"):
+            self.assertTrue(self.nr.make_params({"force": raw})["force"], raw)
+        for raw in (False, 0, "", None, "0", "no"):
+            self.assertFalse(self.nr.make_params({"force": raw})["force"], raw)
+
+    def test_defaults_expose_force_and_its_support(self):
+        d = self.nr.defaults()
+        self.assertFalse(d["force"])
+        self.assertTrue(d["force_support"]["sing-box"])
+        self.assertTrue(d["force_support"]["mihomo"])
+        self.assertFalse(d["force_support"]["xray"])
+        self.assertTrue(d["force_notes"]["xray"])
+
+    def test_force_args_is_pure(self):
+        self.assertEqual(self.nr.force_args("xray", False), ({}, [], ""))
+        env, argv, note = self.nr.force_args("sing-box", True)
+        self.assertEqual(env, {"SB_BATCH_OVERWRITE": "1"})
+        self.assertEqual(argv, [])
+        self.assertTrue(note)
+        # 不返回内核的静态表对象（调用方改它不会污染下一次）
+        env["SB_BATCH_OVERWRITE"] = "0"
+        self.assertEqual(self.nr.force_args("sing-box", True)[0],
+                         {"SB_BATCH_OVERWRITE": "1"})
+
+
+class DegradedOnNoNewNodesTests(RunStateMachineTests):
+    """0 新增 ≠ 成功：已存在的节点被跳过 → degraded，汇总不算成功（P1-2）。"""
+
+    def test_zero_new_with_existing_nodes_is_degraded(self):
+        self._plan(["xray", "mihomo"])
+        existing = [{"name": "x-vless01", "protocol": "vless", "port": 30001},
+                    {"name": "x-trojan01", "protocol": "trojan", "port": 30002}]
+
+        def fake_exec(_self, kernel, item):
+            return {"ok": True, "code": 0, "stdout": "已存在(跳过): vless trojan"}
+
+        with mock.patch.object(self.nr.NodeRun, "_execute", fake_exec), \
+                mock.patch.object(self.nr, "probe_nodes",
+                                  lambda k, role="server": list(existing)), \
+                mock.patch.object(self.nr.batch, "_validate",
+                                  lambda *a, **kw: {"ok": True, "detail": ""}):
+            run = self.nr.NodeRun("task-deg", self._plan(["xray"]), "tester")
+            run.run()
+        item = run.snapshot()["kernels"][0]
+        self.assertEqual(item["state"], "degraded")
+        self.assertEqual(item["new_nodes"], [])
+        self.assertEqual(item["skipped_count"], 2)
+        self.assertIn("已存在", item["message"])
+        self.assertIn("2", item["message"])
+        # 汇总：降级单独报，**不算成功**
+        self.assertEqual(run.snapshot()["summary"]["ok"], 0)
+        self.assertEqual(run.snapshot()["summary"]["degraded"], 1)
+        self.assertIn("0 成功", run.snapshot()["summary"]["text"])
+        self.assertIn("1 降级", run.snapshot()["summary"]["text"])
+        self.assertEqual(run.snapshot()["state"], "degraded")
+
+    def test_zero_new_points_at_force_when_kernel_supports_it(self):
+        plan = self._plan(["sing-box"])
+        plan["kernels"][0]["force_supported"] = True
+        with mock.patch.object(self.nr.NodeRun, "_execute",
+                               lambda _s, k, i: {"ok": True, "code": 0, "stdout": ""}), \
+                mock.patch.object(self.nr, "probe_nodes",
+                                  lambda k, role="server": [{"name": "sb-1"}]), \
+                mock.patch.object(self.nr.batch, "_validate",
+                                  lambda *a, **kw: {"ok": True, "detail": ""}):
+            run = self.nr.NodeRun("task-force-hint", plan, "tester")
+            run.run()
+        msg = run.snapshot()["kernels"][0]["message"]
+        self.assertIn("force=true", msg)
+
+    def test_degraded_does_not_mask_a_real_failure(self):
+        plan = self._plan(["xray", "sing-box"])
+        def fake_exec(_self, kernel, item):
+            if kernel == "sing-box":
+                return {"ok": False, "code": 3, "stdout": "",
+                        "message": "sing-box 入口退出码 3"}
+            return {"ok": True, "code": 0, "stdout": ""}
+        with mock.patch.object(self.nr.NodeRun, "_execute", fake_exec), \
+                mock.patch.object(self.nr, "probe_nodes",
+                                  lambda k, role="server": [{"name": f"{k}-1"}]), \
+                mock.patch.object(self.nr.batch, "_validate",
+                                  lambda *a, **kw: {"ok": True, "detail": ""}):
+            run = self.nr.NodeRun("task-mix", plan, "tester")
+            run.run()
+        snap = run.snapshot()
+        by = {k["kernel"]: k["state"] for k in snap["kernels"]}
+        self.assertEqual(by["sing-box"], "failed")
+        self.assertEqual(by["xray"], "degraded")
+        self.assertEqual(snap["state"], "failed")     # 失败优先于降级
+        self.assertEqual(snap["summary"]["ok"], 0)
+        self.assertEqual(snap["summary"]["failed"], 1)
+        self.assertEqual(snap["summary"]["degraded"], 1)
 
 
 class MachineGateTests(unittest.TestCase):

@@ -1229,11 +1229,100 @@ def remove_via_cli(source: "Source", kernel: str) -> dict:
     prefix = (source.prefix or "").strip() or _safe_token(source)
     try:
         d = kernelcli.call(kernel, "client", "remove", "--source-id", prefix, timeout=180)
+        data = d.get("data") if isinstance(d.get("data"), dict) else {}
+        # 内核自己回报删了几个节点（xray `client remove` = subs.json 里该订阅的 nodes[]）
+        try:
+            deleted = int(data.get("nodes_deleted") or 0)
+        except (TypeError, ValueError):
+            deleted = 0
         return {"ok": True, "stage": "done", "via": "cli",
-                "message": f"经 kctl.sh 删除来源 {prefix}", "detail": d.get("data") or {}}
+                "message": f"经 kctl.sh 删除来源 {prefix}",
+                "deleted": deleted, "detail": data}
     except kernelcli.CliError as e:
         return {"ok": False, "stage": "cli", "via": "cli",
                 "message": f"{e.code}: {e.message}", "detail": e.detail}
+
+
+def _fragment_nodes(prefix: str) -> int:
+    """数 `90-pcc-<prefix>.json` 里有多少 outbounds（删之前先数，用于回执）。"""
+    conf_dir = FRAGMENT_SUPPORT.get("sing-box", "")
+    name = f"90-pcc-{prefix}.json"
+    if not conf_dir or not prefix:
+        return 0
+    try:
+        with open(os.path.join(conf_dir, name), "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    obs = doc.get("outbounds") if isinstance(doc, dict) else None
+    return len(obs) if isinstance(obs, list) else 0
+
+
+def reclaim_source(db, source: "Source") -> dict:
+    """删订阅来源时**回收它导入的节点**（RN 2026-12-11 最终验收 ❌-3 / C11）。
+
+    现场：CC 上删掉临时订阅源后，已导入的 xray 节点还在（4 → 11 没回落），
+    用户只能对着"空来源列表 + 11 个不知道哪来的节点"发呆。
+
+    口径（每条通道都走**内核自己的**入口，不猜文件布局、不手工拼配置）：
+
+      1. `cli_import_supported(k)` → `kctl.sh client remove --source-id <prefix>`：
+         内核按自己 `subs.json` 里该订阅的 `nodes[]` **精确删除**并回报
+         `nodes_deleted`（xray 就是这个形状）。
+      2. `k in FRAGMENT_SUPPORT`（sing-box）→ 先数 `90-pcc-<prefix>.json` 的
+         outbounds，再删掉这个分片（PCC 自己写的，删它就是回收）。
+      3. 内核原生 cli 导入（mihomo/xray 的 native 路径）**没有非交互回收入口**：
+         如实写进 `manual`，不假装删了。
+
+    返回 `{ok, count, prefix, kernels:{k:详单}, manual:[...]}`；
+    `count` 就是回执里给用户看的 `reclaimed:N`。台账刷新（列表里不含它们）
+    由调用方按真实清点完成 —— 见 `api_client.delete_source`。
+    """
+    prefix = (source.prefix or "").strip() or _safe_token(source)
+    out: dict = {"ok": True, "count": 0, "prefix": prefix, "kernels": {},
+                 "manual": [], "reason": ""}
+    if not prefix:
+        out["ok"] = False
+        out["reason"] = "该来源没有前缀，无法按来源回收（不知道哪些节点是它导入的）"
+        return out
+    # 只回收"这次真的同步过"的内核；从没同步过就没什么可回收的（不误删别人的节点）
+    kernels = [k for k in (source.last_kernels or []) if k in KERNELS]
+    if not kernels:
+        out["reason"] = "该来源没有同步记录（last_kernels 为空），没有可回收的节点"
+        return out
+    for k in kernels:
+        if cli_import_supported(k):
+            r = remove_via_cli(source, k)
+            out["kernels"][k] = r
+            if r.get("ok"):
+                out["count"] += int(r.get("deleted") or 0)
+            else:
+                out["manual"].append({
+                    "kernel": k, "prefix": prefix,
+                    "why": f"内核拒绝按来源删除：{r.get('message') or '未知原因'}",
+                    "hint": (f"在 {k} 的客户端入口按来源 {prefix} 删除，"
+                             f"或删掉它导入的节点文件后重启该内核")})
+            continue
+        if k in FRAGMENT_SUPPORT:
+            n = _fragment_nodes(prefix)
+            _drop_pcc_fragment(prefix)
+            out["kernels"][k] = {"ok": True, "stage": "done", "via": "fragment",
+                                 "deleted": n,
+                                 "message": f"已删 PCC 分片 90-pcc-{prefix}.json"}
+            out["count"] += n
+            continue
+        entry = {
+            "kernel": k, "prefix": prefix,
+            "why": (f"{k} 的原生 cli 导入没有非交互回收入口"
+                    "（内核只提供导入，没有按来源删除）"),
+            "hint": (f"在该内核的客户端入口删除来源 {prefix} 导入的节点，"
+                     "或直接在节点列表里删掉它们"),
+        }
+        out["kernels"][k] = {"ok": False, "stage": "manual", "via": "none",
+                             "deleted": 0, "message": entry["why"]}
+        out["manual"].append(entry)
+    out["ok"] = not out["manual"]
+    return out
 
 
 #: 只有这些内核的客户端能**原生合并**分片目录（实测确认）：

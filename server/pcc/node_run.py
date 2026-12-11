@@ -193,6 +193,13 @@ def defaults() -> dict:
         },
         "port_modes": ["auto", "fixed"],
         "cert_modes": list(CERT_MODES),
+        # 强制覆盖重建（默认关）：已铺过节点的机器上批量入口会幂等跳过整组
+        "force": False,
+        "force_support": {k: bool((FORCE_SPEC.get(k) or {}).get("supported"))
+                          for k in KERNELS},
+        "force_notes": {k: str((FORCE_SPEC.get(k) or {}).get("note")
+                               or (FORCE_SPEC.get(k) or {}).get("why") or "")
+                        for k in KERNELS},
         "note": ("默认值就是可直接跑的：4 个内核 / 前缀 pcc / 自动挑空闲端口 /"
                  + ("用已有证书" if usable else "自签")
                  + " / 每核默认组合。建完不自动启用、不自动放行端口。"),
@@ -200,6 +207,15 @@ def defaults() -> dict:
 
 
 # --------------------------------------------------------------------------- 参数校验
+def _as_bool(raw) -> bool:
+    """宽松布尔：`true/1/"1"/"yes"/"on"` 都算真（表单与 curl 两种来源都会出现）。"""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on", "y", "t")
+
+
 def resolve_protocol(kernel: str, protocol: str) -> tuple[str, str]:
     """协议白名单：返回 (生效协议, 拒绝原因)。原因非空 = 这个内核不能这么建。"""
     proto = (protocol or DEFAULT_PROTOCOL).strip().lower() or DEFAULT_PROTOCOL
@@ -305,6 +321,10 @@ def make_params(body: dict | None = None) -> dict:
         "cert_domain": (body.get("cert_domain") or "").strip(),
         # 自签时的域名/CN（目前只有 HY2 的自签接受外部域名，其它内核忽略）
         "cert_cn": (body.get("cert_cn") or "").strip()[:253],
+        # 强制覆盖重建（RN 2026-12-11 最终验收 P1-2）：已铺过节点的机器上批量入口
+        # 会**幂等跳过**整组，`new_nodes==0`。force 把各内核自己的覆盖开关传下去；
+        # 内核没有覆盖开关时如实说明，不假装能重建。
+        "force": _as_bool(body.get("force")),
     }
 
 
@@ -522,11 +542,64 @@ def machine_gate_reason(kernel: str, protocol: str = "") -> str:
         return ""
 
 
+#: 各内核**自己的**「覆盖重建」开关（force=true 时原样传下去）。
+#:
+#: 依据是内核对自身入口的文档化约定（`docs/audit/sing-box-core.md`「SB_BATCH_OVERWRITE=1
+#: wipe existing protocol configs first」、`docs/audit/mihomo--core.md`「all.sh --force
+#: removes same-protocol old nodes first，.rebuild-bak 暂存，校验失败回滚」）。
+#: 没有这个开关的内核**明确标 False** —— 不传一个没人认识的变量去冒充"强制覆盖"。
+FORCE_SPEC: dict[str, dict] = {
+    "sing-box": {
+        "supported": True,
+        "env": {"SB_BATCH_OVERWRITE": "1"},
+        "argv": [],
+        "note": ("强制覆盖：SB_BATCH_OVERWRITE=1（batch.sh 先清掉同名协议配置再重建；"
+                 "端口/凭据会重新生成，旧分享链接随之失效）"),
+    },
+    "mihomo": {
+        "supported": True,
+        "env": {},
+        "argv": ["--force"],
+        "note": ("强制覆盖：all.sh --force（先移除同协议旧节点再重建，"
+                 "旧配置暂存在 .rebuild-bak，校验失败自动回滚）"),
+    },
+    "xray": {
+        "supported": False,
+        "env": {},
+        "argv": [],
+        "why": ("xray 的非交互入口 conf/batch.sh --auto 没有覆盖/重建开关"
+                "（重建只在它的交互菜单第 3 项），PCC 不传没人认识的变量；"
+                "要重建请先在节点列表删掉旧节点，或进原生菜单选 3) 重建"),
+    },
+    "hysteria2": {
+        "supported": False,
+        "env": {},
+        "argv": [],
+        "why": ("HY2 是单节点 create：同名节点已存在时内核会直接拒绝，"
+                "没有覆盖开关；换一个前缀或端口即可新建"),
+    },
+}
+
+
+def force_args(kernel: str, force: bool) -> tuple[dict, list[str], str]:
+    """force → 该内核入口的 (env, argv 追加, 说明)。force=False 时三项都为空。
+
+    纯函数（单测直接断言）：PCC 只传**内核自己文档化过的**开关，绝不发明参数。
+    """
+    spec = FORCE_SPEC.get(kernel) or {}
+    if not force:
+        return {}, [], ""
+    if not spec.get("supported"):
+        return {}, [], str(spec.get("why") or "该内核没有覆盖重建开关")
+    return dict(spec.get("env") or {}), list(spec.get("argv") or []), str(
+        spec.get("note") or "")
+
+
 def plan(params: dict) -> dict:
     """生成每核的建节点计划（纯计算 + 只读探测，不改任何状态）。
 
-    返回 {ok, base_port, cert, kernels:[{kernel,label,ok,reason,protocol,node_name,
-          argv,env,combo,notes,next_steps_hint}], notes}
+    返回 {ok, base_port, cert, force, kernels:[{kernel,label,ok,reason,protocol,
+          node_name,argv,env,combo,notes,next_steps_hint}], notes}
     """
     kernels = list(params["kernels"])
     cert = _pick_cert(params)
@@ -562,7 +635,9 @@ def plan(params: dict) -> dict:
            "cert_domain": ((cert or {}).get("cert_domain") or (cert or {}).get("domain")
                            or ""),
            "cert_cn": (params.get("cert_cn") or "") if params.get("cert_mode") == "self" else "",
-           "cert_mode": params.get("cert_mode")}
+           "cert_mode": params.get("cert_mode"),
+           # 强制覆盖重建：快照里带上，前端/日志能看出这次是"重建"还是"新建"
+           "force": bool(params.get("force"))}
     if not dp.ok:
         out["reason"] = dp.reason or "没有可执行的内核"
         early = []
@@ -692,13 +767,24 @@ def plan(params: dict) -> dict:
                 knotes.append("读不到内核 manifest：跳过批量动作声明检查"
                               "（入口脚本存在与否仍然照查）")
             entry = " ".join([os.path.basename(kp.script or "")] + argv[1:])
+        # 强制覆盖（force）：只把该内核自己文档化的开关传下去（见 FORCE_SPEC）。
+        fenv, fargv, fnote = force_args(kp.kernel, bool(params.get("force")))
+        if fnote:
+            knotes.append(fnote)
+        env = dict(kp.env)
+        env.update(fenv)
+        argv = list(argv) + list(fargv)
+        if fargv:
+            entry = entry + " " + " ".join(fargv)
         out["kernels"].append({
             "kernel": kp.kernel, "label": KERNEL_LABEL.get(kp.kernel, kp.kernel),
             "ok": True, "available": True, "reason": "", "gate": kp.gate or {},
             "protocol": proto, "node_name": name,
             "port_start": kp.port_start, "port_end": kp.port_end,
             "dispatch": mode, "entry": entry, "combo": combo,
-            "argv": argv, "env": dict(kp.env),
+            "argv": argv, "env": env,
+            "force": bool(params.get("force")),
+            "force_supported": bool((FORCE_SPEC.get(kp.kernel) or {}).get("supported")),
             "machine_call": machine_call,
             "batch_script": "" if mode == "machine" else (kp.script or ""),
             # 与 `batch.execute()` 同一口径：cwd 是脚本所在目录（脚本自己用
@@ -762,6 +848,8 @@ class NodeRun:
                 **item, "state": "pending", "progress": 0, "message": "",
                 "nodes": [], "new_nodes": [], "duration": 0.0, "exit_code": None,
                 "stdout_tail": "", "log_lines": 0, "validation": {},
+                # 已存在而被跳过的节点（0 新增时 message 与这里都要说清，P1-2）
+                "skipped_nodes": [], "skipped_count": 0,
                 "next_steps": [],
             }
 
@@ -802,17 +890,22 @@ class NodeRun:
         ok = sum(1 for k in self.kernels.values() if k["state"] == "succeeded")
         failed = sum(1 for k in self.kernels.values() if k["state"] == "failed")
         skipped = sum(1 for k in self.kernels.values() if k["state"] == "skipped")
+        degraded = sum(1 for k in self.kernels.values() if k["state"] == "degraded")
         total = len(self.kernels)
         if self.state == "running":
             text = f"正在为 {total} 个内核建节点（成功 {ok} / 失败 {failed}）"
         else:
+            # ★ 只有真的新建了节点的内核才叫"成功"：`new_nodes==0` 的内核是**降级**
+            #   （已存在被跳过），单独报，不并进成功数（RN 2026-12-11 P1-2）。
             text = f"{total} 个内核：{ok} 成功"
+            if degraded:
+                text += f" {degraded} 降级（0 新增）"
             if failed:
                 text += f" {failed} 失败"
             if skipped:
                 text += f" {skipped} 跳过"
-        return {"ok": ok, "failed": failed, "skipped": skipped, "total": total,
-                "text": text}
+        return {"ok": ok, "failed": failed, "skipped": skipped,
+                "degraded": degraded, "total": total, "text": text}
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -854,6 +947,9 @@ class NodeRun:
             with self.lock:
                 if any(v["state"] == "failed" for v in self.kernels.values()):
                     self.state = "failed"
+                elif any(v["state"] == "degraded" for v in self.kernels.values()):
+                    # 有内核 0 新增（已存在被跳过）：整轮**不算成功**（P1-2）
+                    self.state = "degraded"
         except Exception as e:  # noqa: BLE001
             self.state = "failed"
             for kernel in self.kernels:
@@ -938,7 +1034,6 @@ class NodeRun:
         new_nodes = [n for n in after
                      if f"{n.get('name')}|{n.get('port')}|{n.get('protocol')}" in new_keys]
         if not new_nodes:
-            # 内核没生成新节点（可能整组已经存在）：如实说"没有新增"，不编造
             new_nodes = []
         self.set_state(kernel, nodes=after, new_nodes=new_nodes)
         steps = _next_steps(kernel, new_nodes or after, item)
@@ -988,7 +1083,37 @@ class NodeRun:
                     self.add_log(kernel, msg, stream="stderr")
                     return
         else:
-            msg = ("执行完成（内核没有新增节点：可能整组已存在，见日志与节点列表）")
+            # 内核没有新增节点（整组已存在 = 幂等跳过）。
+            #
+            # RN 2026-12-11 最终验收 P1-2：这里原来记 `succeeded`，于是已铺过节点的
+            # 机器上"一键建节点"显示"4 内核 4 成功"，实际 xray/sing-box 产出 0 ——
+            # 用户会以为建成了。现在按**降级**如实记：不算成功、message 说清跳过了
+            # 多少个已存在的节点、以及怎么才能真的重建。
+            existing = [str(n.get("name") or "") for n in after if str(n.get("name") or "")]
+            skipped_n = len(existing)
+            force_on = bool(item.get("force"))
+            force_ok = bool(item.get("force_supported"))
+            if skipped_n:
+                msg = (f"没有新增节点：已存在的 {skipped_n} 个节点被跳过"
+                       f"（内核按幂等跳过整组，本次 0 新建）")
+            else:
+                msg = ("没有新增节点：内核入口执行完成但清点不到任何节点"
+                       "（可能在等交互输入或写入被校验回滚，见日志）")
+            if force_on and force_ok:
+                msg += "；已要求强制覆盖，但内核仍没有产出新节点（见日志）"
+            elif force_on and not force_ok:
+                msg += "；本内核没有覆盖重建开关（force 未生效），见 notes"
+            elif force_ok:
+                msg += "；如需重建请用强制覆盖（force=true）"
+            else:
+                msg += "；本内核没有覆盖重建开关：如需重建请先在节点列表删掉旧节点"
+            self.set_state(kernel, state="degraded", progress=100, message=msg,
+                           skipped_nodes=existing[:50], skipped_count=skipped_n,
+                           duration=round(time.time() - t0, 1))
+            if existing:
+                self.add_log(kernel, "已存在(跳过)：" + "、".join(existing[:20]), stream="meta")
+            self.add_log(kernel, msg, stream="meta")
+            return
         self.set_state(kernel, state="succeeded", progress=100, message=msg,
                        duration=round(time.time() - t0, 1))
         self.add_log(kernel, msg, stream="meta")

@@ -1225,5 +1225,58 @@ def _node_delete_machine(params, log_cb, progress_cb):
         name = alt
     progress_cb(100)
     if not doc.get("ok"):
-        raise RuntimeError(doc.get("message") or "内核拒绝删除")
+        msg = str(doc.get("message") or "内核拒绝删除")
+        raise RuntimeError(msg + _remove_failure_hint(pid, name, msg))
     return {"exit_code": 0, "name": name, "data": doc.get("data")}
+
+
+#: mihomo 的 kctl 把片段名 `-NN` 里的编号**带前导零**交给面板脚本（`idx="08"`），
+#: 而面板里是 `printf "%02d" 08` —— bash 把 `08` 当非法八进制，算出的文件名是
+#: `vless-00.yaml`，于是"编号不存在"、删除根本没发生（面板仍退出 0）。
+#: RN 2026-12-11 现场实证（清理 +17 测试节点时）：
+#:   * `kctl.sh server node remove --name "🇺🇸 M-VLESS08-CDN-WS"` → INTERNAL
+#:     「删除未生效: vless-08.yaml 仍在（面板退出码 0）」；
+#:   * 同一台机 `printf '3\n8\n\n0\n' | bash src/conf/VLESS.sh`（编号写 8）→ 删成功。
+#: vendor/kctl 是原样复制的发布产物（`scripts/sync_vendor_kctl.sh`），不在本仓改；
+#: 这里只把失败翻成**可执行**的指引，别让用户对着 INTERNAL 发呆。
+#: 片段前缀 → 单协议面板脚本名（与 vendor/kctl/mihomo/kctl.sh `_m_node_del_script` 同源）。
+_MIHOMO_PANEL_SCRIPT = {
+    "reality": "Reality.sh", "trojan": "Trojan.sh", "vless": "VLESS.sh",
+    "hysteria2": "hysteria2.sh", "tuicv5": "TUIC.sh", "anytls": "AnyTLS.sh",
+    "snell": "Snell.sh", "mieru": "Mieru.sh", "sudoku": "Sudoku.sh",
+}
+_NN_RE = re.compile(r"^(.*?)-([0-9]{2})$")
+
+
+def _remove_failure_hint(pid: str, name: str, msg: str) -> str:
+    """删节点失败的补充指引（只在**能确定**原因时追加，不改变失败结论）。
+
+    命中条件（缺一不可）：mihomo + 内核说"删除未生效/编号不存在" + 片段编号带
+    前导零且含 8/9（bash 的八进制只认 0-7，所以只有这类编号会炸；`-01`…`-07`、
+    `-10`… 都正常）。
+    """
+    text = str(msg or "")
+    if pid != "mihomo":
+        return ""
+    if "删除未生效" not in text and "编号不存在" not in text:
+        return ""
+    base = os.path.splitext(os.path.basename(str(name or "")))[0]
+    hit = _NN_RE.match(base)
+    if not hit:
+        return ""
+    proto, num = hit.group(1), hit.group(2)
+    if not num.startswith("0") or not any(ch in "89" for ch in num):
+        return ""
+    script = _MIHOMO_PANEL_SCRIPT.get(proto)
+    if not script:
+        return ""
+    plain = str(int(num))
+    return (f"；已知原因：该片段编号带前导零（{num}），vendor/kctl 把 idx 原样交给"
+            f"面板脚本，bash 的 printf 按八进制解析失败（{num} 含 8/9，非法八进制），"
+            f"删除没有执行。临时办法：在原生面板里删同一项——`cd /root/catmi/mihomo && "
+            f"printf '3\\n{plain}\\n\\n0\\n' | SRV_ROOT=/root/catmi/mihomo "
+            f"bash src/conf/{script}`（编号写 {plain}，不要写 {num}）")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    pass

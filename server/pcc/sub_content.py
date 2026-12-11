@@ -100,6 +100,45 @@ def _glob_sorted(pattern: str) -> list[str]:
     return sorted(p for p in glob.glob(pattern) if os.path.isfile(p))
 
 
+def _out_dirs(d: str) -> list[str]:
+    """该内核安装目录下**产物目录**的候选，按优先级排列。
+
+    为什么不止一个（RN 2026-12-11 最终验收 P0-1 的根因）：
+    内核把客户端产物写在 `<安装目录>/out/`，但卸载备份/恢复链路会把备份里的
+    `out/` 整棵搬回来，于是叠出一层 `<安装目录>/out/out/`（实测：51 个条目里
+    `out/out/sb_client-*.json` 就是全部 sing-box 客户端 outbounds）。
+    只读顶层 `out/` 的收集器会看到 0 字节 → 四合一订阅该通道 `available=false`。
+
+    这里的口径：**两个层级都读**，顶层优先（新装/内核自己写的产物在顶层）。
+    不存在的目录不返回，调用方拿到的永远是可以直接 glob 的真实目录。
+    """
+    base = os.path.join(d, "out")
+    dirs = [base] if os.path.isdir(base) else []
+    nested = os.path.join(base, "out")
+    if os.path.isdir(nested):
+        dirs.append(nested)
+    return dirs
+
+
+def _glob_out(d: str, *patterns: str) -> list[str]:
+    """在 `out/` 与 `out/out/` 两级里按同一组 pattern glob，去重保序。
+
+    去重按**真实路径**（`realpath`）：同一份产物不会因为布局层级被算两次，
+    也不会把两级的同名文件当成两个节点（节点本身仍由各自的 name/tag 去重）。
+    """
+    found: list[str] = []
+    seen: set[str] = set()
+    for base in _out_dirs(d):
+        for pat in patterns:
+            for path in _glob_sorted(os.path.join(base, pat)):
+                key = os.path.realpath(path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(path)
+    return found
+
+
 def _fingerprint(paths: list[str]) -> float:
     """用 (路径, mtime, size) 组合出一个廉价指纹，用于判断产物是否变化。"""
     acc = 0.0
@@ -288,14 +327,15 @@ def _xray_yaml_proxies(d: str) -> tuple[list[tuple[str, dict]], list[str]]:
 
     只看 `out/*.yaml`（`out/<tag>.yaml` 由原项目 products/to_mihomo 写出）；
     跳过分享模板 `*_subscribe.yaml`（`- name:` 是空值、还混着 URI 行）。
+
+    ★ `out/` 与 `out/out/` 两级都读（见 `_out_dirs`）：重装恢复可能把产物叠进
+      嵌套一层，只读顶层会让 xray 通道凭空少节点。
     """
-    out_dir = os.path.join(d, "out")
     if _yaml is None:
         return [], []
     items: list[tuple[str, dict]] = []
     used: list[str] = []
-    for f in (_glob_sorted(os.path.join(out_dir, "*.yaml"))
-              + _glob_sorted(os.path.join(out_dir, "*_client-*.yaml"))):
+    for f in _glob_out(d, "*.yaml", "*_client-*.yaml"):
         base = os.path.basename(f).lower()
         if "subscribe" in base:
             continue
@@ -332,8 +372,7 @@ def _collect_xray() -> dict:
     d = _root_for("xray")
     if not d:
         return _unavailable("xray", "未找到 Xray 安装目录")
-    files = (_glob_sorted(os.path.join(d, "out", "*share*.txt"))
-             + _glob_sorted(os.path.join(d, "out", "share", "*.txt")))
+    files = (_glob_out(d, "*share*.txt", os.path.join("share", "*.txt")))
     uris: list[str] = []
     seen: set[str] = set()
     seen_names: set[str] = set()
@@ -408,7 +447,6 @@ def _collect_mihomo() -> dict:
     d = _root_for("mihomo")
     if not d:
         return _unavailable("mihomo", "未找到 Mihomo 安装目录")
-    out_dir = os.path.join(d, "out")
 
     def _is_usable(path: str) -> bool:
         base = os.path.basename(path)
@@ -430,9 +468,9 @@ def _collect_mihomo() -> dict:
             return False
         return True
 
-    files = [f for f in _glob_sorted(os.path.join(out_dir, "*_client-*.yaml")) if _is_usable(f)]
+    files = [f for f in _glob_out(d, "*_client-*.yaml") if _is_usable(f)]
     if not files:
-        files = [f for f in _glob_sorted(os.path.join(out_dir, "*.yaml")) if _is_usable(f)]
+        files = [f for f in _glob_out(d, "*.yaml") if _is_usable(f)]
 
     entries: list[str] = []
     used: list[str] = []
@@ -465,7 +503,7 @@ def _collect_mihomo() -> dict:
             used.append(f)
 
     if not entries:
-        return _unavailable("mihomo", f"{out_dir} 下没有找到可用的 client 配置片段")
+        return _unavailable("mihomo", f"{d}/out（含 out/out）下没有找到可用的 client 配置片段")
     count = sum(1 for e in entries if e.strip().startswith("- name:"))
     return _ok("mihomo", "mihomo-proxies-yaml",
                "proxies:\n" + "\n".join(entries) + "\n", count or len(entries), used)
@@ -476,9 +514,10 @@ def _collect_singbox() -> dict:
     d = _root_for("sing-box")
     if not d:
         return _unavailable("sing-box", "未找到 Sing-box 安装目录")
-    out = os.path.join(d, "out")
-    all_json = os.path.join(out, "sb_client-all.json")
-    if os.path.isfile(all_json):
+    # ★ `out/` 与 `out/out/` 两级都读（见 `_out_dirs`）：RN 2026-12-11 最终验收
+    #   现场就是"备份里 out/ 有 51 个条目，产物其实在 out/out/sb_client-*.json"，
+    #   只读顶层 → 该通道 0 字节。两级都读之后同类布局不再造成空白通道。
+    for all_json in _glob_out(d, "sb_client-all.json"):
         content = _read(all_json)
         try:
             n = len((json.loads(content) or {}).get("outbounds") or [])
@@ -486,7 +525,7 @@ def _collect_singbox() -> dict:
             n = 0
         if content and n:
             return _ok("sing-box", "sing-box-outbounds-json", content, n, [all_json])
-    files = _glob_sorted(os.path.join(out, "sb_client-*.json"))
+    files = _glob_out(d, "sb_client-*.json")
     merged: list[dict] = []
     seen: set[str] = set()
     used: list[str] = []
@@ -509,7 +548,7 @@ def _collect_singbox() -> dict:
                 seen.add(tag)
             merged.append(ob)
     if not merged:
-        return _unavailable("sing-box", f"{out} 下没有找到客户端 outbounds 产物")
+        return _unavailable("sing-box", f"{d}/out（含 out/out）下没有找到客户端 outbounds 产物")
     content = json.dumps({"outbounds": merged}, ensure_ascii=False, indent=2) + "\n"
     return _ok("sing-box", "sing-box-outbounds-json", content, len(merged), used)
 
@@ -639,10 +678,7 @@ def _agg_files_for(kernel: str) -> list[str]:
     d = _root_for(kernel)
     if not d:
         return []
-    out = os.path.join(d, "out")
-    found: list[str] = []
-    for pat in _AGG_PATTERNS:
-        found += _glob_sorted(os.path.join(out, pat))
+    found: list[str] = _glob_out(d, *_AGG_PATTERNS)
     res: list[str] = []
     seen: set[str] = set()
     for f in found:
