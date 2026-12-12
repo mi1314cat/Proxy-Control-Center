@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Activity, AlertTriangle, ArrowDown, ArrowUp, Boxes, ChevronRight, Cloud, Cpu,
+  Activity, AlertTriangle, ArrowDown, ArrowUp, Boxes, ChevronRight, Cloud, Cpu, Globe,
   HardDrive, Link2, MemoryStick, RefreshCw, Rocket, Share2, Timer, TerminalSquare,
 } from 'lucide-react'
 import {
@@ -159,6 +159,110 @@ function CategoryStat({ category, label, icon, total, installed, running, to }:
   return (
     <Link to={to} className="block" title={`${label}：${sub}`}>
       <StatCard label={label} icon={icon} value={total} sub={sub} />
+    </Link>
+  )
+}
+
+/** 伪装页（landing）首页卡：一张卡说清「运行中 · 端口 · 页面数 · 累计请求 · 与 Argo 回源是否对齐」。
+ *
+ *  为什么单独一张卡（用户原话）："它应该也有一个，在首页应该也有一个显示……
+ *  我希望它也有状态、端口，里面其实是有一些伪装网页的"。
+ *  数据源两条、彼此不牵连：
+ *    * `/api/landing/status` —— PCC 自己的单例静态服务（不是内核、没有 kctl）；
+ *    * `/api/argo/overview` 的 `origin_check` —— Argo 回源口 vs 伪装页端口；
+ *      它读不到时只在「对齐」那一格写"未知"，不把整张卡弄成错误。
+ *  指向专属工作区 `/services/landing`（不是设置页那一行）。 */
+interface LandingDashStatus {
+  running: boolean; bind: string; port: number; requested: number
+  page_count: number; requests_total: number; fallback_used: boolean
+  port_source: 'settings' | 'fallback' | 'ephemeral'; reason?: string
+  last_error: string
+}
+interface ArgoOriginCheckLite {
+  origin_port: number | null; listening: boolean; landing_running: boolean
+  landing_port: number | null; mismatch: boolean; note: string
+}
+
+function LandingDashCard() {
+  const [st, setSt] = useState<LandingDashStatus | null>(null)
+  const [oc, setOc] = useState<ArgoOriginCheckLite | null>(null)
+  const [err, setErr] = useState('')
+  const [ocErr, setOcErr] = useState('')
+  useEffect(() => {
+    let alive = true
+    api.get<LandingDashStatus>('/api/landing/status')
+      .then((d) => { if (alive) { setSt(d); setErr('') } })
+      .catch((e) => { if (alive) setErr(e instanceof Error ? e.message : String(e)) })
+    api.get<{ origin_check?: ArgoOriginCheckLite }>('/api/argo/overview')
+      .then((d) => { if (alive) { setOc(d.origin_check ?? null); setOcErr('') } })
+      .catch((e) => { if (alive) { setOc(null); setOcErr(e instanceof Error ? e.message : String(e)) } })
+    return () => { alive = false }
+  }, [])
+
+  const aligned = oc ? (!oc.mismatch && oc.listening) : null
+  return (
+    <Link to="/services/landing" className="block" title="伪装页：本地静态伪装页服务（单例，只听 127.0.0.1）">
+      <div className="card card-hover flex flex-col gap-2 p-4 transition-colors">
+        <div className="flex items-start gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-elevated text-muted">
+            <Globe size={15} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-[13px] font-semibold">伪装页</span>
+              {st ? (
+                <Badge tone={st.running ? 'ok' : 'neutral'} dot>
+                  {st.running ? '运行中' : '未启动'}
+                </Badge>
+              ) : (
+                <Badge tone="neutral" dot>{err ? '读不到' : '读取中…'}</Badge>
+              )}
+              {aligned === true && <Badge tone="ok" dot>与 Argo 对齐</Badge>}
+              {aligned === false && <Badge tone="warn" dot>与 Argo 错位</Badge>}
+              {st?.fallback_used && <Badge tone="warn">端口已回避</Badge>}
+            </div>
+            <div data-keep className="mt-0.5 truncate font-mono text-[10.5px] text-faint">
+              {err ? `读取失败：${err}` : (st ? (st.running ? st.bind : (st.reason || `未启动（首选端口 ${st.requested}）`)) : '正在读取…')}
+            </div>
+          </div>
+          <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-accent-ink">
+            工作区 <ChevronRight size={13} />
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 text-[11px] sm:grid-cols-4">
+          <div>
+            <div className="text-faint">端口</div>
+            <div className="font-mono">{st ? st.port : '—'}</div>
+          </div>
+          <div>
+            <div className="text-faint">页面数</div>
+            <div>{st ? st.page_count : '—'}</div>
+          </div>
+          <div>
+            <div className="text-faint">累计请求</div>
+            <div>{st ? st.requests_total : '—'}</div>
+          </div>
+          <div>
+            <div className="text-faint">与 Argo 回源</div>
+            <div className={clsx(aligned === false && 'text-warn', aligned === true && 'text-ok')}>
+              {aligned === true ? `已对齐 ${oc?.origin_port}`
+                : aligned === false ? `错位（回源 ${oc?.origin_port}）`
+                  : (ocErr ? '未知（读不到 Argo）' : '读取中…')}
+            </div>
+          </div>
+        </div>
+        {oc?.mismatch && oc.note && (
+          <div className="rounded-md border border-warn/25 bg-warn-soft px-2 py-1 text-[10.5px] leading-relaxed text-warn">
+            <AlertTriangle size={11} className="mr-1 inline" />
+            {oc.note}（去工作区点「把伪装页换到 {oc.origin_port}」或给域名重挂 Argo 回源）
+          </div>
+        )}
+        {st?.last_error && (
+          <div className="truncate text-[10.5px] text-danger" title={st.last_error}>
+            最近一次错误：{st.last_error}
+          </div>
+        )}
+      </div>
     </Link>
   )
 }
@@ -332,6 +436,9 @@ export default function Dashboard() {
               running={counts.tunnel.running} to="/cores#tunnel" />
           )}
         </div>
+
+        {/* 伪装页：PCC 自己的单例静态服务，单独一张卡（不属于内核/共享服务/隧道任一分类） */}
+        {isServer && <LandingDashCard />}
 
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {MANAGED.map((k) => (

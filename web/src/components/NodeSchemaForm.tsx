@@ -6,9 +6,10 @@ import { notifyNodesChanged } from '../lib/nodesChanged'
 import { Field, Help, Spinner, useToast } from './ui'
 import {
   applyPreset, fieldLabel, isRangePort, isRequired, issuesByField, jsonFieldIssue,
-  localValidate, presetsOf, toParams, toText, initialValues, visibleGroups,
-  type FieldIssue, type FormValues, type NodeSchemaDoc, type NodeSchemaField,
-  type NodeSchemaPreset,
+  localValidate, presetsOf, toParams, toText, initialValues, visibleGroups, bootForm,
+  applyCertSelection, certFieldRole, certOptionLabel,
+  type CertEntry, type FieldIssue, type FormValues, type NodeSchemaDoc,
+  type NodeSchemaField, type NodeSchemaPreset,
 } from '../lib/nodeSchema'
 
 /** 自定义建节点：按**内核自报的字段表**画一张动态表单。
@@ -27,6 +28,12 @@ import {
  *
  *  预设是"字段集的一个子集"：点一下只预填，不提交（用户能继续改）。
  *
+ *  **证书选择器**（R4-B）：`type=path` 且名字是证书/私钥的字段（`cert`/`key`/
+ *  `cert_file`/`key_file`）渲染成"选证书 → 自动填路径 + 自动填域名"，
+ *  下拉的候选来自 `GET /api/hosts/local/certs`（`certs` 表，PCC 只存路径与域名，
+ *  **从不把证书/私钥内容读给前端**）。仍然保留下面那个文本框 → 手输路径永远可用
+ *  （机器上可能有没被扫描到的证书）；清单读不到就整块降级成原来的文本框 + 一句原因。
+ *
  *  另外有一个**可选**开关：「创建后挂到 Argo 隧道」。默认关，勾了才带
  *  `attach_argo`；Argo 没装时开关是灰的（只说明原因，不报错、不换页面）。
  *  资格由后端硬判（Reality / 裸 TCP / UDP / ENC 挂不上 CDN），前端不复制白名单。
@@ -37,6 +44,17 @@ export interface ArgoAttachResult {
   ok: boolean
   host: string
   reason?: string
+}
+
+/** 证书清单的取数口（`certs` 表；只回路径与域名，不回证书内容）。 */
+const CERTS_API = '/api/hosts/local/certs'
+
+/** 证书选择器传给孩子控件的那一份（`Row` 不自己取数，取数只在表单这一层）。 */
+interface CertPicker {
+  certs: CertEntry[]
+  certError: string
+  picked: string
+  onPick: (certPath: string) => void
 }
 
 /** 隧道只读全景里我们用到的几项（`GET /api/tunnel/status`）。 */
@@ -72,15 +90,21 @@ export interface NodeCreateResult {
   argo?: ArgoAttachResult
 }
 
-export function NodeSchemaForm({ project, proto, schema, onCreated }: {
+export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPreset = false }: {
   project: string
   proto: string
   schema: NodeSchemaDoc
   onCreated?: (res: NodeCreateResult) => void
+  /** 打开就把**内核给的第一个预置档**应用上并点亮那个按钮（默认 false = 老行为）。
+   *
+   *  「一键部署 → 自定义」**不传**（保持原样）；「添加节点 → 自定义」传 true，
+   *  用户一眼看到"我现在是哪一档、它为什么值得选"。
+   *  底座仍然是 `initialValues(schema)`（内核默认值），PCC 不硬编码任何默认值。 */
+  autoFirstPreset?: boolean
 }) {
   const { push } = useToast()
-  const [values, setValues] = useState<FormValues>(() => initialValues(schema))
-  const [activePreset, setActivePreset] = useState('')
+  const [values, setValues] = useState<FormValues>(() => bootForm(schema, autoFirstPreset).values)
+  const [activePreset, setActivePreset] = useState(() => bootForm(schema, autoFirstPreset).presetId)
   const [issues, setIssues] = useState<FieldIssue[]>([])
   const [serverError, setServerError] = useState('')
   const [result, setResult] = useState<NodeCreateResult | null>(null)
@@ -90,15 +114,61 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
   const [attachArgo, setAttachArgo] = useState(false)
   const [argoTunnelName, setArgoTunnelName] = useState('default')
   const [argoHost, setArgoHost] = useState('')
+  // ---- 证书选择器（R4-B）：清单来自 `GET /api/hosts/local/certs`
+  const [certList, setCertList] = useState<CertEntry[]>([])
+  const [certError, setCertError] = useState('')
+  const [pickedCertPath, setPickedCertPath] = useState('')
+  const [certNote, setCertNote] = useState('')
+  const [certNoteBad, setCertNoteBad] = useState(false)
 
   // 换内核 / 换协议：整表按新 schema 重铺，**不保留**上一份的值（避免"看起来填了"）
   useEffect(() => {
-    setValues(initialValues(schema))
-    setActivePreset('')
+    const boot = bootForm(schema, autoFirstPreset)
+    setValues(boot.values)
+    setActivePreset(boot.presetId)
     setIssues([])
     setServerError('')
     setResult(null)
-  }, [schema])
+    setPickedCertPath('')
+    setCertNote('')
+    setCertNoteBad(false)
+  }, [schema, autoFirstPreset])
+
+  // 证书清单：读不到就降级成"手输路径 + 一句原因"，**绝不挡建节点**（不弹错、不崩）
+  useEffect(() => {
+    let alive = true
+    void api.get<{ certs?: CertEntry[] }>(CERTS_API)
+      .then((doc) => {
+        if (!alive) return
+        const list = Array.isArray(doc?.certs) ? doc.certs : []
+        setCertList(list)
+        setCertError('')
+      })
+      .catch((e) => {
+        if (!alive) return
+        setCertList([])
+        setCertError(e instanceof Error ? e.message : String(e))
+      })
+    return () => { alive = false }
+  }, [])
+
+  // 选中一张证书 → 路径 + 域名一起填。填不上的部分在下面说明，**不瞎填**
+  const pickCert = (certPath: string) => {
+    setPickedCertPath(certPath)
+    setCertNote('')
+    setCertNoteBad(false)
+    if (!certPath) return
+    const entry = certList.find((c) => (c.cert_path || '') === certPath)
+    if (!entry) return
+    const res = applyCertSelection(schema, values, entry)
+    setValues(res.values)
+    // 填上的字段如果之前有报错，就地消掉（否则用户改对了还红着）
+    setIssues((prev) => prev.filter((i) => !res.filled.includes(i.field)))
+    setServerError('')
+    const parts = [res.error ? `没法自动填：${res.error}` : '', res.note].filter(Boolean)
+    setCertNote(parts.join('；'))
+    setCertNoteBad(!!res.error)
+  }
 
   // 隧道装没装只影响这个开关灰不灰；读不到就按"没装"处理（不弹错、不挡建节点）
   useEffect(() => {
@@ -147,6 +217,10 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
     setActivePreset(p.id)
     setIssues([])
     setServerError('')
+  }
+
+  const certPicker: CertPicker = {
+    certs: certList, certError, picked: pickedCertPath, onPick: pickCert,
   }
 
   const submit = async () => {
@@ -223,20 +297,44 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
         预置档（点一下只预填，不会直接提交）
       </div>
       <div className="flex flex-wrap gap-1.5 lg:flex-col lg:items-stretch">
-        {presets.map((p) => (
-          <button key={p.id} type="button" title={p.note || ''}
-            onClick={() => pickPreset(p)}
-            className={clsx('btn-sm lg:w-full lg:justify-start',
-              activePreset === p.id ? 'btn-primary' : 'btn-outline')}>
-            {p.label || p.id}
-          </button>
-        ))}
+        {presets.map((p) => {
+          const note = (p.note || '').trim()
+          const active = activePreset === p.id
+          return (
+            <button key={p.id} type="button" title={note}
+              data-preset-id={p.id} data-preset-active={active ? '1' : '0'}
+              onClick={() => pickPreset(p)}
+              className={clsx(
+                'btn-sm h-auto flex-col items-start gap-0.5 py-1.5 text-left whitespace-normal',
+                'lg:w-full lg:justify-start',
+                active ? 'btn-primary' : 'btn-outline')}>
+              <span className="text-[11.5px] leading-snug">{p.label || p.id}</span>
+              {/* note = 内核写的"什么时候选它"：必须**看得见**，不能只藏在 title 里；
+                  note 为空时不留空行（不占位） */}
+              {note && (
+                <span className={clsx('text-[10.5px] leading-snug',
+                  active ? 'text-white/80' : 'text-faint')}>
+                  {note}
+                </span>
+              )}
+            </button>
+          )
+        })}
       </div>
     </div>
   ) : null
 
   const formColumn = (
     <div className="space-y-3">
+      {certNote && (
+        <div className={clsx('flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 '
+          + 'text-[11.5px] leading-relaxed', certNoteBad ? 'tone-danger' : 'text-muted')}>
+          {certNoteBad
+            ? <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
+            : <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-ok" />}
+          <span>{certNote}</span>
+        </div>
+      )}
       {normal.map((g) => (
         <div key={g.group} className="rounded-lg border border-line">
           <div className="border-b border-line px-3 py-1.5 text-[11.5px] font-medium text-muted">
@@ -245,7 +343,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
           <div className="grid gap-3 p-3 sm:grid-cols-2">
             {g.fields.map((f) => (
               <Row key={f.name} field={f} values={values} error={byField[f.name]}
-                onChange={(v) => setValue(f.name, v)} />
+                onChange={(v) => setValue(f.name, v)} cert={certPicker} />
             ))}
           </div>
         </div>
@@ -259,7 +357,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
           <div className="grid gap-3 border-t border-line p-3 sm:grid-cols-2">
             {advanced.fields.map((f) => (
               <Row key={f.name} field={f} values={values} error={byField[f.name]}
-                onChange={(v) => setValue(f.name, v)} />
+                onChange={(v) => setValue(f.name, v)} cert={certPicker} />
             ))}
           </div>
         </details>
@@ -375,11 +473,13 @@ export function NodeSchemaForm({ project, proto, schema, onCreated }: {
  *  这里、早退之前、无条件调用**；早退之后再调 hook 会让渲染次数一变就抛 React #310
  *  （曾导致生产白屏）。新增 `useState` / `useEffect` 只能加在这一段。
  */
-function Row({ field, values, error, onChange }: {
+function Row({ field, values, error, onChange, cert }: {
   field: NodeSchemaField
   values: FormValues
   error?: string
   onChange: (value: string) => void
+  /** 证书选择器（只有证书/私钥语义的 path 字段会用到） */
+  cert?: CertPicker
 }) {
   // `json` 字段的失焦错误（就地显示）。hook 必须在任何早退之前无条件调用。
   const [jsonError, setJsonError] = useState('')
@@ -390,6 +490,61 @@ function Row({ field, values, error, onChange }: {
   const required = isRequired(field, values)
   const help = (field.help || '').trim()
   const hint = help || undefined
+
+  // ---- 证书/私钥路径 → 证书选择器（R4-B）；选中后由表单把 cert/key/domain 一起填
+  const certRole = certFieldRole(field)
+  if (certRole) {
+    const list = cert?.certs ?? []
+    const why = (cert?.certError || '').trim()
+    return (
+      <div className="min-w-0 sm:col-span-2" data-cert-field={field.name}>
+        <Field label={label} required={required}
+          hint={help || '从本机已扫描到的证书里挑一张：路径与域名一起填好；也可以直接在下面手输路径。'}>
+          {!why && (
+            <select className="input" value={cert?.picked ?? ''}
+              data-cert-select={field.name}
+              onChange={(e) => cert?.onPick(e.target.value)}>
+              <option value="">— 手动输入路径（不选证书）—</option>
+              {list.map((c, i) => (
+                <option key={`${c.cert_path}-${i}`} value={c.cert_path}>
+                  {certOptionLabel(c)}
+                </option>
+              ))}
+            </select>
+          )}
+          <input className={clsx('input font-mono text-[11.5px]', !why && 'mt-1.5')}
+            type={field.secret ? 'password' : 'text'}
+            autoComplete={field.secret ? 'new-password' : undefined}
+            value={value} placeholder={field.secret ? '已选/手输的路径（按内核要求不回显）'
+              : '/path/to/cert.pem'}
+            data-cert-path={field.name}
+            onChange={(e) => onChange(e.target.value)} />
+        </Field>
+        {why ? (
+          <div className="mt-1 text-[11px] leading-relaxed text-faint"
+            data-cert-degraded={field.name}>
+            读不到证书清单（{why}）：这里只能手输路径。
+          </div>
+        ) : list.length === 0 ? (
+          <div className="mt-1 text-[11px] leading-relaxed text-faint">
+            这台主机还没扫描到证书：可以直接手输路径，或先到「主机」页跑一次清点。
+          </div>
+        ) : (
+          <div className="mt-1 text-[11px] leading-relaxed text-faint">
+            下拉里是这台主机上扫到的 {list.length} 张证书（只给路径与域名，PCC 不读证书内容）。
+          </div>
+        )}
+        {field.secret && (
+          <div className="mt-1 text-[11px] leading-relaxed text-faint"
+            data-cert-secret={field.name}>
+            字段表把这一项标成 secret：路径仍会随表单提交，但页面上不回显明文
+            （选了哪张证书看上面下拉里的域名与尾段）。
+          </div>
+        )}
+        {error && <ErrLine text={error} />}
+      </div>
+    )
+  }
 
   if (field.derived) {
     const shown = toText(field.default)

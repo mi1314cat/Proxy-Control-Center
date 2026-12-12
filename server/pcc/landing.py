@@ -494,6 +494,12 @@ def list_pages(db) -> dict:
     for p in flat:
         p["hosts"] = sorted(hosts_of.get(p["page"], []))
         p["paths"] = sorted(paths_of.get(p["page"], []))
+    # 「默认页」是**只读派生值**，不是新设置项：
+    #   `_resolve()` 对没有 Host 规则的请求先看扁平 `index.html`，没有才回内置模板。
+    #   工作区要把这件事说出来（用户要求"里面其实有一些伪装网页，我可以切换网页"），
+    #   但**不新增可写状态**：切换默认由前端读某一页的字节、再用现有的
+    #   `POST /api/landing/pages` 写成 index.html（语义不变、可回滚）。
+    index_present = page_exists("index.html")
     return {
         "ok": True,
         "pages": flat,
@@ -502,6 +508,8 @@ def list_pages(db) -> dict:
         "paths": path_map,
         "templates": list(TEMPLATE_NAMES),
         "default_page": DEFAULT_TEMPLATE,
+        "default_effective": "index.html" if index_present else DEFAULT_TEMPLATE,
+        "default_source": "page" if index_present else "builtin",
         "total_bytes": total_bytes(),
         "max_file_bytes": MAX_FILE_BYTES,
         "max_total_bytes": MAX_TOTAL_BYTES,
@@ -677,6 +685,39 @@ def delete_page(db, name: str) -> dict:
     return {"ok": True, "page": name, "deleted": existed,
             "routes_removed": removed_hosts,
             "paths_removed": removed_paths}
+
+
+def read_page(db, name: str) -> dict:
+    """**只读**：把一个页面的原始字节读出来（面板预览 / "设为默认"复制内容用）。
+
+    为什么需要它：landing 没有"默认页"这个可写开关（``_resolve`` 对无 Host 规则的
+    请求先看扁平 ``index.html``，没有才回内置模板）。工作区里"切换默认页"的做法是
+    **读这一页的字节 → 用现有 ``POST /api/landing/pages`` 写成 index.html**，
+    这样不新增可写状态、语义完全不变；但前端拿不到字节就做不到，所以补这一个只读入口。
+
+    只读保证：不写盘、不动规则表、不审计（审计只记写操作）。
+    """
+    path = _page_path(name)
+    if not os.path.isfile(path):
+        raise not_found(f"页面不存在: {name}")
+    try:
+        with open(path, "rb") as fh:
+            payload = fh.read(MAX_FILE_BYTES + 1)
+    except OSError as e:
+        raise ApiError(500, "read_failed", f"读取页面失败: {e}") from None
+    meta = file_meta(path)
+    ext = os.path.splitext(name)[1].lower()
+    doc = {"ok": True, "page": name, "bytes": len(payload),
+           "sha256": meta["sha256"], "mtime": meta["mtime"],
+           "mime": MIME.get(ext, "application/octet-stream"),
+           "text": ext in TEXT_EXT,
+           "content_b64": base64.b64encode(payload).decode("ascii")}
+    if ext in TEXT_EXT:
+        try:
+            doc["content"] = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            doc["content"] = ""
+    return doc
 
 
 def set_route(db, host: str, page: str | None) -> dict:
@@ -1608,6 +1649,15 @@ def register(router, ctx: Ctx) -> None:
     def landing_pages(req: Request):
         _require_server()
         return list_pages(ctx.db)
+
+    @router.get("/api/landing/pages/{name}", auth="admin")
+    def landing_page_read(req: Request, name: str):
+        """只读：取一个页面的字节（预览 / 工作区"切换默认页"复制内容）。
+
+        不动任何既有语义：写操作仍然只有 POST/DELETE 那几条。
+        """
+        _require_server()
+        return read_page(ctx.db, name)
 
     @router.post("/api/landing/pages", auth="admin")
     def landing_page_create(req: Request):

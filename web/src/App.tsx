@@ -18,6 +18,10 @@ const KernelWorkspace = lazy(() => import('./pages/KernelWorkspace'))
 /** Argo 不是代理内核：它有自己的工作区（四块：安装与版本 / 隧道 / 新建 / 挂载与路由），
  *  不再套内核模板 —— 内核模板里那个「添加节点」对 Argo 从来就没有对应动作（P3）。 */
 const ArgoWorkspace = lazy(() => import('./pages/ArgoWorkspace'))
+/** 伪装页（landing）不是内核：它是 PCC 自己的单例静态服务，路由放 /services/*。
+ *  它有自己的工作区（状态与端口 / 页面管理 / Host 规则 / 谁能用它），
+ *  不再只是「设置」页里的一行。 */
+const LandingWorkspace = lazy(() => import('./pages/LandingWorkspace'))
 const Deploy = lazy(() => import('./pages/Deploy'))
 const Subscription = lazy(() => import('./pages/Subscription'))
 const Sharing = lazy(() => import('./pages/Sharing'))
@@ -51,6 +55,9 @@ export default function App() {
           <Route path="/cores" element={<Cores />} />
           {/* 静态段优先于动态段：/cores/argo 走 Argo 自己的工作区 */}
           <Route path="/cores/argo" element={<ArgoWorkspace />} />
+          {/* 伪装页（landing）是 PCC 的服务、不是内核：独立在 /services/* 下。
+              它只在服务端实例存在（client 实例没有入口层，后端会 403）。 */}
+          {isServer && <Route path="/services/landing" element={<LandingWorkspace />} />}
           <Route path="/cores/:projectId" element={<KernelWorkspace />} />
           <Route path="/setup" element={<Setup />} />
           <Route path="/subscription" element={<Subscription />} />

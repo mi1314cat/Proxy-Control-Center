@@ -250,6 +250,22 @@ export function applyPreset(doc: NodeSchemaDoc | null | undefined,
   return out
 }
 
+/** 打开表单时的初始值 + 该亮起哪一个预置档。
+ *
+ *  * 默认（`autoFirstPreset` 不传 / false）= **与以前完全一致**：只放内核默认值
+ *    （`initialValues`），一个预置按钮都不亮 —— 「一键部署 → 自定义」靠它保持原样；
+ *  * `true`：先用**内核默认值**打底，再把**内核给的第一个预置档** `applyPreset`
+ *    上去，并把 `presetId` 返回来点亮那个按钮（PCC 不硬编码任何默认值）。
+ */
+export function bootForm(doc: NodeSchemaDoc | null | undefined,
+  autoFirstPreset?: boolean): { values: FormValues; presetId: string } {
+  const base = initialValues(doc)
+  if (!autoFirstPreset) return { values: base, presetId: '' }
+  const first = presetsOf(doc)[0]
+  if (!first) return { values: base, presetId: '' }
+  return { values: applyPreset(doc, base, first), presetId: first.id }
+}
+
 /** 某个字段归到哪一组（`advanced:true` 一律进「高级」折叠）。 */
 export function groupOf(f: NodeSchemaField): string {
   if (f.advanced) return 'advanced'
@@ -463,4 +479,279 @@ export function issuesByField(issues: FieldIssue[]): Record<string, string> {
     if (!out[it.field]) out[it.field] = it.message
   }
   return out
+}
+
+/* ==================================================================== 证书选择器
+ *
+ *  用户原话：「选择证书也是，像我的那个创建，它会自动去识别我那个里面的证书，
+ *  然后就不需要我手输域名。」（R4 §1.3 / §6 ③ 证书）
+ *
+ *  这一段的全部职责：把 `GET /api/hosts/{host_id}/certs` 的**一行**变成
+ *  表单里的几个值 —— `cert_file`/`key_file`（按扩展名配对，配不上就说清）
+ *  与 `domain`/`sni`/`server_name`（哪一项在字段表里就填哪一项）。
+ *
+ *  三条红线：
+ *    1. **只碰路径与域名**。证书/私钥的**内容**永远不进前端：这个文件里没有
+ *       任何读文件/读内容的入口，`CertEntry` 也只有路径 + 域名 + 到期时间。
+ *    2. **配不上不许瞎填**：私钥路径缺失就留空并说明原因，绝不按文件名猜一个
+ *       看起来像的路径塞进去（内核拿错私钥会 exit 2，用户还以为是证书坏了）。
+ *    3. **只接管证书/私钥语义的 `type=path` 字段**：`tr_path`（传输路径）、
+ *       `fallback_path`（回落路径）不是证书，照旧画文本框。
+ */
+
+/** 四个代理内核的用户可见名字（文案里要写具体名字，不许写"这个内核"）。 */
+const KERNEL_NAMES: Record<string, string> = {
+  xray: 'Xray', mihomo: 'Mihomo', 'sing-box': 'Sing-box', hysteria2: 'Hysteria2',
+}
+
+/** 证书清单里的一行（`GET /api/hosts/{host_id}/certs` 的 `certs[]`）。
+ *
+ *  ⚠ 只有路径/域名/到期时间：PCC 不读、不传、不回显证书与私钥的**内容**。 */
+export interface CertEntry {
+  domain: string
+  cert_path: string
+  key_path?: string | null
+  expires_at?: string | number | null
+  source_dir?: string | null
+}
+
+/** 这个字段是证书链的哪一半。 */
+export type CertFieldRole = 'cert' | 'key'
+
+/** 证书字段名（小写、精确匹配）。用精确集合而不是 `includes('cert')`：
+ *  `reality_key`（REALITY 私钥，secret）、`tr_path`/`fallback_path`（不是证书）
+ *  一个都不许被接管。 */
+const CERT_FIELD_NAMES = new Set(['cert', 'cert_file', 'cert_path'])
+const KEY_FIELD_NAMES = new Set(['key', 'key_file', 'key_path', 'private_key'])
+
+/** 真正的域名/SNI 槽位：在字段表里就填（xray `domain`；有的内核叫 `sni`）。 */
+const DOMAIN_FIELD_NAMES = ['domain', 'sni']
+
+/** 兜底的域名槽位：**只有** `domain`/`sni` 都不存在时才用。
+ *
+ *  为什么不一律填 `server_name`：sing-box 的 `server_name` 是**节点名前缀**
+ *  （label = "节点名前缀"），不是 SNI —— 把证书域名写进去等于偷偷改用户的节点名。
+ *  而有的内核没有 `domain` 字段、只有 `server_name` 当 SNI，那时它就是域名槽位。 */
+const DOMAIN_FALLBACK_NAMES = ['server_name']
+
+/** 这个字段要不要渲染成**证书选择器**（空串 = 不接管，照旧画文本框）。
+ *
+ *  只认 `type === 'path'` 且名字是证书/私钥；`derived`（由预置派生）不接管。
+ *
+ *  ⚠ `secret: true` 的证书/私钥**路径**字段仍然接管（xray 的 `key` 就是
+ *  `type=path, secret=true`）：secret 的意思是"不要把值回显出来/不要写日志"，
+ *  而这里填的是一条**路径**、不是私钥内容，用户自己刚在机器上选的那一条。
+ *  所以 UI 对这类字段用密码框显示（见 `Row`），列表只给域名+尾段 —— 既不回显
+ *  明文路径，也不回显任何证书/私钥内容。`reality_key`（`type=secret`）不在
+ *  这个集合里，永远不会被接管。
+ */
+export function certFieldRole(f: NodeSchemaField | null | undefined): CertFieldRole | '' {
+  if (!f || typeof f.name !== 'string') return ''
+  if (f.type !== 'path') return ''
+  if (f.derived) return ''
+  const name = f.name.trim().toLowerCase()
+  if (CERT_FIELD_NAMES.has(name)) return 'cert'
+  if (KEY_FIELD_NAMES.has(name)) return 'key'
+  return ''
+}
+
+/** 证书文件扩展名（`.pem` 两边都认：PEM 可以是证书也可以是私钥）。 */
+const CERT_EXTS = ['.crt', '.cer', '.cert', '.pem']
+const KEY_EXTS = ['.key', '.pem']
+
+function baseName(path: string): string {
+  const p = (path || '').trim().replace(/\\/g, '/')
+  const i = p.lastIndexOf('/')
+  return i === -1 ? p : p.slice(i + 1)
+}
+
+function extOf(path: string): string {
+  const b = baseName(path).toLowerCase()
+  const i = b.lastIndexOf('.')
+  return i <= 0 ? '' : b.slice(i)
+}
+
+/** 证书 + 私钥的配对结果。`ok:false` 时 `reason` 是给人看的原因，**不许**拿去填。 */
+export interface CertKeyPair {
+  ok: boolean
+  certPath: string
+  keyPath: string
+  reason: string
+  /** 配对成功但要提醒一句（例如证书与私钥是同一个 PEM 文件） */
+  note: string
+}
+
+/** 把证书记录里的 cert/key 路径按**扩展名**配成一对。
+ *
+ *  * `cert_path` 必须是 `.crt/.cer/.cert/.pem`（否则不敢当证书填）；
+ *  * `key_path` 为空 → **不猜**，`ok:false` + 写清"清单里没有私钥"；
+ *  * `key_path` 的扩展名不是 `.key/.pem` → 同样拒绝并说明；
+ *  * `needKey:false`（字段表里根本没有私钥字段）时，缺私钥不算失败。
+ */
+export function pairCertKey(entry: CertEntry | null | undefined,
+  opts?: { needKey?: boolean }): CertKeyPair {
+  const needKey = opts?.needKey !== false
+  const fail = (reason: string, note = ''): CertKeyPair =>
+    ({ ok: false, certPath: '', keyPath: '', reason, note })
+  if (!entry) return fail('还没有选证书')
+  const certPath = (entry.cert_path || '').trim()
+  if (!certPath) {
+    return fail('这条证书记录里没有证书文件路径，PCC 填不了（换一张，或手动输入）')
+  }
+  if (!CERT_EXTS.includes(extOf(certPath))) {
+    return fail(`${baseName(certPath)} 的扩展名不像证书文件（只认 .crt / .cer / .pem），`
+      + 'PCC 不替你填这个路径')
+  }
+  const keyPath = (entry.key_path || '').trim()
+  if (!keyPath) {
+    if (!needKey) return { ok: true, certPath, keyPath: '', reason: '', note: '' }
+    return fail(`清单里这张证书没有私钥路径（扫描时没找到配对私钥）：`
+      + `证书是 ${baseName(certPath)}。请用「手动输入路径」自己补私钥，或换一张带私钥的证书 —— `
+      + 'PCC 不按文件名猜私钥')
+  }
+  if (!KEY_EXTS.includes(extOf(keyPath))) {
+    return fail(`配对的私钥路径 ${baseName(keyPath)} 扩展名不像私钥（只认 .key / .pem），`
+      + 'PCC 不替你填这个路径')
+  }
+  const note = keyPath === certPath ? '证书与私钥是同一个 PEM 文件' : ''
+  return { ok: true, certPath, keyPath, reason: '', note }
+}
+
+const MONTHS: Record<string, string> = {
+  jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+  jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+}
+
+/** 到期时间 → `YYYY-MM-DD`（'' = 认不出来）。
+ *
+ *  `certs` 表里存的是 openssl 的原文（`Mar  7 11:42:14 2027 GMT`），也可能是
+ *  时间戳；认不出来就原样给前端看，**不猜**一个日期。
+ */
+export function formatCertExpiry(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return ''
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const ms = value > 1e12 ? value : value * 1000
+    const d = new Date(ms)
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10)
+  }
+  const text = String(value).trim()
+  if (/^\d{10}(\.\d+)?$/.test(text)) return formatCertExpiry(Number(text))
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(text)
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`
+  const m = /^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})/.exec(text)
+  if (m) {
+    const mon = MONTHS[m[1].toLowerCase()]
+    if (mon) return `${m[6]}-${mon}-${String(Number(m[2])).padStart(2, '0')}`
+  }
+  return ''
+}
+
+/** 下拉里一行怎么显示：域名 + 到期 + 路径尾段（**只给路径，不给内容**）。 */
+export function certOptionLabel(entry: CertEntry): string {
+  const domain = (entry.domain || '').trim() || '（域名未知）'
+  const exp = formatCertExpiry(entry.expires_at)
+  const tail = baseName(entry.cert_path || '') || (entry.cert_path || '').trim() || '（无路径）'
+  const parts = [`到期 ${exp || '未知'}`]
+  if (!(entry.key_path || '').trim()) parts.push('无配对的私钥')
+  return `${domain} · ${parts.join(' · ')} · ${tail}`
+}
+
+/** 像不像一个可以当 SNI 用的主机名（必须带点、不能是通配符）。 */
+export function looksLikeHostname(text: string): boolean {
+  const t = (text || '').trim()
+  return !!t && !t.startsWith('*.') && t.includes('.') && /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(t)
+}
+
+/** 选一张证书之后，表单要变成什么样。 */
+export interface CertApplyResult {
+  values: FormValues
+  /** 真正被改掉的字段名（按填写顺序），用来清旧错误、也给回执用 */
+  filled: string[]
+  /** 非空 = 有没填上的部分，文案直接给用户看（配对失败就在这里） */
+  error: string
+  /** 填上了但要说明的话（域名来源、通配符、组合 PEM…） */
+  note: string
+}
+
+/** 选一张证书 → 自动填 `cert_file`/`key_file` + `domain`/`sni`/`server_name`。
+ *
+ *  * 路径：字段表里有几个"证书语义"的 path 字段就填几个（xray `cert`+`key`、
+ *    sing-box `cert_file`+`key_file`）；
+ *  * 域名：填 `domain` / `sni`（都是真域名槽位，哪个在字段表里就填哪个）；字段表
+ *    只有 `server_name` 时才填它 —— sing-box 的 `server_name` 是**节点名前缀**，
+ *    拿证书域名去覆盖等于偷偷改节点名，所以它只是兜底（见 `DOMAIN_FALLBACK_NAMES`）。
+ *    通配符证书（`*.example.com`）与不像域名的 CN（例如 RN 上真有的 `Common`）
+ *    **不填**，只说明原因 —— 猜一个子域等于让用户背一个错的 SNI；
+ *  * 配对失败时：证书路径已经核对过的就填，私钥留空并把原因写进 `error`。
+ */
+export function applyCertSelection(doc: NodeSchemaDoc | null | undefined,
+  values: FormValues, entry: CertEntry | null | undefined): CertApplyResult {
+  const out: FormValues = { ...values }
+  const filled: string[] = []
+  const notes: string[] = []
+  if (!entry) return { values: out, filled, error: '还没有选证书', note: '' }
+
+  const fields = fieldsOf(doc)
+  const certFields = fields.filter((f) => certFieldRole(f) === 'cert')
+  const keyFields = fields.filter((f) => certFieldRole(f) === 'key')
+  if (!certFields.length && !keyFields.length) {
+    // 文案红线：「内核」只指四个代理内核，**不许写"这个内核"**这种含糊指代
+    // （用户 2026-12-11 口径：要写具体名字 Xray / Mihomo / Sing-box / Hysteria2）。
+    const kernelName = KERNEL_NAMES[String(doc?.kernel || '').trim().toLowerCase()] || ''
+    return { values: out, filled, note: '',
+      error: kernelName
+        ? `${kernelName} 的字段表里没有证书/私钥路径字段，选了证书也没地方填`
+        : '当前协议的字段表里没有证书/私钥路径字段，选了证书也没地方填' }
+  }
+
+  const needKey = keyFields.length > 0
+  const pair = pairCertKey(entry, { needKey })
+  // 配不上就**一个字段都不填**：半填（只有证书没有私钥）提交到内核只会 exit 2，
+  // 让用户对着一条内核报错猜"到底哪一项错了"。原因写进 error，前端原样显示。
+  if (!pair.ok) {
+    return { values: out, filled, error: pair.reason, note: '' }
+  }
+
+  if (pair.certPath) {
+    for (const f of certFields) {
+      out[f.name] = pair.certPath
+      filled.push(f.name)
+    }
+  }
+  if (pair.keyPath) {
+    for (const f of keyFields) {
+      out[f.name] = pair.keyPath
+      filled.push(f.name)
+    }
+  }
+  if (pair.note) notes.push(pair.note)
+
+  // ---- 域名：这就是用户说的"不用手输域名"
+  if (pair.certPath) {
+    const domain = (entry.domain || '').trim()
+    const isDom = (f: NodeSchemaField) => DOMAIN_FIELD_NAMES.includes(
+      f.name.trim().toLowerCase())
+    const isFallback = (f: NodeSchemaField) => DOMAIN_FALLBACK_NAMES.includes(
+      f.name.trim().toLowerCase())
+    const domFields = fields.some(isDom)
+      ? fields.filter(isDom)
+      : fields.filter(isFallback)
+    if (domFields.length) {
+      if (!domain) {
+        notes.push('这张证书没解析出域名，域名要自己填')
+      } else if (domain.startsWith('*.')) {
+        notes.push(`${domain} 是通配符证书：域名/SNI 得是具体子域，PCC 不替你猜`)
+      } else if (!looksLikeHostname(domain)) {
+        notes.push(`这张证书的域名是「${domain}」，不像对外域名（没有点），域名没替你填`)
+      } else {
+        for (const f of domFields) {
+          out[f.name] = domain
+          filled.push(f.name)
+        }
+        notes.push(`域名已按证书填成 ${domain}`)
+      }
+    }
+  }
+
+  return { values: out, filled, error: '', note: notes.join('；') }
 }

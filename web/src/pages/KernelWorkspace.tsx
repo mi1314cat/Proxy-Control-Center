@@ -5,7 +5,7 @@ import {
   Activity, AlertTriangle, ArrowUpCircle, Ban, Boxes, ChevronLeft, ChevronRight, Download,
   FileCode2, Info, Layers, ListTree, Play, Power, RefreshCw, RotateCw, ScrollText, ServerCog,
   Settings2, ShieldCheck, SlidersHorizontal, Square, Trash2, Plus, Search,
-  TerminalSquare, Share2, ExternalLink, Wrench, Network, Route,
+  TerminalSquare, Share2, ExternalLink, Wrench, Network, Route, XCircle,
   type LucideIcon, Archive, PackageCheck, FolderSync,
 } from 'lucide-react'
 import {
@@ -43,6 +43,11 @@ import {
 import { Hy2Doctor } from '../components/Hy2Doctor'
 import { DownloadButton } from '../components/DownloadButton'
 import { NodeTableSkeleton } from '../components/Skeleton'
+import { NodeSchemaForm } from '../components/NodeSchemaForm'
+import {
+  fieldsOf as nodeFieldsOf, presetsOf as nodePresetsOf, protocolsOf as nodeProtocolsOf,
+  type NodeSchemaDoc, type NodeSchemaField,
+} from '../lib/nodeSchema'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
 interface BackupRow {
@@ -624,6 +629,36 @@ export default function KernelWorkspace() {
   /** "这条命令要在机器上执行"的说明弹窗（重新分发 kctl / 更新 PCC） */
   const [cmdSpec, setCmdSpec] = useState<CommandSpec | null>(null)
 
+  /* ---------------- 「添加节点」= 富表单（预设优先 + 内核默认值） ----------------
+   *
+   *  用户原话（R4）：「我们这个创建节点的方式…不能总是指向终端…我希望它可以像
+   *  表单一样填写…我们这个也有表单，但那个表单太简单了…这个表单最好也有默认值，
+   *  因为默认值是一个帮小白的操作。还有节点名字，这些可以自定义的。」
+   *
+   *  事实：内核自报的字段表很丰富（xray vless 23 项 / sing-box 19 项），富表单
+   *  （`NodeSchemaForm`）也早就存在（「一键部署」页的自定义区在用）；**坏的是接线** ——
+   *  「添加节点」接的是只有 `proto/port/domain` 三个参数的 `node.create.machine`
+   *  参数弹窗，于是用户看到的是"什么都没有"的那一个。
+   *
+   *  所以默认入口换成这个弹窗里的富表单：
+   *    * 协议清单与默认协议取自**内核清单**（`node.create.machine` 的 `proto` 参数由
+   *      kctl capabilities 生成），PCC 不编协议；读过字段表后再并上内核自报的
+   *      `protocols`；
+   *    * 字段 / 枚举 / 默认值 / `show_if` / `advanced` 折叠全部由 `NodeSchemaForm`
+   *      按 `GET /api/node-schema` 的原样画出；
+   *    * 提交走 `/api/nodes/create`（同一份后端校验与 `used_defaults` 回执）；
+   *    * 原来那条 `node.create.machine` 降级成弹窗顶部**一行**「只填端口」；
+   *    * 终端（pty 的 `node.create`）只作为「高级 / 逃生门」，不再默认跳过去。
+   */
+  const [nodeFormOpen, setNodeFormOpen] = useState(false)
+  /** 富表单的协议 id（换它就整表重读内核字段表） */
+  const [nodeProto, setNodeProto] = useState('')
+  const [nodeSchema, setNodeSchema] = useState<NodeSchemaDoc | null>(null)
+  const [nodeSchemaBusy, setNodeSchemaBusy] = useState(false)
+  const [nodeSchemaError, setNodeSchemaError] = useState('')
+  /** 「只填端口」那条**原来的**机器动作（`node.create.machine`）；null = 清单没登记。 */
+  const [nodeQuick, setNodeQuick] = useState<ActionDef | null>(null)
+
   const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   /** 入口文案用角色名，而不是"服务端 / 客户端"二选一 —— 这台机器是什么角色，
    *  点进去就是那个菜单（用户反馈：不该再问选哪个）。 */
@@ -859,11 +894,91 @@ export default function KernelWorkspace() {
     setRunner(a)
   }
 
+  /** 读内核自报的字段表（`GET /api/node-schema`：只读、不写任何状态）。
+   *
+   *  `refresh=1` 只在用户点「重读字段表」时带 —— 内核升级/新装 kctl 后能立刻看到
+   *  新字段，平时走后端 60s 缓存，不为每次开弹窗都跑一遍 kctl。 */
+  const loadNodeSchema = useCallback(async (proto: string, refresh = false) => {
+    const p = (proto || '').trim()
+    setNodeSchema(null)
+    setNodeSchemaError('')
+    if (!p) {
+      setNodeSchemaError(
+        '还没选协议：字段表是按协议问内核要的（例如 vless）。协议清单来自内核清单，'
+        + 'PCC 不替它编；清单里一个都没有时，只能用下面那一行「只填端口」。')
+      return
+    }
+    setNodeSchemaBusy(true)
+    try {
+      const doc = await api.get<NodeSchemaDoc>(
+        `/api/node-schema?project=${encodeURIComponent(projectId)}`
+        + `&proto=${encodeURIComponent(p)}${refresh ? '&refresh=1' : ''}`)
+      setNodeSchema(doc)
+    } catch (e) {
+      setNodeSchema(null)
+      setNodeSchemaError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setNodeSchemaBusy(false)
+    }
+  }, [projectId])
+
+  /** 弹窗开着 / 换协议 → 重读字段表（`NodeSchemaForm` 拿到 schema 就会整表重铺）。 */
+  useEffect(() => {
+    if (!nodeFormOpen || !nodeProto) return
+    void loadNodeSchema(nodeProto)
+  }, [nodeFormOpen, nodeProto, loadNodeSchema])
+
+  /** 协议下拉的选项：先取内核清单里的，再并上字段表自报的 `protocols`（去重、保序）。 */
+  const nodeProtoOptions = useMemo(() => {
+    const fromAction = (nodeQuick?.params?.proto?.values ?? []).map((v) => String(v))
+    const fromSchema = nodeProtocolsOf(nodeSchema)
+    return Array.from(new Set([...fromAction, ...fromSchema].filter(Boolean)))
+  }, [nodeQuick, nodeSchema])
+
+  /** 这个协议的字段表里有没有"节点名"字段（xray/sing-box 是 `tag`）。
+   *  没有时名字由内核自动生成 —— 表单不替用户编一个（那会变成 PCC 的默认值）。 */
+  const nodeNameField = useMemo<NodeSchemaField | null>(() => {
+    const list = nodeFieldsOf(nodeSchema)
+    return list.find((f) => f.name === 'tag')
+      ?? list.find((f) => f.name === 'name')
+      ?? null
+  }, [nodeSchema])
+
+  /** 清单里 pty 的创建入口（`node.create` 交互菜单）：只作为「高级 / 逃生门」。 */
+  const nodePtyCreate = useMemo(
+    () => nodeActions.find((a) => /create|add/.test(a.id) && ptySet.has(a.id)) ?? null,
+    [nodeActions, ptySet])
+
+  /** 「只填端口」快捷入口：走**原来那条** `node.create.machine`（proto/port/domain）。
+   *
+   *  不关富表单 —— 参数框会盖在它上面，取消后填过的内容还在。 */
+  const quickNodeCreate = useCallback(() => {
+    if (!nodeQuick) {
+      push('err', `${project?.name ?? KERNEL_LABEL[projectId] ?? projectId} 的清单里没有非交互创建入口，只能用下面的富表单`)
+      return
+    }
+    runAction(nodeQuick)
+  }, [nodeQuick, runAction, push])
+
+  /** 逃生门：确实要用内核自己的交互菜单时，才进控制台（不再是默认路径）。 */
+  const goNodeConsole = useCallback(() => {
+    if (!nodePtyCreate) {
+      push('err', `${project?.name ?? KERNEL_LABEL[projectId] ?? projectId} 的清单里没有交互式建节点菜单`)
+      return
+    }
+    setNodeFormOpen(false)
+    navigate(consoleUrl(actionTarget(hostId, projectId, currentRole, nodePtyCreate.id)))
+  }, [nodePtyCreate, hostId, projectId, currentRole, navigate, push])
+
   /** 「添加 / 创建节点」的**唯一**入口：`NodesTab` 与 `ProtocolsTab` 共用这一份。
    *
    *  为什么抽出来：HY2 的建节点有 Web 表单（走 kctl，带默认值与校验），点「添加节点」
    *  或协议行的「创建」都该切到 `hy2nodes` Tab；两处各写一份必然漂移 —— 上一轮只修了
    *  `NodesTab`，用户在「协议」Tab 点「创建」还是掉进控制台，就是这个原因。
+   *
+   *  **默认进富表单**（R4-A）：不再把 `node.create.machine` 那个 3 参数框当默认入口。
+   *  协议清单与默认协议都来自内核清单；`node.create.machine` 降级成弹窗里的一行
+   *  「只填端口」，pty 的 `node.create` 降级成「进终端（高级）」。
    */
   const openNodeCreate = useCallback((a?: ActionDef | null) => {
     if (readonly) { push('err', 'PCC 里为只读：请通过 SSH 用内核自己的菜单管理'); return }
@@ -871,18 +986,29 @@ export default function KernelWorkspace() {
       setTab(HY2_NODE_FORM_TAB as TabId)
       return
     }
-    let pick = a ?? null
-    if (!pick) {
-      // 「添加节点」= 建**一个**节点。以前优先挑 `*batch*`，于是 xray 用户点到的
-      // 是「批量创建 Xray 节点」参数弹窗（协议枚举还是显示名，连 reality 都没有），
-      // 单节点入口 `node.create.machine` 反而永远看不到（用户视角走查 P1-4）。
-      // 挑选规则抽成纯函数 `pickNodeCreate`：非交互 > 单节点 > 批量 > PTY。
-      const all = structuredOf(nodeActions.filter((x) => /create|add/.test(x.id)))
-      pick = pickNodeCreate(all, (z) => ptySet.has(z.id))
+    // 「添加节点」= 建**一个**节点。以前优先挑 `*batch*`，于是 xray 用户点到的
+    // 是「批量创建 Xray 节点」参数弹窗（协议枚举还是显示名，连 reality 都没有），
+    // 单节点入口 `node.create.machine` 反而永远看不到（用户视角走查 P1-4）。
+    // 挑选规则抽成纯函数 `pickNodeCreate`：非交互 > 单节点 > 批量 > PTY。
+    const all = structuredOf(nodeActions.filter((x) => /create|add/.test(x.id)))
+    const machine = pickNodeCreate(all, (z) => ptySet.has(z.id))
+    // 从「协议」Tab 的某一行点「创建」时带进来的动作可能没有 `proto` 参数
+    // （xray 的批量动作用的是 `protocol`）→ 回落到机器动作那份协议清单。
+    const pick = a ?? machine
+    const protoParam = pick?.params?.proto ?? machine?.params?.proto
+    const values = (protoParam?.values ?? []).map((v) => String(v))
+    const first = String(protoParam?.default ?? '').trim() || values[0] || ''
+    if (!pick && !values.length) {
+      // 清单里连"创建"都没登记：如实说，不打开一张既没协议也没动作的空表单
+      push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
+      return
     }
-    if (pick) { runAction(pick); return }
-    push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
-  }, [readonly, projectId, structuredOf, nodeActions, runAction, push, ptySet])
+    setNodeQuick(machine ?? null)
+    setNodeProto((prev) => (values.includes(prev) ? prev : first))
+    setNodeSchema(null)
+    setNodeSchemaError('')
+    setNodeFormOpen(true)
+  }, [readonly, projectId, structuredOf, nodeActions, push, ptySet])
 
   /** ① / 顶部操作条共用的上下文（内核名、单元名、版本、安装目录）。 */
   const dangerCtx = useMemo<DangerCtx>(() => ({
@@ -1154,6 +1280,127 @@ export default function KernelWorkspace() {
           </div>
         )}
       </div>
+
+      {/* 「添加节点」= 富表单（R4-A）。整个创建流程留在 Web：
+          * 顶部**一行**「只填端口」→ 原来那条 `node.create.machine`（次要入口）；
+          * 协议（来自内核清单）→ `GET /api/node-schema` → `NodeSchemaForm`：
+            预设档按钮 + 内核默认值预填 + basic 可见 / advanced 折叠 + `show_if` 联动；
+          * 提交走 `POST /api/nodes/create`（后端同一份校验、回执照实展示 `used_defaults`）；
+          * 终端只在最下面当「高级 / 逃生门」。
+          放在 `ActionRunner` **之前**：快捷入口复用同一个 Runner，DOM 顺序保证它盖在上面。 */}
+      <Modal open={nodeFormOpen} width="xl"
+        onClose={() => setNodeFormOpen(false)}
+        title={<span className="flex items-center gap-2"><Plus size={14} />添加节点 · {dangerCtx.name}</span>}
+        footer={<>
+          <button className="btn-outline btn-sm"
+            onClick={() => void loadNodeSchema(nodeProto, true)}
+            disabled={nodeSchemaBusy || !nodeProto}>
+            {nodeSchemaBusy ? <Spinner /> : <RefreshCw size={12} />} 重读字段表
+          </button>
+          <button className="btn-outline btn-sm" onClick={() => setNodeFormOpen(false)}>关闭</button>
+        </>}>
+        {/* ① 原来的快速建：只问 协议 / 端口 / 地址 —— 一行，不是默认路径 */}
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-elevated/30 px-3 py-2"
+          data-quick-create>
+          <span className="text-[12px] font-medium text-ink">只想改端口？</span>
+          <span className="text-[10.5px] leading-relaxed text-faint">
+            走内核原来的非交互入口（协议 / 端口 / 对外地址三项）。
+            要选传输、加密、回退、证书就用下面的表单。
+          </span>
+          <button className="btn-outline btn-sm ml-auto" data-quick-create-button
+            onClick={quickNodeCreate} disabled={!nodeQuick}>
+            只填端口
+          </button>
+          {!nodeQuick && (
+            <div className="w-full text-[10.5px] leading-relaxed text-faint">
+              清单里没登记非交互创建入口，快捷建用不了；下面的富表单照常能用。
+            </div>
+          )}
+        </div>
+
+        {/* ② 项目 + 协议：项目就是当前工作区（PCC 不会跨内核建节点），协议来自内核清单 */}
+        <div className="mb-3 grid gap-3 sm:grid-cols-2">
+          <Field label="内核（项目）" hint="就是当前工作区对应的内核；换内核请回内核列表进它自己的工作区">
+            <input className="input" value={dangerCtx.name} readOnly disabled />
+          </Field>
+          <Field label="协议"
+            hint="协议 id 来自内核清单（kctl capabilities 的 server.node.create.protocols），不是 PCC 编的；换协议会整表重读">
+            {nodeProtoOptions.length > 0 ? (
+              <select className="input" value={nodeProto} data-node-proto
+                onChange={(e) => setNodeProto(e.target.value)}>
+                {nodeProtoOptions.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+            ) : (
+              <input className="input" value={nodeProto} placeholder="输入协议 id（例如 vless）"
+                onChange={(e) => setNodeProto(e.target.value.trim())} />
+            )}
+          </Field>
+        </div>
+
+        {/* ③ 内核字段表 → 富表单 */}
+        {nodeSchemaBusy && (
+          <div className="flex items-center gap-2 text-[11.5px] text-muted">
+            <Spinner /> 正在读内核的字段表（{nodeProto}）…
+          </div>
+        )}
+
+        {!nodeSchemaBusy && nodeSchemaError && (
+          <div className="flex items-start gap-1.5 rounded-lg border border-line tone-danger px-3 py-2 text-[11.5px] leading-relaxed">
+            <XCircle size={12} className="mt-0.5 shrink-0" />
+            <span>读字段表失败：{nodeSchemaError}</span>
+          </div>
+        )}
+
+        {!nodeSchemaBusy && nodeSchema && !nodeSchema.supported && (
+          <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+            <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
+            <span>
+              内核对 {nodeSchema.kernel || projectId} 的 {nodeProto} 没有给出字段表，
+              所以这里不能自定义：{nodeSchema.reason || nodeSchema.code || '内核没有说明原因'}。
+              这条协议只能用上面那一行「只填端口」，或进内核自己的菜单。
+            </span>
+          </div>
+        )}
+
+        {!nodeSchemaBusy && nodeSchema && nodeSchema.supported && (
+          <div className="space-y-2">
+            <div className="text-[10.5px] leading-relaxed text-faint">
+              {nodeSchema.kernel || projectId} · {nodeSchema.protocol_label || nodeProto}
+              {' · '}内核自报 {(nodeSchema.fields ?? []).length} 个字段、{nodePresetsOf(nodeSchema).length} 个预置档。
+              字段、枚举、默认值与联动条件全部来自内核的 `server node schema`；没填的由内核补，
+              建完回执里会写清哪些是内核替你决定的（`used_defaults`）。
+            </div>
+            {/* `autoFirstPreset`：打开就把**内核给的第 ① 档**应用上并点亮那个按钮
+                （底座仍是 `initialValues` = 内核默认值，PCC 不硬编码任何默认值）。
+                只有「添加节点」传它；「一键部署 → 自定义」保持原样。 */}
+            <NodeSchemaForm project={projectId} proto={nodeProto} schema={nodeSchema}
+              autoFirstPreset
+              onCreated={() => { void load() }} />
+            {/* 内核没给节点名字段 → 名字由内核自动生成。PCC 不编一个假默认名。 */}
+            {!nodeNameField && (
+              <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11px] leading-relaxed text-muted"
+                data-node-name-auto>
+                <Info size={12} className="mt-0.5 shrink-0" />
+                <span>
+                  {dangerCtx.name} 的字段表里没有节点名字段：名字由内核自动生成，
+                  建完在回执的「节点」里显示（想先定名字，就让内核报出 `tag` 字段）。
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ④ 逃生门：确实要用内核自己的交互菜单时才进终端（不再是默认路径） */}
+        {nodePtyCreate && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-2 text-[10.5px] text-faint">
+            <span>高级 / 逃生门：</span>
+            <button className="btn-ghost btn-sm" onClick={goNodeConsole}>
+              <TerminalSquare size={12} /> 打开原生菜单（控制台）
+            </button>
+            <span>只有表单里填不了的东西（或内核报错要现场看）才需要它。</span>
+          </div>
+        )}
+      </Modal>
 
       {project && (
         <ActionRunner

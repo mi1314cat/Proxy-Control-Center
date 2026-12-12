@@ -1663,6 +1663,13 @@ def detect_all(only_role: str | None = None) -> dict:
 # 只扫三个项目自身会用的证书目录（不含系统根证书库）
 CERT_SCAN_DIRS = [
     "/root/catmi/certs",
+    # 四核自己的证书落点（2026-12-12：以前不在清单里 → 这些证书进不了选择器）
+    "/root/catmi/xray/certs",
+    "/root/catmi/sing-box/cert",
+    "/root/catmi/sing-box/certs",
+    "/root/catmi/hy2/certmeta",
+    "/root/catmi/hy2/certs",
+    "/root/catmi/mihomo/certs",
     "/root/catmi/cloudflare/certs",
     "/root/catmi/mihomo/conf/certs",
     "/etc/hysteria",
@@ -1684,19 +1691,97 @@ def _cert_domain(path: str) -> dict:
     if code != 0:
         return info
     text = out or ""
-    m = re.search(r"DNS:([A-Za-z0-9.*_-]+\.[A-Za-z0-9.-]+)", text)
-    if m:
-        info["domain"] = m.group(1)
-    else:
-        m = re.search(r"CN\s*=\s*([A-Za-z0-9.*_-]+)", text)
-        if m:
-            info["domain"] = m.group(1)
+    # 域名**必须是真域名**。CN 写成 "common name"/"localhost" 的自签证书会把这两个词
+    # 原样吐出来，写进客户端就成了伪 SNI（mihomo 内核那边踩过同一个坑，见
+    # mihomo--core/src/conf/all.sh 的 find_cert：域名一律从证书内容里读 + 正则校验）。
+    def _pick(pat):
+        mm = re.search(pat, text)
+        if not mm:
+            return ""
+        cand = mm.group(1).strip().strip('"').lower()
+        return cand if CERT_DOMAIN_RE.match(cand) else ""
+    info["domain"] = _pick(r"DNS:([^,\s]+)") or _pick(r"CN\s*=\s*([^,\n]+)")
     m = re.search(r"notAfter\s*=\s*(.+)", text)
     if m:
         info["expires_at"] = m.group(1).strip()
     if re.search(r"CA:(TRUE|true)", text):
         info["self_signed"] = True
     return info
+
+
+#: 证书域名只认这种形状（拒绝 "common name" / "localhost" 这类 CN）
+CERT_DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9._-]*[a-z0-9])?\.[a-z]{2,}$")
+
+
+def _pem_kind(path: str) -> str:
+    """按**文件内容**判它是证书还是私钥（只读前 400 字节）。
+
+    为什么不信文件名（mihomo 内核的教训，`all.sh` 的 find_cert 注释原文）：
+      `x.com_cert.pem` 带 `.pem` 后缀，按后缀会被当成私钥选进去，
+      内核报 "failed to find any PEM data in certificate input"；
+      而 `_cert.pem` / `_key.pem` 这种命名光看名字根本分不清。
+    """
+    try:
+        with open(path, "rb") as fh:  # noqa: PTH123 - 路径来自扫描结果，只读
+            head = fh.read(400).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    if "BEGIN CERTIFICATE" in head:
+        return "cert"
+    if "PRIVATE KEY" in head:
+        return "key"
+    return ""
+
+
+def _cert_pair_stem(path: str) -> str:
+    """配对用的归一化名字：去掉 cert-/编号/_cert.pem/_key.pem/扩展名后小写。
+
+    对齐 mihomo 的 name_of()：
+      cert-bing.com.crt          → bing.com
+      cert-01-cert-x.com.crt     → 01-cert-x.com 与 cert-01-key-x.com.key 同名侧对齐
+      x.com_cert.pem             → x.com
+    """
+    b = os.path.basename(path)
+    b = re.sub(r"^cert-\d+-cert-", "cert-", b)
+    b = re.sub(r"^cert-", "", b)
+    b = re.sub(r"^key-\d+-", "", b)
+    b = re.sub(r"^key-", "", b)
+    b = re.sub(r"_cert\.pem$", "", b)
+    b = re.sub(r"_key\.pem$", "", b)
+    b = re.sub(r"\.(crt|pem|key)$", "", b)
+    # 编号前缀两侧对齐（cert-01-cert-x.com vs cert-01-key-x.com）
+    b = re.sub(r"^\d+-cert-", "", b)
+    b = re.sub(r"^\d+-key-", "", b)
+    return b.lower()
+
+
+def _samestem_keys(cert_path: str, want: str) -> list[str]:
+    """给一张证书找"同名"的私钥候选（只回文件路径，内容校验由调用方做）。
+
+    规则照 mihomo 的 `find_cert`（它是四核里踩坑最多的那份实现）：
+      1) 同一目录里扫一遍，把归一化名字相同的文件都当候选（优先 .key，再 .pem）；
+      2) 兜底清单：`<stem>.key`、`<stem>-key.pem`、`<name 里的 cert→key>.<ext>`、`.crt→.key`。
+    """
+    d = os.path.dirname(cert_path)
+    cands: list[str] = []
+    try:
+        for name in sorted(os.listdir(d)):
+            full = os.path.join(d, name)
+            if not os.path.isfile(full) or full == cert_path:
+                continue
+            if not full.lower().endswith((".key", ".pem")):
+                continue
+            if _cert_pair_stem(full) == want:
+                cands.append(full)
+    except OSError:
+        pass
+    stem = os.path.splitext(cert_path)[0]
+    base = os.path.basename(stem)
+    cands += [stem + ".key", stem + "-key.pem",
+              os.path.join(d, base.replace("cert", "key")) + ".key",
+              cert_path.replace(".crt", ".key")]
+    # .key 优先（.pem 里更容易混进另一张证书）
+    return sorted(cands, key=lambda p: (not p.endswith(".key"), p))
 
 
 def scan_certs() -> list[dict]:
@@ -1716,17 +1801,21 @@ def scan_certs() -> list[dict]:
                 continue
             if os.path.basename(path).lower() in CERT_SKIP_NAMES:
                 continue
+            # **按内容**判这是不是证书（不信文件名）：`.pem` 既可能是证书也可能是私钥，
+            # `x.com_cert.pem` 更是陷阱（详见 `_pem_kind` 的注释）。
+            if _pem_kind(path) != "cert":
+                continue
             info = _cert_domain(path)
             domain = info["domain"]
             if not domain or (domain, path) in seen:
                 continue
             seen.add((domain, path))
-            # 找同名私钥
+            # 找配对私钥：先按**归一化名字**在同一批文件里找（mihomo 的 name_of 规则），
+            # 再退回几条常见候选名。全都要求"内容里真有 PRIVATE KEY"。
             key = ""
-            stem = os.path.splitext(path)[0]
-            for cand in (stem + ".key", stem + "-key.pem", stem.replace("cert", "key") + ".key",
-                         path.replace(".crt", ".key")):
-                if os.path.isfile(cand):
+            want = _cert_pair_stem(path)
+            for cand in _samestem_keys(path, want):
+                if _pem_kind(cand) == "key":
                     key = cand
                     break
             out.append({
