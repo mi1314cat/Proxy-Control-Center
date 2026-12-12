@@ -1174,7 +1174,7 @@ def _fallback_reason(want: int, bound: int, source: str, occupied) -> str:
     return f"{want} {why}，已自动回避到 {bound}"
 
 
-def _bind_with_avoidance(want: int):
+def _bind_with_avoidance(want: int, wait_s: float | None = None):
     """按 ``[want, want+9]`` 依次 bind；整段被占才退到系统临时端口 0。
 
     返回 ``(srv|None, bound, source, occupied_by, last_err)``。``source`` 取值
@@ -1188,8 +1188,12 @@ def _bind_with_avoidance(want: int):
     # 线程还没释放 socket，新进程一 bind 就失败 → 立刻回退到 18081。
     # 而 Argo 的回源端口写死是 18080，于是**每次升级后公网域名都 502**，
     # 面板上却一切"正常"。等几百毫秒就能拿到，不该急着换端口。
+    # 等待时长：默认 PREFERRED_RETRIES×间隔；后台自动拉起可以要更久（见 start(wait_s=)）
+    _rounds = PREFERRED_RETRIES
+    if wait_s is not None:
+        _rounds = max(1, int(float(wait_s) / max(PREFERRED_RETRY_DELAY, 0.01)))
     last_err = None
-    for _try in range(PREFERRED_RETRIES):
+    for _try in range(_rounds):
         # 用项目自己的占用探测（ports.pick_free_port）判断，而不是直接 bind：
         # 直接 bind 在 SO_REUSEADDR 下可能出现"看起来绑上了、其实和别人的监听重叠"
         # 的假象（既有的 test_landing 用例就是这样抓出来的）。
@@ -1275,7 +1279,7 @@ def status(db) -> dict:
     return doc
 
 
-def start(db, port: int | None = None) -> dict:
+def start(db, port: int | None = None, wait_s: float | None = None) -> dict:
     """启动静态服务（幂等）。端口**不写死**：``port`` → 设置项 → 默认值。
 
     首选端口被占时自动在 ``[port, port+9]`` 内回避，仍全被占就退到系统临时
@@ -1297,7 +1301,7 @@ def start(db, port: int | None = None) -> dict:
             raise bad_request(f"端口必须在 1-65535: {want}")
         _db = db
         _Handler.db = db
-        srv, bound, source, occupied, err = _bind_with_avoidance(want)
+        srv, bound, source, occupied, err = _bind_with_avoidance(want, wait_s=wait_s)
         if srv is None:
             low, high = _attempt_range(want)
             raise conflict(

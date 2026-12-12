@@ -47,13 +47,18 @@ class LandingAutostartTests(unittest.TestCase):
 
     def test_autostart_off_does_not_start(self):
         with mock.patch.object(landing, "start") as start:
-            self.srv_main._maybe_autostart_landing(self._ctx())
+            th = self.srv_main._maybe_autostart_landing(self._ctx())
+            if th is not None:
+                th.join(5)
         start.assert_not_called()
 
     def test_autostart_on_starts_landing(self):
         set_setting(self.db, landing.SETTING_AUTOSTART, "1")
         with mock.patch.object(landing, "start", return_value={"bind": "127.0.0.1:18080"}) as start:
-            self.srv_main._maybe_autostart_landing(self._ctx())
+            th = self.srv_main._maybe_autostart_landing(self._ctx())
+            # 自动拉起是**后台线程**（等端口不许拖慢面板启动），所以要等它跑完再断言
+            if th is not None:
+                th.join(5)
         start.assert_called_once()
 
     def test_autostart_failure_does_not_block_boot(self):
