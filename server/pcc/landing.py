@@ -68,6 +68,9 @@ DEFAULT_PORT = 18080
 #: 尝试；整段都被占才退到系统临时端口（bind port=0）。**不是写死端口**：
 #: requested 永远来自设置项 ``landing.port``（或 API 参数）。
 PORT_FALLBACK_SPAN = 10
+#: 首选端口重试次数/间隔（systemd 重启时旧进程还占着 socket；总等待 ≈ 3s）
+PREFERRED_RETRIES = 6
+PREFERRED_RETRY_DELAY = 0.5
 MAX_FILE_BYTES = 512 * 1024
 MAX_TOTAL_BYTES = 20 * 1024 * 1024
 
@@ -1138,6 +1141,27 @@ def _bind_with_avoidance(want: int):
     ``last_err`` 只在临时端口也失败时非 None。
     """
     occupied = None
+    # ① 先**死等首选端口**（最多 PREFERRED_RETRIES × PREFERRED_RETRY_DELAY ≈ 3s）。
+    #
+    # 为什么（2026-12-12 真机事故）：systemd 重启 pcc-server 时，旧进程的 landing
+    # 线程还没释放 socket，新进程一 bind 就失败 → 立刻回退到 18081。
+    # 而 Argo 的回源端口写死是 18080，于是**每次升级后公网域名都 502**，
+    # 面板上却一切"正常"。等几百毫秒就能拿到，不该急着换端口。
+    last_err = None
+    for _try in range(PREFERRED_RETRIES):
+        # 用项目自己的占用探测（ports.pick_free_port）判断，而不是直接 bind：
+        # 直接 bind 在 SO_REUSEADDR 下可能出现"看起来绑上了、其实和别人的监听重叠"
+        # 的假象（既有的 test_landing 用例就是这样抓出来的）。
+        probe, _owner = portutil.pick_free_port(int(want), span=1, host=BIND_HOST)
+        if probe == int(want):
+            try:
+                srv = ThreadingHTTPServer((BIND_HOST, int(want)), _Handler)
+                return srv, int(want), "settings", None, None
+            except OSError as e:               # 探测与 bind 之间被抢：等下一轮
+                last_err = e
+        time.sleep(PREFERRED_RETRY_DELAY)
+
+    # ② 首选端口确实拿不到，才走原来的"往后找一个 + 临时端口"回避逻辑
     candidate, owner = portutil.pick_free_port(
         want, span=PORT_FALLBACK_SPAN, host=BIND_HOST)
     if owner is not None:

@@ -403,6 +403,22 @@ class LandingFallbackPersistTests(unittest.TestCase):
         self.assertIn("_write_setting(SETTING_PORT", seg,
                       "写回端口要在这个守卫里面")
 
+    def test_preferred_port_is_retried_before_fallback(self):
+        """重启竞态：旧进程还占着首选端口时，要**先等**，不许立刻回退到 18081。
+
+        2026-12-12 真机：每次 systemd 重启 pcc-server，landing 都因为 bind 失败
+        立刻跑到 18081，而 Argo 回源写死 18080 → 每次升级后公网都 502。
+        """
+        import inspect
+        from pcc import landing
+        src = inspect.getsource(landing._bind_with_avoidance)
+        self.assertIn("PREFERRED_RETRIES", src, "必须有首选端口重试")
+        self.assertLess(src.index("PREFERRED_RETRIES"),
+                        src.index("pick_free_port"),
+                        "重试要发生在回退（pick_free_port）之前")
+        self.assertGreaterEqual(landing.PREFERRED_RETRIES, 3)
+        self.assertGreater(landing.PREFERRED_RETRY_DELAY, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
