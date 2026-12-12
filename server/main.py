@@ -164,8 +164,18 @@ def _maybe_autostart_landing(ctx) -> None:
         from pcc import landing
         if landing._read_setting(landing.SETTING_AUTOSTART, "0", db=ctx.db) != "1":
             return
-        out = landing.start(ctx.db)
-        print(f"[pcc] landing autostart: {out.get('bind') or out.get('reason') or out}", flush=True)
+        # 放到后台线程：首选端口可能要多等几秒（旧进程/TIME_WAIT），
+        # 但**绝不许**因此拖慢面板启动。
+        def _run() -> None:
+            try:
+                out = landing.start(ctx.db)
+                print(f"[pcc] landing autostart: {out.get('bind') or out.get('reason') or out}",
+                      flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"[pcc] landing autostart failed: {type(e).__name__}: {e}", flush=True)
+
+        import threading
+        threading.Thread(target=_run, name="pcc-landing-autostart", daemon=True).start()
     except Exception as e:  # noqa: BLE001 —— 自动拉起失败不许影响控制台启动
         print(f"[pcc] landing autostart failed: {type(e).__name__}: {e}", flush=True)
 

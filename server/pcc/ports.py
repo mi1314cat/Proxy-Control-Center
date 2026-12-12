@@ -154,9 +154,16 @@ def _tcp_free(port: int, host: str = "0.0.0.0") -> bool:
                 return False
         except OSError:
             pass
-    # no-reuse bind 兜底
+    # 通配绑定兜底（防"只绑了某个地址"的假空闲）。
+    #
+    # ⚠ 这一条也必须带 SO_REUSEADDR：真实服务端（ThreadingHTTPServer）是带它 bind 的，
+    # 而重启时端口上常有 TIME_WAIT 残留连接。不带 SO_REUSEADDR 的裸 bind 会被
+    # TIME_WAIT 判成"被占用"，于是调用方以为端口不可用 → 回退到别的端口。
+    # 2026-12-12 真机事故正是这条：每次升级 pcc-server，landing 都从 18080 掉到 18081，
+    # 而 Argo 回源写死 18080 → 公网 502。探测口径必须**与被探测的服务一致**。
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("0.0.0.0", port))
         s.close()
     except OSError:

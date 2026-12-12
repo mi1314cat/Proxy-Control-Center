@@ -68,8 +68,8 @@ DEFAULT_PORT = 18080
 #: 尝试；整段都被占才退到系统临时端口（bind port=0）。**不是写死端口**：
 #: requested 永远来自设置项 ``landing.port``（或 API 参数）。
 PORT_FALLBACK_SPAN = 10
-#: 首选端口重试次数/间隔（systemd 重启时旧进程还占着 socket；总等待 ≈ 3s）
-PREFERRED_RETRIES = 6
+#: 首选端口重试次数/间隔（systemd 重启时旧进程/TIME_WAIT 还没放；总等待 ≈ 10s）
+PREFERRED_RETRIES = 20
 PREFERRED_RETRY_DELAY = 0.5
 MAX_FILE_BYTES = 512 * 1024
 MAX_TOTAL_BYTES = 20 * 1024 * 1024

@@ -422,3 +422,29 @@ class LandingFallbackPersistTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PortProbeSemanticsTests(unittest.TestCase):
+    """端口探测的口径必须**与被探测的服务一致**（都带 SO_REUSEADDR）。
+
+    2026-12-12 真机：每次升级 pcc-server，landing 都从 18080 掉到 18081，
+    而 Argo 回源写死 18080 → 公网 502。根因是 `ports._tcp_free` 最后那条
+    "通配绑定兜底"**没带 SO_REUSEADDR**，把 TIME_WAIT 残留当成了"端口被占"；
+    而真正要 bind 的 ThreadingHTTPServer 是带 SO_REUSEADDR 的。
+    """
+
+    def test_wildcard_probe_uses_reuseaddr(self):
+        import inspect
+        from pcc import ports
+        src = inspect.getsource(ports._tcp_free)
+        idx = src.index("0.0.0.0")
+        tail = src[idx:]
+        self.assertIn("SO_REUSEADDR", tail,
+                      "通配绑定兜底必须带 SO_REUSEADDR，否则 TIME_WAIT 会被误判成占用")
+
+    def test_landing_autostart_runs_off_the_boot_path(self):
+        import inspect
+        import main as srv_main
+        src = inspect.getsource(srv_main._maybe_autostart_landing)
+        self.assertIn("threading.Thread", src,
+                      "自动拉起要放后台线程：等端口的时间不许拖慢面板启动")
