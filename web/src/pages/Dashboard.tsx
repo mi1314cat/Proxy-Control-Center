@@ -9,7 +9,6 @@ import {
   api, fmtBytes, fmtDuration, fmtTime, KERNEL_LABEL, STATE_LABEL,
   type Dashboard as DashboardData, type DashboardCore, type TunnelStatus,
 } from '../lib/api'
-import { consoleUrl, menuTarget } from '../lib/consoleNav'
 import { shortVersion } from '../lib/coreCards'
 import { categoryCounts } from '../lib/coreCards'
 import type { CoreCategory, CoreState } from '../lib/api'
@@ -355,10 +354,11 @@ export default function Dashboard() {
       {/* ---------- 隧道（Argo）：非内核项目，单独一段 ---------- */}
       <section className="space-y-3">
         <SectionTitle
+          /* 进 Argo 的**专属工作区**，不是终端：以前这里直接丢进控制台，
+             用户以为 Argo 只有终端可用（2026-12-12 用户反馈）。 */
           right={
-            <Link to={consoleUrl(menuTarget(data?.host.id || 'local', 'argo', 'server'))}
-              className="btn-ghost btn-sm">
-              在控制台里操作 <ChevronRight size={13} />
+            <Link to="/cores/argo" className="btn-ghost btn-sm">
+              进入工作区 <ChevronRight size={13} />
             </Link>
           }
           help={{ what: 'Argo 隧道：按需启用，给本机加一条公网入口。它不是代理内核，装它不会生成任何节点，也不参与内核计数。' }}>

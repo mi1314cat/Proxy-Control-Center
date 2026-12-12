@@ -72,7 +72,8 @@ export function TunnelBlock({ cores, hostId, onChanged }: {
   return (
     <section id="tunnel" className="space-y-3">
       <SectionTitle
-        right={<Link to="/console" className="btn-ghost btn-sm">在控制台里操作 <ChevronRight size={13} /></Link>}
+        /* 这里也给**工作区**入口：Argo 有专属页面，终端只是逃生门。 */
+        right={<Link to="/cores/argo" className="btn-ghost btn-sm">进入工作区 <ChevronRight size={13} /></Link>}
         help={{ what: 'Argo 隧道给本机加一条公网入口。它不是代理内核：装它不会生成任何节点，也不参与内核计数。默认不装，需要时再装。' }}>
         隧道（Argo）——按需启用
       </SectionTitle>

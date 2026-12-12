@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   LayoutDashboard, Boxes, Rocket, Link2, Share2, ListChecks, Settings,
-  Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, Download, type LucideIcon,
+  Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, Download, Cloud, type LucideIcon,
 } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
 import { Avatar, Badge } from './ui'
@@ -19,6 +19,10 @@ const SERVER_NAV: NavGroup[] = [
     { to: '/', icon: LayoutDashboard, text: '总览', end: true },
     { to: '/cores', icon: Boxes, text: '内核管理' },
     { to: '/deploy', icon: Rocket, text: '一键部署' },
+    /* Argo 有自己的工作区（/cores/argo）。以前侧边栏没有入口，用户只能从
+       「隧道」区块点进**终端** —— 于是"专属工作区"根本没人发现得了。
+       end:true 让它在 /cores/argo 精确高亮，不跟「内核管理」抢。 */
+    { to: '/cores/argo', icon: Cloud, text: '隧道（Argo）', end: true },
   ] },
   { label: '分发', items: [
     { to: '/subscription', icon: Link2, text: '统一订阅' },
@@ -186,6 +190,7 @@ function pageTitle(path: string): string {
   const map: Record<string, string> = {
     '/': '总览',
     '/cores': '内核管理',
+    '/cores/argo': '隧道（Argo）',
     '/deploy': '一键部署',
     '/subscription': '订阅',
     '/setup': '一键安装',
