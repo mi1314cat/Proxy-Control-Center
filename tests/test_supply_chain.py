@@ -77,6 +77,10 @@ class PinDefaultsTest(unittest.TestCase):
         self.assertTrue(ref.startswith("pcc-v"), f"默认 pin 应是发布 tag，实际: {ref!r}")
 
     def test_source_tree_is_used_directly_without_network(self):
+        if shutil.which("git") is None or not os.path.exists(os.path.join(ROOT, ".git")):
+            # install.sh 的 SRC_COMMIT 来自 `git -C <repo> rev-parse HEAD`；没有 git/没有 .git
+            # 时它按设计回落成 "unknown"（安装器允许打包目录），这条断言就没有意义了。
+            self.skipTest("缺 git 或 .git：源码提交无法解析（容器门禁里两者都有，不会跳过）")
         r = run_bash(INSTALL_SH, 'resolve_src; printf "%s\\n" "$SRC_DIR"; printf "%s\\n" "$SRC_COMMIT"')
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = [x for x in r.stdout.strip().splitlines() if x]

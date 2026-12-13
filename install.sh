@@ -437,19 +437,24 @@ install_log_adopt() {
 #: 另一变体是 `wait: pid N is not a child of this shell`）。它被 tee 抄进安装
 #: 日志，用户看到"安装成功"旁边挂着一行 No record of process —— 以为装坏了。
 #:
-#: 所以所有 wait 一律走这里：先 kill -0 探活（已回收 → 直接成功，不调 wait），
-#: 非本 shell 子进程直接跳过，真子进程才 wait 且吞掉 stderr。
+#: 所以所有 wait 一律走这里：非本 shell 子进程直接跳过，真子进程才 wait 且吞掉 stderr；
+#: 只有 bash 说"它已经不是我的子进程了"（rc=127）才当成已结束成功。
+#:
+#: ⚠ 不要再用 `kill -0 "$pid"` 当"还在不在"的判据（2026-12-12 R5-T 实测）：
+#: bash 的 SIGCHLD 处理会**先把后台子进程回收**掉（内核里 pid 消失），但 bash 自己
+#: 仍记着它的退出码。先探活就会在"已回收但有真退出码"这个窗口里直接 return 0，
+#: **把安装失败吞成成功**（1 核容器 200 次里 30 次）。正确做法是先 wait。
 #: 用法：wait_for <pid> [own=1|0]；返回：wait 得到的退出码，进程已不在 → 0。
 wait_for() { # $1=pid $2=是否本 shell 直接子进程（默认 1）
   local pid="${1:-}" own="${2:-1}" rc=0
   [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
-  # 已退出且已被回收（或从来没有这个进程）：wait 只会让 bash 内部报警，直接成功。
-  kill -0 "$pid" 2>/dev/null || return 0
   # 不是本 shell 的直接子进程（例如在后代 shell / 管道子进程里起的后台进程）：
   # 本 shell 永远 wait 不到它，调 wait 只会打 "pid N is not a child of this shell"。
   [[ "$own" == "1" ]] || return 0
+  # 直接 wait：bash 记得已回收子进程的退出码，真失败必须如实传出去。
   wait "$pid" 2>/dev/null || rc=$?
-  # 127 = bash 认为它已不是本 shell 的子进程（已回收 / 已易主）：静默成功。
+  # 127 = bash 认为它已不是本 shell 的子进程（已回收 / 已易主 / 从来没有过）：
+  # 静默成功 —— 原始诉求是别让用户看到 "No record of process" 这类 job-control 噪音。
   (( rc == 127 )) && rc=0
   return "$rc"
 }

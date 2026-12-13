@@ -23,6 +23,7 @@ import { AsyncButton } from '../components/AsyncButton'
 import { CoresSkeleton } from '../components/Skeleton'
 import { SharedServiceBlock } from '../components/SharedServiceBlock'
 import { TunnelBlock } from '../components/TunnelBlock'
+import { VendorSyncBlock } from '../components/VendorSyncBlock'
 
 /** 「内核管理」页。
  *
@@ -457,6 +458,11 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
         <EmptyState icon={<Boxes size={18} />} title={`还缺 ${missing.length} 个内核`}
           hint={`${missing.map((c) => c.name).join('、')} 没在本机检测到；点卡片上的「安装」或去「一键安装」一次装齐。`} />
       )}
+
+      {/* 「内核发布版」：vendor/ 里的内核仓库副本与内核仓库当前 HEAD 的差距。
+          用户担心的是"某个内核更新了、我们这边没同步"——这一块把差距说清并给同步入口。
+          它同样**不是第六个内核**：不进内核计数，只讲发布副本的来历。 */}
+      <VendorSyncBlock />
 
       {/* 内核区到此结束。下面两块**不是内核**，各自独立：
           共享服务（category=service）与隧道（category=tunnel）。

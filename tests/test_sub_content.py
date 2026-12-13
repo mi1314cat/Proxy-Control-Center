@@ -19,6 +19,12 @@ sys.path.insert(0, os.path.join(ROOT, "server"))
 
 from pcc import sub_content  # noqa: E402
 
+try:  # 把内核产物 yaml 编码成 URI 的那半条通道要 YAML 解析器（sub_content 里是软依赖）
+    import yaml as _yaml  # noqa: F401
+    _HAVE_YAML = True
+except ImportError:  # pragma: no cover —— 由 tests/Dockerfile 保证有
+    _HAVE_YAML = False
+
 
 HY2_REAL = """# ============================================================
 # HY2 节点 [node1] 客户端配置
@@ -277,6 +283,12 @@ class XrayExportCoverageTests(Base):
         d = os.path.join(self.tmp, "xray")
         os.environ["PCC_CONTENT_XRAY_DIR"] = d
         return d
+
+    def setUp(self):
+        super().setUp()
+        if not _HAVE_YAML:
+            # 缺工具就是缺工具：yaml → URI 的编码路径压根走不了，说清楚而不是留一堆假红
+            self.skipTest("缺 PyYAML：把内核 yaml 产物编码成 URI 需要 YAML 解析器（镜像应装 PyYAML）")
 
     def test_xhttp_node_without_share_txt_is_exported(self):
         self.write("xray/out/vless-xhttp-01.yaml", self.VLESS_YAML)

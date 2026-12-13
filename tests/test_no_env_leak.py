@@ -15,12 +15,23 @@
 import importlib.util
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "check_no_env_leak.py")
+
+
+def _git_view_available() -> bool:
+    """门禁默认按 `git ls-files --cached --others --exclude-standard` 列文件
+    （= 这次 push 会带上去的东西），因此天然跳过 .gitignore 里的私有交接文档。
+
+    没有 git 或没有 .git 时它退化成 `os.walk` 全目录扫描，会把 `docs/HANDOFF.md`
+    这类**故意 gitignore 掉的真机材料**也扫进来 → 门禁假红。这不是代码泄漏。
+    """
+    return shutil.which("git") is not None and os.path.exists(os.path.join(ROOT, ".git"))
 
 
 def _load_gate():
@@ -37,6 +48,11 @@ class GateOnWorkingTreeTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(GATE), f"缺门禁脚本: {GATE}")
 
     def test_gate_passes_on_this_working_tree(self):
+        if not _git_view_available():
+            self.skipTest(
+                "缺 git 或 .git：门禁没有 git 视角，会退化成全目录扫描并把 "
+                ".gitignore 挡住的私有交接文档（docs/HANDOFF.md）也算进来；"
+                "容器门禁（tests/Dockerfile 装了 git 并挂载 .git）上不会跳过")
         proc = subprocess.run(
             [sys.executable, GATE], cwd=ROOT, capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

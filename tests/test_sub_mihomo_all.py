@@ -24,12 +24,26 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server"))
 
-import yaml  # noqa: E402
+try:
+    import yaml  # noqa: E402
+except ImportError:  # pragma: no cover —— 镜像（tests/Dockerfile）保证有
+    yaml = None  # type: ignore[assignment]
 
 from pcc import sub_content  # noqa: E402
 
 ENV_KEYS = ("PCC_CONTENT_XRAY_DIR", "PCC_CONTENT_MIHOMO_DIR",
             "PCC_CONTENT_SING_BOX_DIR", "PCC_CONTENT_HYSTERIA2_NODES")
+
+
+def setUpModule():
+    """没有 YAML 解析器就跑不了这个模块（聚合通道解析/生成的都是 YAML）。
+
+    用 setUpModule 而不是模块级 raise：模块级异常会被 discover 记成 import error（红），
+    这里要的是**明确的跳过 + 原因**（缺工具，不是这里老失败）。
+    """
+    if yaml is None:
+        raise unittest.SkipTest(
+            "缺 PyYAML：聚合通道要解析/生成 YAML 配置（镜像 tests/Dockerfile 里已装 PyYAML）")
 
 
 # ---------------------------------------------------------------- 假产物（全部用

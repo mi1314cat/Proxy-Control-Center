@@ -27,10 +27,33 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server"))
 
-KERNEL_ROOT = "/root/deepseek/kernel-projects/hysteria2-core"
-KERNEL_PANEL = os.path.join(KERNEL_ROOT, "hy2-panel-b.sh")
-KERNEL_KCTL = os.path.join(KERNEL_ROOT, "kctl.sh")
-KERNEL_FEATURES = os.path.join(KERNEL_ROOT, "docs", "FEATURES.zh.md")
+def _kernel_root() -> str:
+    """hysteria2 内核源码树的位置（**不许再写死某台机器的绝对路径**）。
+
+    顺序：① `PCC_KERNEL_PROJECTS` / `KERNEL_PROJECTS`（容器跑法显式给的）；
+    ② 与仓库相邻的 `kernel-projects/`（容器里 `/ws/pcc` 与 `/ws/kernel-projects` 同级，
+    开发机是 `<workspace>/pcc/proxy-control-center` 与 `<workspace>/kernel-projects`）。
+    都找不到 → 空串，用例按"内核仓库不在本机"跳过（原语义）。
+    """
+    cands: list[str] = []
+    for key in ("PCC_KERNEL_PROJECTS", "KERNEL_PROJECTS"):
+        val = os.environ.get(key)
+        if val:
+            cands.append(os.path.join(val, "hysteria2-core"))
+    here = os.path.dirname(ROOT)                     # …/pcc
+    for up in (here, os.path.dirname(here), os.path.dirname(os.path.dirname(here))):
+        cands.append(os.path.join(up, "kernel-projects", "hysteria2-core"))
+    for cand in cands:
+        if os.path.isdir(cand):
+            return cand
+    return ""
+
+
+KERNEL_ROOT = _kernel_root()
+KERNEL_PANEL = os.path.join(KERNEL_ROOT, "hy2-panel-b.sh") if KERNEL_ROOT else ""
+KERNEL_KCTL = os.path.join(KERNEL_ROOT, "kctl.sh") if KERNEL_ROOT else ""
+KERNEL_FEATURES = (os.path.join(KERNEL_ROOT, "docs", "FEATURES.zh.md")
+                   if KERNEL_ROOT else "")
 PCC_DOC = os.path.join(ROOT, "docs", "engineering-knowledge", "cores", "hysteria2.md")
 
 CJK = re.compile(r"[\u4e00-\u9fff]")

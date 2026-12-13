@@ -1129,6 +1129,35 @@ def _core_uninstall(params, log_cb, progress_cb):
     return _run_uninstall(params, log_cb, progress_cb)
 
 
+@builtin("core.sync_vendor")
+def _core_sync_vendor(params, log_cb, progress_cb):
+    """「同步内核发布版」：把内核仓库的 `kctl.sh`（+ argo 整棵树）刷新进 `vendor/`。
+
+    为什么是 builtin 而不是 shell 出去跑 `scripts/sync_vendor_kctl.sh`：面板点的是
+    **一个动作**，回执必须是结构化的（每核 旧 commit → 新 commit / 字节数 / 是否变化），
+    还要把"内核仓库脏 → 拒绝"逐行说清。脚本只会打印给人看，`--json` 也没有。
+    所以同一套逻辑在 `pcc/vendor_sync.py` 里用 Python 重写了一遍（同一组 git 命令、
+    同一份 sources.json 字段、同一条"脏仓库整批拒绝"的规矩）。
+
+    `project_id` 只是动作挂在哪个内核上（五个 manifest 各有一条），同步本身是**全量**
+    的：四内核 + argo 一起对齐，否则会出现"只同步了一个、其余还在旧版"的半成品。
+    """
+    from . import vendor_sync
+    pid = _project(params)
+    dry_run = bool(params.get("dry_run"))
+    if pid:
+        log_cb("meta", f"触发自内核 {pid}：同步一律按全量对齐（四内核 + argo），"
+                       f"避免只刷一半")
+    result = vendor_sync.sync(dry_run=dry_run, log_cb=log_cb, progress_cb=progress_cb)
+    log_cb("meta", result.get("summary") or "")
+    if not result.get("ok"):
+        # 拒绝是**结论**不是异常：把原因原样交给任务日志（不伪造成功）
+        reasons = "；".join(f"{r.get('kernel')} {r.get('reason')}"
+                           for r in (result.get("refusals") or []))
+        raise RuntimeError(result.get("summary") or reasons or "同步被拒绝")
+    return result
+
+
 # ---------------------------------------------------------------- 用量读数开关
 @builtin("stats.enable")
 def _stats_enable(params, log_cb, progress_cb):

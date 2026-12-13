@@ -81,11 +81,27 @@ def _slot_name(slot) -> str:
     return str(slot)
 
 
-def listening_ports() -> set[int]:
-    """合并 ss 与 /proc 两路监听端口；任一不可用时静默跳过。"""
+def listening_ports(proto: str = "all") -> set[int]:
+    """ss 与 /proc 两路监听端口，**按传输层分开**；任一来源不可用时静默跳过。
+
+    ``proto``：``"tcp"`` 只算 TCP、``"udp"`` 只算 UDP、``"all"``（默认）取并集
+    （历史行为，端口规划要"这个号有没有被任何东西占"）。
+
+    为什么必须分开（2026-12-12 R5-T）：TCP 与 UDP 的端口空间互不影响，而
+    ``_tcp_free()`` / ``_udp_free()`` 原来都拿**并集**判占用 —— 一个同号 TCP 监听就会让
+    ``udp_free(port)`` 判成"被占用"（真实内核宿主上必现；开发机 ``/proc/net/tcp`` 读出来是
+    空集所以看不出来）。探测口径必须与被探测的传输层一致。
+    """
+    want = str(proto or "all").strip().lower()
     ports: set[int] = set()
     # ss
-    for flag in ("-lntH", "-lnuH"):
+    if want == "tcp":
+        flags = ("-lntH",)
+    elif want == "udp":
+        flags = ("-lnuH",)
+    else:
+        flags = ("-lntH", "-lnuH")
+    for flag in flags:
         try:
             p = subprocess.run(["ss", flag], capture_output=True, text=True,
                                timeout=4, stdin=subprocess.DEVNULL, errors="replace")
@@ -102,7 +118,13 @@ def listening_ports() -> set[int]:
         except Exception:  # noqa: BLE001
             pass
     # /proc
-    for fn in ("/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"):
+    if want == "tcp":
+        proc_files = ("/proc/net/tcp", "/proc/net/tcp6")
+    elif want == "udp":
+        proc_files = ("/proc/net/udp", "/proc/net/udp6")
+    else:
+        proc_files = ("/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6")
+    for fn in proc_files:
         try:
             with open(fn, "r", encoding="utf-8", errors="replace") as fh:
                 lines = fh.readlines()
@@ -134,7 +156,8 @@ def _expand_hosts(host: str) -> list[str]:
 
 def _tcp_free(port: int, host: str = "0.0.0.0") -> bool:
     port = int(port)
-    if port in listening_ports():
+    # 只查 **TCP** 的监听表：UDP 同号端口在听不影响 TCP（反之亦然）
+    if port in listening_ports("tcp"):
         return False
     # bind with SO_REUSEADDR
     for h in _expand_hosts(host):
@@ -173,7 +196,8 @@ def _tcp_free(port: int, host: str = "0.0.0.0") -> bool:
 
 def _udp_free(port: int, host: str = "0.0.0.0") -> bool:
     port = int(port)
-    if port in listening_ports():
+    # 只查 **UDP** 的监听表（2026-12-12 R5-T：原来查并集，同号 TCP 监听会把 UDP 误判成占用）
+    if port in listening_ports("udp"):
         return False
     for h in _expand_hosts(host):
         fam = socket.AF_INET6 if ":" in h else socket.AF_INET

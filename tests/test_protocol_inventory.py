@@ -21,6 +21,12 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "inventory_protocols.py")
 
+try:  # 盘点的 mihomo 那一半是 YAML；脚本里 `import yaml` 失败会静默降级成"零个 listener"
+    import yaml as _yaml  # noqa: F401
+    _HAVE_YAML = True
+except ImportError:  # pragma: no cover —— 由 tests/Dockerfile 保证有；缺了解释原因并跳过
+    _HAVE_YAML = False
+
 SS_TCP = """LISTEN 0      4096   127.0.0.1:25504      0.0.0.0:*
 LISTEN 0      4096           *:20000            *:*
 """
@@ -134,6 +140,11 @@ class FixtureScanTests(unittest.TestCase):
     """造一棵假的内核树，断言解析口径（不碰真机）。"""
 
     def setUp(self):
+        if not _HAVE_YAML:
+            # 不是"这里老失败"：盘点脚本读 mihomo 的 config.yaml / config.d 要用 YAML 解析器，
+            # 缺了它脚本会静默降级（mihomo 零条），断言必然假红。镜像（tests/Dockerfile）
+            # 里装了 PyYAML，所以容器门禁上这条不会跳过。
+            self.skipTest("缺 PyYAML：盘点 mihomo 配置需要 YAML 解析器（镜像应装 PyYAML）")
         self.tmp = tempfile.mkdtemp(prefix="pcc-inv-")
         self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
         self.xray = os.path.join(self.tmp, "xray")

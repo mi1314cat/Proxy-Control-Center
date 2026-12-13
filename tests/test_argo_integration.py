@@ -308,6 +308,9 @@ class ManifestTests(unittest.TestCase):
             "route.add": "argv", "route.remove": "argv",
             "tunnel.attach.node": "argv", "tunnel.attach.service": "argv",
             "argo.install": "argv", "argo.uninstall": "argv",
+            # R5-S（2026-12-12）：内核发布版同步动作。它挂在五个项目上（四内核 + argo），
+            # 但同步本身是**全量**的（一次对齐四内核 + argo），所以这里也有一条。
+            "core.sync_vendor": "builtin",
             "panel.open": "pty", "system.ping": "builtin", "system.diag": "builtin",
         }
         got = {a.id: a.exec.get("kind") for a in self.proj.actions()}

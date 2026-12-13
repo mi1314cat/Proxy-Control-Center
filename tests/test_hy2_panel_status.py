@@ -31,7 +31,6 @@ def kernel_projects_dir() -> Path | None:
         str(ROOT.parent / "kernel-projects"),
         str(ROOT.parent.parent / "kernel-projects"),
         str(ROOT.parent.parent.parent / "kernel-projects"),
-        "/root/deepseek/kernel-projects",
     ]
     for cand in cands:
         if not cand:

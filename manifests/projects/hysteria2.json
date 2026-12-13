@@ -474,6 +474,31 @@
       "supports_progress": true
     },
     {
+      "id": "core.sync_vendor",
+      "title": "同步内核发布版",
+      "role": "any",
+      "group": "lifecycle",
+      "risk": "low",
+      "description": "把内核仓库的 kctl.sh（Hysteria2 还有面板，Argo 是整棵树）刷新进 PCC 的 vendor 副本，并重写 sources.json 里的 commit / sha256 / 字节数。一次对齐全部五个发布版：只同步一个会出现「一个版本新、其余还旧」的半成品。内核仓库有已跟踪文件的未提交改动时整批拒绝（发布产物不能来自半成品工作树），vendor 里一个字节都不动；未跟踪文件不在发布范围，只作提示不拦。回执逐核给 旧 commit → 新 commit、字节数、是否变化。",
+      "params": {
+        "dry_run": {
+          "kind": "bool",
+          "default": false,
+          "hint": "只算会不会变，不写任何文件"
+        }
+      },
+      "exec": {
+        "kind": "builtin",
+        "name": "core.sync_vendor"
+      },
+      "requires_confirm": false,
+      "requires_backup": false,
+      "confidence": "verified",
+      "timeout": 600,
+      "scope": "core",
+      "supports_progress": true
+    },
+    {
       "id": "system.ping",
       "title": "连通性检查",
       "role": "any",

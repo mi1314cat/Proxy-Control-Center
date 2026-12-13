@@ -1,5 +1,6 @@
 """证书扫描器测试（S2）。"""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,44 @@ def _gen_self_signed(cert_path, key_path, cn, days=365, san=None, not_after_days
     if san:
         args += ["-addext", "subjectAltName=%s" % san]
     _run(args).check_returncode()
+
+
+def _gen_expired_cert(cert_path, key_path, cn,
+                      not_before="20200101000000Z", not_after="20200201000000Z"):
+    """造一张**已经过期**的证书（notAfter 是写死的过去时间）。
+
+    为什么不用 `openssl x509 -req -days -1`：负数天数各版本口径不一致，
+    OpenSSL 3.0.2 收，slim 镜像里那版直接拒绝（非正数天数），用例于是变成
+    “宿主 openssl 版本检测”而不是“过期证书能不能识别”。
+
+    这里走 `openssl ca -selfsign -startdate/-enddate`：有效期是**显式绝对时间**，
+    1.1/3.x 全认，既不依赖“今天是哪天”，也不会随日期推移从“过期”漂成“快过期”。
+    CA 脚手架放独立临时目录，**不放进被测目录**（否则 scan 会把 newcerts/ 里的副本再扫一遍）。
+    """
+    ca = tempfile.mkdtemp(prefix="pcc-certca-")
+    try:
+        os.makedirs(os.path.join(ca, "newcerts"), exist_ok=True)
+        open(os.path.join(ca, "index.txt"), "w").close()
+        with open(os.path.join(ca, "serial"), "w", encoding="utf-8") as fh:
+            fh.write("1000\n")
+        cnf = os.path.join(ca, "openssl.cnf")
+        with open(cnf, "w", encoding="utf-8") as fh:
+            fh.write("[ca]\ndefault_ca = CA_default\n"
+                     "[CA_default]\n"
+                     "dir = {d}\ncerts = $dir\nnew_certs_dir = $dir/newcerts\n"
+                     "database = $dir/index.txt\nserial = $dir/serial\n"
+                     "default_md = sha256\npolicy = pol\nunique_subject = no\n"
+                     "[pol]\ncommonName = supplied\n".format(d=ca))
+        _gen_rsa_key(key_path)
+        csr = os.path.join(ca, "x.csr")
+        _run(["openssl", "req", "-new", "-key", key_path, "-out", csr,
+              "-subj", "/CN=%s" % cn]).check_returncode()
+        _run(["openssl", "ca", "-batch", "-selfsign", "-notext",
+              "-keyfile", key_path, "-in", csr, "-out", cert_path,
+              "-startdate", not_before, "-enddate", not_after,
+              "-md", "sha256", "-config", cnf]).check_returncode()
+    finally:
+        shutil.rmtree(ca, ignore_errors=True)
 
 
 class CertScanTests(unittest.TestCase):
@@ -101,13 +140,8 @@ class CertScanTests(unittest.TestCase):
     def test_expired(self):
         d = tempfile.mkdtemp(prefix="pcc-cert-")
         key = os.path.join(d, "key.pem")
-        csr = os.path.join(d, "x.csr")
         cert = os.path.join(d, "cert.pem")
-        _gen_rsa_key(key)
-        _run(["openssl", "req", "-new", "-key", key, "-out", csr,
-              "-subj", "/CN=expired.com"]).check_returncode()
-        _run(["openssl", "x509", "-req", "-in", csr, "-signkey", key,
-              "-days", "-1", "-out", cert]).check_returncode()
+        _gen_expired_cert(cert, key, "expired.com")
         out = certs.scan(extra_dirs=[d])
         ci = next(c for c in out if c.domain == "expired.com")
         self.assertFalse(ci.usable)

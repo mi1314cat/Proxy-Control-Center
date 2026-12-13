@@ -1081,8 +1081,19 @@ class BatchDispatchTests(unittest.TestCase):
         self.assertEqual(det["source"], "env")
 
     def test_xray_batch_actually_produces_multiple_nodes(self):
-        """xray 批量入口跑完必须**真的**多出多个节点（验收时只出 1 个）。"""
-        d = self._kernel("xray", {"conf/00-base.json": "{}"})
+        """xray 批量入口跑完必须**真的**多出多个节点（验收时只出 1 个）。
+
+        ⚠ 目录里放了一个**桩内核二进制** `xrayls`：`readers.probe_xray_server()` 判
+        “算不算装上了”的口径是 `conf 目录 **且** 内核二进制`，非 catmi 布局还会回退到
+        宿主 `/usr/local/bin/xray`。开发机恰好装着 xray 所以用例绿，干净容器里没有 →
+        清点出 0 个节点、假红。放桩之后这条只测“批量入口产出多个节点”，不再顺带测
+        “宿主装没装 xray”（见 handoff/verify-2026-12-12/R5-T-test-portability.md）。
+        """
+        d = self._kernel("xray", {
+            "conf/00-base.json": "{}",
+            # 假的 catmi 服务端内核：probe 只会执行 `<binary> version` 取版本号
+            "xrayls": "#!/bin/sh\necho 'Xray 1.8.24 (pcc-test stub)'\n",
+        })
         script = os.path.join(d, "conf", "batch.sh")
         body = """#!/bin/bash
 set -e

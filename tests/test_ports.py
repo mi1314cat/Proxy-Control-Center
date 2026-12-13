@@ -55,6 +55,7 @@ class PortsPlanTests(unittest.TestCase):
             sock.close()
 
     def test_udp_vs_tcp_separate(self):
+        """TCP 上的监听**不该**把同号 UDP 判成"被占用"（TCP/UDP 端口空间互不影响）。"""
         port = 39877
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -67,7 +68,34 @@ class PortsPlanTests(unittest.TestCase):
         finally:
             sock.close()
 
+    def test_tcp_listener_does_not_block_same_port_udp(self):
+        """回归（2026-12-12 R5-T，**产品缺陷**，不是测试问题）。
 
+        `ports.listening_ports()` 原来把 TCP/UDP 并进同一个集合，`_udp_free()` 拿并集判占用：
+        任何一个同号 TCP 监听都会让 UDP 判成"被占用"。开发机上 `/proc/net/tcp` 解析出来是空集，
+        所以这条在开发机是**假绿**；真实内核宿主（测试机容器）上必现。
+
+        修法（server/pcc/ports.py）：`listening_ports(proto)` 按传输层分开取表，
+        `_tcp_free` 只查 tcp、`_udp_free` 只查 udp。这条把口径钉住，防复发。
+        """
+        port = 39878
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tcp.bind(("0.0.0.0", port))
+        tcp.listen(5)
+        try:
+            # 口径本身：TCP 在听的时候，它**不能**出现在 UDP 的表里
+            # （宿主监听表不可读时两边都是空集，这时才谈不上"污染"，所以只在看见了才断言）
+            tcp_seen = port in ports.listening_ports("tcp")
+            udp_seen = port in ports.listening_ports("udp")
+            if tcp_seen:
+                self.assertFalse(udp_seen, "同号 TCP 在听，但 UDP 表里也出现了它")
+            # 结论口径：TCP 被占，UDP 仍要判空闲
+            self.assertFalse(ports.tcp_free(port))
+            self.assertTrue(ports.udp_free(port), "TCP 在听把 UDP 误判成占用（2026-12-12 缺陷复发）")
+            self.assertTrue(ports.tcp_udp_free(port, "udp"))
+        finally:
+            tcp.close()
 
     def test_explicit_proto_overrides_name_inference(self):
         """协议不能靠名字猜：显式声明 (name, proto) 必须优先。"""

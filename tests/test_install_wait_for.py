@@ -62,6 +62,33 @@ wait_for "$c"; echo "rc=$?"
             self.assertNotIn(word, both)
         self.assertIn("rc=7", proc.stdout, "真失败不许被吞成成功")
 
+    def test_exit_code_survives_fifty_races(self):
+        """**确定性**钉住：快退出的真失败，连续 50 次都不许把退出码吞成 0。
+
+        2026-12-12 R5-T 在 1 核容器里抓到：`wait_for` 原来先 `kill -0` 探活，
+        而 bash 的 SIGCHLD 处理可能已把子进程回收（内核里 pid 没了）→ `kill -0` 失败
+        → `return 0`，把 rc=7 吞成 0（200 次里 30 次，15%）。单次那条用例靠运气才红，
+        所以这里连跑 50 次全绿才算过；同时把另两条语义（已回收 → 0、不存在 → 0）钉在一起。
+        """
+        proc = self.run_shell("""
+bad=0
+for i in $(seq 1 50); do
+  bash -c 'exit 7' & c=$!
+  wait_for "$c"; rc=$?
+  [[ "$rc" == 7 ]] || { bad=$((bad + 1)); echo "第 $i 次被吞成 rc=$rc"; }
+done
+echo "bad=$bad"
+sleep 0.05 & c=$!
+wait "$c" 2>/dev/null || true
+wait_for "$c"; echo "reaped=$?"
+wait_for 999999; echo "ghost=$?"
+""")
+        self.assert_silent_ok(proc)
+        self.assertIn("bad=0", proc.stdout,
+                      "50 次里只要有一次把 rc=7 吞成 0 就算失败：\n" + proc.stdout)
+        self.assertIn("reaped=0", proc.stdout, "已回收的 pid 必须是静默成功")
+        self.assertIn("ghost=0", proc.stdout, "从不存在的 pid 必须是静默成功")
+
     # -- 已退出 / 已回收：静默成功 ----------------------------------------
     def test_already_reaped_pid_is_silent_success(self):
         """被回收过的 pid（第二次 wait）：bash 会打 No record of process。"""
