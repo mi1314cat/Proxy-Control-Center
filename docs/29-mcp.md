@@ -176,7 +176,7 @@ proxyctl mcp token arm --id mcp_xxxxxxxx --minutes 15
   `mcp.token.create / rotate / disable / enable / revoke / arm`；
 - 网页「调用日志」读 `GET /api/mcp/calls`，支持 `limit / offset` 与 `tool / result` 过滤，
   来源 IP 在服务端就脱敏成 `a.b.*.*`；
-- `mcp_calls` 按 30 天清理（`db.prune` 的口径）；`audit` 目前没有保留期。
+- `mcp_calls` 按 30 天清理、`audit` 按 180 天清理（都在 `db.prune` 里）。
 
 **审计的边界**：`mcp_calls` 与 `audit` 都在本机 SQLite，root 能改能删。它的定位是
 "归因与复盘"，不是"防 root 的不可否认证据"。

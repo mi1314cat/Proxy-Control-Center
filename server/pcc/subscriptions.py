@@ -29,6 +29,17 @@ CHANNELS = KERNELS + [AGG_KERNEL]
 
 ContentProvider = Callable[[str], dict]
 
+#: 订阅用量字段（= ``Subscription-Userinfo`` 的键，规范口径）。
+#: **键存在 = 有真值；键缺失 = 没有数据源**，下发方据此决定发不发这条头。
+USAGE_FIELDS = ("upload", "download", "total", "expire")
+
+#: usage 字段 → 若将来 ``subscriptions`` 表里出现同义的流量列，自动取用（现在没有）。
+#: 之所以按列名探而不是直接写死：**不许**拿 ``last_bytes``（配置下载字节数）冒充流量。
+USAGE_COLUMNS = {"upload": "upload_bytes", "download": "download_bytes",
+                 "total": "total_bytes"}
+
+UsageProvider = Callable[[dict], dict]
+
 _TICKET_TTL = 60.0
 
 
@@ -45,9 +56,13 @@ class SubscriptionManager:
 
     def __init__(self, db, content_provider: Optional[ContentProvider] = None,
                  *, provider: Optional[ContentProvider] = None,
+                 usage_provider: Optional[UsageProvider] = None,
                  ticket_ttl: float = _TICKET_TTL, now: Optional[Callable[[], float]] = None):
         self.db = db
         self.content_provider: ContentProvider = content_provider or provider or _default_provider
+        #: 用量回调：``usage_provider(sub) -> {upload/download/total/expire, ...}``。
+        #: 库里没有每订阅流量计数器时，这是唯一的接线点（Server 侧统计接进来）。
+        self.usage_provider: Optional[UsageProvider] = usage_provider
         self.ticket_ttl = float(ticket_ttl)
         self._now = now or _now_default
 
@@ -224,6 +239,63 @@ class SubscriptionManager:
         sub = self.resolve(token)
         self._access_check(sub)
         return sub
+
+    # ------------------------------------------------------------------ usage
+    def usage(self, sub: Any) -> dict:
+        """订阅用量：返回 ``Subscription-Userinfo`` 那四个键里**真有值**的那些。
+
+        绝不编数：取不到就**不带这个键**，下发方据此不发该字段（见
+        ``api_sub._std_headers``）。客户端把 ``total=0`` 读成"流量用完了"、
+        把 ``upload=0`` 读成"从没上传过"，假值比缺值更有害。
+
+        数据来源按优先级：
+
+        1. ``subscriptions.ttl_expires_at`` → ``expire``（真实有效期，秒）;
+        2. 同一行的流量列 —— **现在库里没有**（``subscriptions`` 只有 ``sync_count``，
+           ``subscription_kernel_stats`` 只有 ``fetch_count`` / ``last_bytes``，后者是
+           **配置下载字节数、不是流量**）。将来迁移出 ``upload_bytes`` /
+           ``download_bytes`` / ``total_bytes`` 时这里自动生效，不用改调用方；
+        3. 注入的 ``usage_provider(sub)``（真实流量统计的接线点），覆盖前两者。
+        """
+        row = sub
+        if isinstance(row, str):
+            row = self.get_by_id(row)
+        if not isinstance(row, dict):
+            return {}
+
+        out: dict[str, int] = {}
+        exp = row.get("ttl_expires_at")
+        if exp is not None:
+            try:
+                out["expire"] = int(float(exp))
+            except (TypeError, ValueError):
+                pass
+        for field, col in USAGE_COLUMNS.items():
+            val = row.get(col)
+            if val is None:
+                continue
+            try:
+                out[field] = int(val)
+            except (TypeError, ValueError):
+                continue
+
+        provider = self.usage_provider
+        if provider is not None:
+            try:
+                extra = provider(dict(row)) or {}
+            except Exception:  # noqa: BLE001
+                extra = {}
+            if isinstance(extra, dict):
+                for field in USAGE_FIELDS:
+                    val = extra.get(field)
+                    if val is None:
+                        continue
+                    try:
+                        out[field] = int(val)
+                    except (TypeError, ValueError):
+                        continue
+
+        return {k: out[k] for k in USAGE_FIELDS if k in out}
 
     # ------------------------------------------------------------------ logging
     def _log(self, ip, ua, sub_id, label, kernels, size, result, detail="") -> None:
@@ -523,6 +595,12 @@ class SubscriptionManager:
 
 
 def _content_type(fmt: str | None) -> str:
+    """通道 ``format`` → HTTP ``Content-Type``。
+
+    这里必须覆盖 ``sub_content`` **真实返回的** format 名（不是我们临时另起的别名）：
+    客户端和 UA 直连模式下发的都是同一种内容，类型不一致会让客户端按错的解析器处理
+    （例：把 sing-box JSON 标成 ``text/plain``，有的客户端只当纯文本存下来）。
+    """
     fmt = (fmt or "").lower().strip()
     mapping = {
         "json": "application/json; charset=utf-8",
@@ -533,6 +611,15 @@ def _content_type(fmt: str | None) -> str:
         "uri": "text/plain; charset=utf-8",
         "text": "text/plain; charset=utf-8",
         "plain": "text/plain; charset=utf-8",
+        # ---- 四个内核 + 聚合通道的真实 format（口径见 sub_content 各 collector）----
+        # xray 通道是分享链接列表（xbd import-file / v2ray 系订阅吃的就是它）
+        "xray-uri-list": "text/plain; charset=utf-8",
+        # mihomo 通道是 proxies 片段
+        "mihomo-proxies-yaml": "text/yaml; charset=utf-8",
+        # sing-box 通道是 {"outbounds": [...]}
+        "sing-box-outbounds-json": "application/json; charset=utf-8",
+        # hysteria2 通道是**完整**客户端 YAML
+        "hy2-client-yaml": "text/yaml; charset=utf-8",
         # 聚合通道：拉下来就是一份完整 mihomo 客户端配置，按 YAML 下发。
         "mihomo-config-yaml": "text/yaml; charset=utf-8",
     }
