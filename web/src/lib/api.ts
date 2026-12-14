@@ -257,6 +257,92 @@ export const STATE_LABEL: Record<string, string> = {
   enabled: '已启用', dead: '已停止', activating: '启动中',
 }
 
+/* ------------------------------------------------------------------ MCP */
+/** MCP 的三档 scope（实现侧沿用 `ro / rw / admin`，见设计文档 §2.4.1）。
+ *  **`admin` 是 MCP 自己的最高档，与网页登录用户的 admin 角色不是一回事**；
+ *  它只是"语义上允许"，真正执行高危工具还要求令牌处于武装时间窗内。 */
+export type McpScope = 'ro' | 'rw' | 'admin'
+
+/** 一条 MCP 令牌的展示字段。服务端**永远不把 secret / 哈希**放进这个结构，
+ *  明文只在创建与轮换的响应里出现一次。 */
+export interface McpToken {
+  id: string
+  name: string
+  /** 前缀（`pccmcp_` + 6 位），只够在日志里认出是哪一条 */
+  prefix: string
+  scopes: McpScope[]
+  admin_scope: boolean
+  disabled: boolean
+  created_by: string
+  created_at: number
+  last_used_at: number | null
+  /** 已脱敏：IPv4 只留前两段 */
+  last_used_ip: string
+  note: string
+  armed_until: number | null
+  /** 武装窗口剩余秒数（0 = 未武装或已过期） */
+  armed_remaining_s: number
+  /** 现有 `mcp_tokens` 表没有 expires_at / role / allowed_cidrs 列（本轮不做迁移），
+   *  所以这三个能力如实回 false；页面据此写"当前不支持"，不做假输入框。 */
+  expiry_supported: boolean
+  role_bound: boolean
+  cidr_restricted: boolean
+}
+
+/** 创建 / 轮换的响应：`secret` 是唯一一次出现的明文。 */
+export interface McpTokenSecret {
+  ok: boolean
+  id: string
+  name: string
+  prefix: string
+  scopes: McpScope[]
+  secret: string
+  warning: string
+  created_at?: number
+}
+
+/** 工具清单来自服务端 `TOOLS` 注册表（唯一真源，前端不复制第二份）。 */
+export interface McpTool {
+  name: string
+  scope: McpScope
+  risk: string
+  confirm: boolean
+  roles: string[]
+  /** 当前实例角色下 `tools/list` 里会不会出现它 */
+  available_here: boolean
+  description: string
+}
+
+export interface McpStatus {
+  ok: boolean
+  endpoint: { path: string; url: string; method: string; transport: string; auth_header: string }
+  base_path: string
+  /** false = 没有任何未禁用令牌，端点按设计直接 404 */
+  enabled: boolean
+  tokens: { total: number; enabled: number; armed: number }
+  armed: { id: string; name: string; armed_until: number; armed_remaining_s: number; disabled: boolean }[]
+  arm: { default_minutes: number; max_minutes: number; scope: string; command: string; note: string }
+  rate_limit: Record<string, { limit: number; window_s: number }>
+  scope_note: string
+  tools: McpTool[]
+}
+
+/** 一行调用日志（`mcp_calls`）。IP 在服务端就脱敏，前端拿不到完整地址。 */
+export interface McpCall {
+  id: number
+  ts: number
+  call_id: string | null
+  token_id: string | null
+  token_name: string | null
+  tool: string
+  scope_used: string
+  target: string | null
+  result: string
+  error_code: string | null
+  duration_ms: number | null
+  ip_masked: string
+}
+
 /* ------------------------------------------------------------------ pull */
 export interface PullKey {
   id: string; label: string; state: 'building' | 'ready' | 'used' | 'revoked' | 'failed'

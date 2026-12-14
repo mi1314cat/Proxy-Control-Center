@@ -31,6 +31,9 @@ const Operations = lazy(() => import('./pages/Operations'))
 const Settings = lazy(() => import('./pages/Settings'))
 const Security = lazy(() => import('./pages/Security'))
 const NodeConsole = lazy(() => import('./pages/NodeConsole'))
+/** MCP 接入：外部 Agent 的独立入口（令牌 / 连接信息 / 调用日志）。
+ *  它不是内核、也不是分发渠道，所以路由挂在「系统」下的 `/system/mcp`。 */
+const McpAccess = lazy(() => import('./pages/McpAccess'))
 
 export default function App() {
   const { me, loading, role } = useStore()
@@ -64,6 +67,9 @@ export default function App() {
           <Route path="/operations" element={<Operations />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/security" element={<Security />} />
+          {/* MCP 接入：服务端与客户端实例都可能有 MCP 端点（工具按角色裁剪），
+              所以路由不按 isServer 分叉；页面本身要求管理员会话（后端 auth="admin"）。 */}
+          <Route path="/system/mcp" element={<McpAccess />} />
           <Route path="/console" element={
             <Suspense fallback={<div className="p-6"><PageSkeleton cards={1} /></div>}>
               <NodeConsole />

@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import {
   LayoutDashboard, Boxes, Rocket, Link2, Share2, ListChecks, Settings,
-  Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, Download, Cloud, Globe,
+  Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, Download, Cloud, Globe, Bot,
   type LucideIcon,
 } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
@@ -11,7 +11,7 @@ import { Avatar, Badge } from './ui'
 import { BrandMark } from './BrandMark'
 import { PageSkeleton, RouteProgress } from './Loading'
 
-interface NavItem { to: string; icon: LucideIcon; text: string; end?: boolean }
+interface NavItem { to: string; icon: LucideIcon; text: string; end?: boolean; adminOnly?: boolean }
 interface NavGroup { label?: string; items: NavItem[] }
 
 /** Server Web 主导航（产品要求 §8） */
@@ -34,6 +34,9 @@ const SERVER_NAV: NavGroup[] = [
   ] },
   { label: '系统', items: [
     { to: '/operations', icon: ListChecks, text: '活动与日志' },
+    /* MCP 接入：外部 Agent 的独立凭据/端点管理。后端是 auth="admin"，
+       所以普通用户看不到这个入口（不给"点了才 403"的体验）。 */
+    { to: '/system/mcp', icon: Bot, text: 'MCP 接入', adminOnly: true },
     { to: '/settings', icon: Settings, text: '系统设置' },
   ] },
 ]
@@ -51,6 +54,7 @@ const CLIENT_NAV: NavGroup[] = [
   ] },
   { label: '系统', items: [
     { to: '/operations', icon: ListChecks, text: '活动与日志' },
+    { to: '/system/mcp', icon: Bot, text: 'MCP 接入', adminOnly: true },
     { to: '/settings', icon: Settings, text: '系统设置' },
   ] },
 ]
@@ -64,7 +68,12 @@ export default function Layout() {
   useEffect(() => { setOpen(false) }, [loc.pathname])
 
   const isServer = role === 'server'
-  const groups = isServer ? SERVER_NAV : CLIENT_NAV
+  // adminOnly 入口只对管理员显示：MCP 管理接口是 auth="admin"，
+  // 普通用户点进去只会看到一组 403（不给"点了才被拒"的体验）。
+  const isAdmin = me?.user?.role === 'admin'
+  const groups = (isServer ? SERVER_NAV : CLIENT_NAV)
+    .map((g) => ({ ...g, items: g.items.filter((it) => !it.adminOnly || isAdmin) }))
+    .filter((g) => g.items.length > 0)
   const fullBleed = loc.pathname === '/console'
 
   return (
@@ -204,6 +213,7 @@ function pageTitle(path: string): string {
     '/operations': '活动与日志',
     '/settings': '系统设置',
     '/security': '安全与审计',
+    '/system/mcp': 'MCP 接入',
     '/console': '原生菜单 / 控制台',
     '/nodes': '节点',
     '/hosts': '主机',
