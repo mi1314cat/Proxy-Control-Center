@@ -37,7 +37,7 @@ interface KernelMeta {
   /** 左栏「预设」卡的**派发模式**枚举（`default` = 原生入口整组创建，不是协议 id）。
    *  只给预设卡与 `resolve_protocol` 用；右栏「自定义」不许拿它当协议清单。 */
   protocols: string[]
-  /** 右栏「自定义：按字段建一个」的**真协议 id 清单**（后端三级回落到内核
+  /** 右栏「自定义」那张卡的**真协议 id 清单**（后端三级回落到内核
    *  capabilities / 动作清单 `node.create.machine`，都是既有真源，PCC 不另编）。 */
   node_protocols: string[]
   /** 默认组合（内核原生入口一次建出来的那一组） */
