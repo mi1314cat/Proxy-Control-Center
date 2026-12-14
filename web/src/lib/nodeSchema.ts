@@ -841,6 +841,49 @@ export function landingFallbackDest(st: LandingStatusLite | null | undefined,
   return { value: String(port), note: `127.0.0.1:${port}（伪装页实际端口）`, blocked: '' }
 }
 
+/** 内核预置表里"这一列没有标记"的哨兵值（`conf/mknode.sh:733 enh="${enh:-none}"`）。
+ *
+ *  `none` **不是**一个真实取值，只是"不带任何增强"的占位。展示层把它读成"没有"，
+ *  别让用户在「加密增强」里看到一个英文 `none` 还以为是某种加密方式。
+ */
+const NO_VALUE_MARKERS = new Set(['none'])
+
+/** 派生只读字段（`transport`/`security`/`flow`/`enh` …）在表单里该显示什么。
+ *
+ *  ⚠ 为什么必须跟着**当前选中的预置档**走：derived 字段的 `default` 是内核用
+ *  **默认预置档**（xray 是 ① raw + reality + mlkem,mldsa65）派生出来的值。用户点了
+ *  「④ CDN 友好 · XHTTP + TLS」之后，预置档已经变成 4，但旧实现仍照 `default`
+ *  显示 `raw` / `reality` / `mlkem,mldsa65` —— 看起来像在建 REALITY 节点，而内核
+ *  会按 ④ 建。**表单读数与真正要建的东西不一致**，比不显示更糟（RN 真机实测）。
+ *
+ *  取数顺序（只影响**显示**；提交永远走 `toParams()`，派生字段一个都不提交）：
+ *    1. 选中预置档的 `presets[].params[字段名]`（内核自己给的派生值）；
+ *    2. 该预置没带这个键 → 退回字段的 `default`（没有预置表的内核走这条）；
+ *    3. 都没有 → `（用内核默认）`。
+ *  空值 / 哨兵 `none` 一律显示 `（无）`，绝不退回 `default`（那正是这次要修的谎）。
+ */
+export function derivedDisplay(f: NodeSchemaField | null | undefined,
+  doc: NodeSchemaDoc | null | undefined, presetId: string): string {
+  const label = '（无）'
+  const empty = (text: string) => !text || NO_VALUE_MARKERS.has(text.toLowerCase())
+  if (!f || typeof f.name !== 'string') return ''
+  const id = (presetId || '').trim()
+  const preset = id ? presetsOf(doc).find((p) => p.id === id) : undefined
+  const params = preset?.params
+  if (params && typeof params === 'object' && f.name in params) {
+    const raw = params[f.name]
+    // null / undefined = 这一档"没有这一项"（xray 的 flow 就是这样）→ （无）
+    if (raw === null || raw === undefined) return label
+    // 只认标量：预置表里塞对象/数组时宁可退回内核默认，也不显示 [object Object]
+    if (typeof raw !== 'string' && typeof raw !== 'number'
+      && typeof raw !== 'boolean') return '（用内核默认）'
+    const text = toText(raw).trim()
+    return empty(text) ? label : text
+  }
+  const def = toText(f.default).trim()
+  return empty(def) ? '（用内核默认）' : def
+}
+
 /** 当前选中的预置档是不是**不能带回落**的那种（xray：VLESS 会话加密 ML-KEM）。
  *
  *  内核原文：`VLESS settings: "fallbacks" can not be used together with "decryption"`，

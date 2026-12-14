@@ -8,7 +8,7 @@ import {
   applyPreset, fieldLabel, isRangePort, isRequired, issuesByField, jsonFieldIssue,
   localValidate, presetsOf, toParams, toText, initialValues, visibleGroups, bootForm,
   applyCertSelection, certFieldRole, certOptionLabel, enumOptionLabel,
-  landingFallbackDest, presetBlocksFallback,
+  derivedDisplay, fieldsOf, landingFallbackDest, presetBlocksFallback,
   type CertEntry, type FieldIssue, type FormValues, type LandingStatusLite,
   type NodeSchemaDoc, type NodeSchemaField, type NodeSchemaPreset,
 } from '../lib/nodeSchema'
@@ -258,6 +258,18 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
     status: landing, error: landingError, blocked: fallbackBlocked,
   }
 
+  // 派生只读字段（传输 / 安全层 / 加密增强 / Flow）的**显示值**要跟着当前预置档走：
+  // 它们的 `default` 只属于内核默认预置（xray ①）—— 点了 ④ 还显示 raw/reality 就是撒谎。
+  // 只影响显示，提交仍走 `toParams()`（派生字段一个都不提交）。
+  const derivedText = useMemo(() => {
+    const out: Record<string, string> = {}
+    const pid = (values.preset || activePreset || '').trim()
+    for (const f of fieldsOf(schema)) {
+      if (f.derived) out[f.name] = derivedDisplay(f, schema, pid)
+    }
+    return out
+  }, [schema, values.preset, activePreset])
+
   const setValue = (name: string, value: string) => {
     setValues((prev) => ({ ...prev, [name]: value }))
     setIssues((prev) => prev.filter((i) => i.field !== name))
@@ -396,7 +408,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
             {g.fields.map((f) => (
               <Row key={f.name} field={f} values={values} error={byField[f.name]}
                 onChange={(v) => setValue(f.name, v)} cert={certPicker}
-                landing={landingPicker} />
+                landing={landingPicker} derived={derivedText} />
             ))}
           </div>
         </div>
@@ -411,7 +423,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
             {advanced.fields.map((f) => (
               <Row key={f.name} field={f} values={values} error={byField[f.name]}
                 onChange={(v) => setValue(f.name, v)} cert={certPicker}
-                landing={landingPicker} />
+                landing={landingPicker} derived={derivedText} />
             ))}
           </div>
         </details>
@@ -527,7 +539,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
  *  这里、早退之前、无条件调用**；早退之后再调 hook 会让渲染次数一变就抛 React #310
  *  （曾导致生产白屏）。新增 `useState` / `useEffect` 只能加在这一段。
  */
-function Row({ field, values, error, onChange, cert, landing }: {
+function Row({ field, values, error, onChange, cert, landing, derived }: {
   field: NodeSchemaField
   values: FormValues
   error?: string
@@ -536,6 +548,8 @@ function Row({ field, values, error, onChange, cert, landing }: {
   cert?: CertPicker
   /** 「用伪装页」按钮（只有 `fallback_dest` 会用到） */
   landing?: LandingPicker
+  /** 派生只读字段的显示值（按当前预置档算好，见 `derivedDisplay()`） */
+  derived?: Record<string, string>
 }) {
   // `json` 字段的失焦错误（就地显示）。hook 必须在任何早退之前无条件调用。
   const [jsonError, setJsonError] = useState('')
@@ -603,7 +617,8 @@ function Row({ field, values, error, onChange, cert, landing }: {
   }
 
   if (field.derived) {
-    const shown = toText(field.default)
+    // 按**当前选中的预置档**显示（`derived` 由表单算好）；拿不到才退回字段 default
+    const shown = derived?.[field.name] ?? toText(field.default)
     return (
       <div>
         <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
