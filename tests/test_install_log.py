@@ -174,6 +174,39 @@ install_log_finalize 0
         self.assertEqual(done["detail"]["exit_code"], 0)
         self.assertIn("entry_url", done["detail"])
 
+    def test_leading_zero_value_stays_a_string_and_json_stays_valid(self):
+        """前导零的值（比如提交号 0341409）必须当**字符串**发，否则整行不是 JSON。
+
+        2026-12-14 真实踩到：`_json_val` 的数字正则写成 `^-?[0-9]+$`，
+        于是 `0341409` 被裸写进 detail —— 非法 JSON，消费方（面板/测试/任何
+        json.loads）**整行丢弃**，安装日志里的 context 事件因此静默消失。
+        """
+        body = """
+install_log_begin install
+install_log_event info demo demo "前导零/detail 类型" "$(_json_obj commit 0341409 port 8080 rc 0)"
+install_log_finalize 0
+"""
+        proc = self.run_shell(body, check=True)
+        files = self.logs()
+        self.assertEqual(len(files), 1, proc.stdout + proc.stderr)
+        evs = self.events(files[0])
+        demo = next(e for e in evs if e["event"] == "demo")["detail"]
+        self.assertEqual(demo["commit"], "0341409", "前导零的提交号必须仍是字符串")
+        self.assertEqual(demo["port"], 8080)
+        self.assertEqual(demo["rc"], 0)
+        # 整份日志的每一行 JSON 都必须能解析（一条坏行 = 一条静默丢失的事件）
+        bad = []
+        with open(files[0], encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh, 1):
+                s = line.strip()
+                if not s.startswith("{"):
+                    continue                # 控制台转录行本来就是非 JSON
+                try:
+                    json.loads(s)
+                except ValueError as e:     # noqa: PERF203
+                    bad.append((i, str(e), s[:120]))
+        self.assertFalse(bad, f"安装日志里有非法 JSON 行：{bad}")
+
     def test_kctl_results_four_lines(self):
         path, _ = self._success_run()
         kctl = [e for e in self.events(path) if e["event"] == "kctl"]
