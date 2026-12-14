@@ -303,6 +303,36 @@ class ExpectedFromSchemaTests(unittest.TestCase):
         exp2 = argo_attach.expected(schema, {"transport": "ws", "cert": "real"})
         self.assertTrue(argo_attach.judge("sing-box", "vless", **exp2)["eligible"])
 
+    def test_preset_without_enh_does_not_inherit_the_default_preset_enc(self):
+        """预置没写第 6 列（enh）≠ 带 ENC：派生字段的 default 属于**默认预置那一档**。
+
+        2026-12-14 真机字段表实测：xray 预置 ⑦（ws + tls，没有 enh 列）被算成
+        `enh=mlkem,mldsa65`（那是默认预置 ① 的值），于是 UI 会给 ws 档亮出 ENC 开关。
+        """
+        schema = {
+            "kernel": "xray", "proto": "vless",
+            "presets": [
+                {"id": "1", "params": {"transport": "raw", "security": "reality",
+                                       "enh": "mlkem,mldsa65"}},
+                {"id": "7", "params": {"transport": "ws", "security": "tls"}},
+            ],
+            "fields": [
+                {"name": "preset", "type": "enum", "values": ["1", "7"],
+                 "default": "1", "group": "preset"},
+                {"name": "transport", "type": "enum", "default": "raw",
+                 "values": ["raw", "ws"], "derived": True},
+                {"name": "security", "type": "enum", "default": "reality",
+                 "values": ["reality", "tls"], "derived": True},
+                {"name": "enh", "type": "text", "default": "mlkem,mldsa65",
+                 "derived": True},
+            ],
+        }
+        exp = argo_attach.expected(schema, {"preset": "7"})
+        self.assertEqual(exp["transport"], "ws")
+        self.assertEqual(exp["security"], "tls")
+        self.assertEqual(exp["enh"], "", "没写 enh 的预置不许继承默认预置的 ENC")
+        self.assertFalse(argo_attach.judge("xray", "vless", **exp)["enc"])
+
     def test_explicit_transport_wins(self):
         schema = dict(XRAY_SCHEMA)
         exp = argo_attach.expected(schema, {"transport": "raw"})

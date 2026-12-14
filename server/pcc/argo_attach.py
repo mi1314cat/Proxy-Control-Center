@@ -323,11 +323,20 @@ def expected(schema, params) -> dict:
         if name not in out and not _blank(preset.get(name)):
             out[name] = _text(preset[name])
 
+    # 字段默认值只在**没有预置表**时兜底：有预置的内核里，派生字段的 default
+    # 属于**默认预置那一档**（xray 的 enh 默认是预置 ① 的 `mlkem,mldsa65`）。
+    # 选了别的档还拿它兜底，会把 ws 档误判成"带 ENC"——2026-12-14 用真机字段表
+    # 实测踩到过（预置 ⑦ ws 被算成 enc=true）。
+    derived_only = bool([p for p in (schema.get("presets") or []) if isinstance(p, dict)])
     for name in ("transport", "security", "enh"):
-        if name not in out:
-            default = (idx.get(name) or {}).get("default")
-            if not _blank(default):
-                out[name] = _text(default)
+        if name in out:
+            continue
+        field = idx.get(name) or {}
+        if derived_only and field.get("derived"):
+            continue
+        default = field.get("default")
+        if not _blank(default):
+            out[name] = _text(default)
 
     # sing-box：`cert=reality` 就是 Reality 安全层（字段名不同，语义相同）
     if "security" not in out:
