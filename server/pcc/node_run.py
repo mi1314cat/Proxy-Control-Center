@@ -50,7 +50,8 @@ import threading
 import time
 from typing import Callable
 
-from . import batch, certs as certmod, hy2, ports as portplan, readers, role as role_mod, util
+from . import (actions, batch, certs as certmod, hy2, kernelcli, ports as portplan,
+               readers, role as role_mod, util)
 
 KERNELS = batch.KERNELS
 KERNEL_LABEL = readers.KERNEL_LABEL
@@ -62,12 +63,17 @@ BASE_PORT_START = 30000
 BASE_PORT_SPAN = 400
 BASE_PORT_TRIES = 8
 
-#: 每核的「默认组合」与协议白名单。
+#: 每核的「默认组合」与**派发模式枚举**。
 #:
-#: `protocols` 是**可被接受的协议值**（表单下拉就渲染这几个）：
+#: `protocols` 是**这张卡能接受的派发模式**（左栏「预设」卡的下拉就渲染这几个）：
 #:   * 三个内核只有 "default" —— 原生入口不接受协议参数，整组创建；
 #:   * HY2 是单协议内核，除了 default 还接受显式 "hysteria2"。
 #: 请求了白名单外的协议 → 该内核 `unsupported_protocol` 失败（其它内核照跑）。
+#:
+#: ⚠ 它**不是**"协议 id 清单"：`default` 在这里是"整组创建"这个模式的名字，不是协议。
+#: 右栏「自定义：按字段建一个」要的是真协议 id（vless / trojan / …），那是
+#: `node_protocols()`（同级三级回落）。两者**同名不同义**，不许互相顶替 ——
+#: 2026-12-14 的 P0 正是右栏复用了这一份：`'default'` 被前端过滤掉 → 下拉清空 → 掉回手输。
 COMBOS: dict[str, dict] = {
     "xray": {
         "protocols": ["default"],
@@ -125,6 +131,49 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\r")
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", str(text or ""))
+
+
+# --------------------------------------------------- 「自定义建一个」的协议 id 清单
+# 与 `COMBOS[k]["protocols"]`（左栏派发模式枚举）**不是一回事**，见那段注释。
+#
+# 三级回落，每一级都是既有真源，PCC 不另编第四份：
+#   ① 内核 capabilities：`commands["server.node.create"].protocols`（**非空才用**）；
+#      未安装 / 命令失败 / 超时都只是"这级没值"，回落下一级（绝不抛 500）；
+#   ② `manifests/projects/<k>.json` 的 `node.create.machine.params.proto.values`
+#      （随包发布、离线可用；面板「添加节点」用的就是这一份，这里读同一份）；
+#   ③ `COMBOS[k]["protocols"]` 兜底（没有清单时至少还能跑默认组合，不炸老机器）。
+#
+# 为什么 ① 在 ② 之前：mihomo 的 capabilities 报的是**协议名**（vless / reality / tuic），
+# manifest 报的是 gen 档位名（vless-ws / tuicv5 / anytls）。内核两者都收，但字段表
+# （`kctl server node schema --proto`）只对协议名接通 —— 这张卡是"先读字段表再建"。
+def _caps_node_protocols(kernel: str) -> list[str]:
+    """① 内核自己声明的协议清单；未安装 / 不支持 / 命令失败一律返回空（不抛错）。"""
+    try:
+        spec = kernelcli.command_spec(kernel, "server.node.create")
+    except Exception:  # noqa: BLE001 —— 内核不可用只是少一级回落
+        return []
+    protos = spec.get("protocols") if isinstance(spec, dict) else None
+    return [str(p).strip() for p in (protos or []) if str(p).strip()]
+
+
+def _manifest_node_protocols(kernel: str) -> list[str]:
+    """② 动作清单里 `node.create.machine` 的 proto 枚举（读不到返回空）。"""
+    try:
+        act = actions.registry().action(kernel, "node.create.machine")
+        spec = (act.params if act else {}).get("proto") or {}
+    except Exception:  # noqa: BLE001 —— 清单读不到只是少一级回落
+        return []
+    values = spec.get("values") if isinstance(spec, dict) else None
+    return [str(v).strip() for v in (values or []) if str(v).strip()]
+
+
+def node_protocols(kernel: str) -> list[str]:
+    """该内核**可建的协议 id 清单**（右栏「自定义」下拉；三级回落见上）。"""
+    for pick in (_caps_node_protocols, _manifest_node_protocols):
+        protos = pick(kernel)
+        if protos:
+            return protos
+    return list((COMBOS.get(kernel) or {}).get("protocols") or [DEFAULT_PROTOCOL])
 
 
 # --------------------------------------------------------------------------- 表单默认值
@@ -185,7 +234,11 @@ def defaults() -> dict:
         "kernels_meta": {
             k: {
                 "label": KERNEL_LABEL.get(k, k),
+                # 左栏「预设」卡的**派发模式**枚举（default = 整组创建）。别拿它当协议清单。
                 "protocols": list(COMBOS[k]["protocols"]),
+                # 右栏「自定义：按字段建一个」的真协议 id 清单（三级回落到内核能力/动作清单）。
+                # 2026-12-14 P0：这两格曾被复用成一份，`'default'` 被前端过滤后选项清空 → 手输。
+                "node_protocols": node_protocols(k),
                 "combo": list(COMBOS[k]["combo"]),
                 "entry": COMBOS[k]["entry"],
                 "why_default_only": COMBOS[k]["why"],

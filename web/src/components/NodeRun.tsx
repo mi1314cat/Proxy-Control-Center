@@ -34,8 +34,12 @@ interface BlockedCert { domain: string; cert_path: string; reason: string }
 
 interface KernelMeta {
   label: string
-  /** 该内核**接受**的协议值（下拉只有这几个） */
+  /** 左栏「预设」卡的**派发模式**枚举（`default` = 原生入口整组创建，不是协议 id）。
+   *  只给预设卡与 `resolve_protocol` 用；右栏「自定义」不许拿它当协议清单。 */
   protocols: string[]
+  /** 右栏「自定义：按字段建一个」的**真协议 id 清单**（后端三级回落到内核
+   *  capabilities / 动作清单 `node.create.machine`，都是既有真源，PCC 不另编）。 */
+  node_protocols: string[]
   /** 默认组合（内核原生入口一次建出来的那一组） */
   combo: string[]
   entry: string
@@ -134,7 +138,7 @@ interface NodeRun {
 }
 
 const FALLBACK_META: KernelMeta = {
-  label: '', protocols: ['default'], combo: [], entry: '',
+  label: '', protocols: ['default'], node_protocols: [], combo: [], entry: '',
   why_default_only: '',
 }
 
@@ -243,11 +247,13 @@ export function NodeRunPanel() {
 
   const customProtoOptions = useMemo(() => {
     // 读了字段表就以内核的协议清单为准（`proto` 字段的 values / 顶层 protocols）；
-    // 还没读时先用建节点默认值里那份（同一个内核声明，只为了有个初始选项）
+    // 还没读时用后端 `node_protocols`（真协议 id 清单，三级回落到内核 capabilities / 动作清单）。
+    // ⚠ 别用 `protocols`：那是左栏「预设」卡的**派发模式**（default = 整组创建），
+    //   过滤掉 'default' 后一定为空 → 下拉被清空 → 掉回手输协议 id（2026-12-14 P0）。
     const fromKernel = protocolsOf(customSchema)
     const base = fromKernel.length
       ? fromKernel
-      : (def?.kernels_meta[activeProject]?.protocols ?? [])
+      : (def?.kernels_meta[activeProject]?.node_protocols ?? [])
     return base.filter((p) => p !== 'default')
   }, [def, activeProject, customSchema])
 
@@ -269,10 +275,11 @@ export function NodeRunPanel() {
     }
     const proto = customProto.trim()
     if (!proto) {
-      // 不"无故灰掉"：点得动，只是要先把协议 id 填上，并当场说清为什么
+      // 只有"内核一条协议清单都没登记"时才会走到这里（正常情况上面就是下拉）；
+      // 不"无故灰掉"：点得动，并当场说清为什么、能怎么办。
       const label = KERNEL_LABEL[activeProject] ?? activeProject
-      setSchemaError(`还没填协议 id：先填一个（例如 vless），再读「${label}」的字段表。`
-        + `${label} 的协议清单要读一次字段表才知道，PCC 不替它编。`)
+      setSchemaError(`还没填协议 id：「${label}」既没报 capabilities 协议、`
+        + `动作清单里也没有它的协议枚举；填一个（例如 vless）再读字段表。`)
       return
     }
     setSchemaBusy(true)
@@ -684,9 +691,9 @@ export function NodeRunPanel() {
 
             {customProtoOptions.length === 0 && (
               <div className="text-[10.5px] leading-relaxed text-faint">
-                {KERNEL_LABEL[activeProject] ?? activeProject} 的协议清单要读一次字段表才知道：
-                先填一个协议 id（例如 vless），再点「读取字段表」。
-                读过之后这里会变成内核声明的下拉，不再是手填。
+                {KERNEL_LABEL[activeProject] ?? activeProject} 没有登记协议清单
+                （内核 capabilities 与动作清单里都没有）：这里只能手填协议 id，
+                内核会原样接收，填错它会拒绝并说明原因。
               </div>
             )}
 

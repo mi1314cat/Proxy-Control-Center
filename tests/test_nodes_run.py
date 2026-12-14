@@ -8,12 +8,14 @@
   1. **每项都有默认值**：不改任何一格也能直接点「一键创建」；
   2. **协议白名单**：不支持的要**拒绝并说明**（三个内核只能整组创建、只有 HY2 能指定单协议），
      而且一个内核被拒绝**不阻塞**其它内核；
-  3. **端口**：优先用内核自己的能力（HY2 `kctl server ports free`），没有则用 PCC 端口规划；
-  4. **后台状态机**：pending → running → succeeded / failed / skipped，失败不阻塞、
+  3. **右栏「自定义」的协议下拉必须有值**：`node_protocols` 三级回落到内核
+     capabilities / 动作清单 / COMBOS 兜底，绝不清空成手输（2026-12-14 P0）；
+  4. **端口**：优先用内核自己的能力（HY2 `kctl server ports free`），没有则用 PCC 端口规划；
+  5. **后台状态机**：pending → running → succeeded / failed / skipped，失败不阻塞、
      汇总是人话（"4 个内核：3 成功 1 失败"）；
-  5. **绝对不跳终端、不跳 /console**（源码契约：前端组件里没有 navigate / consoleUrl /
+  6. **绝对不跳终端、不跳 /console**（源码契约：前端组件里没有 navigate / consoleUrl /
      window.location，后端不给 pty 动作）；
-  6. **不自动启用、不自动放行端口**：结果里只给"下一步"按钮。
+  7. **不自动启用、不自动放行端口**：结果里只给"下一步"按钮。
 """
 from __future__ import annotations
 
@@ -56,6 +58,12 @@ class DefaultsTests(unittest.TestCase):
         self.assertIn("不自动", d["note"], "默认值说明里要写清不自动启服务/放行")
 
     def test_protocol_whitelist_is_backend_owned(self):
+        """左栏「预设」卡的**派发模式**枚举：三个内核只能整组创建、HY2 可指定单协议。
+
+        ⚠ 这一条守的是 `protocols` 的**原来的语义**，不是"协议 id 清单"。
+        右栏「自定义」要的真协议清单是 `node_protocols`（见 NodeProtocolsTests）——
+        两个字段同名不同义，2026-12-14 的 P0 就是把它们当成了同一份。
+        """
         d = self.nr.defaults()
         self.assertEqual(d["kernels_meta"]["hysteria2"]["protocols"],
                          ["hysteria2", "default"])
@@ -83,6 +91,131 @@ class DefaultsTests(unittest.TestCase):
             self.nr.make_params({"cert_mode": "whatever"})
         with self.assertRaises(ApiError):
             self.nr.make_params({"fixed_port": 70000})
+
+
+class NodeProtocolsTests(unittest.TestCase):
+    """右栏「自定义：按字段建一个」的**真协议 id 清单**：三级回落，各一条。
+
+    P0（2026-12-14，用户原话「它需要我去手输协议」）：
+      左栏「预设」卡的**派发模式枚举**（default | hysteria2）被右栏当成协议清单复用，
+      前端把 'default' 过滤掉 → 选项清空 → 掉进手输协议 id 的分支。
+    所以这里把两份数据分开钉死：`protocols` 只服务左栏（见 DefaultsTests），
+    `node_protocols` 只服务右栏，且必须**非空**（空 = 用户又要手输）。
+
+    三级回落（顺序即优先级，任一级失败只回落、绝不抛错）：
+      ① 内核 `capabilities.commands["server.node.create"].protocols`（非空才用）
+      ② `manifests/projects/<k>.json` 的 `node.create.machine.params.proto.values`
+      ③ `COMBOS[k]["protocols"]`（老行为兜底）
+    """
+
+    def setUp(self):
+        from pcc import node_run
+        self.nr = node_run
+        self.mandir = os.path.join(ROOT, "manifests")
+
+    def _real_manifest_registry(self):
+        """把动作清单换成仓库里那一份（测试环境不保证 PCC_MANIFESTS 指对）。"""
+        return mock.patch.object(self.nr.actions, "REGISTRY",
+                                 self.nr.actions.Registry(self.mandir))
+
+    # ---------------------------------------------------------------- ① capabilities
+    def test_capabilities_non_empty_wins(self):
+        """① 内核自己报了协议清单 → 直接用，不去读 manifest。"""
+        asked: list[str] = []
+
+        def fake_spec(project, command, **kw):
+            asked.append(f"{project}:{command}")
+            return {"supported": True, "protocols": ["vless", "trojan"]}
+
+        with mock.patch.object(self.nr.kernelcli, "command_spec", fake_spec):
+            got = self.nr.node_protocols("mihomo")
+        self.assertEqual(got, ["vless", "trojan"])
+        self.assertEqual(asked, ["mihomo:server.node.create"],
+                         "要问内核自己那条能力表，问的必须是 node.create")
+
+    # -------------------------------------------------------------------- ② manifest
+    def test_empty_capabilities_falls_back_to_manifest(self):
+        """② capabilities 为空（内核没装/不支持）→ 用随包发布的动作清单。"""
+        with mock.patch.object(self.nr.kernelcli, "command_spec",
+                               lambda project, command, **kw: {"supported": False,
+                                                               "protocols": []}), \
+                self._real_manifest_registry():
+            got = {k: self.nr.node_protocols(k)
+                   for k in ("xray", "mihomo", "sing-box")}
+        for kernel, protos in got.items():
+            self.assertTrue(protos, f"{kernel} 的协议清单不能为空（空 = 又让用户手输）")
+            self.assertNotEqual(protos, ["default"],
+                                f"{kernel} 不许拿左栏派发枚举当协议清单")
+        self.assertIn("vless", got["xray"])
+        self.assertIn("vless-ws", got["mihomo"], "mihomo 清单给的是 gen 档位名")
+        self.assertIn("tuic", got["sing-box"])
+
+    # ------------------------------------------------------------------ ③ COMBOS 兜底
+    def test_both_sources_empty_falls_back_to_dispatch_enum(self):
+        """③ 两处都没清单（老机器 / 老清单）→ 保持老行为，不炸。"""
+        with mock.patch.object(self.nr.kernelcli, "command_spec",
+                               lambda *a, **kw: {}), \
+                mock.patch.object(self.nr, "_manifest_node_protocols", lambda k: []):
+            self.assertEqual(self.nr.node_protocols("xray"), ["default"])
+            self.assertEqual(self.nr.node_protocols("hysteria2"),
+                             ["hysteria2", "default"])
+
+    # --------------------------------------------------------------------- 容错
+    def test_broken_sources_never_raise(self):
+        """命令失败 / 超时 / 清单坏了 → 只回落，绝不让 /defaults 抛 500。"""
+        def boom(*a, **kw):
+            raise RuntimeError("kctl 超时")
+
+        with mock.patch.object(self.nr.kernelcli, "command_spec", boom), \
+                mock.patch.object(self.nr.actions, "registry", boom):
+            for kernel in self.nr.KERNELS:
+                self.assertTrue(self.nr.node_protocols(kernel), kernel)
+
+    # ------------------------------------------------------------------ 接口形状
+    def test_defaults_carries_both_fields_apart(self):
+        """`/api/nodes/run/defaults` 两个字段并列下发，谁也不许顶掉谁。"""
+        with mock.patch.object(self.nr.kernelcli, "command_spec",
+                               lambda *a, **kw: {}), \
+                self._real_manifest_registry():
+            d = self.nr.defaults()
+        meta = d["kernels_meta"]
+        for kernel in self.nr.KERNELS:
+            self.assertTrue(meta[kernel]["node_protocols"],
+                            f"{kernel} 的右栏下拉不许为空")
+        self.assertIn("vless", meta["xray"]["node_protocols"])
+        # 左栏那份原样不动（预设卡与 resolve_protocol 还在用它）
+        self.assertEqual(meta["xray"]["protocols"], ["default"])
+        self.assertEqual(meta["hysteria2"]["protocols"], ["hysteria2", "default"])
+
+
+class CustomProtoDropdownTests(unittest.TestCase):
+    """前端真值：右栏协议下拉取 `node_protocols`，且不再教用户手输协议 id。
+
+    「tsc 通过」不算数：直接读源码，钉住取值与文案（本项目惯例，见
+    `test_web_p1_fixes.py` / `test_node_form_wiring.py`）。
+    """
+
+    def setUp(self):
+        with open(os.path.join(WEB, "components", "NodeRun.tsx"),
+                  encoding="utf-8") as fh:
+            self.src = fh.read()
+
+    def test_dropdown_reads_node_protocols(self):
+        self.assertIn("node_protocols: string[]", self.src, "类型里要有这一格")
+        self.assertIn("kernels_meta[activeProject]?.node_protocols", self.src,
+                      "自定义区的协议下拉要取真协议清单")
+        self.assertNotIn("kernels_meta[activeProject]?.protocols", self.src,
+                         "不许再复用左栏派发枚举（'default' 会被过滤成空 → 手输）")
+
+    def test_left_column_dispatch_enum_is_untouched(self):
+        """左栏「预设」卡继续用 `protocols`（两个字段同名不同义，不能互相顶替）。"""
+        self.assertIn("meta(k).protocols", self.src)
+        self.assertIn("def.kernels_meta[def.kernels[0]]?.protocols", self.src)
+
+    def test_no_more_type_the_protocol_id_guidance(self):
+        """「先填一个协议 id 再读字段表」已经不成立（协议清单现在是直接给的）。"""
+        for stale in ("先填一个", "协议清单要读一次字段表才知道"):
+            self.assertNotIn(stale, self.src, f"这句引导文案已经不成立了：{stale!r}")
 
 
 class NamingAndPortTests(unittest.TestCase):
