@@ -5,8 +5,10 @@
   * 对人是**无感**的：不出现"已弃用 / 不推荐"这类话，能挂就挂，挂不上就**如实说原因**；
   * 走 Argo/CDN 的必须是**能过 HTTP 的传输**（ws / xhttp / httpupgrade）；
     Reality、UDP 的 hysteria2/tuic 物理上过不了 CDN —— 硬判据，后端校验；
-  * VLESS 的 ENC（xray 的 ML-KEM 会话加密）是**直连**特性：经 CDN 时 TLS 由
-    Cloudflare 提供，带 ENC 的节点不挂 Argo（避免"看起来挂了其实走不通"）。
+  * VLESS 的 ENC（xray 的 ML-KEM 会话加密）**可以挂**：ENC 是协议**内层**加密，
+    与"外层 TLS 由谁终结"无关（内核预置 ⑤ 就是 XHTTP+TLS+ECH+ML-KEM 的 CDN 档，
+    R6 D 线在 RN 真机验过：建得出来、`decryption` 真落地、整树 `config validate` 通过）。
+    它是**加密选项**，不是直连限制。
 
 本模块只做两件事，边界很窄：
   1. `judge()` —— **纯函数**，不碰系统：按白名单判资格 + 给人能看懂的原因；
@@ -26,8 +28,10 @@
   hysteria2    ——（UDP/QUIC，全部不合格）              ——
   ===========  =====================================  =========================
 
-另外三条硬约束：`security=reality` 不合格；`enh` 含 `mlkem` / `decryption`
-不合格（ENC 属直连）；传输必须是上面那几种（裸 TCP / UDP 一律不合格）。
+另外两条硬约束：`security=reality` 不合格；传输必须是上面那几种（裸 TCP / UDP 一律不合格）。
+**ENC 本身的判据只有一条**：ENC 与 `fallbacks`（回落）在内核里**硬互斥**
+（`xray--core/kctl.sh`：`"fallbacks" can not be used together with "decryption"`），
+所以"ENC + 回落"的节点仍然不合格 —— 理由用的是这条互斥，不是"ENC 不能过 CDN"。
 """
 from __future__ import annotations
 
@@ -72,10 +76,12 @@ TRANSPORT_ALIASES = {
 #: 这些缩写只用于从协议 id 里认出协议本体，不对别的内核生效。
 MIHOMO_PROTO_ALIASES = {"v": "vless", "vl": "vless", "t": "trojan", "tr": "trojan"}
 
-#: 协议 id 里带这些字样就是 VLESS Encryption（ENC）——直连特性，不挂 Argo。
-ENC_PROTO_HINTS = ("vlessenc", "vlessecn")
+#: 协议 id 里带这些字样就是 VLESS Encryption（ENC）：它是 vless 的一种档位写法
+#: （`vlessenc` / `vless-enc`），不是另一个协议 —— 认出来按 vless 判。
+ENC_PROTO_HINTS = ("vlessenc", "vlessecn", "vless-enc", "vless_enc")
 
-#: `enh` 里出现这些字样 = 带 ENC（xray 预置第 6 列：`mlkem,mldsa65`）
+#: `enh` / `decryption` 里出现这些字样 = 带 ENC（xray 预置第 6 列：`mlkem,mldsa65`）。
+#: **只用来"认出来"，不用来拒绝**：ENC 现在可以挂 Argo（见模块头）。
 ENC_ENH_HINTS = ("mlkem", "decryption")
 
 #: 隧道名：与 argo 的 `tunnel_name_valid()` 同一口径（字母数字 `_` `-`，≤32）
@@ -140,6 +146,9 @@ def _split_proto(project: str, proto) -> tuple[str, str]:
             suffix = t2
             break
     allowed = WHITELIST.get(project, {}).get("protocols") or ()
+    if base not in allowed and "vless" in allowed and any(h in raw for h in ENC_PROTO_HINTS):
+        # `vlessenc` / `vlessecn`：ENC 是 vless 的档位写法，协议本体还是 vless
+        base = "vless"
     if base not in allowed and project == "mihomo":
         # mihomo 的 CDN 档：`cdn-v-ws` / `cdn-t-ws`
         for t in tokens[1:]:
@@ -183,6 +192,22 @@ def _find_enh(res: dict) -> str:
     return ""
 
 
+def _find_fallbacks(res: dict, params: dict | None) -> str:
+    """从创建回执 / 本次参数里取"配了回落没有"。
+
+    xray 有两条通道，语义等价：`fallbacks`（数组）与 `fallback_dest`（单条老字段，
+    等价于数组末尾一条 `{dest, xver:0}`）。任何一条非空就算"配了回落"——
+    ENC 与它互斥，所以这里宁严不宽。
+    """
+    for src in (res, res.get("effective"), params or {}):
+        if not isinstance(src, dict):
+            continue
+        for name in ("fallbacks", "fallback_dest", "fallback_port"):
+            if not _blank(src.get(name)):
+                return _text(src.get(name))
+    return ""
+
+
 def _find_decryption(res: dict, params: dict | None) -> str:
     for src in (res, res.get("effective"), params or {}):
         if isinstance(src, dict) and not _blank(src.get("decryption")):
@@ -192,13 +217,17 @@ def _find_decryption(res: dict, params: dict | None) -> str:
 
 # --------------------------------------------------------------------------- 资格
 def judge(project: str, proto, *, transport="", security="", enh="",
-          decryption="") -> dict:
+          decryption="", fallbacks="") -> dict:
     """协议资格（**纯函数**）：白名单命中就 eligible=True，否则给一条原因。
+
+    `enh` / `decryption` 里带 ENC（ML-KEM）**不再是拒绝理由**；唯一相关的硬约束是
+    ENC 与 `fallbacks`（回落）在内核里互斥 —— 两个都填就仍判不合格，理由写这条互斥。
 
     返回（无论合格与否都是这个形状，调用方不用分支取字段）::
 
         {"eligible": bool, "project": str, "protocol": str,
-         "transport": str, "security": str, "reason": str}
+         "transport": str, "security": str, "enc": bool, "fallbacks": bool,
+         "reason": str}
     """
     project = _lower(project)
     raw_proto = _lower(proto)
@@ -208,12 +237,22 @@ def judge(project: str, proto, *, transport="", security="", enh="",
     security = SECURITY_ALIASES.get(security, security)
     meta = {
         "eligible": False, "project": project, "protocol": base or raw_proto,
-        "transport": transport, "security": security, "reason": "",
+        "transport": transport, "security": security,
+        "enc": False, "fallbacks": False, "reason": "",
     }
 
     def no(reason: str) -> dict:
         meta["reason"] = reason
         return meta
+
+    # ENC / 回落先算出来（两个标记本身不是拒绝理由，只有"同时出现"才是）
+    enh_text = _lower(enh)
+    dec_text = _lower(decryption)
+    enc_on = bool(any(h in enh_text for h in ENC_ENH_HINTS) or dec_text
+                  or any(h in raw_proto for h in ENC_PROTO_HINTS))
+    fb_on = not _blank(fallbacks)
+    meta["enc"] = enc_on
+    meta["fallbacks"] = fb_on
 
     spec = WHITELIST.get(project)
     if spec is None:
@@ -227,9 +266,6 @@ def judge(project: str, proto, *, transport="", security="", enh="",
     protocols = spec["protocols"]
     show = " / ".join(transports)
 
-    if any(h in raw_proto for h in ENC_PROTO_HINTS):
-        return no("VLESS 的 ENC（ML-KEM 会话加密）是直连特性：走 CDN 时 TLS 由 "
-                  "Cloudflare 提供，带 ENC 的节点挂上 Argo 也连不通，所以不挂")
     if base not in protocols:
         return no(f"「{raw_proto or '（空）'}」不能挂 Argo：CDN 只承载 HTTP 语义的流量，"
                   f"{project} 这边能挂的是 {' / '.join(protocols)} + {show}")
@@ -255,11 +291,12 @@ def judge(project: str, proto, *, transport="", security="", enh="",
     if security not in ALLOWED_SECURITY:
         return no(f"安全层 {security} 不适合经 CDN（能挂 Argo 的只有 tls / none）")
 
-    enh_text = _lower(enh)
-    dec_text = _lower(decryption)
-    if any(h in enh_text for h in ENC_ENH_HINTS) or dec_text:
-        return no("这个节点带 ENC（ML-KEM 会话加密）：ENC 是直连特性，经 CDN 时 TLS 由 "
-                  "Cloudflare 提供，挂上 Argo 也走不通，所以不挂")
+    if enc_on and fb_on:
+        # 内核原文：`"fallbacks" can not be used together with "decryption"`
+        # —— 两样一起填，回落**不会**写进配置（只回 warnings），所以不许挂。
+        return no("这个节点同时带 ENC（ML-KEM 会话加密）和回落：内核里 fallbacks 与 "
+                  "decryption 硬互斥（两样一起填，回落不会写进配置 —— 看起来配了其实没配），"
+                  "所以这种组合不挂 Argo；要么关掉 ENC，要么去掉回落")
 
     meta["eligible"] = True
     return meta
@@ -304,8 +341,26 @@ def expected(schema, params) -> dict:
             if "security" not in out and not _blank(field.get("default")):
                 out["security"] = _text(field["default"])
 
+    # 回落：显式参数 > 选中的预置 > 字段默认值（xray 的 fallbacks 是数组，
+    # fallback_dest / fallback_port 是老的单条写法 —— 语义等价，都算"配了回落"）
+    for src in (params, preset):
+        if isinstance(src, dict):
+            for name in ("fallbacks", "fallback_dest", "fallback_port"):
+                if not _blank(src.get(name)):
+                    out["fallbacks"] = _text(src[name])
+                    break
+        if "fallbacks" in out:
+            break
+    if "fallbacks" not in out:
+        for name in ("fallbacks", "fallback_dest", "fallback_port"):
+            default = (idx.get(name) or {}).get("default")
+            if not _blank(default):
+                out["fallbacks"] = _text(default)
+                break
+
     for name in ("transport", "security", "enh", "decryption"):
         out.setdefault(name, "")
+    out.setdefault("fallbacks", "")
     return out
 
 
@@ -378,10 +433,11 @@ def attach_result(create_res: dict, *, project: str, proto: str,
     security = _text(res.get("security")) or _text(exp.get("security"))
     enh = _find_enh(res) or _text(exp.get("enh"))
     decryption = _find_decryption(res, params) or _text(exp.get("decryption"))
+    fallbacks = _find_fallbacks(res, params) or _text(exp.get("fallbacks"))
 
     verdict = judge(project, res.get("protocol") or proto,
                     transport=transport, security=security,
-                    enh=enh, decryption=decryption)
+                    enh=enh, decryption=decryption, fallbacks=fallbacks)
     if not verdict["eligible"]:
         return {"ok": False, "host": _text(host),
                 "reason": f"节点已经建好，但它的配置不能挂 Argo：{verdict['reason']}"}

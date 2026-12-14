@@ -26,7 +26,7 @@ from __future__ import annotations
 import os
 import time
 
-from . import readers
+from . import argo_attach, node_schema, readers
 from .context import Ctx
 from .web import Request
 
@@ -331,6 +331,247 @@ def reset_cache() -> None:
     """清掉去抖缓存（测试与"刚执行完动作"后的强制刷新用）。"""
     _cache["ts"] = 0.0
     _cache["doc"] = None
+    _opts_cache["ts"] = 0.0
+    _opts_cache["doc"] = None
+
+
+# --------------------------------------------------------------------------- 公网入口
+# 「新建公网入口」要的是一张"**现在**能挂什么"的清单，前端**不硬编码**任何协议/传输表：
+#   * 资格（哪个内核/协议/传输能挂）→ `argo_attach.WHITELIST` + `argo_attach.judge()`，
+#     两者都是唯一真源，这里只把它们"讲给前端听"；
+#   * 档位（选中传输之后到底提交什么参数）→ 内核自报的字段表 `server node schema`：
+#     xray 的 transport / security / enh 是**派生字段**（只读，由预置决定），所以
+#     "xhttp + ENC" 落到提交参数上就是"选第几个预置" —— 这种映射只有内核知道。
+#
+# 结果是前端**不可能**列出 reality / hysteria2 / 裸 TCP：它们本来就被 judge() 判掉，
+# 一个都不进 options。
+OPTIONS_TTL = 60.0
+
+#: 只有这些内核的 ENC（ML-KEM 会话加密）做过"能过 CDN"的真机验证（R6 D 线：
+#: xray VLESS 预置 ⑤ 建得出来、`decryption` 真落地、整树 `config validate` 通过）。
+#: 别处的 ENC 字段不在这里变成开关 —— 没验过的组合不假装能挂。
+ENC_KERNELS = ("xray",)
+
+#: 页面上的内核名字（**只用于显示**；"能挂什么"的真源永远是 WHITELIST）
+KERNEL_LABELS = {"xray": "Xray", "mihomo": "Mihomo", "sing-box": "Sing-box"}
+
+#: 人能看懂的约束（每条都对应一个真判据，不是宣传语）
+OPTIONS_NOTES = (
+    "Reality 挂不上：经 Cloudflare 时 TLS 在边缘就终结了，Reality 那套"
+    "「跟目标站握手伪装」用不上。",
+    "Hysteria2 挂不上：它走 UDP/QUIC，而 Cloudflare 的 CDN 不转发 UDP，"
+    "所以它根本不出现在上面的清单里。",
+    "裸 TCP、gRPC、h2 也挂不上：CDN 只承载 HTTP 语义的流量（ws / httpupgrade / xhttp）。",
+    "ENC（ML-KEM 会话加密）能挂：它是 VLESS 的**内层**加密，与外层 TLS 由谁终结无关。"
+    "但它与回落（fallbacks）在内核里硬互斥 —— 开了 ENC 就不能再配回落。",
+    "回源提醒：Argo 把公网流量导到隧道的回源端口（默认 127.0.0.1:18080），"
+    "那个端口上没人监听时，域名会一直 502。",
+)
+
+#: 「档位清单」缓存（秒）：字段表来自内核，只有升级才会变；隧道/伪装页的**实时**
+#: 状态不走这份缓存（overview 自带 3s 去抖，landing 直接读进程状态）。
+_opts_cache: dict = {"ts": 0.0, "doc": None, "notes": []}
+
+
+def _same_transport(value, want: str) -> bool:
+    """内核枚举里的传输名是不是 `want` 这同一个语义（`WebSocket` vs `ws` 都认）。"""
+    raw = str(value or "").strip().lower()
+    return raw == want or argo_attach.TRANSPORT_ALIASES.get(raw) == want
+
+
+def _plain_params(idx: dict, transport: str) -> dict | None:
+    """没有预置的内核（mihomo / sing-box）：把"选中的传输"翻成提交参数。
+
+    返回 None = 这个内核压根没有这个传输（那就不该列给用户）。
+    """
+    params: dict = {}
+    field = idx.get("transport") or {}
+    values = [str(v) for v in (field.get("values") or [])]
+    if field and not field.get("derived") and values:
+        picked = next((v for v in values if _same_transport(v, transport)), "")
+        if not picked:
+            return None
+        params["transport"] = picked
+    # sing-box 用 `cert: reality|self|real` 表达安全层：默认若是 reality，不显式改掉
+    # 就会建出一个"挂不上 CDN"的节点（judge 也会判掉，只是别让用户白点一次）。
+    cert = idx.get("cert") or {}
+    cvalues = [str(v) for v in (cert.get("values") or [])]
+    if (cert and not cert.get("derived") and str(cert.get("type") or "") == "enum"
+            and any(v.strip().lower() == "reality" for v in cvalues)
+            and str(cert.get("default") or "").strip().lower() == "reality"):
+        picked = next((v for v in cvalues if v.strip().lower() in ("real", "tls")), "")
+        if not picked:
+            return None
+        params["cert"] = picked
+    return params
+
+
+def _option(project: str, params: dict, label: str, verdict: dict) -> dict:
+    """一个**可提交**的档位（已经过 judge()，所以进来的一定能挂）。"""
+    enc = bool(verdict.get("enc")) and project in ENC_KERNELS
+    return {
+        "label": label,
+        "transport": verdict["transport"],
+        "security": verdict["security"],
+        "enc": enc,
+        "fallback": not enc,          # ENC 与回落内核级互斥 → 带 ENC 的档位不能配回落
+        "params": params,             # 直接进 POST /api/nodes/create 的 params
+    }
+
+
+def _protocol_entry(project: str, proto: str, doc: dict) -> dict:
+    """某个 内核+协议 的传输清单与档位（只留 judge() 判合格的）。"""
+    idx = node_schema.field_index(doc)
+    transports = list(argo_attach.WHITELIST[project]["transports"])
+    presets = [p for p in (doc.get("presets") or []) if isinstance(p, dict)]
+    options: list[dict] = []
+    if presets:
+        for p in presets:
+            pid = str(p.get("id") or "").strip()
+            if not pid:
+                continue
+            exp = argo_attach.expected(doc, {"preset": pid})
+            if exp.get("transport") not in transports:
+                continue
+            verdict = argo_attach.judge(project, proto, **exp)
+            if not verdict["eligible"]:
+                continue
+            options.append(_option(project, {"preset": pid},
+                                   str(p.get("label") or pid), verdict))
+    else:
+        for transport in transports:
+            params = _plain_params(idx, transport)
+            if params is None:
+                continue
+            exp = dict(argo_attach.expected(doc, params))
+            # 内核没有传输层开关 = 传输由它自己的档位固定，能挂与否由 WHITELIST 断言
+            exp["transport"] = exp.get("transport") or transport
+            verdict = argo_attach.judge(project, proto, **exp)
+            if not verdict["eligible"]:
+                continue
+            options.append(_option(project, params, f"{transport.upper()} 档", verdict))
+
+    # 同一个 (传输, 是否 ENC) 只留第一条：档位名不同、效果一样的不占两行
+    seen: set[tuple[str, bool]] = set()
+    uniq: list[dict] = []
+    for o in options:
+        key = (str(o["transport"]), bool(o["enc"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(o)
+
+    labels = {str(o["transport"]) for o in uniq}
+    return {
+        "id": proto,
+        "label": str(doc.get("protocol_label") or "").strip() or proto.upper(),
+        # 只列"真有合格档位"的传输（顺序 = 内核预置/白名单的顺序）
+        "transports": [t for t in transports if t in labels],
+        "enc": any(bool(o["enc"]) for o in uniq),
+        "fallback": any(bool(o["fallback"]) for o in uniq),
+        "options": uniq,
+        # 这三格是"前端可以把哪些值补进 params"的提示（字段表里真有这一项才为真）
+        "port": bool(idx.get("port")) and not (idx.get("port") or {}).get("derived"),
+        "domain": bool(idx.get("domain")) and not (idx.get("domain") or {}).get("derived"),
+        "tier": "cdn" if "cdn" in [str(v) for v in
+                                   ((idx.get("tier") or {}).get("values") or [])] else "",
+    }
+
+
+def _kernel_entry(project: str) -> tuple[dict | None, list[str]]:
+    """一个内核的清单；`protocols` 全空就当它不存在（hysteria2 就是这样消失的）。"""
+    name = KERNEL_LABELS.get(project, project)
+    spec = argo_attach.WHITELIST.get(project) or {}
+    protocols: list[dict] = []
+    notes: list[str] = []
+    for proto in (spec.get("protocols") or ()):
+        doc = node_schema.get(project, proto)
+        if not doc.get("supported"):
+            if str(doc.get("code") or "") == "UNSUPPORTED":
+                notes.append(f"{name} 没有 {proto} 的字段表（内核不支持按字段表建这个协议），"
+                             f"所以不列它")
+            else:
+                notes.append(f"{name} 的 {proto} 读不到字段表，先不列："
+                             f"{doc.get('reason') or doc.get('code') or '内核没有给出原因'}")
+            continue
+        entry = _protocol_entry(project, proto, doc)
+        if entry["options"]:
+            protocols.append(entry)
+        else:
+            notes.append(f"{name} 的 {proto} 现在没有能过 CDN 的档位"
+                         f"（内核字段表里没有符合条件的预置）")
+    if not protocols:
+        return None, notes
+    return {"id": project, "label": name, "protocols": protocols}, notes
+
+
+def _landing_block() -> dict:
+    """本机伪装页（回源默认打的就是它）：只报真实进程状态，读不到就说不知道。"""
+    out: dict = {"running": False, "port": None, "reason": ""}
+    try:
+        from . import landing as landing_mod
+        st = landing_mod.status(None) or {}
+        out["running"] = bool(st.get("running"))
+        out["port"] = st.get("port")
+    except Exception as e:  # noqa: BLE001 —— 读不到就只说读不到
+        out["reason"] = f"读不到伪装页状态（{type(e).__name__}: {e}）"
+    return out
+
+
+def entry_options(*, force: bool = False) -> dict:
+    """「新建公网入口」的整块数据：能挂什么 + 挂到哪（只读，零副作用）。
+
+    形状见 `docs/29-argo-entry.md`；`data.kernel[].protocols[].options[].params`
+    是可以**原样**塞进 `POST /api/nodes/create` 的 `params`。
+    """
+    now = time.monotonic()
+    cached = False
+    age = 0.0
+    notes: list[str] = []
+    kernels: list = []
+    if (not force) and _opts_cache["doc"] is not None \
+            and (now - _opts_cache["ts"]) < OPTIONS_TTL:
+        cached = True
+        age = round(now - _opts_cache["ts"], 3)
+        kernels = [dict(k) for k in _opts_cache["doc"]]
+        notes = list(_opts_cache.get("notes") or [])
+    else:
+        for project in argo_attach.WHITELIST:
+            entry, knotes = _kernel_entry(project)
+            notes.extend(knotes)
+            if entry:
+                kernels.append(entry)
+        _opts_cache["ts"] = time.monotonic()
+        _opts_cache["doc"] = kernels
+        _opts_cache["notes"] = notes
+
+    ov = overview()
+    tunnels = []
+    for t in (ov.get("tunnels") or []):
+        if not isinstance(t, dict):
+            continue
+        tunnels.append({
+            "name": str(t.get("name") or "default"),
+            "mode": t.get("mode"),
+            "domain": t.get("domain") or None,
+            "running": bool(t.get("running")) or str(t.get("state") or "") == "running",
+            "routes": int(t.get("routes") or 0),
+        })
+    return {
+        "ok": True,
+        "data": {
+            "kernel": kernels,
+            "tunnels": tunnels,
+            "landing": _landing_block(),
+            "notes": [*OPTIONS_NOTES, *notes],
+        },
+        "installed": bool(ov.get("installed")),
+        "ts": time.time(),
+        "cached": cached,
+        "cache_age": age,
+        "cache_ttl": OPTIONS_TTL,
+    }
+
 
 
 # --------------------------------------------------------------------------- routes
@@ -399,3 +640,12 @@ def register(router, ctx: Ctx) -> None:
     def argo_health(req: Request):
         """自愈检查（`health --all`，或 `?name=<t>` 只查一条）。"""
         return health(str(req.q("name") or ""))
+
+    @router.get("/api/argo/entry-options", auth="admin")
+    def argo_entry_options(req: Request):
+        """「新建公网入口」的清单：能挂什么内核/协议/传输/档位 + 隧道与伪装页现状。
+
+        只读、零副作用（读内核字段表 + argo 的只读读数）；`?fresh=1` 绕过去抖缓存。
+        管理员限定：这一块的下一个动作就是「建一个节点并挂上去」（那是 admin 写操作）。
+        """
+        return entry_options(force=req.q_bool("fresh", False))

@@ -145,6 +145,66 @@ interface ArgoHealthResp {
   tunnels: ArgoHealthRow[]
 }
 
+/* ====================================================================== 公网入口清单
+ * 全部来自 `/api/argo/entry-options`：哪个内核 / 协议 / 传输能挂，以及选中传输之后
+ * **提交什么参数**（`options[].params` 原样进 `POST /api/nodes/create`）。
+ * 前端**不硬编码**任何协议/传输数组 —— 挂不上 CDN 的组合后端根本不会给。
+ */
+interface ArgoEntryOption {
+  label: string
+  transport: string
+  security: string
+  enc: boolean
+  fallback: boolean
+  params: Record<string, unknown>
+}
+
+interface ArgoEntryProtocol {
+  id: string
+  label: string
+  transports: string[]
+  enc: boolean
+  fallback: boolean
+  options: ArgoEntryOption[]
+  port: boolean
+  domain: boolean
+  tier: string
+}
+
+interface ArgoEntryKernel {
+  id: string
+  label: string
+  protocols: ArgoEntryProtocol[]
+}
+
+interface ArgoEntryTunnel {
+  name: string
+  mode: string | null
+  domain: string | null
+  running: boolean
+  routes: number
+}
+
+interface ArgoEntryOptions {
+  ok: boolean
+  data: {
+    kernel: ArgoEntryKernel[]
+    tunnels: ArgoEntryTunnel[]
+    landing: { running: boolean; port: number | null; reason?: string }
+    notes: string[]
+  }
+}
+
+interface ArgoEntryReceipt {
+  ok: boolean
+  node?: string | null
+  port?: number | null
+  transport?: string | null
+  security?: string | null
+  /** 挂载回执：失败也带 `reason`（argo 的原文，原样展示，不改写成"失败"） */
+  argo?: { ok: boolean; host: string; reason?: string } | null
+}
+
 /* ====================================================================== 人话
  * 旧面板的口味（§5.1#5）：状态用人话，不把 `inactive` / `stale=true` 甩给用户。 */
 const UNIT_STATE_LABEL: Record<string, string> = {
@@ -232,6 +292,16 @@ export default function ArgoWorkspace() {
   const [healthBusy, setHealthBusy] = useState(false)
   const [journalOpen, setJournalOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  /* ---- 「新建公网入口」：清单来自后端，选中的档位决定提交什么参数 ------- */
+  const [entry, setEntry] = useState<ArgoEntryOptions | null>(null)
+  const [entryBusy, setEntryBusy] = useState(false)
+  const [entryErr, setEntryErr] = useState('')
+  const [entryFail, setEntryFail] = useState('')
+  const [entryBusyCreate, setEntryBusyCreate] = useState(false)
+  const [entryResult, setEntryResult] = useState<ArgoEntryReceipt | null>(null)
+  const [pick, setPick] = useState<{ kernel: string; proto: string; transport: string
+    enc: boolean; tunnel: string; port: string }>(
+    { kernel: '', proto: '', transport: '', enc: false, tunnel: '', port: '' })
 
   const localHost = useMemo<Host | null>(
     () => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
@@ -318,6 +388,85 @@ export default function ArgoWorkspace() {
 
   /** 任务落地后重新拉一次 overview（`fresh=1` 绕过去抖缓存：刚执行完动作要看到真状态）。 */
   const onSettled = useCallback(() => { void load(true) }, [load])
+
+  /** 「新建公网入口」的清单：由后端按「能不能过 CDN」筛好，前端只负责选。 */
+  const loadEntry = useCallback(async (fresh = false) => {
+    setEntryBusy(true)
+    try {
+      setEntry(await api.get<ArgoEntryOptions>(
+        `/api/argo/entry-options${fresh ? '?fresh=1' : ''}`))
+      setEntryErr('')
+    } catch (e) {
+      setEntry(null)
+      setEntryErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setEntryBusy(false)
+    }
+  }, [])
+
+  useEffect(() => { void loadEntry() }, [loadEntry])
+
+  /* 选中的内核/协议/传输都是**推导出来的**（选过就用选的，否则用清单里的第一个），
+     这样清单刷新后不会停在一个已经消失的组合上。 */
+  const entryKernels = entry?.data?.kernel ?? []
+  const entryKernel = entryKernels.find((k) => k.id === pick.kernel) ?? entryKernels[0] ?? null
+  const entryProtos = entryKernel?.protocols ?? []
+  const entryProto = entryProtos.find((p) => p.id === pick.proto) ?? entryProtos[0] ?? null
+  const entryTransports = entryProto?.transports ?? []
+  const entryTransport2 = entryTransports.includes(pick.transport)
+    ? pick.transport : (entryTransports[0] ?? '')
+  const encAvailable = Boolean(entryProto?.options
+    .some((o) => o.transport === entryTransport2 && o.enc))
+  const plainAvailable = Boolean(entryProto?.options
+    .some((o) => o.transport === entryTransport2 && !o.enc))
+  const encOn = encAvailable && pick.enc
+  const entryOption = entryProto?.options
+    .find((o) => o.transport === entryTransport2 && o.enc === encOn) ?? null
+  const entryTunnels = entry?.data?.tunnels ?? []
+  const entryTunnel = entryTunnels.find((t) => t.name === pick.tunnel)
+    ?? entryTunnels.find((t) => Boolean(t.domain)) ?? entryTunnels[0] ?? null
+  const entryHost = String(entryTunnel?.domain ?? '')
+
+  /** 建一个入口并挂上去：params 来自清单里的档位，attach_argo 带用户选的域名。 */
+  const createEntry = useCallback(async () => {
+    if (!entryKernel || !entryProto || !entryOption) {
+      setEntryFail('先把内核、协议和传输选出来 —— 这三项决定提交给内核的档位')
+      return
+    }
+    if (!entryTunnel || !entryHost) {
+      setEntryFail('这条隧道还没有域名：先启动隧道拿到域名，再回来建入口')
+      return
+    }
+    setEntryBusyCreate(true)
+    setEntryFail('')
+    setEntryResult(null)
+    try {
+      const params: Record<string, unknown> = { ...entryOption.params }
+      // 这三格只有在**内核字段表里真有这一项**时才补（后端给的就是真源，别乱塞，
+      // 未知键会被内核字段表校验整单拒掉）
+      if (entryProto.port && pick.port.trim()) params.port = pick.port.trim()
+      if (entryProto.domain) params.domain = entryHost
+      if (entryProto.tier) params.tier = entryProto.tier
+      const res = await api.post<ArgoEntryReceipt>('/api/nodes/create', {
+        project: entryKernel.id,
+        proto: entryProto.id,
+        params,
+        attach_argo: { tunnel: entryTunnel.name, host: entryHost },
+      })
+      setEntryResult({ ...res, argo: res.argo ?? null })
+      if (res.argo?.ok) {
+        push('ok', `入口已建好并挂到 ${res.argo.host || entryHost}`)
+      } else {
+        push('warn', `入口已建好，但没挂上：${res.argo?.reason || 'Argo 没有给出原因'}`)
+      }
+      // 挂载会改隧道路由表与 links：立刻重读，回执里的路由数才是真的
+      void load(true)
+    } catch (e) {
+      setEntryFail(e instanceof Error ? e.message : String(e))
+    } finally {
+      setEntryBusyCreate(false)
+    }
+  }, [entryKernel, entryProto, entryOption, entryTunnel, entryHost, pick.port, push, load])
 
   if (loading && !ov) {
     return <LoadingState label="正在读取 Argo 的安装与隧道状态…" />
@@ -600,7 +749,228 @@ export default function ArgoWorkspace() {
         </div>
       </Card>
 
-      {/* ============================================================ ④ 挂载与路由 */}
+      {/* ============================================================ ④ 新建公网入口
+          用户要的就是这一块：Argo 自己的"联动"区域 —— 选内核 → 选协议 → 选传输 →
+          域名/端口/ENC，点一下就把入口建出来并挂到隧道上。
+          清单**全由后端给**（/api/argo/entry-options）：reality / Hysteria2 / 裸 TCP
+          这些挂不上的组合在数据源上就不存在，页面不靠"灰掉按钮"来假装。 */}
+      <Card>
+        <CardHeader
+          title={<span className="flex items-center gap-2"><Globe2 size={15} className="text-accent" /> 新建公网入口</span>}
+          subtitle="选内核 → 选协议 → 选传输 → 填域名：清单是后端按「能不能过 CDN」筛过的，挂不上的组合不会出现"
+          right={<div className="flex items-center gap-2">
+            {entryBusy && <Spinner size={12} />}
+            <button className="btn-ghost btn-sm" onClick={() => void loadEntry(true)} disabled={entryBusy}
+              title="重读能挂的档位（内核升级/字段表变化后点这里）">
+              <RefreshCw size={12} /> 刷新清单
+            </button>
+          </div>}
+        />
+        <div className="space-y-3 px-3 pb-3">
+          {entryErr && (
+            <div className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11.5px]">
+              读不到能挂的清单：{entryErr}
+            </div>
+          )}
+
+          {entryKernels.length === 0 ? (
+            <BlankState
+              icon={<CircleSlash size={18} />}
+              title="现在没有能挂 Argo 的组合"
+              reason={entryErr || (entry ? '' : '正在读内核字段表…')}
+              next="装好内核（Xray / Mihomo / Sing-box）后再点「刷新清单」；Hysteria2 走 UDP，永远挂不上 CDN"
+            />
+          ) : (
+            <>
+              {/* ---- ① 内核 ------------------------------------------------ */}
+              <div>
+                <div className="mb-1 text-[11.5px] font-medium text-muted">① 内核</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {entryKernels.map((k) => (
+                    <button key={k.id}
+                      className={clsx('btn-sm rounded-md px-2.5 py-1 text-[11.5px]',
+                        k.id === entryKernel?.id ? 'btn-primary' : 'btn-outline')}
+                      onClick={() => setPick((p) => ({ ...p, kernel: k.id, proto: '', transport: '' }))}>
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* ---- ② 协议（只列这个内核能挂的） -------------------------- */}
+              <div>
+                <div className="mb-1 text-[11.5px] font-medium text-muted">② 协议</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {entryProtos.map((p) => (
+                    <button key={p.id}
+                      className={clsx('btn-sm rounded-md px-2.5 py-1 text-[11.5px]',
+                        p.id === entryProto?.id ? 'btn-primary' : 'btn-outline')}
+                      onClick={() => setPick((prev) => ({ ...prev, proto: p.id, transport: '' }))}>
+                      {p.label || p.id}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* ---- ③ 传输（只列这个内核+协议允许的） -------------------- */}
+              <div>
+                <div className="mb-1 text-[11.5px] font-medium text-muted">③ 传输</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {entryTransports.map((t) => (
+                    <button key={t}
+                      className={clsx('btn-sm rounded-md px-2.5 py-1 text-[11.5px] font-mono',
+                        t === entryTransport2 ? 'btn-primary' : 'btn-outline')}
+                      onClick={() => setPick((prev) => ({ ...prev, transport: t }))}>
+                      {t}
+                    </button>
+                  ))}
+                </div>
+                {entryOption && (
+                  <div className="mt-1 text-[11px] text-faint">
+                    档位：{entryOption.label}
+                    <span className="ml-1">
+                      （{entryOption.transport}
+                      {entryOption.security ? ` / ${entryOption.security}` : ''}
+                      {entryOption.enc ? ' / ENC' : ''}）
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* ---- ④ 域名 / 端口 / ENC ---------------------------------- */}
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div>
+                  <div className="mb-1 text-[11.5px] font-medium text-muted">④ 域名（来自隧道）</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {entryTunnels.map((t) => (
+                      <button key={t.name}
+                        className={clsx('btn-sm rounded-md px-2 py-0.5 text-[11px]',
+                          t.name === entryTunnel?.name ? 'btn-primary' : 'btn-ghost')}
+                        disabled={!t.domain}
+                        title={t.domain || '这条隧道还没有域名（先启动隧道）'}
+                        onClick={() => setPick((p) => ({ ...p, tunnel: t.name }))}>
+                        {t.name}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-1 flex items-center gap-1.5 text-[11.5px]">
+                    {entryHost ? (
+                      <>
+                        <span className="break-all font-mono text-[11.5px] text-accent">{entryHost}</span>
+                        <CopyButton text={entryHost} label="复制" />
+                      </>
+                    ) : (
+                      <span className="text-warn">
+                        这条隧道还没有域名：先启动隧道（或同步域名）拿到它，再回来建入口
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[11.5px] font-medium text-muted">④ 端口（可留空）</div>
+                  <input className="input" inputMode="numeric" placeholder="留空 = 内核自动挑一个空闲端口"
+                    value={pick.port} disabled={!entryProto?.port}
+                    onChange={(e) => setPick((p) => ({ ...p, port: e.target.value }))} />
+                  {entryProto && !entryProto.port && (
+                    <div className="mt-1 text-[11px] text-faint">
+                      这个协议的字段表里没有端口项：端口由内核自己决定
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* ENC：只有"这条传输真有带 ENC 的档位"时才出现；与回落互斥写清原因 */}
+              {encAvailable && (
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line px-3 py-2">
+                  <input type="checkbox" className="mt-0.5 h-3 w-3 accent-[var(--accent)]"
+                    checked={encOn}
+                    onChange={(e) => setPick((p) => ({ ...p, enc: e.target.checked }))} />
+                  <span className="text-[11.5px] leading-relaxed">
+                    <b className="text-ink">开 ENC（ML-KEM 会话加密）</b>
+                    <span className="text-muted">
+                      ：VLESS 的内层后量子加密，经 CDN 照样生效。
+                      它和回落（fallbacks）在内核里硬互斥 —— 开了 ENC 就不能再配回落，
+                      需要回落就别勾这一项（换同一传输里不带 ENC 的档位）。
+                    </span>
+                  </span>
+                </label>
+              )}
+              {entryProto?.enc && !encAvailable && (
+                <div className="text-[11px] text-faint">
+                  当前传输没有 ENC 档位（ENC 在 <span className="font-mono">xhttp</span> 这一档上）；
+                  换传输才会出现这个开关。
+                </div>
+              )}
+              {plainAvailable && encAvailable && (
+                <div className="text-[11px] text-faint">
+                  不勾 ENC 时用的是不带后量子加密的档位，这个档位<b className="text-muted">可以</b>再配回落。
+                </div>
+              )}
+
+              {/* ---- 提交 ------------------------------------------------- */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button className="btn-primary btn-sm" onClick={() => void createEntry()}
+                  disabled={entryBusyCreate || !entryOption || !entryHost}>
+                  {entryBusyCreate ? <Spinner size={13} /> : <Plus size={13} />} 创建并挂上
+                </button>
+                <span className="text-[11px] text-faint">
+                  创建走 POST /api/nodes/create（params 来自上面的档位），再让 Argo 把这个入口
+                  指到隧道域名上
+                </span>
+              </div>
+
+              {entryFail && (
+                <div className="tone-danger tone-panel rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
+                  {entryFail}
+                </div>
+              )}
+
+              {/* 回执：建了什么 / 挂到哪个域名 / 那条隧道现在有几条路由；失败照原文展示 */}
+              {entryResult && (
+                <div className="rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed">
+                  <div>
+                    入口已创建：
+                    <b className="font-mono">{entryResult.node || '（内核没有给名字）'}</b>
+                    {entryResult.port ? ` · 端口 ${entryResult.port}` : ''}
+                    {entryResult.transport ? ` · 传输 ${entryResult.transport}` : ''}
+                    {entryResult.security ? ` · 安全层 ${entryResult.security}` : ''}
+                  </div>
+                  {entryResult.argo?.ok ? (
+                    <div className="mt-0.5 text-ok">
+                      已挂到 {entryResult.argo.host || entryHost}
+                      {(() => {
+                        const row = tunnels.find((t) => t.name === (entryTunnel?.name || 'default'))
+                        return row ? `；这条隧道现有 ${row.routes ?? 0} 条 ingress 路由` : ''
+                      })()}
+                    </div>
+                  ) : entryResult.argo ? (
+                    <div className="tone-danger mt-0.5">
+                      没挂上（入口本身已经建好）：{entryResult.argo.reason || 'Argo 没有给出原因'}
+                    </div>
+                  ) : (
+                    <div className="mt-0.5 text-faint">没有挂载回执</div>
+                  )}
+                </div>
+              )}
+
+              {/* 约束说明：为什么清单里没有某些组合（后端给的说法，不是页面编的） */}
+              {(entry?.data?.notes ?? []).length > 0 && (
+                <details className="rounded-lg border border-line px-3 py-2">
+                  <summary className="cursor-pointer text-[11.5px] text-muted">
+                    为什么有些组合不在这里（限制说明）
+                  </summary>
+                  <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-faint">
+                    {(entry?.data?.notes ?? []).map((n, i) => <li key={i}>{n}</li>)}
+                  </ul>
+                </details>
+              )}
+            </>
+          )}
+        </div>
+      </Card>
+
+      {/* ============================================================ ⑤ 挂载与路由 */}
       <Card>
         <CardHeader
           title={<span className="flex items-center gap-2"><Link2 size={15} className="text-accent" /> 挂载与路由</span>}

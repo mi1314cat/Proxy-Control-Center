@@ -6,13 +6,20 @@
     「对于用户来说应该是无感的——不要加什么已弃用的东西，后端已经更新到最新 Argo。」
     「走 Argo/CDN 必须是能过 HTTP 的传输（ws / xhttp / grpc / httpupgrade）；
       直连用的 Reality、UDP 的 hysteria2/tuic 不能挂 Argo。」
-    「VLESS 的 ENC（ML-KEM）是直连特性；经 CDN 时 TLS 由 Cloudflare 提供，
-      所以带 ENC 的节点不挂 Argo。」
+    「我们的 ARGO 最好在里面有自己的加密，就是 ENC。」
+
+R6 更正（推翻上一版的一条结论）：**ENC 能挂 Argo**。ENC 是 VLESS 的**内层**
+（ML-KEM）加密，与"外层 TLS 由谁终结"无关；内核预置表里本来就有
+`xhttp + tls + ECH + mlkem` 这一 CDN 档（R6 D 线在 RN 真机验过：建得出来、
+`decryption` 真落地、整树 `config validate` 通过）。**但 ENC 与回落（fallbacks）
+在内核里硬互斥**（`"fallbacks" can not be used together with "decryption"`），
+所以「ENC + 回落」仍然不合格，理由用这条互斥。
 
 这里钉住四件事：
 
   1. **白名单**：`argo_attach.judge()` 对每类内核各有一条合格 / 不合格
-     （Xray / Mihomo / Sing-box / Hysteria2，外加 Reality、裸 TCP、grpc、UDP、ENC）；
+     （Xray / Mihomo / Sing-box / Hysteria2，外加 Reality、裸 TCP、grpc、UDP、
+     ENC 与 ENC+回落）；
      不合格必须给出人能看懂的原因，且**不许出现"已弃用"字样**（用户明确不要）。
   2. **硬判据**：`POST /api/nodes/create` 带 `attach_argo` 但组合不合格 →
      400 `invalid_argument` + `detail.data.eligible=false` / `reason`，
@@ -50,12 +57,15 @@ XRAY_SCHEMA = {
          "params": {"transport": "raw", "security": "reality", "enh": "mlkem,mldsa65"}},
         {"id": "4", "label": "④ CDN 友好 · XHTTP + TLS",
          "params": {"transport": "xhttp", "security": "tls", "enh": "none"}},
+        # ⑤ 是内核预置表里真有的 CDN 档：XHTTP + TLS + ECH + ML-KEM-768（= ENC）
+        {"id": "5", "label": "⑤ CDN + ECH + 后量子",
+         "params": {"transport": "xhttp", "security": "tls", "enh": "mlkem,ech"}},
         {"id": "6", "label": "⑥ REALITY + XHTTP 上下行分离",
          "params": {"transport": "xhttp", "security": "reality", "enh": "none"}},
     ],
     "fields": [
         {"name": "preset", "label": "预置档", "type": "enum",
-         "values": ["1", "4", "6"], "default": "4", "group": "preset"},
+         "values": ["1", "4", "5", "6"], "default": "4", "group": "preset"},
         {"name": "transport", "label": "传输", "type": "enum",
          "values": ["raw", "xhttp"], "default": "xhttp",
          "group": "transport", "derived": True},
@@ -66,6 +76,9 @@ XRAY_SCHEMA = {
          "default": "none", "group": "advanced", "derived": True},
         {"name": "port", "label": "监听端口", "type": "port", "default": None,
          "group": "basic"},
+        # 回落：与 ENC（decryption）内核级互斥，两样一起填 create 直接拒
+        {"name": "fallbacks", "label": "回落 (fallbacks)", "type": "json",
+         "default": None, "group": "advanced", "advanced": True},
         {"name": "uuid", "label": "UUID", "type": "secret", "default": None,
          "group": "auth", "secret": True},
     ],
@@ -107,12 +120,13 @@ esac
 
 # =========================================================================== 1. 白名单
 class JudgeWhitelistTests(unittest.TestCase):
-    """协议资格（纯函数）：每类内核各一条合格 / 不合格，外加三条硬约束。"""
+    """协议资格（纯函数）：每类内核各一条合格 / 不合格，外加 Reality / 裸 TCP / UDP / ENC 互斥等硬约束。"""
 
     def assertEligible(self, project, proto, **kw):
         verdict = argo_attach.judge(project, proto, **kw)
         self.assertTrue(verdict["eligible"], f"{project}/{proto} {kw} 应该合格：{verdict}")
         self.assertEqual(verdict["reason"], "")
+        return verdict
 
     def assertRejected(self, project, proto, **kw):
         verdict = argo_attach.judge(project, proto, **kw)
@@ -197,20 +211,52 @@ class JudgeWhitelistTests(unittest.TestCase):
                                           transport=transport, security=security)
             self.assertIn("UDP", verdict["reason"])
 
-    # ---- ENC 属直连：enh 里带 mlkem / decryption 一律不挂
-    def test_enc_in_enh_rejected(self):
-        verdict = self.assertRejected("xray", "vless", transport="xhttp",
-                                      security="tls", enh="mlkem,mldsa65")
-        self.assertIn("ENC", verdict["reason"])
+    # ---- ENC（ML-KEM 会话加密）：能挂；只有"ENC + 回落"才不合格 -----------
+    def test_enc_with_xhttp_is_eligible(self):
+        """内核预置 ⑤（xhttp + tls + ECH + ML-KEM）是合法的 CDN 档，必须放行。"""
+        verdict = self.assertEligible("xray", "vless", transport="xhttp",
+                                      security="tls", enh="mlkem,ech")
+        self.assertTrue(verdict["enc"], "回执里要能看出这个组合带 ENC")
+        self.assertFalse(verdict["fallbacks"])
 
-    def test_decryption_param_rejected(self):
-        self.assertRejected("xray", "vless", transport="ws", security="tls",
-                            decryption="mlkem768x25519plus.native.600s")
+    def test_enc_with_ws_is_eligible(self):
+        """ENC 是协议内层加密：换传输不影响它能不能挂。"""
+        self.assertEligible("xray", "vless", transport="ws", security="tls",
+                            enh="mlkem")
 
-    def test_enc_proto_id_rejected(self):
-        verdict = self.assertRejected("xray", "vlessecn", transport="xhttp",
+    def test_decryption_param_is_eligible(self):
+        verdict = self.assertEligible("xray", "vless", transport="ws",
+                                      security="tls",
+                                      decryption="mlkem768x25519plus.native.600s")
+        self.assertTrue(verdict["enc"])
+
+    def test_enc_proto_id_is_read_as_vless(self):
+        """`vlessenc` / `vless-enc` 是 vless 的档位写法，不是另一个协议。"""
+        verdict = self.assertEligible("xray", "vlessenc", transport="xhttp",
                                       security="tls")
-        self.assertIn("ENC", verdict["reason"])
+        self.assertEqual(verdict["protocol"], "vless")
+        self.assertTrue(verdict["enc"])
+        self.assertEligible("xray", "vless-enc", transport="ws", security="tls",
+                            enh="mlkem")
+
+    def test_enc_with_fallbacks_rejected(self):
+        """内核原文：`"fallbacks" can not be used together with "decryption"`。"""
+        verdict = self.assertRejected("xray", "vless", transport="xhttp",
+                                      security="tls", enh="mlkem,ech",
+                                      fallbacks='[{"dest":18080,"xver":0}]')
+        self.assertIn("互斥", verdict["reason"])
+        self.assertIn("回落", verdict["reason"])
+        # 老的单条回落写法（fallback_dest）语义相同，一样要判掉
+        self.assertRejected("xray", "vless", transport="ws", security="tls",
+                            enh="mlkem", fallbacks="18080")
+
+    def test_plain_preset_allows_fallbacks(self):
+        """不带 ENC 的档位照旧可以配回落 —— 互斥只约束 ENC 那一侧。"""
+        verdict = self.assertEligible("xray", "vless", transport="xhttp",
+                                      security="tls", enh="none",
+                                      fallbacks='[{"dest":18080,"xver":0}]')
+        self.assertFalse(verdict["enc"])
+        self.assertTrue(verdict["fallbacks"])
 
     def test_unknown_project_rejected(self):
         self.assertRejected("nginx", "vless", transport="ws", security="tls")
@@ -516,6 +562,33 @@ class CreateWithArgoTests(ApiBase):
         self.assertEqual(body["error"]["code"], "invalid_argument")
         self.assertEqual(body["error"]["detail"]["field"], "host")
         self.assertFalse(self.kernel_created())
+
+    # ---- ENC：预置 ⑤（XHTTP + TLS + ECH + ML-KEM）能挂；同时带回落 → 整单拒 ----
+    def test_enc_preset_can_attach(self):
+        """ENC 不是"直连特性"：内核预置 ⑤ 就是 CDN 档，挂上去合法。"""
+        self.install_fake_argo()
+        status, body = self.call({
+            "project": "xray", "proto": "vless", "params": {"preset": "5"},
+            "attach_argo": {"host": "tunnel.example.com"},
+        })
+        self.assertEqual(status, 200, body)
+        self.assertTrue(self.kernel_created())
+        self.assertEqual(body["argo"], {"ok": True, "host": "tunnel.example.com"})
+
+    def test_enc_with_fallbacks_rejected_before_create(self):
+        """ENC 与回落互斥：判据在**建之前**，不留半成品。"""
+        self.install_fake_argo()
+        status, body = self.call({
+            "project": "xray", "proto": "vless",
+            "params": {"preset": "5", "fallbacks": [{"dest": 18080, "xver": 0}]},
+            "attach_argo": {"host": "tunnel.example.com"},
+        })
+        self.assertEqual(status, 400, body)
+        reason = body["error"]["detail"]["reason"]
+        self.assertIn("互斥", reason)
+        self.assertIn("回落", reason)
+        self.assertFalse(self.kernel_created(), "互斥组合必须一单都不建")
+        self.assertEqual(self.argo_calls(), [])
 
     # ---- 兼容：attach_argo 混在 params 里也认（不在内核字段表里） ----------
     def test_attach_inside_params_is_accepted(self):

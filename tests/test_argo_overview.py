@@ -287,7 +287,7 @@ class _FakeReq:
 
 
 class RegistrationTests(ArgoFake):
-    def test_three_endpoints_are_registered_and_callable(self):
+    def test_endpoints_are_registered_and_callable(self):
         router = Router()
         api_argo.register(router, ctx=None)          # 处理器不依赖 ctx（纯只读）
         patterns = {(r.method, r.pattern) for r in router.routes}
@@ -295,6 +295,9 @@ class RegistrationTests(ArgoFake):
             ("GET", "/api/argo/overview"),
             ("GET", "/api/argo/routes"),
             ("GET", "/api/argo/health"),
+            # R6-C：「新建公网入口」的清单（形状与"只给能挂的"见
+            # test_argo_entry_options.py —— 它要打桩内核字段表，不在这份里跑）
+            ("GET", "/api/argo/entry-options"),
         })
         handlers = {r.pattern: r.handler for r in router.routes}
         ov = handlers["/api/argo/overview"](_FakeReq())

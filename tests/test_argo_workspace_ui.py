@@ -9,7 +9,7 @@
 
   1. `/cores/argo` 走 **ArgoWorkspace**，不再走内核模板；
   2. Argo 页面源码里**没有** `添加节点` / `节点` / `协议` / `分享` 这些内核模板的词；
-  3. 四块按固定顺序出现（安装与版本 → 隧道 → 新建 → 挂载与路由）；
+  3. 五块按固定顺序出现（安装与版本 → 隧道 → 新建隧道 → 新建公网入口 → 挂载与路由）；
   4. 卡片上的按钮**带名字**下发（`initialValues={{name: t.name}}`），不是全局操作；
   5. 所有按钮都在网页里执行：数据全部来自 `/api/argo/*`，`panel.open` 只出现在
      「高级 / 逃生门」里，而且页面里**没有**"去控制台点菜单"这类甩锅文案；
@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import os
+import re
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,15 +55,20 @@ class ArgoPageSourceTests(unittest.TestCase):
         self.page = _read(WEB, "pages", "ArgoWorkspace.tsx")
 
     def test_no_kernel_template_vocabulary(self):
-        """P3 复验：那四个词是内核模板的残留，Argo 页面一个都不许有。"""
-        for word in ("添加节点", "节点", "协议", "分享"):
+        """P3 复验：内核模板的残留（添加节点 / 分享）Argo 页面一个都不许有。
+
+        R6-C 起「协议」「传输」是**合法**用词了：用户要求的「新建公网入口」就是
+        "选择内核 → 选择协议和传输方式"，所以这两个词不再算模板残留（`节点` 仍然算 ——
+        Argo 侧的对象叫入口/挂载，不叫节点）。
+        """
+        for word in ("添加节点", "节点", "分享"):
             self.assertNotIn(word, self.page, f"Argo 页面不许出现「{word}」")
 
-    def test_four_blocks_in_the_fixed_order(self):
-        titles = ["安装与版本", "隧道", "新建隧道", "挂载与路由"]
+    def test_five_blocks_in_the_fixed_order(self):
+        titles = ["安装与版本", "隧道", "新建隧道", "新建公网入口", "挂载与路由"]
         idx = [self.page.index(f"> {t}</span>") if f"> {t}</span>" in self.page else self.page.index(t)
                for t in titles]
-        self.assertEqual(idx, sorted(idx), f"四块顺序被改了：{titles}")
+        self.assertEqual(idx, sorted(idx), f"五块顺序被改了：{titles}")
         for t in titles:
             self.assertIn(t, self.page)
 
@@ -106,6 +112,64 @@ class ArgoPageSourceTests(unittest.TestCase):
         self.assertIn("这台机器还没有 Argo", self.page)
         self.assertIn("argo.install", self.page)
         self.assertIn("setJournalOpen", self.page)
+
+
+class EntryBlockTests(unittest.TestCase):
+    """「新建公网入口」= Argo 自己的联动区（R6-C，用户点名要的那块）。
+
+    用户原话：「单独做一个区域，做 Argo 联动性的东西……我点击，然后选择内核。选择协议
+    和传输方式。这里的传输方式和协议，我需要你在这里做区分，只支持 Argo 的传输与协议
+    才在这里显示。」
+
+    所以这里钉的是**数据从哪来**：内核/协议/传输必须 map 后端给的清单
+    （`/api/argo/entry-options`），页面里不许出现写死的协议/传输数组 ——
+    写死就等于又一次"每个创建都有 Argo 选项，但很多都不支持"。
+    """
+
+    def setUp(self):
+        self.page = _read(WEB, "pages", "ArgoWorkspace.tsx")
+
+    def test_block_exists_between_new_tunnel_and_attach(self):
+        # 认**卡片标题**，不认正文里第一次出现的词（页内导航文案也会提到这两块）
+        title = self.page.index("> 新建公网入口</span>")
+        new_tunnel = self.page.index("> 新建隧道</span>")
+        attach = self.page.index("> 挂载与路由</span>")
+        self.assertLess(new_tunnel, title)
+        self.assertLess(title, attach)
+
+    def test_options_come_from_the_backend_not_a_hardcoded_table(self):
+        self.assertIn("/api/argo/entry-options", self.page)
+        for expr in ("entryKernels.map", "entryProtos.map", "entryTransports.map"):
+            self.assertIn(expr, self.page, f"清单必须来自后端（缺 {expr}）")
+        # 注释里可以解释"reality / Hysteria2 为什么挂不上"（那是给人看的说明），
+        # 但**代码**里不许有写死的协议/传输组合 —— 去掉注释再扫一遍
+        code = re.sub(r"/\*.*?\*/", "", self.page, flags=re.S)
+        code = re.sub(r"//[^\n]*", "", code)
+        for literal in ('["ws", "xhttp"', "['ws', 'xhttp'",
+                        '"httpupgrade"', "reality"):
+            self.assertNotIn(literal, code,
+                             f"代码里出现了写死的组合 {literal!r}：那正是用户抱怨的乱源")
+
+    def test_creating_calls_nodes_create_with_attach_argo(self):
+        self.assertIn("'/api/nodes/create'", self.page)
+        self.assertIn("attach_argo:", self.page)
+        self.assertIn("创建并挂上", self.page)
+        # 参数来自档位（options[].params），不是页面拼的
+        self.assertIn("...entryOption.params", self.page)
+
+    def test_enc_toggle_only_when_the_transport_has_one(self):
+        self.assertIn("{encAvailable && (", self.page)
+        # ENC 与回落互斥必须写在开关旁边（用户要能看懂为什么不给回落选项）
+        idx = self.page.index("{encAvailable && (")
+        block = self.page[idx:idx + 900]
+        self.assertIn("互斥", block)
+        self.assertIn("回落", block)
+
+    def test_failure_reason_is_shown_verbatim(self):
+        self.assertIn("entryResult.argo.reason", self.page)
+        self.assertIn("entryFail", self.page)
+        # 不许把原因吞掉只弹一句"失败"
+        self.assertNotIn("创建失败'", self.page)
 
 
 class ActionRunnerTests(unittest.TestCase):
