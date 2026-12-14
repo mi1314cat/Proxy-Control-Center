@@ -47,7 +47,9 @@ export interface NodeSchemaField {
   range?: boolean
   group?: string
   help?: string
-  /** enum 的可读标签（内核给的 `{值: 标签}`，例如预置档的 ①…） */
+  /** enum 的可读标签（内核给的 `{值: 标签}`，例如预置档的 ①…、接入方式的
+   *  `0.0.0.0（直连 / CDN 回源）`）。**只是显示**：提交的仍是原值，取标签走
+   *  `enumOptionLabel()`；内核没给 / 与 values 对不上时显示原值，不报错。 */
   value_labels?: Record<string, string>
 }
 
@@ -135,6 +137,22 @@ export function presetsOf(doc: NodeSchemaDoc | null | undefined): NodeSchemaPres
 export function fieldLabel(f: NodeSchemaField): string {
   const label = (f.label || '').trim()
   return label && label !== f.name ? label : f.name
+}
+
+/** 枚举下拉里一行怎么显示：内核给了 `value_labels` 就用标签，否则原值。
+ *
+ *  ★ **标签只影响显示，值不变**：`<option value>` 永远是 values 里的原值
+ *  （接入方式提交的还是 `cdn` / `nginx`，不是 `0.0.0.0（…）` 这段文本）。
+ *  ★ 标签缺失 / 是空串 / 与 values 对不上 → 原样显示值：**不报错、不白屏**
+ *  （老内核没有这个键，行为与以前完全一致）。
+ */
+export function enumOptionLabel(f: NodeSchemaField | null | undefined,
+  value: string): string {
+  const v = String(value ?? '')
+  const labels = f?.value_labels
+  if (!labels || typeof labels !== 'object') return v
+  const label = labels[v]
+  return typeof label === 'string' && label.trim() ? label : v
 }
 
 /** 值 → 表单里的文本（bool → 'true' / 'false'；其余 String()）。
@@ -754,4 +772,86 @@ export function applyCertSelection(doc: NodeSchemaDoc | null | undefined,
   }
 
   return { values: out, filled, error: '', note: notes.join('；') }
+}
+
+/** `GET /api/landing/status` 里「用伪装页」按钮真正用到的几项。
+ *
+ *  伪装页是 **PCC 自己的单例静态服务**（不是内核）：`running` 是它跑没跑，
+ *  `port` 在跑时= 实际监听端口、没跑时= 配置里的端口，`bound` 才是真听到的那个。
+ *  所以取端口先看 `bound`、再看 `port`，并**校验 1-65535** —— 读不到就不填。
+ */
+export interface LandingStatusLite {
+  running?: boolean
+  port?: number
+  bound?: number
+  bind?: string
+  /** 没启动时后端给的原因（自动拉起失败也会写在这里） */
+  reason?: string
+}
+
+/** 「用伪装页」按钮的判定结果（`blocked` 非空 = 按钮禁用，并把这段当原因显示）。 */
+export interface FallbackDestFill {
+  /** 要填进 `fallback_dest` 的值：**纯端口**（内核等价 127.0.0.1:<端口>） */
+  value: string
+  /** 填上后旁边那行小字（最后一行显示的是它） */
+  note: string
+  /** 不能填时的原因，直接给用户看（禁止静默禁用） */
+  blocked: string
+}
+
+function landingPortOf(st: LandingStatusLite): number {
+  for (const raw of [st.bound, st.port]) {
+    const n = Number(raw)
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) return n
+  }
+  return 0
+}
+
+/** 伪装页状态 → `fallback_dest` 该填什么（纯逻辑，网络在 `NodeSchemaForm` 里）。
+ *
+ *  口径（R6-A，用户原话："至少要有一个按钮，让我点一下我们这个伪装服务"）：
+ *    1. 伪装页在跑 → 填**纯端口**（xray 接受 `18080` = `127.0.0.1:18080`，
+ *       这正是 kctl 的本机硬闸认的写法），旁边写清实际地址；
+ *    2. 没在跑 / 读不到 / 端口不可用 → `blocked` 写明原因，**不填任何值**；
+ *    3. 这里只算"点了会填成什么"，**绝不自动提交**（按钮只是手填的快捷方式）。
+ */
+export function landingFallbackDest(st: LandingStatusLite | null | undefined,
+  error?: string): FallbackDestFill {
+  const why = (error || '').trim()
+  if (why) {
+    return { value: '', note: '',
+      blocked: `读不到伪装页的状态（${why}）：这个按钮先用不了，端口照样能手填。` }
+  }
+  if (!st) {
+    return { value: '', note: '',
+      blocked: '正在确认伪装页的状态…（确认完按钮就能用；端口一直能手填）' }
+  }
+  if (st.running !== true) {
+    const reason = (st.reason || '').trim()
+    return { value: '', note: '',
+      blocked: '伪装页没启动：先到「伪装页」页点「启动伪装页」，回来再点这个按钮'
+        + (reason ? `（后端说明：${reason}）` : '')
+        + '；手填端口照旧。' }
+  }
+  const port = landingPortOf(st)
+  if (!port) {
+    return { value: '', note: '',
+      blocked: '伪装页在跑，但状态里没有可用的端口（1-65535）：这个按钮用不了，端口可以手填。' }
+  }
+  return { value: String(port), note: `127.0.0.1:${port}（伪装页实际端口）`, blocked: '' }
+}
+
+/** 当前选中的预置档是不是**不能带回落**的那种（xray：VLESS 会话加密 ML-KEM）。
+ *
+ *  内核原文：`VLESS settings: "fallbacks" can not be used together with "decryption"`，
+ *  xray 的 create 遇到这组合是"**不写** fallbacks + 回执 data.warnings"（不是 exit 2）。
+ *  也就是说填了也不进配置 —— 所以按钮要禁用并说清，而不是让用户以为生效了。
+ *  判据只读内核自己给的预置表（`presets[].params.enh` 第 6 列的标记），PCC 不另抄白名单。
+ */
+export function presetBlocksFallback(doc: NodeSchemaDoc | null | undefined,
+  presetId: string): boolean {
+  const id = (presetId || '').trim()
+  const preset = presetsOf(doc).find((p) => p.id === id)
+  const enh = String(preset?.params?.enh ?? '')
+  return enh.split(',').map((s) => s.trim().toLowerCase()).includes('mlkem')
 }

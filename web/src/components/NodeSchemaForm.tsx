@@ -7,9 +7,10 @@ import { Field, Help, Spinner, useToast } from './ui'
 import {
   applyPreset, fieldLabel, isRangePort, isRequired, issuesByField, jsonFieldIssue,
   localValidate, presetsOf, toParams, toText, initialValues, visibleGroups, bootForm,
-  applyCertSelection, certFieldRole, certOptionLabel,
-  type CertEntry, type FieldIssue, type FormValues, type NodeSchemaDoc,
-  type NodeSchemaField, type NodeSchemaPreset,
+  applyCertSelection, certFieldRole, certOptionLabel, enumOptionLabel,
+  landingFallbackDest, presetBlocksFallback,
+  type CertEntry, type FieldIssue, type FormValues, type LandingStatusLite,
+  type NodeSchemaDoc, type NodeSchemaField, type NodeSchemaPreset,
 } from '../lib/nodeSchema'
 
 /** 自定义建节点：按**内核自报的字段表**画一张动态表单。
@@ -37,6 +38,11 @@ import {
  *  另外有一个**可选**开关：「创建后挂到 Argo 隧道」。默认关，勾了才带
  *  `attach_argo`；Argo 没装时开关是灰的（只说明原因，不报错、不换页面）。
  *  资格由后端硬判（Reality / 裸 TCP / UDP / ENC 挂不上 CDN），前端不复制白名单。
+ *
+ *  **「用伪装页」按钮**（R6-A）：`fallback_dest`（回落目标）旁边多一个次要按钮，
+ *  点一下把它填成**伪装页实际监听的纯端口**（xray 认 `18080` = `127.0.0.1:18080`），
+ *  旁边写明 `127.0.0.1:<端口>（伪装页实际端口）`。伪装页没启动 / 读不到状态 →
+ *  按钮禁用并**写清原因**（不静默失效）；手输端口永远照旧，按钮只是快捷方式。
  */
 
 /** 后端 `data.argo` 的形状：挂上了 `{ok:true, host}`；没挂上一定带 `reason`。 */
@@ -49,12 +55,24 @@ export interface ArgoAttachResult {
 /** 证书清单的取数口（`certs` 表；只回路径与域名，不回证书内容）。 */
 const CERTS_API = '/api/hosts/local/certs'
 
+/** 伪装页状态的取数口（PCC 自己的单例静态服务，不是内核）。 */
+const LANDING_API = '/api/landing/status'
+
 /** 证书选择器传给孩子控件的那一份（`Row` 不自己取数，取数只在表单这一层）。 */
 interface CertPicker {
   certs: CertEntry[]
   certError: string
   picked: string
   onPick: (certPath: string) => void
+}
+
+/** 「用伪装页」按钮传给 `Row` 的那一份：伪装页状态 + 这一档到底能不能带回落。
+ *  取数只在表单这一层，孩子控件只按它画（与 `CertPicker` 同一套写法）。 */
+interface LandingPicker {
+  status: LandingStatusLite | null
+  error: string
+  /** 非空 = 这一档不能用回落（内核声明的互斥），文案直接给用户看 */
+  blocked: string
 }
 
 /** 隧道只读全景里我们用到的几项（`GET /api/tunnel/status`）。 */
@@ -120,6 +138,10 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
   const [pickedCertPath, setPickedCertPath] = useState('')
   const [certNote, setCertNote] = useState('')
   const [certNoteBad, setCertNoteBad] = useState(false)
+  // ---- 伪装页状态（R6-A）：`fallback_dest` 的「用伪装页」按钮要读它的实际端口。
+  //      读不到/没启动只让按钮禁用并说明原因，**绝不挡建节点**（不弹错、不崩）。
+  const [landing, setLanding] = useState<LandingStatusLite | null>(null)
+  const [landingError, setLandingError] = useState('')
 
   // 换内核 / 换协议：整表按新 schema 重铺，**不保留**上一份的值（避免"看起来填了"）
   useEffect(() => {
@@ -200,11 +222,41 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
         ? (argoAttachCap.reason || '这台机器的 Argo 没有声明挂载能力，装好后这里就能勾选')
         : ''
 
+  // 伪装页状态：进页面读一次就够（它由用户在「伪装页」页启停；读不到只禁用按钮）
+  useEffect(() => {
+    let alive = true
+    void api.get<LandingStatusLite>(LANDING_API)
+      .then((doc) => {
+        if (!alive) return
+        setLanding(doc || null)
+        setLandingError('')
+      })
+      .catch((e) => {
+        if (!alive) return
+        setLanding(null)
+        setLandingError(e instanceof Error ? e.message : String(e))
+      })
+    return () => { alive = false }
+  }, [])
+
   const groups = useMemo(() => visibleGroups(schema, values), [schema, values])
   const presets = presetsOf(schema)
   const advanced = groups.find((g) => g.group === 'advanced') ?? null
   const normal = groups.filter((g) => g.group !== 'advanced')
   const byField = useMemo(() => issuesByField(issues), [issues])
+
+  // 「用伪装页」还要看**这一档**能不能带回落：VLESS 开会话加密 (ML-KEM) 时内核与
+  // fallbacks 硬互斥（填了也不写进配置，只回 warnings）。原因写清，按钮禁用。
+  // 取 `values.preset`（下拉/按钮都会改它，且内核默认值就在里面）优先，`activePreset`
+  // 只是兜底 —— 两者不一致时以用户真正要提交的那一档为准。
+  const presetNow = (values.preset || activePreset || '').trim()
+  const fallbackBlocked = useMemo(() => (presetBlocksFallback(schema, presetNow)
+    ? '当前预置档带 ML-KEM 会话加密：内核不让它和回落同时出现（填了也不会写进配置）。'
+      + '换一个不带 ML-KEM 的 TLS 预置档再点这个按钮；手填端口仍然可用。'
+    : ''), [schema, presetNow])
+  const landingPicker: LandingPicker = {
+    status: landing, error: landingError, blocked: fallbackBlocked,
+  }
 
   const setValue = (name: string, value: string) => {
     setValues((prev) => ({ ...prev, [name]: value }))
@@ -343,7 +395,8 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
           <div className="grid gap-3 p-3 sm:grid-cols-2">
             {g.fields.map((f) => (
               <Row key={f.name} field={f} values={values} error={byField[f.name]}
-                onChange={(v) => setValue(f.name, v)} cert={certPicker} />
+                onChange={(v) => setValue(f.name, v)} cert={certPicker}
+                landing={landingPicker} />
             ))}
           </div>
         </div>
@@ -357,7 +410,8 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
           <div className="grid gap-3 border-t border-line p-3 sm:grid-cols-2">
             {advanced.fields.map((f) => (
               <Row key={f.name} field={f} values={values} error={byField[f.name]}
-                onChange={(v) => setValue(f.name, v)} cert={certPicker} />
+                onChange={(v) => setValue(f.name, v)} cert={certPicker}
+                landing={landingPicker} />
             ))}
           </div>
         </details>
@@ -473,13 +527,15 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
  *  这里、早退之前、无条件调用**；早退之后再调 hook 会让渲染次数一变就抛 React #310
  *  （曾导致生产白屏）。新增 `useState` / `useEffect` 只能加在这一段。
  */
-function Row({ field, values, error, onChange, cert }: {
+function Row({ field, values, error, onChange, cert, landing }: {
   field: NodeSchemaField
   values: FormValues
   error?: string
   onChange: (value: string) => void
   /** 证书选择器（只有证书/私钥语义的 path 字段会用到） */
   cert?: CertPicker
+  /** 「用伪装页」按钮（只有 `fallback_dest` 会用到） */
+  landing?: LandingPicker
 }) {
   // `json` 字段的失焦错误（就地显示）。hook 必须在任何早退之前无条件调用。
   const [jsonError, setJsonError] = useState('')
@@ -596,7 +652,8 @@ function Row({ field, values, error, onChange, cert }: {
 
   if (field.type === 'enum') {
     const options = (field.values ?? []).map((v) => String(v))
-    const labels = field.value_labels ?? {}
+    // 显示用标签（内核给的 `value_labels`，例如接入方式的 0.0.0.0 / 127.0.0.1）：
+    // `<option value>` 仍是原值，标签只影响看得见的文字（见 enumOptionLabel）。
     const extra = value && !options.includes(value) ? [value] : []
     return (
       <div className="min-w-0">
@@ -605,7 +662,7 @@ function Row({ field, values, error, onChange, cert }: {
             onChange={(e) => onChange(e.target.value)}>
             <option value="">（用内核默认）</option>
             {[...options, ...extra].map((v) => (
-              <option key={v} value={v}>{labels[v] ?? v}</option>
+              <option key={v} value={v}>{enumOptionLabel(field, v)}</option>
             ))}
           </select>
         </Field>
@@ -635,6 +692,44 @@ function Row({ field, values, error, onChange, cert }: {
         {error
           ? <ErrLine text={error} />
           : jsonError ? <ErrLine text={jsonError} /> : null}
+      </div>
+    )
+  }
+
+  // ---- 回落目标 + 「用伪装页」按钮（R6-A）
+  //   `fallback_dest` 是 xray 的单条回落目标（type=text，只收本机端口）。这里加一个
+  //   **快捷按钮**：点一下填成伪装页实际监听的纯端口（内核认 `18080` = `127.0.0.1:18080`）。
+  //   手填完全照旧（值就是普通表单值，提交走同一条路）；按钮填的是**覆盖**，
+  //   填完值就在输入框里，看得见也改得动 —— 不自动提交、不偷偷合并。
+  if (field.name === 'fallback_dest') {
+    const fill = landingFallbackDest(landing?.status, landing?.error)
+    const why = (landing?.blocked || '').trim() || fill.blocked
+    const canFill = !why
+    return (
+      <div className="min-w-0" data-fallback-dest={field.name}>
+        <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
+          {label}
+          {required && <span className="text-danger">*</span>}
+          {hint && <Help what={hint} />}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <input className="input min-w-0 flex-1" value={value}
+            placeholder="留空 = 不回落（也可手填端口或 127.0.0.1:端口）"
+            data-landing-input={field.name}
+            onChange={(e) => onChange(e.target.value)} />
+          <button type="button" className="btn-outline btn-sm shrink-0"
+            data-landing-fill={field.name}
+            disabled={!canFill}
+            title={why || '把这个值填成伪装页实际监听的端口（纯端口，等价 127.0.0.1:端口）'}
+            onClick={() => { if (canFill) onChange(fill.value) }}>
+            用伪装页
+          </button>
+        </div>
+        <div className="mt-1 text-[11px] leading-relaxed text-faint"
+          data-landing-note={field.name}>
+          {why || fill.note}
+        </div>
+        {error && <ErrLine text={error} />}
       </div>
     )
   }
