@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-15T10:08:29Z",
+  "generated_at": "2026-12-15T10:38:24Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -74,10 +74,10 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "a6b5a739c27736c757125adf53db3100d97c60f1",
-      "commit_short": "a6b5a73",
-      "commit_date": "2026-12-15T18:07:02+08:00",
-      "commit_subject": "feat(panel): 终端面板重做为登录/多隧道/挂载/健康/日志的完整入口",
+      "commit": "c5553af039f33eddb9b9a5d33208f12d14f57646",
+      "commit_short": "c5553af",
+      "commit_date": "2026-12-15T18:38:15+08:00",
+      "commit_subject": "fix(login): 服务进程没有 HOME 时不再 unbound；面板端口措辞改为回源",
       "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
       "files": [
         {
@@ -117,8 +117,8 @@
         },
         {
           "path": "lib/login.sh",
-          "bytes": 33920,
-          "sha256": "58b853c1f9827903427d0d37b9d3279a75cdcbf05561b414889a96023fd4b12e"
+          "bytes": 34155,
+          "sha256": "9aa430bc362082fb67775d5e3ba74873ab24f13ba7390b8279f5dc900de93925"
         },
         {
           "path": "lib/run.sh",
@@ -147,8 +147,8 @@
         },
         {
           "path": "panel/menu.sh",
-          "bytes": 48378,
-          "sha256": "45d0e703b6fe8815400faabafcd81c4e2f47f20540f538ca44683c583756e4bc"
+          "bytes": 48453,
+          "sha256": "e675c52266ccc41047922082f6a52ee9c30ab7530a17d97571ee3478343f1968"
         }
       ],
       "schema": 1

@@ -472,7 +472,7 @@ export default function ArgoWorkspace() {
   const startQuick = useCallback(() => {
     const text = quickPort.trim()
     if (!text) {
-      setQuickErr('端口必填：这次没有读到实测回源端口，请填写要暴露的本机端口')
+      setQuickErr('端口必填：这次没有读到实测回源端口，请填写 cloudflared 要连接的本机回源端口')
       return
     }
     if (parsePort(text) == null) {
@@ -940,7 +940,7 @@ export default function ArgoWorkspace() {
               <div className="flex flex-wrap items-end gap-2">
                 <div className="min-w-[180px] flex-1">
                   <div className="mb-1 text-[11.5px] font-medium text-muted">
-                    要暴露的本机端口 <span className="text-danger">*</span>
+                    本机回源端口 <span className="text-danger">*</span>
                   </div>
                   <input className="input" inputMode="numeric"
                     placeholder={realtimeOriginPort == null ? '回源端口没读到实测值，请填写' : `默认 ${realtimeOriginPort}`}

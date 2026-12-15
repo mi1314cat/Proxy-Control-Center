@@ -209,7 +209,7 @@
           "kind": "port",
           "default": 8080,
           "required": true,
-          "hint": "要暴露的本机端口（argo 里 --port 与 --origin-port 同义）"
+          "hint": "本机回源端口（cloudflared 连接它；Argo 不对外监听端口，argo 里 --port 与 --origin-port 同义）"
         },
         "mode": {
           "kind": "enum",
