@@ -26,9 +26,10 @@ from __future__ import annotations
 import os
 import time
 
-from . import argo_attach, node_schema, readers
+from . import argo_attach, node_schema, readers, util
 from .context import Ctx
-from .web import Request
+from .util import ApiError
+from .web import Request, json_response
 
 #: 去抖缓存（秒）。契约要求"不许缓存 > 5s"，这里取 3s。
 CACHE_TTL = 3.0
@@ -41,6 +42,16 @@ HEALTH_TIMER_UNIT = "argo-health.timer"
 
 #: 隧道名上限（argo `limits.tunnel_name_max`）。
 NAME_MAX = 32
+
+#: 域名记忆在 PCC `settings` 表里的键（只做预填记忆，不参与内核校验）。
+MEMORY_SETTING_KEY = "argo.domain_memory"
+
+#: 登录状态的合法取值（kctl 也只会给这五个）。
+LOGIN_STATES = ("none", "waiting", "done", "failed", "expired")
+
+#: 这些 envelope code 是"状态"而不是"接口不可用"（GET login 仍返回 200）。
+_LOGIN_STATUS_CODES = ("OK", "NO_LOGIN", "LOGIN_FAILED", "LOGIN_TIMEOUT",
+                       "UNSUPPORTED", "INVALID_ARGUMENT", "LOCK_BUSY")
 
 #: `_cache`：单进程、单机（PCC 只管理本机 argo），所以不需要按 host 分桶。
 _cache: dict = {"ts": 0.0, "doc": None}
@@ -264,18 +275,644 @@ def _collect_capabilities(doc: dict) -> dict:
     }
 
 
+# --------------------------------------------------------------------------- 小工具（登录/记忆/写操作）
+def _str_or_none(value) -> str | None:
+    """非空字符串原样（去首尾空白），否则 None。不编造空串当值。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _as_int(value) -> int | None:
+    """宽松转 int（拒绝 bool）；失败返回 None。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _positive_or_none(value) -> int | None:
+    num = _as_int(value)
+    return num if (num is not None and num > 0) else None
+
+
+def _argo_missing_reason(kctl_path: str) -> str:
+    return (f"这台机器没有 Argo（{kctl_path} 不存在）；"
+            f"先跑 argo 的 install.sh 再回来看")
+
+
+def _cap_command(capabilities: dict, name: str) -> dict | None:
+    commands = capabilities.get("commands") if isinstance(capabilities, dict) else None
+    if not isinstance(commands, dict):
+        return None
+    cmd = commands.get(name)
+    return cmd if isinstance(cmd, dict) else None
+
+
+def _cap_account_zone(capabilities: dict) -> tuple[str | None, str | None]:
+    """从 `capabilities.commands["tunnel.create"]` 取账号/zone（不额外调 kctl）。"""
+    cmd = _cap_command(capabilities if isinstance(capabilities, dict) else {},
+                       "tunnel.create")
+    if not isinstance(cmd, dict):
+        return None, None
+    return _str_or_none(cmd.get("account")), _str_or_none(cmd.get("zone"))
+
+
+def _normalize_login_state(raw, *, code: str = "", rc=None) -> str:
+    state = str(raw or "").strip().lower()
+    if state in LOGIN_STATES:
+        return state
+    if code == "NO_LOGIN" or rc == 4:
+        return "none"
+    if code == "LOGIN_TIMEOUT" or rc == 6:
+        return "expired"
+    if code in ("LOGIN_FAILED", "UNSUPPORTED", "LOCK_BUSY") or rc in (1, 3):
+        return "failed"
+    return "none"
+
+
+def _login_payload(*, available: bool, reason: str, state: str, url,
+                   expires_in, timeout_s, cert_path, cert_present: bool,
+                   validated: bool, account, zone, code: str, message: str) -> dict:
+    """GET/POST login 的统一响应形状（也是 overview.login 的形状）。
+
+    `url`/`expires_in` 只在 `state=waiting` 时保留：kctl 状态文件里可能还留着
+    上一轮的旧 URL，**不能**在 done/failed/expired 时继续把一次性授权链接给出去。
+    """
+    return {
+        "ok": True,
+        "available": bool(available),
+        "reason": str(reason or ""),
+        "state": state,
+        "url": url if state == "waiting" else None,
+        "expires_in": expires_in if state == "waiting" else None,
+        "timeout_s": timeout_s,
+        "cert": {
+            "path": cert_path,
+            "present": bool(cert_present),
+            "validated": bool(validated),
+        },
+        "account": account,
+        "zone": zone,
+        "code": str(code or ""),
+        "message": str(message or ""),
+    }
+
+
+def _unavailable_login(reason: str, *, code: str = "ARGO_UNAVAILABLE",
+                       message: str = "") -> dict:
+    return _login_payload(
+        available=False, reason=reason, state="none", url=None, expires_in=None,
+        timeout_s=None, cert_path=None, cert_present=False, validated=False,
+        account=None, zone=None, code=code, message=message)
+
+
+def _login_from_doc(doc: dict, *, available: bool = True) -> dict:
+    """把 `kctl tunnel login` 的 data 归一化。**只挑白名单字段**，绝不透传整个
+    data（那会把 cert 内容/apiToken/私钥之类一起端出去）。"""
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    code = str(doc.get("code") or "")
+    state = _normalize_login_state(data.get("state"), code=code, rc=doc.get("_rc"))
+    validated = bool(data.get("validated"))
+    cert_path = _str_or_none(data.get("cert"))
+    # 证书"存在"只做三件事：kctl 已验过 / 状态是 done / 该路径确实是文件。
+    # **不打开、不读内容**；PCC 不持有证书正文。
+    cert_present = bool(validated or state == "done")
+    if not cert_present and cert_path:
+        try:
+            cert_present = os.path.isfile(cert_path)
+        except OSError:
+            cert_present = False
+    expires_in = None
+    if state == "waiting":
+        exp = _as_int(data.get("expires_in"))
+        expires_in = exp if exp is not None else 0
+    raw_url = data.get("url") if isinstance(data.get("url"), str) else None
+    return _login_payload(
+        available=available,
+        reason=str(data.get("reason") or ""),
+        state=state,
+        url=raw_url,
+        expires_in=expires_in,
+        timeout_s=_positive_or_none(data.get("timeout_s")),
+        cert_path=cert_path,
+        cert_present=cert_present,
+        validated=validated,
+        account=_str_or_none(data.get("account")),
+        zone=_str_or_none(data.get("zone")),
+        code=code or ("OK" if doc.get("ok") else "ARGO_FAILED"),
+        message=str(data.get("message") or doc.get("message") or ""),
+    )
+
+
+def _login_from_capabilities(capabilities: dict) -> dict:
+    """overview.login：零额外 kctl 调用，从能力表归一化。"""
+    if not isinstance(capabilities, dict) or not capabilities.get("available"):
+        reason = str((capabilities or {}).get("reason") or "argo capabilities 不可用").strip()
+        return _unavailable_login(reason, code="ARGO_UNAVAILABLE", message=reason)
+    cmd = _cap_command(capabilities, "tunnel.login")
+    if not isinstance(cmd, dict):
+        return _unavailable_login("当前 argo 没有声明 tunnel.login 能力",
+                                  code="UNSUPPORTED",
+                                  message="当前 argo 没有声明 tunnel.login 能力")
+    supported = bool(cmd.get("supported"))
+    reason = str(cmd.get("reason") or "").strip()
+    logged_in = bool(cmd.get("logged_in"))
+    cert_path = _str_or_none(cmd.get("cert"))
+    timeout_s = _positive_or_none(cmd.get("default_timeout"))
+    if not supported:
+        state = _normalize_login_state(cmd.get("state"), code="UNSUPPORTED")
+        return _login_payload(
+            available=False, reason=reason or "argo 当前不支持网页授权",
+            state=state, url=None, expires_in=None, timeout_s=timeout_s,
+            cert_path=cert_path, cert_present=logged_in, validated=logged_in,
+            account=None, zone=None, code="UNSUPPORTED",
+            message=reason or "argo 当前不支持网页授权",
+        )
+    state = _normalize_login_state(cmd.get("state"), code="OK")
+    return _login_payload(
+        available=True, reason="", state=state, url=None, expires_in=None,
+        timeout_s=timeout_s, cert_path=cert_path, cert_present=logged_in,
+        validated=logged_in, account=None, zone=None, code="OK",
+        message="",
+    )
+
+
+def _raise_login_error(doc: dict) -> None:
+    """登录启动失败 → 契约里的 HTTP 状态 + 机器可分支的 code。**保留原文 message**。"""
+    code = str(doc.get("code") or "")
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    msg = str(doc.get("message") or data.get("message") or "").strip()
+    reason = str(data.get("reason") or "").strip()
+    if code == "LOCK_BUSY":
+        raise ApiError(409, "busy", msg or "另一个 login 操作正在进行",
+                       {"reason": reason or "LOCK_BUSY"})
+    if code == "UNSUPPORTED":
+        raise ApiError(409, "unsupported", msg or reason or "argo 不支持网页授权",
+                       {"reason": reason or msg or "unsupported"})
+    if code == "INVALID_ARGUMENT":
+        raise ApiError(400, "invalid_argument", msg or "参数错误",
+                       {"reason": reason or code, "field": data.get("field")})
+    if code == "NOT_INSTALLED":
+        raise ApiError(409, "unsupported", msg or "Argo 未安装",
+                       {"reason": reason or "not_installed"})
+    raise ApiError(502, "argo_failed", msg or "argo login 失败",
+                   {"code": code or "ARGO_FAILED", "reason": reason})
+
+
+# --------------------------------------------------------------------------- 登录（网页授权）
+def login_status() -> dict:
+    """`GET /api/argo/login` 的读数：只跑 `tunnel login --status --json`。
+
+    `NO_LOGIN(rc=4)` 是"还没开始登录"，不是 HTTP 错误 → `state=none`；
+    kctl 缺失 → `available:false` + reason（HTTP 200）。
+    """
+    kctl_path = readers.argo_kctl_path()
+    if not os.path.isfile(kctl_path):
+        return _unavailable_login(_argo_missing_reason(kctl_path),
+                                  code="NOT_INSTALLED")
+    doc = _doc(["tunnel", "login", "--status"], 15)
+    code = str(doc.get("code") or "")
+    if code in ("NOT_INSTALLED", "TIMEOUT", "EXEC_FAILED", "NO_JSON"):
+        return _unavailable_login(
+            _reason(doc, "argo login --status 读取失败"),
+            code=code or "ARGO_FAILED",
+            message=str(doc.get("message") or ""))
+    if not doc.get("ok") and code not in _LOGIN_STATUS_CODES:
+        return _unavailable_login(
+            _reason(doc, "argo login --status 读取失败"),
+            code=code or "ARGO_FAILED",
+            message=str(doc.get("message") or ""))
+    return _login_from_doc(doc, available=True)
+
+
+def login_start(*, force: bool = False, timeout: int | None = None) -> dict:
+    """`POST /api/argo/login` 的实现：`kctl tunnel login [--force] --timeout N --json`。
+
+    `timeout` 省略时用能力表里的 `default_timeout`（不在 PCC 写死 300）；
+    能力表读不到就不传 `--timeout`，让 kctl 用它自己的默认值。
+    """
+    kctl_path = readers.argo_kctl_path()
+    if not os.path.isfile(kctl_path):
+        raise ApiError(409, "unsupported", _argo_missing_reason(kctl_path),
+                       {"reason": "not_installed"})
+
+    caps = _collect_capabilities(_doc(["capabilities"], 15))
+    default_timeout = None
+    if caps.get("available"):
+        cmd = _cap_command(caps, "tunnel.login")
+        if not isinstance(cmd, dict):
+            raise ApiError(409, "unsupported",
+                           "当前 argo 没有声明 tunnel.login 能力",
+                           {"reason": "missing_capability"})
+        if not cmd.get("supported"):
+            reason = str(cmd.get("reason") or "").strip()
+            raise ApiError(409, "unsupported",
+                           reason or "argo 当前不支持网页授权",
+                           {"reason": reason or "unsupported"})
+        default_timeout = _positive_or_none(cmd.get("default_timeout"))
+
+    args = ["tunnel", "login"]
+    if force:
+        args.append("--force")
+    use_timeout = timeout if timeout is not None else default_timeout
+    if use_timeout is not None:
+        args += ["--timeout", str(use_timeout)]
+    doc = _doc(args, 30)
+    if doc.get("ok"):
+        return _login_from_doc(doc, available=True)
+    _raise_login_error(doc)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+# --------------------------------------------------------------------------- 域名记忆
+def _memory_key(account=None, zone=None) -> str:
+    acct = str(account or "").strip()
+    zn = str(zone or "").strip()
+    return f"{acct}:{zn}" if (acct and zn) else "default"
+
+
+def _memory_map(db) -> dict:
+    if db is None:
+        return {}
+    try:
+        raw = db.get_setting(MEMORY_SETTING_KEY, {})
+    except Exception:  # noqa: BLE001 —— 记忆读不到就当没有，不冒充
+        return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _memory_view(db, account=None, zone=None) -> dict:
+    acct = _str_or_none(account)
+    zn = _str_or_none(zone)
+    key = _memory_key(acct, zn)
+    bucket = _memory_map(db).get(key)
+    bucket = bucket if isinstance(bucket, dict) else {}
+    return {
+        "key": key,
+        "account": acct,
+        "zone": zn,
+        "root_domain": _str_or_none(bucket.get("root_domain")),
+        "last_hostname": _str_or_none(bucket.get("last_hostname")),
+        "updated_at": _str_or_none(bucket.get("updated_at")),
+        "source": "pcc.settings",
+    }
+
+
+def memory_get(db, account=None, zone=None) -> dict:
+    """`GET /api/argo/domain-memory`：当前 key 的预填记忆（只读）。"""
+    return {"ok": True, **_memory_view(db, account, zone)}
+
+
+def memory_set(db, key: str, *, root_domain=None, last_hostname=None) -> dict:
+    """写一个 key 的记忆桶：`root_domain` 只在非空时更新，`last_hostname` 总是写。
+
+    只动 `settings` 表里的 `argo.domain_memory`，不碰内核/argo 的真值。
+    """
+    if db is None:
+        return {}
+    mapping = _memory_map(db)
+    bucket = mapping.get(key)
+    bucket = dict(bucket) if isinstance(bucket, dict) else {}
+    rd = str(root_domain or "").strip()
+    if rd:
+        bucket["root_domain"] = rd
+    elif "root_domain" not in bucket:
+        # 新桶也保留字段形状；空 root_domain 绝不覆盖已有值。
+        bucket["root_domain"] = None
+    host = str(last_hostname or "").strip()
+    if host:
+        bucket["last_hostname"] = host
+    bucket["updated_at"] = util.now_iso()
+    mapping[key] = bucket
+    db.set_setting(MEMORY_SETTING_KEY, mapping)
+    return bucket
+
+
+def domain_memory(db, account=None, zone=None) -> dict:
+    """域名记忆：给定 account/zone 用给定值；否则从能力表找当前账号/zone。"""
+    if account is None or zone is None:
+        kctl_path = readers.argo_kctl_path()
+        if os.path.isfile(kctl_path):
+            caps = _collect_capabilities(_doc(["capabilities"], 15))
+            if caps.get("available"):
+                cmd = _cap_command(caps, "tunnel.create")
+                if isinstance(cmd, dict):
+                    if account is None:
+                        account = cmd.get("account")
+                    if zone is None:
+                        zone = cmd.get("zone")
+    return memory_get(db, account, zone)
+
+
+# --------------------------------------------------------------------------- 命名隧道（create + start）
+def _hostname_ok(hostname: str) -> bool:
+    """只做形状检查（至少两级、合法标签）；**最终由 argo/Cloudflare 判**。"""
+    if not isinstance(hostname, str):
+        return False
+    host = hostname.strip().lower()
+    if not host or len(host) > 253 or any(c.isspace() for c in host):
+        return False
+    if "://" in host or "/" in host:
+        return False
+    labels = host.rstrip(".").split(".")
+    if len(labels) < 2:
+        return False
+    for label in labels:
+        if not label or len(label) > 63:
+            return False
+        if label[0] == "-" or label[-1] == "-":
+            return False
+        if not all(ch.isalnum() or ch == "-" for ch in label):
+            return False
+    return True
+
+
+def _parse_positive_int(value, field: str) -> int:
+    if isinstance(value, bool):
+        raise ApiError(400, "invalid_argument", f"{field} 必须是正整数",
+                       {"field": field})
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        num = int(value.strip())
+    else:
+        raise ApiError(400, "invalid_argument", f"{field} 必须是正整数",
+                       {"field": field})
+    if num < 1:
+        raise ApiError(400, "invalid_argument", f"{field} 必须是正整数",
+                       {"field": field})
+    return num
+
+
+def _parse_named_body(body) -> dict:
+    if not isinstance(body, dict):
+        raise ApiError(400, "invalid_argument", "body 必须是对象")
+    name = body.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ApiError(400, "invalid_argument", "name 必填", {"field": "name"})
+    name = name.strip()
+    if not _tunnel_name_ok(name):
+        raise ApiError(400, "invalid_argument",
+                       f"name 不合法（1-{NAME_MAX} 个非空白字符）",
+                       {"field": "name"})
+    hostname = body.get("hostname")
+    if not isinstance(hostname, str) or not hostname.strip():
+        raise ApiError(400, "invalid_argument", "hostname 必填",
+                       {"field": "hostname"})
+    hostname = hostname.strip()
+    if not _hostname_ok(hostname):
+        raise ApiError(400, "invalid_argument",
+                       "hostname 必须是合法域名（例如 app.example.com）",
+                       {"field": "hostname"})
+    raw_port = body.get("origin_port")
+    if raw_port is None or raw_port == "":
+        raise ApiError(400, "invalid_argument",
+                       "origin_port 必填（由页面从实时回源端口读取）",
+                       {"field": "origin_port"})
+    origin_port = _parse_positive_int(raw_port, "origin_port")
+    if origin_port > 65535:
+        raise ApiError(400, "invalid_argument",
+                       "origin_port 必须在 1-65535 之间",
+                       {"field": "origin_port"})
+    root_domain = body.get("root_domain")
+    if root_domain is not None and not isinstance(root_domain, str):
+        raise ApiError(400, "invalid_argument", "root_domain 必须是字符串",
+                       {"field": "root_domain"})
+    overwrite_dns = body.get("overwrite_dns", False)
+    if overwrite_dns is None:
+        overwrite_dns = False
+    if not isinstance(overwrite_dns, bool):
+        raise ApiError(400, "invalid_argument", "overwrite_dns 必须是布尔值",
+                       {"field": "overwrite_dns"})
+    start = body.get("start", True)
+    if start is None:
+        start = True
+    if not isinstance(start, bool):
+        raise ApiError(400, "invalid_argument", "start 必须是布尔值",
+                       {"field": "start"})
+    return {
+        "name": name,
+        "hostname": hostname,
+        "origin_port": origin_port,
+        "root_domain": (root_domain or "").strip(),
+        "overwrite_dns": overwrite_dns,
+        "start": start,
+    }
+
+
+def _is_not_logged_in_reason(reason: str) -> bool:
+    text = str(reason or "").lower()
+    if not text:
+        return False
+    return any(part in text for part in
+               ("not_logged_in", "cert.pem", "没有 cert", "尚未网页授权",
+                "未登录", "网页授权", "tunnel login", "cert 不存在",
+                "证书"))
+
+
+def _raise_named_error(doc: dict) -> None:
+    """create 失败 → 409/400/502；**create 成功后的 start 失败不走这里**。"""
+    code = str(doc.get("code") or "")
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    why = str(data.get("reason") or "").strip()
+    msg = str(doc.get("message") or data.get("message") or "").strip()
+    if why in ("NOT_LOGGED_IN", "CERT_INVALID") or code in ("NOT_LOGGED_IN",
+                                                             "CERT_INVALID"):
+        raise ApiError(409, "not_logged_in",
+                       msg or "还没有 Cloudflare 授权（cert.pem），先完成网页授权",
+                       {"reason": why or code})
+    if why == "DNS_ROUTE_FAILED" or code == "DNS_ROUTE_FAILED":
+        raise ApiError(409, "dns_route_failed",
+                       msg or "DNS 路由失败（域名可能已被其它记录占用）",
+                       {"reason": why or code,
+                        "overwrite_dns_hint": "确认要覆盖时带 overwrite_dns=true 重试",
+                        "created": data.get("created"),
+                        "reused": data.get("reused"),
+                        "tunnel_id": data.get("tunnel_id")})
+    if data.get("lock") or code == "LOCK_BUSY" or "锁" in msg:
+        raise ApiError(409, "busy", msg or "另一个操作正在进行（锁占用）",
+                       {"reason": "LOCK_BUSY"})
+    if code == "UNSUPPORTED" or why == "UNSUPPORTED":
+        raise ApiError(409, "unsupported", msg or "argo 当前不支持创建命名隧道",
+                       {"reason": why or code})
+    if code == "INVALID_ARGUMENT" or why == "INVALID_ARGUMENT":
+        raise ApiError(400, "invalid_argument", msg or "参数错误",
+                       {"reason": why or code, "field": data.get("field")})
+    if code == "NOT_INSTALLED":
+        raise ApiError(409, "unsupported", msg or "Argo 未安装",
+                       {"reason": "not_installed"})
+    raise ApiError(502, "argo_failed", msg or "argo tunnel create 失败",
+                   {"code": code or why or "ARGO_FAILED", "reason": why})
+
+
+def _named_create_impl(db, *, name: str, hostname: str, origin_port: int,
+                       root_domain: str = "", overwrite_dns: bool = False,
+                       start: bool = True) -> tuple[dict, dict]:
+    kctl_path = readers.argo_kctl_path()
+    if not os.path.isfile(kctl_path):
+        raise ApiError(409, "unsupported", _argo_missing_reason(kctl_path),
+                       {"reason": "not_installed"})
+
+    caps = _collect_capabilities(_doc(["capabilities"], 15))
+    cap_cmd = _cap_command(caps, "tunnel.create") if caps.get("available") else None
+    if caps.get("available"):
+        if not isinstance(cap_cmd, dict):
+            raise ApiError(409, "unsupported",
+                           "当前 argo 没有声明 tunnel.create 能力",
+                           {"reason": "missing_capability"})
+        if not cap_cmd.get("supported"):
+            reason = str(cap_cmd.get("reason") or "").strip()
+            if _is_not_logged_in_reason(reason):
+                raise ApiError(409, "not_logged_in",
+                               reason or "还没有 Cloudflare 授权（cert.pem），先完成网页授权",
+                               {"reason": reason or "NOT_LOGGED_IN"})
+            raise ApiError(409, "unsupported",
+                           reason or "argo 当前不支持创建命名隧道",
+                           {"reason": reason or "unsupported"})
+
+    args = ["tunnel", "create", "--name", name, "--hostname", hostname,
+            "--origin-port", str(origin_port)]
+    if overwrite_dns:
+        args.append("--overwrite-dns")
+    doc = _doc(args, 90)
+    if not doc.get("ok"):
+        _raise_named_error(doc)
+
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    created = bool(data.get("created"))
+    reused = bool(data.get("reused"))
+    tunnel_id = data.get("tunnel_id") if isinstance(data.get("tunnel_id"), str) else None
+    hostname_out = str(data.get("hostname") or hostname)
+    raw_origin = data.get("origin") if isinstance(data.get("origin"), dict) else {}
+    origin_out = {
+        "port": _as_int(raw_origin.get("port")) or origin_port,
+        "proto": _str_or_none(raw_origin.get("proto")),
+        "host": _str_or_none(raw_origin.get("host")),
+    }
+    account = _str_or_none(data.get("account"))
+    zone = _str_or_none(data.get("zone"))
+    if isinstance(cap_cmd, dict):
+        account = account or _str_or_none(cap_cmd.get("account"))
+        zone = zone or _str_or_none(cap_cmd.get("zone"))
+
+    warnings: list[dict] = []
+    # create 成功就写记忆（start 失败也保留"已创建"的 hostname 记忆）。
+    if db is not None:
+        try:
+            memory_set(db, _memory_key(account, zone),
+                       root_domain=root_domain, last_hostname=hostname_out)
+        except Exception as e:  # noqa: BLE001 —— 记忆写失败不能把已创建的隧道报成失败
+            warnings.append({"code": "memory_write_failed",
+                             "message": f"域名记忆写入失败（{type(e).__name__}）"})
+    reset_cache()
+
+    started = False
+    partial = False
+    message = ""
+    if start:
+        sdoc = _doc(["tunnel", "start", "--tunnel", "named", "--name", name,
+                     "--origin-port", str(origin_port)], 90)
+        if sdoc.get("ok"):
+            started = True
+        else:
+            # create 成功、start 失败：200 + partial=true，不能报成 create 失败。
+            partial = True
+            scode = str(sdoc.get("code") or "START_FAILED")
+            smsg = str(sdoc.get("message") or "").strip() or "启动失败"
+            warnings.append({"code": scode, "message": smsg})
+            message = f"隧道已创建，但启动失败：{smsg}"
+        reset_cache()
+
+    result = {
+        "ok": True,
+        "created": created,
+        "reused": reused,
+        "started": started,
+        "partial": partial,
+        "tunnel": {
+            "name": name,
+            "hostname": hostname_out,
+            "tunnel_id": tunnel_id,
+            "origin": origin_out,
+        },
+        "message": message,
+        "warnings": warnings,
+    }
+    return result, {"zone": zone, "account": account}
+
+
+def named_create(db, *, name: str, hostname: str, origin_port: int,
+                 root_domain: str = "", overwrite_dns: bool = False,
+                 start: bool = True) -> dict:
+    """`POST /api/argo/named`：先 create，成功且 start!=false 再 start。"""
+    result, _meta = _named_create_impl(
+        db, name=name, hostname=hostname, origin_port=origin_port,
+        root_domain=root_domain, overwrite_dns=overwrite_dns, start=start)
+    return result
+
+
+# --------------------------------------------------------------------------- 小工具（鉴权/审计）
+def _require_admin(ctx, req: Request) -> None:
+    if ctx is None:
+        return
+    auth = getattr(ctx, "auth", None)
+    if auth is not None:
+        auth.require_admin(req)
+
+
+def _guard_write(ctx, req: Request) -> None:
+    """写路由的纵深防御：即使路由已标 auth=admin，处理函数里再校验一次。"""
+    if ctx is None:
+        return
+    auth = getattr(ctx, "auth", None)
+    if auth is not None:
+        auth.require_admin(req)
+        auth.check_csrf(req)
+
+
+def _audit(ctx, req: Request, action: str, *, result: str = "ok",
+           detail: dict | None = None) -> None:
+    if ctx is None:
+        return
+    db = getattr(ctx, "db", None)
+    if db is None:
+        return
+    user = (getattr(req, "ctx", {}) or {}).get("user") or {}
+    actor = user.get("username", "") if isinstance(user, dict) else ""
+    try:
+        db.audit(str(actor or ""), action, ip=getattr(req, "client_ip", "") or "",
+                 result=result, detail=detail or {})
+    except Exception:  # noqa: BLE001 —— 审计失败不能影响主流程
+        pass
+
+
+def _login_response(payload: dict):
+    """登录状态/URL 是一次性凭据：响应绝不进任何缓存。"""
+    return json_response(payload, headers=[("Cache-Control", "no-store")])
+
+
 # --------------------------------------------------------------------------- overview
-def overview(*, force: bool = False) -> dict:
+def overview(*, force: bool = False, db=None) -> dict:
     """整页数据（一次取齐；每块自带 `available`/`reason`）。
 
     单块失败**不影响**其它块：kctl 只在某条子命令上坏掉时（例如老版本没有
     `tunnels` 子命令），安装块与能力表仍然如实返回。
+
+    `login` 从已有 capabilities 归一化（零额外 kctl）；`domain_memory` 读
+    `settings` 的当前 key（有 db 才读，缓存命中时也现读，避免记忆落后 3 秒）。
     """
     now = time.monotonic()
     if (not force) and _cache["doc"] is not None and (now - _cache["ts"]) < CACHE_TTL:
         cached = dict(_cache["doc"])
         cached["cached"] = True
         cached["cache_age"] = round(now - _cache["ts"], 3)
+        if db is not None:
+            acct, zn = _cap_account_zone(cached.get("capabilities") or {})
+            cached["domain_memory"] = _memory_view(db, acct, zn)
         return cached
 
     kctl_path = readers.argo_kctl_path()
@@ -296,6 +933,7 @@ def overview(*, force: bool = False) -> dict:
     links, links_meta = _collect_links(links_doc)
     journal, journal_meta = _collect_journal(journal_doc, JOURNAL_LIMIT)
     capabilities = _collect_capabilities(caps_doc)
+    acct, zn = _cap_account_zone(capabilities)
 
     doc = {
         "ok": True,
@@ -311,6 +949,8 @@ def overview(*, force: bool = False) -> dict:
         "journal": journal,
         "journal_meta": journal_meta,
         "capabilities": capabilities,
+        "login": _login_from_capabilities(capabilities),
+        "domain_memory": _memory_view(db, acct, zn),
         "ts": time.time(),
         "cached": False,
         "cache_ttl": CACHE_TTL,
@@ -629,7 +1269,78 @@ def register(router, ctx: Ctx) -> None:
     @router.get("/api/argo/overview")
     def argo_overview(req: Request):
         """Argo 工作区整页数据（只读）。未安装/单块失败都**不 500**。"""
-        return overview(force=req.q_bool("fresh", False))
+        db = getattr(ctx, "db", None) if ctx is not None else None
+        return overview(force=req.q_bool("fresh", False), db=db)
+
+    # ------------------------------------------------------------ Cloudflare 网页授权
+    @router.get("/api/argo/login", auth="admin")
+    def argo_login_status(req: Request):
+        """当前网页授权状态（只读；`NO_LOGIN` 是 none，不是错误）。"""
+        _require_admin(ctx, req)
+        return _login_response(login_status())
+
+    @router.post("/api/argo/login", auth="admin")
+    def argo_login_start(req: Request):
+        """开始/重开网页授权。登录 URL 只进响应，**不进审计**。"""
+        _guard_write(ctx, req)
+        force = False
+        timeout = None
+        try:
+            body = req.json()
+            if not isinstance(body, dict):
+                raise ApiError(400, "invalid_argument", "body 必须是对象")
+            raw_force = body.get("force")
+            if raw_force is not None:
+                if not isinstance(raw_force, bool):
+                    raise ApiError(400, "invalid_argument", "force 必须是布尔值",
+                                   {"field": "force"})
+                force = raw_force
+            raw_timeout = body.get("timeout")
+            if raw_timeout is not None:
+                timeout = _parse_positive_int(raw_timeout, "timeout")
+            payload = login_start(force=force, timeout=timeout)
+        except ApiError as e:
+            _audit(ctx, req, "argo.login.start", result="failed",
+                   detail={"code": e.code, "force": force, "timeout": timeout})
+            raise
+        _audit(ctx, req, "argo.login.start", result="ok",
+               detail={"state": payload.get("state"), "code": payload.get("code"),
+                       "force": force, "timeout": timeout})
+        reset_cache()
+        return _login_response(payload)
+
+    # ------------------------------------------------------------ 命名隧道（cert 方式）
+    @router.post("/api/argo/named", auth="admin")
+    def argo_named_create(req: Request):
+        """创建 named 隧道并启动（create 成功 start 失败 → 200 partial）。"""
+        _guard_write(ctx, req)
+        parsed = None
+        try:
+            parsed = _parse_named_body(req.json())
+            db = getattr(ctx, "db", None) if ctx is not None else None
+            result, meta = _named_create_impl(db, **parsed)
+        except ApiError as e:
+            _audit(ctx, req, "argo.named.create", result="failed",
+                   detail={"code": e.code,
+                           "field": (e.detail.get("field")
+                                     if isinstance(e.detail, dict) else None)})
+            raise
+        _audit(ctx, req, "argo.named.create",
+               result=("partial" if result.get("partial") else "ok"),
+               detail={"zone": meta.get("zone"),
+                       "created": result.get("created"),
+                       "reused": result.get("reused"),
+                       "started": result.get("started"),
+                       "partial": result.get("partial")})
+        return result
+
+    # ------------------------------------------------------------ 域名记忆（只读；写随 named）
+    @router.get("/api/argo/domain-memory", auth="admin")
+    def argo_domain_memory(req: Request):
+        """当前账号/zone 的预填记忆（不是内核默认值，不覆盖 argo 真值）。"""
+        _require_admin(ctx, req)
+        db = getattr(ctx, "db", None) if ctx is not None else None
+        return domain_memory(db, account=req.q("account"), zone=req.q("zone"))
 
     @router.get("/api/argo/routes")
     def argo_routes(req: Request):

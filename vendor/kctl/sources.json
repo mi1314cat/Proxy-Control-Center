@@ -1,15 +1,15 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-15T05:21:10Z",
+  "generated_at": "2026-12-15T10:08:29Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
       "worktree": "kernel-projects/xray--core",
-      "commit": "1f406f1283f0cd0f41c2178733b0642db0f91153",
-      "commit_short": "1f406f1",
-      "commit_date": "2026-12-15T12:33:20+08:00",
-      "commit_subject": "fix(install): 无交互预设安装产物纳入脚本层分发清单",
+      "commit": "949c4ac4bb9d03af12843a46da6ff40749c9a580",
+      "commit_short": "949c4ac",
+      "commit_date": "2026-12-15T18:07:55+08:00",
+      "commit_subject": "feat(preset,panel): 加 WS+TLS+ML-KEM 档并把无交互预设装进终端面板",
       "path": "kctl.sh",
       "bytes": 247862,
       "sha256": "c8edff6386b127d230ef87c9f8fef1bea0e1824ff94931888c89e9f4747df60f",
@@ -18,10 +18,10 @@
     "mihomo": {
       "repo": "https://github.com/mi1314cat/mihomo--core",
       "worktree": "kernel-projects/mihomo--core",
-      "commit": "c4415aa798c789fe554c391e72860c5f3ef4e7ef",
-      "commit_short": "c4415aa",
-      "commit_date": "2026-12-15T12:56:55+08:00",
-      "commit_subject": "fix(install): SAFE_PATHS 无条件放行 PCC 证书目录",
+      "commit": "568d801210031a4e5e9a920b6894cbbb5bb1cb08",
+      "commit_short": "568d801",
+      "commit_date": "2026-12-15T18:08:11+08:00",
+      "commit_subject": "chore(version): 更新内容哈希 90353dc25ef6",
       "path": "kctl.sh",
       "bytes": 217567,
       "sha256": "352248fac3b647753842d2aaf2ed3264513a8ed13da35046c32bb7cd5a8a4dca",
@@ -30,10 +30,10 @@
     "sing-box": {
       "repo": "https://github.com/mi1314cat/sing-box-core",
       "worktree": "kernel-projects/sing-box-core",
-      "commit": "eee9ab01ef9c4e54f1baf7427d8735efea087888",
-      "commit_short": "eee9ab0",
-      "commit_date": "2026-12-15T12:33:34+08:00",
-      "commit_subject": "fix(install): 把无交互预设安装纳入安装/更新/回滚清单",
+      "commit": "3cab0c033a634ff1ec021e478d6a73e4c00e0828",
+      "commit_short": "3cab0c0",
+      "commit_date": "2026-12-15T18:08:16+08:00",
+      "commit_subject": "chore(version): 更新 src 内容哈希",
       "path": "kctl.sh",
       "bytes": 204972,
       "sha256": "eb050a2f62c3bf95ae252544228152c7a6f7ad7f5cb2e15fd385a5f1373a2f93",
@@ -42,10 +42,10 @@
     "hysteria2": {
       "repo": "https://github.com/mi1314cat/hysteria2-core",
       "worktree": "kernel-projects/hysteria2-core",
-      "commit": "f667d7bccfab4c7cd0eb59efa86b02df22977e06",
-      "commit_short": "f667d7b",
-      "commit_date": "2026-12-15T12:33:40+08:00",
-      "commit_subject": "fix(install): 无交互预设安装产物在面板启动时自铺到安装根",
+      "commit": "f3761b6baa56dd8a458587c34b03460ce48e1f63",
+      "commit_short": "f3761b6",
+      "commit_date": "2026-12-15T18:08:22+08:00",
+      "commit_subject": "feat(panel,docs): 服务端菜单接入无交互预设安装并补说明",
       "path": "kctl.sh",
       "bytes": 488066,
       "sha256": "17ea42771de741b1459294a1d9cd02fddc9a94047631e2a9b4d076e3ef2909b9",
@@ -57,14 +57,14 @@
       {
         "name": "hy2-panel-b.sh",
         "path": "hysteria2/hy2-panel-b.sh",
-        "bytes": 445620,
-        "sha256": "7c948d8c96de7f889142604681892854c62153b76cc0275f0282b1877499ca2a",
+        "bytes": 447047,
+        "sha256": "c43da91c29c3e63d917894b9171da06cea6a7e186bc6d91e9b4798f8299aa724",
         "repo": "https://github.com/mi1314cat/hysteria2-core",
         "worktree": "kernel-projects/hysteria2-core",
-        "commit": "f667d7bccfab4c7cd0eb59efa86b02df22977e06",
-        "commit_short": "f667d7b",
-        "commit_date": "2026-12-15T12:33:40+08:00",
-        "commit_subject": "fix(install): 无交互预设安装产物在面板启动时自铺到安装根",
+        "commit": "f3761b6baa56dd8a458587c34b03460ce48e1f63",
+        "commit_short": "f3761b6",
+        "commit_date": "2026-12-15T18:08:22+08:00",
+        "commit_subject": "feat(panel,docs): 服务端菜单接入无交互预设安装并补说明",
         "requires_marker": "__HY2_JSON__",
         "schema": 1
       }
@@ -74,10 +74,10 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "d1d710044defa64d09af74b8772564b43afc9114",
-      "commit_short": "d1d7100",
-      "commit_date": "2026-12-15T12:46:15+08:00",
-      "commit_subject": "feat(tunnel): 网页授权（cert.pem）+ 本地授权建 named 隧道",
+      "commit": "a6b5a739c27736c757125adf53db3100d97c60f1",
+      "commit_short": "a6b5a73",
+      "commit_date": "2026-12-15T18:07:02+08:00",
+      "commit_subject": "feat(panel): 终端面板重做为登录/多隧道/挂载/健康/日志的完整入口",
       "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
       "files": [
         {
@@ -87,13 +87,13 @@
         },
         {
           "path": "kctl.sh",
-          "bytes": 39598,
-          "sha256": "d164a23db4dd982e0095570295995a357661e82a550f4ef986ace8a63ac961e6"
+          "bytes": 42386,
+          "sha256": "814d9aad660d658ef18a2306ac892229fc652c000b7d14d077e68ef51e385463"
         },
         {
           "path": "lib/common.sh",
-          "bytes": 15123,
-          "sha256": "8004183b7e9d6e9725a08121d1ff8d4747ecfc1f65110a57b41ef7a89521d9c5"
+          "bytes": 15933,
+          "sha256": "f405ee9fd935c38c5dcffd5cfa5745972fc0aa6ba838adaaca56de09f6a053e8"
         },
         {
           "path": "lib/domain.sh",
@@ -107,8 +107,8 @@
         },
         {
           "path": "lib/kernel.sh",
-          "bytes": 18373,
-          "sha256": "e9ceace2b805ccd62c072888e52a83457d94b3f5928e86b1e75c638832591393"
+          "bytes": 18758,
+          "sha256": "edb9e3fdf7cf17011dcc6b0e85ba79f0b8669f2506ff8a115a819b24322afa84"
         },
         {
           "path": "lib/links.sh",
@@ -137,8 +137,8 @@
         },
         {
           "path": "lib/tunnel.sh",
-          "bytes": 37941,
-          "sha256": "fe478c73f24a84e0962dac6e8937f299c26f00feab5cfb4fdbc0f7be9fef6804"
+          "bytes": 39406,
+          "sha256": "b5afa918d80aa0d6a5aaf14ef7d9d85c54bf497886114af7713eb7345cb3c6aa"
         },
         {
           "path": "lib/tunnels.sh",
@@ -147,8 +147,8 @@
         },
         {
           "path": "panel/menu.sh",
-          "bytes": 9836,
-          "sha256": "c4d9a2aa9b848e5721da154ef38e8df25b6d8fe3739efc7c14490560d711934d"
+          "bytes": 48378,
+          "sha256": "45d0e703b6fe8815400faabafcd81c4e2f47f20540f538ca44683c583756e4bc"
         }
       ],
       "schema": 1

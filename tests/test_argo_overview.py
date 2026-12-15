@@ -66,7 +66,7 @@ case "$cmd" in
     emit '{"ok":true,"code":"OK","message":"argo journal","data":{"tunnel":"default","keep":200,"total":2,"count":2,"events":[{"ts":"2026-12-12T00:00:00Z","event":"start","code":"OK","message":"tunnel started"},{"ts":"2026-12-12T00:01:00Z","event":"reconnect","code":"OK","message":"reconnected"}]}}'
     ;;
   capabilities)
-    emit '{"ok":true,"code":"OK","message":"argo capabilities","data":{"supervisor":"systemd","unit_installed":true,"commands":{"tunnel.start":{"supported":true},"tunnel.route":{"supported":true},"tunnel.attach":{"supported":false,"reason":"未发现内核 kctl"}},"limits":{"tunnel_name_max":32},"notes":["临时隧道域名每次重建都可能变化"]}}'
+    emit '{"ok":true,"code":"OK","message":"argo capabilities","data":{"supervisor":"systemd","unit_installed":true,"commands":{"tunnel.start":{"supported":true},"tunnel.route":{"supported":true},"tunnel.attach":{"supported":false,"reason":"未发现内核 kctl"},"tunnel.login":{"supported":true,"since":3,"default_timeout":300,"cert":"/etc/argo/cert.pem","logged_in":false,"state":"none","nonblocking":true},"tunnel.create":{"supported":true,"account":"acct-1","zone":"example.com"}},"limits":{"tunnel_name_max":32},"notes":["临时隧道域名每次重建都可能变化"]}}'
     ;;
   route)
     [ "$sub" = "list" ] || fail
@@ -127,7 +127,8 @@ class OverviewTests(ArgoFake):
         self.assertTrue(doc["ok"])
         self.assertTrue(doc["installed"])
         for key in ("install", "tunnels", "tunnels_meta", "links", "links_meta",
-                    "journal", "journal_meta", "capabilities"):
+                    "journal", "journal_meta", "capabilities", "login",
+                    "domain_memory"):
             self.assertIn(key, doc, key)
         self.assertTrue(doc["install"]["available"])
         self.assertEqual(doc["install"]["unit"], "argo-tunnel.service")
@@ -137,6 +138,11 @@ class OverviewTests(ArgoFake):
         self.assertTrue(doc["links_meta"]["available"])
         self.assertTrue(doc["journal_meta"]["available"])
         self.assertTrue(doc["capabilities"]["available"])
+        # 登录摘要从 capabilities 归一化（不额外调 kctl）
+        self.assertTrue(doc["login"]["available"])
+        self.assertEqual(doc["login"]["state"], "none")
+        self.assertIsNone(doc["login"]["url"])
+        self.assertEqual(doc["domain_memory"]["key"], "acct-1:example.com")
 
     def test_tunnels_are_passed_through_field_by_field(self):
         """tunnels[] 必须与 argo 的 JSON 逐字段相同（契约 §1.6-2 的机器侧一半）。"""
@@ -293,6 +299,10 @@ class RegistrationTests(ArgoFake):
         patterns = {(r.method, r.pattern) for r in router.routes}
         self.assertEqual(patterns, {
             ("GET", "/api/argo/overview"),
+            ("GET", "/api/argo/login"),
+            ("POST", "/api/argo/login"),
+            ("POST", "/api/argo/named"),
+            ("GET", "/api/argo/domain-memory"),
             ("GET", "/api/argo/routes"),
             ("GET", "/api/argo/health"),
             # R6-C：「新建公网入口」的清单（形状与"只给能挂的"见

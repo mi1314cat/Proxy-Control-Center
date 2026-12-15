@@ -7,7 +7,8 @@ import {
   Square, Stethoscope, Trash2, Waypoints, Zap,
 } from 'lucide-react'
 import {
-  api, fmtDuration, type ActionDef, type Host, type ProjectDef,
+  api, ApiError, fmtDuration, type ActionDef, type ArgoDomainMemory, type ArgoLoginStatus,
+  type ArgoNamedResult, type Host, type ProjectDef,
 } from '../lib/api'
 import { autoTunnelName } from '../lib/actionParams'
 import { useStore } from '../lib/store'
@@ -16,6 +17,7 @@ import {
   PageHeader, ProjectMark, Spinner, useToast,
 } from '../components/ui'
 import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
+import { ArgoLoginCard, argoLoginBadge, isArgoLoggedIn } from '../components/ArgoLoginCard'
 
 /* ====================================================================== 数据形状
  * 全部来自 `/api/argo/overview`（= argo `kctl tunnels list / links list / journal /
@@ -96,6 +98,10 @@ interface ArgoOverview {
     commands?: Record<string, { supported?: boolean; reason?: string }>
     notes?: string[]
   }
+  /** 登录状态（overview 里是 capabilities 归一化，url 恒 null；url 只在 GET /login 出现） */
+  login?: ArgoLoginStatus
+  /** 根域名/上次 hostname 的预填记忆；不是 argo 的域名真值 */
+  domain_memory?: ArgoDomainMemory
   origin_check?: {
     origin_port: number | null
     listening: boolean
@@ -247,6 +253,33 @@ function linkKindLabel(kind: string): string {
   return kind || '—'
 }
 
+/** 端口只做轻校验（是否必填、1-65535）；能不能用最终由 argo 自己判。 */
+function parsePort(raw: string): number | null {
+  const text = raw.trim()
+  if (!/^\d+$/.test(text)) return null
+  const num = Number(text)
+  if (!Number.isInteger(num) || num < 1 || num > 65535) return null
+  return num
+}
+
+function apiErrorText(e: unknown): string {
+  if (e instanceof ApiError) {
+    const detail = (e.detail ?? {}) as { reason?: unknown; overwrite_dns_hint?: unknown }
+    const reason = typeof detail.reason === 'string' ? detail.reason.trim() : ''
+    const hint = typeof detail.overwrite_dns_hint === 'string' ? detail.overwrite_dns_hint.trim() : ''
+    const parts = [e.message]
+    if (reason && reason !== e.message) parts.push(`原因：${reason}`)
+    if (hint) parts.push(hint)
+    return parts.join('；')
+  }
+  return e instanceof Error ? e.message : String(e)
+}
+
+function scrollToLoginCard() {
+  if (typeof document === 'undefined') return
+  document.getElementById('argo-login')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
 /** 页面上的动作名：**不让内核模板那套词进 Argo 页面**（P3：那个点了会报
  *  "清单未登记" 的按钮就是内核模板的残留）。清单里动作的 `title` 仍按 argo 语义写，
  *  页面按 id 换成这里的口径 —— Argo 没有"往内核里加东西"这件事。 */
@@ -302,6 +335,21 @@ export default function ArgoWorkspace() {
   const [pick, setPick] = useState<{ kernel: string; proto: string; transport: string
     enc: boolean; tunnel: string; port: string }>(
     { kernel: '', proto: '', transport: '', enc: false, tunnel: '', port: '' })
+  /* ---- 「新建隧道」：quick 走 manifest 动作；named 走 POST /api/argo/named ---- */
+  const [tunnelMode, setTunnelMode] = useState<'quick' | 'named'>('quick')
+  const [quickPort, setQuickPort] = useState('')
+  const [quickPortTouched, setQuickPortTouched] = useState(false)
+  const [quickErr, setQuickErr] = useState('')
+  const [namedName, setNamedName] = useState('')
+  const [namedNameTouched, setNamedNameTouched] = useState(false)
+  const [namedRootDomain, setNamedRootDomain] = useState('')
+  const [namedHostname, setNamedHostname] = useState('')
+  const [namedPort, setNamedPort] = useState('')
+  const [namedPortTouched, setNamedPortTouched] = useState(false)
+  const [namedOverwriteDns, setNamedOverwriteDns] = useState(false)
+  const [namedBusy, setNamedBusy] = useState(false)
+  const [namedErr, setNamedErr] = useState('')
+  const [namedResult, setNamedResult] = useState<ArgoNamedResult | null>(null)
 
   const localHost = useMemo<Host | null>(
     () => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
@@ -356,6 +404,129 @@ export default function ArgoWorkspace() {
     }
     setRunner({ action: act, values })
   }, [byId, push])
+
+  /* 登录状态以 overview.login 为准；卡片通过这里把 POST/轮询结果写回来，
+     页头徽标与 named 按钮于是读到同一份状态。 */
+  const applyLogin = useCallback((next: ArgoLoginStatus) => {
+    setOv((prev) => (prev ? { ...prev, login: next } : prev))
+  }, [])
+
+  const login = ov?.login ?? null
+  const loginReady = isArgoLoggedIn(login)
+  const realtimeOriginPort = ov?.origin_check?.origin_port
+    ?? ov?.origin_check?.landing_port ?? null
+
+  // 端口默认取实测回源端口（origin_port，其次 landing_port）；没有就留空必填。
+  // 用户动过输入框后不再跟随刷新覆盖。
+  useEffect(() => {
+    const p = realtimeOriginPort == null ? '' : String(realtimeOriginPort)
+    if (!quickPortTouched) setQuickPort(p)
+  }, [realtimeOriginPort, quickPortTouched])
+  useEffect(() => {
+    const p = realtimeOriginPort == null ? '' : String(realtimeOriginPort)
+    if (!namedPortTouched) setNamedPort(p)
+  }, [realtimeOriginPort, namedPortTouched])
+
+  // 名称自动编号但可改：用户没编辑过就跟着可用编号走。
+  useEffect(() => {
+    if (!namedNameTouched) setNamedName(nextNamedName)
+  }, [nextNamedName, namedNameTouched])
+
+  // 根域名 / 上次 hostname 只作为预填，不覆盖用户已经输入的值。
+  const memoryRoot = ov?.domain_memory?.root_domain ?? null
+  const memoryHost = ov?.domain_memory?.last_hostname ?? null
+  useEffect(() => {
+    if (memoryRoot) setNamedRootDomain((cur) => (cur.trim() ? cur : memoryRoot))
+  }, [memoryRoot])
+  useEffect(() => {
+    if (memoryHost) setNamedHostname((cur) => (cur.trim() ? cur : memoryHost))
+  }, [memoryHost])
+
+  const hostnameCandidates = useMemo(() => {
+    const out: string[] = []
+    if (memoryHost) out.push(memoryHost)
+    for (const t of tunnels) {
+      for (const h of (t.hosts ?? [])) {
+        const host = String(h || '').trim()
+        if (host && !out.includes(host)) out.push(host)
+      }
+    }
+    return out
+  }, [memoryHost, tunnels])
+
+  /** 根域名候选只做提示（从已有 hostname 去掉最左一段推一个猜测值）；
+   *  多级后缀（如 co.uk）不保证正确，最终仍由用户输入/确认。 */
+  const rootCandidates = useMemo(() => {
+    const out: string[] = []
+    if (memoryRoot) out.push(memoryRoot)
+    for (const host of hostnameCandidates) {
+      const parts = host.split('.')
+      if (parts.length >= 3) {
+        const root = parts.slice(1).join('.')
+        if (root && !out.includes(root)) out.push(root)
+      }
+    }
+    return out
+  }, [memoryRoot, hostnameCandidates])
+
+  const startQuick = useCallback(() => {
+    const text = quickPort.trim()
+    if (!text) {
+      setQuickErr('端口必填：这次没有读到实测回源端口，请填写要暴露的本机端口')
+      return
+    }
+    if (parsePort(text) == null) {
+      setQuickErr('端口必须是 1-65535 的整数')
+      return
+    }
+    setQuickErr('')
+    // 保留 manifest 的确认弹窗：run() 只负责打开 ActionRunner，真正下发仍走 /api/actions。
+    run('tunnel.start', { name: 'default', mode: 'quick', port: text })
+  }, [quickPort, run])
+
+  const createNamed = useCallback(async () => {
+    if (!loginReady) {
+      setNamedErr('先登录 Cloudflare：固定 named 隧道需要账号级授权（cert.pem）')
+      return
+    }
+    const name = namedName.trim()
+    if (!name) { setNamedErr('名称必填'); return }
+    const hostname = namedHostname.trim()
+    if (!hostname) { setNamedErr('hostname 必填（例如 app.example.com）'); return }
+    const port = parsePort(namedPort)
+    if (port == null) { setNamedErr('端口必填，并且必须是 1-65535 的整数'); return }
+    const root = namedRootDomain.trim()
+    const body: Record<string, unknown> = {
+      name,
+      hostname,
+      origin_port: port,
+      overwrite_dns: namedOverwriteDns,
+      start: true,
+    }
+    if (root) body.root_domain = root
+    setNamedBusy(true)
+    setNamedErr('')
+    setNamedResult(null)
+    try {
+      const res = await api.post<ArgoNamedResult>('/api/argo/named', body)
+      setNamedResult(res)
+      if (res.partial) {
+        // create 成功、start 失败：这是「部分成功」，不是创建失败。
+        push('warn', res.message || '固定隧道已创建，但启动失败')
+      } else if (res.started) {
+        push('ok', `固定隧道已创建并启动：${res.tunnel?.hostname || hostname}`)
+      } else {
+        push('info', res.message || '固定隧道已创建')
+      }
+      setNamedNameTouched(false)
+      void load(true)
+    } catch (e) {
+      setNamedErr(apiErrorText(e))
+    } finally {
+      setNamedBusy(false)
+    }
+  }, [loginReady, namedName, namedHostname, namedPort, namedRootDomain,
+    namedOverwriteDns, push, load])
 
   const loadRoutes = useCallback(async (name: string) => {
     if (!name) { setRoutes(null); return }
@@ -419,6 +590,11 @@ export default function ArgoWorkspace() {
     .some((o) => o.transport === entryTransport2 && o.enc))
   const plainAvailable = Boolean(entryProto?.options
     .some((o) => o.transport === entryTransport2 && !o.enc))
+  /** 哪些传输有 ENC 档位，完全由内核清单的 options 推导（不在页面写死传输名）。 */
+  const encTransports = (entryProto?.options ?? [])
+    .filter((o) => o.enc)
+    .map((o) => o.transport)
+    .filter((t, i, arr) => arr.indexOf(t) === i)
   const encOn = encAvailable && pick.enc
   const entryOption = entryProto?.options
     .find((o) => o.transport === entryTransport2 && o.enc === encOn) ?? null
@@ -476,6 +652,7 @@ export default function ArgoWorkspace() {
   const installed = Boolean(install?.installed)
   const tunnelsAvailable = ov?.tunnels_meta?.available !== false
   const canDeleteTunnel = false // argo 当前版本没有 tunnels remove；UI 如实说明
+  const loginBadgeMeta = argoLoginBadge(login)
 
   return (
     <div className="space-y-4">
@@ -491,9 +668,19 @@ export default function ArgoWorkspace() {
             {ov?.cached && <span className="text-faint">· 读数为 {ov.cache_age ?? 0}s 前的缓存</span>}
           </span>
         }
-        badge={install?.available
-          ? <Badge tone={unitStateTone(install.unit_state)} dot>{unitStateLabel(install.unit_state)}</Badge>
-          : <Badge tone="neutral" dot>{installed ? '半可用' : '未安装'}</Badge>}
+        badge={
+          <span className="flex flex-wrap items-center gap-1.5">
+            {login && (
+              <button type="button" className="rounded-md focus-ring" onClick={scrollToLoginCard}
+                title="跳到 Cloudflare 授权卡">
+                <Badge tone={loginBadgeMeta.tone} dot>{loginBadgeMeta.label}</Badge>
+              </button>
+            )}
+            {install?.available
+              ? <Badge tone={unitStateTone(install.unit_state)} dot>{unitStateLabel(install.unit_state)}</Badge>
+              : <Badge tone="neutral" dot>{installed ? '半可用' : '未安装'}</Badge>}
+          </span>
+        }
         actions={
           <>
             <button className="btn-outline btn-sm" onClick={() => void load(true)} title="重新读 argo（不走缓存）">
@@ -586,11 +773,19 @@ export default function ArgoWorkspace() {
         </div>
       </Card>
 
-      {/* ============================================================ ② 隧道卡片 */}
+      {/* ============================================================ ② Cloudflare 授权 */}
+      <ArgoLoginCard
+        login={login}
+        fallbackAccount={ov?.domain_memory?.account ?? null}
+        fallbackZone={ov?.domain_memory?.zone ?? null}
+        onChange={applyLogin}
+      />
+
+      {/* ============================================================ ③ 隧道卡片 */}
       <Card>
         <CardHeader
           title={<span className="flex items-center gap-2"><Waypoints size={15} className="text-accent" /> 隧道</span>}
-          subtitle="一条隧道一张卡：状态 / 域名 / 回源端口 / 路由数 / 保活 —— 按钮只作用于这一条"
+          subtitle="一条隧道一张卡：状态 / 域名 / 回源端口 / 路由数 / 挂载 —— 按钮只作用于这一条"
           right={<div className="flex items-center gap-2">
             <span className="text-[11.5px] text-faint">{tunnels.length} 条</span>
             {!canDeleteTunnel && (
@@ -642,7 +837,12 @@ export default function ArgoWorkspace() {
                           )}
                           {t.mode === 'quick' && (
                             <div className="mt-0.5 text-[11px] text-faint">
-                              quick 域名每次重建都会变；要固定域名请用 named（需要 Cloudflare token）
+                              quick 域名每次重建都会变；要固定域名请用「新建隧道」里的固定 named（先登录 Cloudflare）
+                            </div>
+                          )}
+                          {t.mode === 'named' && (
+                            <div className="mt-0.5 text-[11px] text-faint">
+                              固定域名：hostname 由 Cloudflare DNS 指向这条隧道，重启不会换域名
                             </div>
                           )}
                           {t.stale && (
@@ -668,16 +868,11 @@ export default function ArgoWorkspace() {
                         <span className="flex items-center gap-1">
                           <Link2 size={11} /> 挂载 {mine.length}
                         </span>
-                        <span className="flex items-center gap-1">
-                          <ShieldCheck size={11} /> 保活 {install?.health_timer?.state
-                            ? unitStateLabel(install?.health_timer?.state)
-                            : '未知'}
-                        </span>
                       </div>
 
                       {(t.hosts?.length ?? 0) > 0 && (
                         <div className="text-[11px] text-faint">
-                          ingress 域名：<span className="font-mono">{(t.hosts ?? []).join('、')}</span>
+                          hostname（本机 ingress）：<span className="font-mono">{(t.hosts ?? []).join('、')}</span>
                         </div>
                       )}
                     </div>
@@ -718,38 +913,194 @@ export default function ArgoWorkspace() {
         </div>
       </Card>
 
-      {/* ============================================================ ③ 新建 */}
+      {/* ============================================================ ④ 新建 */}
       <Card>
         <CardHeader
           title={<span className="flex items-center gap-2"><Plus size={15} className="text-accent" /> 新建隧道</span>}
-          subtitle="默认只要一个端口：名字留空就用 default；其余参数都收在「高级」里"
-          right={<div className="flex flex-wrap items-center gap-2">
-            <button className="btn-primary btn-sm" onClick={() => run('tunnel.start', { name: 'default', mode: 'quick' })}>
-              <Plus size={13} /> 新建隧道
-            </button>
-            <button className="btn-outline btn-sm" onClick={() => run('tunnel.start', { name: nextNamedName, mode: 'named' })}
-              title="named 隧道用固定域名：名字自动编号，token 在「高级」里填">
-              <Plus size={13} /> 新建 named 隧道（自动编号 {nextNamedName}）
-            </button>
-          </div>}
+          subtitle="临时 quick 只允许 default、只要一个端口；固定 named 用 Cloudflare 授权创建固定域名"
         />
-        <div className="space-y-1.5 px-3 pb-3 text-[11.5px] leading-relaxed text-muted">
-          <div>
-            点「新建隧道」后只有<b className="text-ink">名字 + 端口</b>两个框；模式 / token / 域名 /
-            传输 / 超时都在「高级参数」里，折叠起来也能执行（默认值照常提交）。
+        <div className="space-y-3 px-3 pb-3">
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex cursor-pointer items-center gap-1.5 text-[12px]">
+              <input type="radio" name="argo-tunnel-mode" className="h-3 w-3 accent-[var(--accent)]"
+                checked={tunnelMode === 'quick'} onChange={() => setTunnelMode('quick')} />
+              <b className="text-ink">临时 quick</b>
+              <span className="text-faint">只允许 default；域名重建即变</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5 text-[12px]">
+              <input type="radio" name="argo-tunnel-mode" className="h-3 w-3 accent-[var(--accent)]"
+                checked={tunnelMode === 'named'} onChange={() => setTunnelMode('named')} />
+              <b className="text-ink">固定 named</b>
+              <span className="text-faint">Cloudflare DNS + 证书；hostname 固定</span>
+            </label>
           </div>
-          <div>
-            名字的规矩来自 argo 本身：<b className="text-ink">default 只能有一条</b>（quick 的域名是随机的，
-            挂不了第二个域名）；要多条就用 named，名字留空时页面会自动编号为
-            <span className="font-mono"> tunnel-01、tunnel-02…</span>
-          </div>
-          <div className="text-faint">
-            新建 = kctl tunnel start：会先停掉同名进程再拉起（一次重启，短暂断流），所以要求确认。
+
+          {tunnelMode === 'quick' ? (
+            <div className="space-y-2 rounded-lg border border-line p-3">
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="min-w-[180px] flex-1">
+                  <div className="mb-1 text-[11.5px] font-medium text-muted">
+                    要暴露的本机端口 <span className="text-danger">*</span>
+                  </div>
+                  <input className="input" inputMode="numeric"
+                    placeholder={realtimeOriginPort == null ? '回源端口没读到实测值，请填写' : `默认 ${realtimeOriginPort}`}
+                    value={quickPort}
+                    onChange={(e) => {
+                      setQuickPort(e.target.value)
+                      setQuickPortTouched(true)
+                      setQuickErr('')
+                    }} />
+                </div>
+                <button className="btn-primary btn-sm" onClick={startQuick} title="新建 quick 隧道（default）">
+                  <Play size={13} /> 创建并启动
+                </button>
+              </div>
+              <div className="text-[11px] leading-relaxed text-faint">
+                默认端口取自当前回源实测值
+                {realtimeOriginPort != null ? `（${realtimeOriginPort}）` : '；这次没有读到实测值，必须手填'}。
+                会先停掉同名进程再拉起（短暂断流），点下去还有一次确认。
+              </div>
+              {quickErr && (
+                <div className="tone-warn tone-panel rounded-md border px-2.5 py-2 text-[11.5px]">{quickErr}</div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2 rounded-lg border border-line p-3">
+              {!loginReady && (
+                <div className="tone-warn tone-panel flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2 text-[11.5px] leading-relaxed">
+                  <AlertTriangle size={13} className="shrink-0" />
+                  <span>先登录 Cloudflare：固定隧道需要账号级授权（cert.pem）。</span>
+                  <button className="btn-outline btn-sm" onClick={scrollToLoginCard}>先登录</button>
+                </div>
+              )}
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="min-w-0">
+                  <div className="mb-1 text-[11.5px] font-medium text-muted">根域名</div>
+                  <input className="input" placeholder="例如 example.com" value={namedRootDomain}
+                    onChange={(e) => { setNamedRootDomain(e.target.value); setNamedErr('') }} />
+                  {rootCandidates.length > 0 && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-faint">
+                      <span>候选：</span>
+                      {rootCandidates.map((c) => (
+                        <button type="button" key={c}
+                          className="btn-ghost btn-sm rounded-md px-1.5 py-0.5 text-[11px] font-mono"
+                          onClick={() => setNamedRootDomain(c)}>{c}</button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="mb-1 text-[11.5px] font-medium text-muted">hostname <span className="text-danger">*</span></div>
+                  <input className="input" placeholder="例如 app.example.com" value={namedHostname}
+                    onChange={(e) => { setNamedHostname(e.target.value); setNamedErr('') }} />
+                  {hostnameCandidates.length > 0 && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-faint">
+                      <span>候选：</span>
+                      {hostnameCandidates.map((h) => (
+                        <button type="button" key={h}
+                          className="btn-ghost btn-sm rounded-md px-1.5 py-0.5 text-[11px] font-mono"
+                          onClick={() => setNamedHostname(h)}>{h}</button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="mb-1 text-[11.5px] font-medium text-muted">名称 <span className="text-danger">*</span></div>
+                  <input className="input font-mono" value={namedName}
+                    onChange={(e) => { setNamedName(e.target.value); setNamedNameTouched(true); setNamedErr('') }} />
+                  <div className="mt-1 text-[11px] text-faint">自动编号，可改；字母数字 . _ -，最长 32 个字符</div>
+                </div>
+                <div className="min-w-0">
+                  <div className="mb-1 text-[11.5px] font-medium text-muted">端口 <span className="text-danger">*</span></div>
+                  <input className="input" inputMode="numeric"
+                    placeholder={realtimeOriginPort == null ? '回源端口没读到实测值，请填写' : `默认 ${realtimeOriginPort}`}
+                    value={namedPort}
+                    onChange={(e) => {
+                      setNamedPort(e.target.value)
+                      setNamedPortTouched(true)
+                      setNamedErr('')
+                    }} />
+                  <div className="mt-1 text-[11px] text-faint">
+                    {realtimeOriginPort != null
+                      ? `默认取当前回源实测值 ${realtimeOriginPort}`
+                      : '回源端口没读到实测值，必须手填'}
+                  </div>
+                </div>
+              </div>
+              <label className="flex cursor-pointer items-start gap-2 text-[11.5px] leading-relaxed">
+                <input type="checkbox" className="mt-0.5 h-3 w-3 accent-[var(--accent)]"
+                  checked={namedOverwriteDns} onChange={(e) => setNamedOverwriteDns(e.target.checked)} />
+                <span>
+                  <b className="text-ink">覆盖已有 DNS 记录</b>
+                  <span className="text-muted">：hostname 已被其它记录占用时允许覆盖；不确定就别勾。</span>
+                </span>
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <button className="btn-primary btn-sm" onClick={() => void createNamed()}
+                  disabled={namedBusy || !loginReady}
+                  title={!loginReady ? '先登录 Cloudflare' : undefined}>
+                  {namedBusy ? <Spinner size={13} /> : <Plus size={13} />} 创建并启动固定隧道
+                </button>
+                <span className="text-[11px] text-faint">
+                  提交 POST /api/argo/named：先创建或复用 named 隧道并写 DNS，再启动
+                </span>
+              </div>
+              {namedErr && (
+                <div className="tone-danger tone-panel rounded-md border px-2.5 py-2 text-[11.5px] leading-relaxed">
+                  {namedErr}
+                </div>
+              )}
+              {namedResult && (
+                <div className={clsx('rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed',
+                  namedResult.partial ? 'tone-warn tone-panel border-warn/30' : 'border-line')}>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone={namedResult.partial ? 'warn' : 'ok'} dot>
+                      {namedResult.partial ? '部分成功' : (namedResult.started ? '已创建并启动' : '已创建')}
+                    </Badge>
+                    <span className="font-mono">{namedResult.tunnel?.name || namedName}</span>
+                    <span className="break-all font-mono text-muted">
+                      {namedResult.tunnel?.hostname || namedHostname}
+                    </span>
+                    {namedResult.created && <Badge tone="info">新建</Badge>}
+                    {namedResult.reused && <Badge tone="info">复用已有隧道</Badge>}
+                  </div>
+                  <div className="mt-1 space-y-0.5 text-muted">
+                    <div>
+                      创建：{namedResult.created ? '已新建' : namedResult.reused ? '已复用' : '—'}；
+                      启动：{namedResult.started ? '已启动' : namedResult.partial ? '未启动（部分成功）' : '未启动'}
+                    </div>
+                    {namedResult.message && <div>{namedResult.message}</div>}
+                    {(namedResult.warnings ?? []).length > 0 && (
+                      <ul className="list-disc space-y-0.5 pl-4">
+                        {(namedResult.warnings ?? []).map((w, i) => (
+                          <li key={i}>
+                            {w.code && <span className="font-mono">{w.code}</span>}
+                            {w.code && w.message ? '：' : ''}
+                            {w.message}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-1.5 text-[11.5px] leading-relaxed text-muted">
+            <div>
+              名字的规矩来自 argo 本身：<b className="text-ink">default 只能有一条</b>（quick 的域名是随机的，
+              挂不了第二个域名）；要多条就用固定 named，名字自动编号为
+              <span className="font-mono"> tunnel-01、tunnel-02…</span>，可以改。
+            </div>
+            <div className="text-faint">
+              固定 named 用 Cloudflare 网页授权（cert.pem）创建；token 模式仍收在「高级参数」里，作为逃生门。
+            </div>
           </div>
         </div>
       </Card>
 
-      {/* ============================================================ ④ 新建公网入口
+      {/* ============================================================ ⑤ 新建公网入口
           用户要的就是这一块：Argo 自己的"联动"区域 —— 选内核 → 选协议 → 选传输 →
           域名/端口/ENC，点一下就把入口建出来并挂到隧道上。
           清单**全由后端给**（/api/argo/entry-options）：reality / Hysteria2 / 裸 TCP
@@ -896,10 +1247,17 @@ export default function ArgoWorkspace() {
                   </span>
                 </label>
               )}
+              {entryProto?.enc && (
+                <div className="text-[11px] leading-relaxed text-faint">
+                  带 ENC 档位的传输（来自内核清单）：
+                  <span className="font-mono">{encTransports.length > 0 ? encTransports.join('、') : '当前没有'}</span>。
+                  ws + ML-KEM 是旧 Argo 兼容档；内核预置生效后清单里出现带 ENC 的档位，这个开关会自动出现。
+                </div>
+              )}
               {entryProto?.enc && !encAvailable && (
-                <div className="text-[11px] text-faint">
-                  当前传输没有 ENC 档位（ENC 在 <span className="font-mono">xhttp</span> 这一档上）；
-                  换传输才会出现这个开关。
+                <div className="text-[11px] leading-relaxed text-faint">
+                  当前传输 <span className="font-mono">{entryTransport2}</span> 没有 ENC 档位；
+                  换到有 ENC 的传输（<span className="font-mono">{encTransports.join('、') || '暂无'}</span>）才会出现这个开关。
                 </div>
               )}
               {plainAvailable && encAvailable && (
@@ -970,7 +1328,7 @@ export default function ArgoWorkspace() {
         </div>
       </Card>
 
-      {/* ============================================================ ⑤ 挂载与路由 */}
+      {/* ============================================================ ⑥ 挂载与路由 */}
       <Card>
         <CardHeader
           title={<span className="flex items-center gap-2"><Link2 size={15} className="text-accent" /> 挂载与路由</span>}

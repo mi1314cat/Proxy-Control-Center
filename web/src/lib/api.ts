@@ -482,6 +482,53 @@ export interface TunnelStatus {
   version?: string | null
 }
 
+/* ------------------------------------------------------------------ argo */
+/** `GET/POST /api/argo/login` 与 `overview.login` 的统一形状（后端白名单字段）。
+ *  `url` 是一次性授权凭据：只在 `state=waiting` 时有值，前端不持久化、不进 toast。 */
+export interface ArgoLoginStatus {
+  ok: boolean
+  available: boolean
+  reason: string
+  state: 'none' | 'waiting' | 'done' | 'failed' | 'expired' | string
+  url: string | null
+  expires_in: number | null
+  timeout_s: number | null
+  cert: { path: string | null; present: boolean; validated: boolean }
+  account: string | null
+  zone: string | null
+  code: string
+  message: string
+}
+
+/** `overview.domain_memory` / `GET /api/argo/domain-memory`：只是预填记忆，
+ *  不覆盖 argo 的域名真值。 */
+export interface ArgoDomainMemory {
+  key: string
+  account: string | null
+  zone: string | null
+  root_domain: string | null
+  last_hostname: string | null
+  updated_at: string | null
+  source: string
+}
+
+/** `POST /api/argo/named` 回执：create 成功但 start 失败是 200 + partial=true。 */
+export interface ArgoNamedResult {
+  ok: boolean
+  created: boolean
+  reused: boolean
+  started: boolean
+  partial: boolean
+  tunnel: {
+    name: string
+    hostname: string
+    tunnel_id: string | null
+    origin: { port: number | null; proto: string | null; host: string | null }
+  }
+  message: string
+  warnings: { code: string; message: string }[]
+}
+
 export interface DashboardAlert {
   level: string; kind: string; project_id?: string; role?: string; message: string
 }

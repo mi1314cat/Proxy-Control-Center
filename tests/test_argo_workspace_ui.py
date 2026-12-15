@@ -8,12 +8,17 @@
 所以这份测试盯的是结构，不是文案好看：
 
   1. `/cores/argo` 走 **ArgoWorkspace**，不再走内核模板；
-  2. Argo 页面源码里**没有** `添加节点` / `节点` / `协议` / `分享` 这些内核模板的词；
-  3. 五块按固定顺序出现（安装与版本 → 隧道 → 新建隧道 → 新建公网入口 → 挂载与路由）；
+  2. Argo 页面源码里**没有** `添加节点` / `节点` / `分享` 这些内核模板的词；
+  3. 五块按固定顺序出现（安装与版本 → 隧道 → 新建隧道 → 新建公网入口 → 挂载与路由），
+     Cloudflare 授权卡插在安装与版本之后、隧道之前；
   4. 卡片上的按钮**带名字**下发（`initialValues={{name: t.name}}`），不是全局操作；
   5. 所有按钮都在网页里执行：数据全部来自 `/api/argo/*`，`panel.open` 只出现在
      「高级 / 逃生门」里，而且页面里**没有**"去控制台点菜单"这类甩锅文案；
-  6. `ActionRunner` 真的按 manifest 的 `advanced` / `show_if` 渲染，并且默认值照常提交。
+  6. `ActionRunner` 真的按 manifest 的 `advanced` / `show_if` 渲染，并且默认值照常提交；
+  7. Cloudflare 授权卡只轮询 `waiting`，一次性 URL 不落本地存储、不进 toast、不自动弹窗；
+  8. 固定 named 走 `POST /api/argo/named`（不是 `tunnel.start`），未登录置灰，
+     create 成功 start 失败显示「部分成功」；
+  9. 隧道卡不重复展示全局保活；ENC 文案从 `entryProto.options` 推导，不写死 xhttp。
 
 前端是 .tsx（跑不了 node 直接 import 组件），所以沿用本仓库既有的"扫源码钉结构"口径
 （与 `test_hy2_node_ui.py` 同一套）：断言具体接线，不断言"文件里有几个字"。
@@ -71,6 +76,41 @@ class ArgoPageSourceTests(unittest.TestCase):
         self.assertEqual(idx, sorted(idx), f"五块顺序被改了：{titles}")
         for t in titles:
             self.assertIn(t, self.page)
+
+    def test_login_card_sits_between_install_and_tunnels(self):
+        install = self.page.index("> 安装与版本</span>")
+        login = self.page.index("<ArgoLoginCard")
+        tunnel = self.page.index("> 隧道</span>")
+        self.assertLess(install, login)
+        self.assertLess(login, tunnel)
+
+    def test_header_badge_reads_overview_login(self):
+        self.assertIn("argoLoginBadge(login)", self.page)
+        self.assertIn("const login = ov?.login ?? null", self.page)
+        self.assertIn("const loginReady = isArgoLoggedIn(login)", self.page)
+
+    def test_tunnel_cards_do_not_repeat_the_global_health_timer(self):
+        start = self.page.index("> 隧道</span>")
+        end = self.page.index("> 新建隧道</span>")
+        block = self.page[start:end]
+        self.assertNotIn("health_timer", block,
+                         "全局保活只放安装卡/页头，不要每条隧道重复一次")
+        self.assertNotIn("保活", block)
+        # 安装卡仍保留自愈定时器
+        self.assertIn("install?.health_timer", self.page)
+
+    def test_tunnel_card_shows_hostname_and_fixed_or_temporary_explanation(self):
+        start = self.page.index("> 隧道</span>")
+        end = self.page.index("> 新建隧道</span>")
+        block = self.page[start:end]
+        self.assertIn("hostname（本机 ingress）", block)
+        self.assertIn("quick 域名每次重建都会变", block)
+        self.assertIn("固定域名", block)
+
+    def test_no_made_up_domain_age_or_last_error_fields(self):
+        # 后端没有提供这些字段 → 页面不显示，不能靠造数据把卡填满
+        for field in ("domain_age", "last_error"):
+            self.assertNotIn(field, self.page)
 
     def test_overview_is_one_call_and_routes_health_are_real_endpoints(self):
         self.assertIn("/api/argo/overview", self.page)
@@ -165,11 +205,141 @@ class EntryBlockTests(unittest.TestCase):
         self.assertIn("互斥", block)
         self.assertIn("回落", block)
 
+    def test_enc_transports_are_derived_and_xhttp_is_not_hardcoded(self):
+        self.assertIn("const encTransports = (entryProto?.options ?? [])", self.page)
+        self.assertIn("ws + ML-KEM 是旧 Argo 兼容档", self.page)
+        # 用户点名的旧文案：不能再说「ENC 在 xhttp 这一档上」；代码里也不许写死 xhttp
+        self.assertNotIn("ENC 在", self.page)
+        code = re.sub(r"/\*.*?\*/", "", self.page, flags=re.S)
+        code = re.sub(r"//[^\n]*", "", code)
+        self.assertNotIn("xhttp", code)
+        # ws 的 ENC 档位一旦由内核清单给出（options.enc=true），现有 encAvailable 会自动显示复选框
+        self.assertIn("some((o) => o.transport === entryTransport2 && o.enc)", self.page)
+
     def test_failure_reason_is_shown_verbatim(self):
         self.assertIn("entryResult.argo.reason", self.page)
         self.assertIn("entryFail", self.page)
         # 不许把原因吞掉只弹一句"失败"
         self.assertNotIn("创建失败'", self.page)
+
+
+class CloudflareLoginCardTests(unittest.TestCase):
+    """Cloudflare 网页授权卡（§3.1）：状态来自 API，URL 是一次性凭据。"""
+
+    def setUp(self):
+        self.card = _read(WEB, "components", "ArgoLoginCard.tsx")
+        self.page = _read(WEB, "pages", "ArgoWorkspace.tsx")
+
+    def test_card_is_wired_to_overview_login(self):
+        self.assertIn("<ArgoLoginCard", self.page)
+        self.assertIn("login={login}", self.page)
+        self.assertIn("onChange={applyLogin}", self.page)
+        self.assertIn("fallbackAccount={ov?.domain_memory?.account ?? null}", self.page)
+        self.assertIn("fallbackZone={ov?.domain_memory?.zone ?? null}", self.page)
+
+    def test_posts_then_polls_get_only_while_waiting(self):
+        self.assertIn("api.post<ArgoLoginStatus>(", self.card)
+        self.assertIn("'/api/argo/login'", self.card)
+        self.assertIn("api.get<ArgoLoginStatus>('/api/argo/login')", self.card)
+        self.assertIn("LOGIN_POLL_MS = 2500", self.card)
+        self.assertIn("if (!waiting) return", self.card)
+        self.assertIn("visibilitychange", self.card)
+        # 同一时刻只一个 in-flight：递归 setTimeout + inFlight 闸门
+        # （setInterval 只用于倒计时显示，不是轮询）
+        self.assertIn("if (stopped || inFlight || pageHidden()) return", self.card)
+        self.assertIn("window.setTimeout", self.card)
+        self.assertNotIn("setInterval(tick", self.card)
+
+    def test_url_never_enters_storage_toast_popup_or_iframe(self):
+        for text in (self.card, self.page):
+            self.assertNotIn("localStorage", text)
+            self.assertNotIn("sessionStorage", text)
+        self.assertNotIn("useToast", self.card)
+        self.assertNotIn("push(", self.card, "URL 不能进 toast（CopyButton 自己只提示复制结果）")
+        self.assertNotIn("window.open", self.card)
+        self.assertNotIn("<iframe", self.card)
+        # 只读输入框 + 复制 + 普通链接，用户自己点开
+        self.assertIn("readOnly", self.card)
+        self.assertIn("href={login.url}", self.card)
+        self.assertIn("CopyButton text={login.url}", self.card)
+
+    def test_states_have_required_affordances(self):
+        for marker in ("登录 Cloudflare", "打开授权页", "重新授权", "重试",
+                       "账号级授权，PCC 不读取证书内容"):
+            self.assertIn(marker, self.card)
+        # done：account/zone 截断 + cert 路径/验证状态
+        for marker in ("login?.cert?.path", "login?.cert?.validated",
+                       "login?.account", "login?.zone", "shortId("):
+            self.assertIn(marker, self.card)
+        # failed/expired：原文 reason/message，不改写
+        self.assertIn("login?.reason", self.card)
+        self.assertIn("login?.message", self.card)
+
+    def test_polling_stops_on_unmount_and_visibility_change(self):
+        self.assertIn("removeEventListener('visibilitychange'", self.card)
+        self.assertIn("if (timer) window.clearTimeout(timer)", self.card)
+        self.assertIn("let stopped = false", self.card)
+
+
+class NamedTunnelFlowTests(unittest.TestCase):
+    """固定 named 表单：create + start 走 /api/argo/named，不直接调 tunnel.start。"""
+
+    def setUp(self):
+        self.page = _read(WEB, "pages", "ArgoWorkspace.tsx")
+
+    def test_mode_radio_switches_quick_and_named(self):
+        self.assertIn("type=\"radio\"", self.page)
+        self.assertIn("checked={tunnelMode === 'quick'}", self.page)
+        self.assertIn("checked={tunnelMode === 'named'}", self.page)
+        self.assertIn("临时 quick", self.page)
+        self.assertIn("固定 named", self.page)
+
+    def test_quick_uses_manifest_action_with_live_port(self):
+        self.assertIn("run('tunnel.start', { name: 'default', mode: 'quick', port: text })",
+                      self.page)
+        self.assertIn("const realtimeOriginPort = ov?.origin_check?.origin_port", self.page)
+        self.assertIn("?? ov?.origin_check?.landing_port ?? null", self.page)
+        self.assertNotIn("8080", self.page,
+                         "端口必须取实时回源值，不能回落 manifest 的 8080 默认值")
+
+    def test_named_uses_own_endpoint_and_never_tunnel_start(self):
+        self.assertIn("api.post<ArgoNamedResult>('/api/argo/named', body)", self.page)
+        self.assertNotIn("run('tunnel.start', { name: nextNamedName", self.page)
+        self.assertNotIn("run('tunnel.start', { name: namedName", self.page)
+        self.assertNotIn("mode: 'named'", self.page,
+                         "建 named 不能借 manifest 的 tunnel.start（那是 token 模式）")
+        self.assertIn("origin_port: port", self.page)
+        self.assertIn("overwrite_dns: namedOverwriteDns", self.page)
+        self.assertIn("body.root_domain = root", self.page)
+
+    def test_named_button_is_disabled_until_logged_in(self):
+        self.assertIn("disabled={namedBusy || !loginReady}", self.page)
+        self.assertIn("先登录 Cloudflare", self.page)
+        self.assertIn("isArgoLoggedIn", self.page)
+        self.assertIn("cert.pem", self.page)
+
+    def test_named_result_shows_partial_started_and_warnings(self):
+        self.assertIn("namedResult.partial", self.page)
+        self.assertIn("部分成功", self.page)
+        self.assertIn("namedResult.started", self.page)
+        self.assertIn("namedResult.warnings", self.page)
+        self.assertIn("namedResult.message", self.page)
+        # 部分成功是 warn，不是 err（create 成功 start 失败不能报成创建失败）
+        self.assertIn("push('warn', res.message || '固定隧道已创建，但启动失败')", self.page)
+        self.assertNotIn("push('err', res", self.page)
+
+    def test_named_prefills_from_memory_and_existing_hosts(self):
+        self.assertIn("ov?.domain_memory?.root_domain", self.page)
+        self.assertIn("ov?.domain_memory?.last_hostname", self.page)
+        self.assertIn("t.hosts", self.page)
+        self.assertIn("const rootCandidates = useMemo", self.page)
+        self.assertIn("const hostnameCandidates = useMemo", self.page)
+        self.assertIn("setNamedRootDomain((cur) => (cur.trim() ? cur : memoryRoot))", self.page)
+        self.assertIn("setNamedHostname((cur) => (cur.trim() ? cur : memoryHost))", self.page)
+
+    def test_name_auto_numbers_but_stays_editable(self):
+        self.assertIn("if (!namedNameTouched) setNamedName(nextNamedName)", self.page)
+        self.assertIn("setNamedNameTouched(true)", self.page)
 
 
 class ActionRunnerTests(unittest.TestCase):
