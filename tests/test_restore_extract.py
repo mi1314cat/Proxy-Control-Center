@@ -72,6 +72,25 @@ class ExtractAbsoluteSymlinkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             restore._extract(self.arc, self.dest)
 
+    @unittest.skipUnless(os.geteuid() == 0, "需要 root 才能验证属主保留")
+    def test_extract_preserves_numeric_owner(self):
+        """备份里 root:hysteria 0640 的私钥，解包后必须还是这个属主。"""
+        from pcc import restore
+        info = tarfile.TarInfo("etc/hysteria/server-tokyo.key")
+        payload = b"KEY"
+        info.size = len(payload)
+        info.mode = 0o640
+        info.uid = 0
+        info.gid = 12345
+        info.uname = "root"
+        info.gname = "hysteria"
+        with tarfile.open(self.arc, "w:gz") as tf:
+            tf.addfile(info, io.BytesIO(payload))
+        restore._extract(self.arc, self.dest)
+        st = os.stat(os.path.join(self.dest, "etc/hysteria/server-tokyo.key"))
+        self.assertEqual((st.st_uid, st.st_gid), (0, 12345))
+        self.assertEqual(st.st_mode & 0o777, 0o640)
+
     def test_member_through_symlink_is_rejected(self):
         """先放 symlink、再放 symlink 下的文件 → 拒绝（否则可写到 /etc）。"""
         from pcc import restore

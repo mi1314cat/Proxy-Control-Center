@@ -123,7 +123,7 @@ def _extract(archive: str, dest: str) -> None:
       * 拒绝设备文件 / FIFO 等特殊类型；
       * 硬链接目标必须是归档内的相对路径；
       * 不允许任何成员的路径穿过另一个 symlink 成员；
-      * 清掉 setuid/setgid/sticky 位，属主统一成 root。
+      * 清掉 setuid/setgid/sticky 位；保留数字 uid/gid（服务文件的属主要还原）。
     满足这些后，绝对 symlink 目标只是「链接指向哪」，不会造成解包写越界。
     """
     with tarfile.open(archive, "r:gz") as tf:
@@ -143,7 +143,8 @@ def _extract(archive: str, dest: str) -> None:
             elif not (raw.isdir() or raw.isfile()):
                 raise ValueError(f"拒绝特殊归档成员类型：{norm}")
             raw.mode &= ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
-            raw.uid = raw.gid = 0
+            # 保留 uid/gid 数字属主（恢复 root:hysteria 的 TLS 私钥必需）；
+            # 清空名字只让 tarfile 按数字落盘，避免宿主机用户表不同串号。
             raw.uname = raw.gname = ""
             members.append(raw)
         # 硬链接/普通文件都不能落到 symlink 成员下面（防「解包写穿软链」）
