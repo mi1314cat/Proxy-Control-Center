@@ -595,6 +595,8 @@ class KernelInstallPostCheckTests(_KernelSideTest):
                             {f"{k}.server": (lambda kk=k: fake_report(kk, "server"))
                              for k in ("xray", "mihomo", "sing-box", "hysteria2")}),
             mock.patch.object(ki, "has_systemd", lambda: False),
+            # 这些用例不验证 kctl 分发；别往宿主机真实安装根写文件
+            mock.patch("pcc.kctldist.dist_project", lambda *a, **k: []),
             # 不让真实清点连到宿主机
             mock.patch("pcc.inventory.scan_host", lambda *a, **k: {}),
         ]
