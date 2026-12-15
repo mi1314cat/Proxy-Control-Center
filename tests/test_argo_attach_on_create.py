@@ -503,7 +503,9 @@ class CreateWithArgoTests(ApiBase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["node"], "x-vless01-cdn")
         self.assertTrue(self.kernel_created(), "节点必须先建出来")
-        self.assertEqual(body["argo"], {"ok": True, "host": "tunnel.example.com"})
+        self.assertEqual({k: body["argo"].get(k) for k in ("ok", "host")},
+                         {"ok": True, "host": "tunnel.example.com"})
+        self.assertIn("ready", body["argo"], "新增 landing 登记后，回执要带 argo.ready")
         attach_lines = [c for c in self.argo_calls() if c.startswith("tunnel attach")]
         self.assertEqual(len(attach_lines), 1, self.argo_calls())
         argv = attach_lines[0]
@@ -603,7 +605,9 @@ class CreateWithArgoTests(ApiBase):
         })
         self.assertEqual(status, 200, body)
         self.assertTrue(self.kernel_created())
-        self.assertEqual(body["argo"], {"ok": True, "host": "tunnel.example.com"})
+        self.assertEqual({k: body["argo"].get(k) for k in ("ok", "host")},
+                         {"ok": True, "host": "tunnel.example.com"})
+        self.assertIn("ready", body["argo"], "新增 landing 登记后，回执要带 argo.ready")
 
     def test_enc_with_fallbacks_rejected_before_create(self):
         """ENC 与回落互斥：判据在**建之前**，不留半成品。"""

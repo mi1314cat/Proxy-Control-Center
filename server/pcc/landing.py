@@ -99,7 +99,17 @@ _ROUTE_HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 SETTING_PORT = "landing.port"
 SETTING_ROUTES = "landing.routes"          # Host → 页面
 SETTING_PATHS = "landing.paths"            # 路径前缀 → 页面
+SETTING_PROXIES = "landing.proxies"        # 路径前缀 → 节点上游（Argo 回源用）
 SETTING_AUTOSTART = "landing.autostart"
+
+#: 路径反代的安全值（写进 ``docs/29-argo-entry.md``；改动请同步文档）
+PROXY_METHODS = ("GET", "HEAD", "POST", "OPTIONS")
+PROXY_SCHEMES = ("http", "https")
+PROXY_CONNECT_TIMEOUT = 10.0       # 连 127.0.0.1:<节点端口> 的上限（秒）
+PROXY_IDLE_TIMEOUT = 3600.0        # 建连后空闲/长连接上限，避免 _Handler.timeout=15 掐断 ws/xhttp
+PROXY_MAX_BODY = 8 * 1024 * 1024   # 请求体上限（字节）；chunked 边转边数
+PROXY_MAX_CONNS = 64               # 同时最多多少条代理连接；满了 503，静态页不受影响
+PROXY_MAX_HEAD = 64 * 1024         # 请求/响应头上限，防头轰炸
 
 #: 从 URL 抓网页（"资源库"的入口）：只允许 https 公网地址。
 FETCH_TIMEOUT = 10.0
@@ -138,6 +148,8 @@ _hash_cache: dict[str, tuple[int, int, str]] = {}
 
 #: 路径绑定：只能单层、字母数字与 ``-_.~/``，必须 ``/`` 开头。
 _PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]{0,63}$")
+#: 路径反代并发闸门（静态页不受它影响）。
+_proxy_slots = threading.BoundedSemaphore(PROXY_MAX_CONNS)
 
 
 # --------------------------------------------------------------------------- 路径与校验
@@ -401,6 +413,132 @@ def path_for(table: dict[str, str], req_path: str) -> str:
             if len(q) > len(best):
                 best = q
     return table.get(best, "") if best else ""
+
+
+# --------------------------------------------------------------------------- 路径反代
+#: Argo 回源 = landing；只有**已登记的非根 path 前缀**才反代到节点，其余路径仍走
+#: 上面的静态页逻辑。path 就是客户端入口口令：不按 Host 选路、不进 oplog 明文。
+def proxy_log_path(prefix: str) -> str:
+    """登记/冲突/访问日志里给 secret path 的脱敏标签（只留哈希，不留明文）。"""
+    return "/~proxy/" + hashlib.sha256((prefix or "").encode("utf-8")).hexdigest()[:16]
+
+
+def proxies(db) -> dict[str, dict]:
+    """读 ``landing.proxies``：键是归一化后的非根 path 前缀，值是本机节点端口。"""
+    raw = _read_setting(SETTING_PROXIES, "", db=db)
+    try:
+        doc = json.loads(raw) if raw else {}
+    except ValueError:
+        doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    clean: dict[str, dict] = {}
+    for k, v in doc.items():
+        p = normalize_bind_path(str(k))
+        if not p or not isinstance(v, dict):
+            continue
+        try:
+            port = int(v.get("port") or 0)
+        except (TypeError, ValueError):
+            continue
+        scheme = str(v.get("scheme") or "http").lower()
+        if scheme not in PROXY_SCHEMES or not (1 <= port <= 65535):
+            continue
+        clean[p] = {
+            "project": str(v.get("project") or ""),
+            "node": str(v.get("node") or ""),
+            "host": str(v.get("host") or ""),
+            "port": port,
+            "scheme": scheme,
+            "sni": str(v.get("sni") or ""),
+        }
+    return clean
+
+
+def _save_proxies(db, table: dict[str, dict]) -> None:
+    from .prefs import set_setting
+    set_setting(db, SETTING_PROXIES,
+                json.dumps(table, ensure_ascii=False, sort_keys=True))
+
+
+def proxy_for(db, req_path: str) -> tuple[str, dict | None]:
+    """按 URL 的 path（不含 query）做最长前缀匹配；必须有路径边界。
+
+    返回 ``(匹配到的前缀, 上游配置)``；没命中返回 ``("", None)``。
+    """
+    try:
+        p = urllib.parse.urlsplit(req_path or "/").path or "/"
+    except ValueError:
+        p = req_path or "/"
+    table = proxies(db)
+    best = ""
+    for prefix in table:
+        q = prefix.rstrip("/")
+        if p == q or p.startswith(q + "/"):
+            if len(q) > len(best):
+                best = q
+    return (best, table.get(best)) if best else ("", None)
+
+
+def _path_overlaps(a: str, b: str) -> bool:
+    a, b = a.rstrip("/"), b.rstrip("/")
+    return bool(a and b) and (a == b or a.startswith(b + "/")
+                              or b.startswith(a + "/"))
+
+
+def register_node_proxy(db, *, project: str, node: str, path: str, port,
+                        scheme: str = "http", sni: str = "",
+                        host: str = "") -> dict:
+    """把节点的非根 path 登记到 ``landing.proxies``（唯一写入者）。
+
+    硬拒（抛 ApiError，**不静默**）：path 为空 / 是 ``/`` / 含 ``..``；
+    端口或 scheme 不合法；与已登记代理或 ``landing.paths`` 页面前缀重叠。
+    错误文案只带脱敏标签，不把 secret path 写进任何日志。
+    """
+    p = normalize_bind_path(path)
+    if not p:
+        raise bad_request("节点 path 为空或是根路径 /，不能登记 landing 反代"
+                          "（根路径必须留给静态伪装页）")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise bad_request("节点端口必须是整数") from None
+    if not (1 <= port <= 65535):
+        raise bad_request(f"节点端口必须在 1-65535: {port}")
+    scheme = str(scheme or "http").lower()
+    if scheme not in PROXY_SCHEMES:
+        raise bad_request(f"上游 scheme 只能是 http / https: {scheme!r}")
+    project = str(project or "").strip()
+    node = str(node or "").strip()
+    if not project or not node:
+        raise bad_request("project / node 不能为空")
+    label = proxy_log_path(p)
+    table = proxies(db)
+    for key, old in table.items():
+        same = key == p and old.get("project") == project and old.get("node") == node
+        if key == p and not same:
+            raise conflict(
+                f"路径 {label} 已登记给 {old.get('project')}:{old.get('node')}，"
+                f"一条 path 只能属于一个节点",
+                {"reason": "proxy_path_conflict", "path": label})
+    for page_path in paths(db):
+        if _path_overlaps(p, page_path):
+            raise conflict(
+                f"路径 {label} 与 landing 页面前缀 {page_path} 重叠 —— "
+                f"页面与反代不能互相包含",
+                {"reason": "page_path_conflict", "path": label,
+                 "page_path": page_path})
+    table[p] = {
+        "project": project,
+        "node": node,
+        "host": str(host or "").strip().lower(),
+        "port": port,
+        "scheme": scheme,
+        "sni": str(sni or "").strip(),
+    }
+    _save_proxies(db, table)
+    return {"ok": True, "path": p, "project": project, "node": node,
+            "port": port, "scheme": scheme, "sni": table[p]["sni"]}
 
 
 def bind(db, *, page: str, host: str = "", path: str = "") -> dict:
@@ -940,8 +1078,76 @@ def fetch_page(db, *, url: str, name: str = "") -> dict:
 
 
 # --------------------------------------------------------------------------- HTTP 服务
+class _ProxyFail(Exception):
+    """反代在**尚未开始回包**前的失败（带 HTTP 状态码，交给调用方如实回 502/504/…）。"""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = int(status)
+        self.message = str(message)
+
+
+def _proxy_read_head(sock) -> tuple[bytes, bytes]:
+    """从上游读一个完整响应头块，返回 (含空行的头, 头后面已收到的字节)。"""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise _ProxyFail(502, "upstream closed before response")
+        buf += chunk
+        if len(buf) > PROXY_MAX_HEAD:
+            raise _ProxyFail(502, "upstream response headers too large")
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    return head + b"\r\n\r\n", rest
+
+
+def _proxy_status_of(head: bytes) -> int:
+    try:
+        parts = head.split(b"\r\n", 1)[0].split(b" ", 2)
+        return int(parts[1])
+    except (IndexError, ValueError):
+        raise _ProxyFail(502, "upstream response has no status") from None
+
+
+def _proxy_framing(head: bytes) -> tuple[str, int]:
+    """响应体框架：优先 chunked，其次 Content-Length，否则读到 EOF。"""
+    length = None
+    chunked = False
+    for line in head.split(b"\r\n")[1:]:
+        if b":" not in line:
+            continue
+        name, value = line.split(b":", 1)
+        name, value = name.strip().lower(), value.strip()
+        if name == b"transfer-encoding" and b"chunked" in value.lower():
+            chunked = True
+        elif name == b"content-length":
+            try:
+                length = int(value)
+            except ValueError:
+                pass
+    if chunked:
+        return "chunked", 0
+    if length is not None:
+        return "length", length
+    return "eof", 0
+
+
+def _proxy_force_close(head: bytes) -> bytes:
+    """非 Upgrade 响应：去逐跳 Connection/Keep-Alive，并且强制关连接。"""
+    out = []
+    for line in head.split(b"\r\n"):
+        if not line:
+            continue
+        name = line.split(b":", 1)[0].strip().lower()
+        if name in (b"connection", b"keep-alive"):
+            continue
+        out.append(line)
+    out.append(b"Connection: close")
+    return b"\r\n".join(out) + b"\r\n\r\n"
+
+
 class _Handler(BaseHTTPRequestHandler):
-    """只读的静态文件处理器：GET/HEAD，别的一律 405。"""
+    """静态伪装页处理器；只有 ``landing.proxies`` 命中的非根 path 才反代。"""
 
     server_version = "nginx"
     sys_version = ""
@@ -958,16 +1164,20 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---- 方法面 ---------------------------------------------------------
     def do_GET(self):                          # noqa: N802
-        self._serve(head=False)
+        self._dispatch(head=False)
 
     def do_HEAD(self):                         # noqa: N802
-        self._serve(head=True)
+        self._dispatch(head=True)
 
-    def _not_allowed(self):
-        _bump_request()
+    def do_POST(self):                         # noqa: N802
+        self._dispatch()
+
+    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_POST  # noqa: N815
+
+    def _not_allowed(self, allow: str = "GET, HEAD", prefix: str | None = None):
         body = b"method not allowed\n"
         self.send_response(405)
-        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Allow", allow)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -975,22 +1185,36 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except OSError:
             pass
-        _log_access(self.db, method=self.command, path=self.path,
+        _log_access(self.db, method=self.command,
+                    path=proxy_log_path(prefix) if prefix else self.path,
                     host=self.headers.get("Host", ""),
-                    status=405, size=len(body), page="",
+                    status=405, size=len(body),
+                    page="proxy" if prefix else "",
                     ip=self.client_address[0] if self.client_address else "")
 
-    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_allowed  # noqa: N815
-
-    # ---- 选页 / 回包 ----------------------------------------------------
-    def _serve(self, head: bool):
+    # ---- 分流：命中已登记 path → 反代；否则原静态页逻辑完全不动 --------
+    def _dispatch(self, head: bool = False):
         _bump_request()
+        self._response_started = False
         try:
-            self._serve_inner(head)
+            prefix, route = proxy_for(self.db, self.path)
+            if route:
+                if self.command in PROXY_METHODS:
+                    self._proxy(prefix, route)
+                else:
+                    self._not_allowed(", ".join(PROXY_METHODS), prefix=prefix)
+                return
+            if self.command in ("GET", "HEAD"):
+                self._serve_inner(head)
+            else:
+                self._not_allowed()
         except (BrokenPipeError, ConnectionResetError):
             return                                  # 探测者提前断开，不算错误
         except Exception as e:                      # noqa: BLE001
             _note_error(f"{type(e).__name__}: {e}")
+            if self._response_started:
+                self.close_connection = True
+                return
             try:
                 self.send_response(500)
                 body = b"internal error\n"
@@ -1001,6 +1225,266 @@ class _Handler(BaseHTTPRequestHandler):
                     self.wfile.write(body)
             except OSError:
                 pass
+
+    # ---- 流式反代（只连 127.0.0.1:<登记端口>；不缓存、不落盘） -----------
+    def _proxy(self, prefix: str, route: dict):
+        if not _proxy_slots.acquire(blocking=False):
+            self._proxy_fail(503, "proxy busy (max connections reached)", prefix)
+            return
+        up = None
+        try:
+            # _Handler.timeout=15 是静态页定的；代理连接单独放宽，ws/xhttp 才能活
+            self.connection.settimeout(PROXY_IDLE_TIMEOUT)
+            try:
+                raw = socket.create_connection((BIND_HOST, int(route["port"])),
+                                               timeout=PROXY_CONNECT_TIMEOUT)
+            except socket.timeout:
+                self._proxy_fail(504, "upstream connect timeout", prefix)
+                return
+            except OSError:
+                self._proxy_fail(502, "upstream connect failed", prefix)
+                return
+            up = raw
+            if route.get("scheme") == "https":
+                try:
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE    # 只连回环；证书链由客户端/CF 负责
+                    sni = (str(route.get("sni") or "").strip()
+                           or normalize_host(self.headers.get("Host", "")) or "localhost")
+                    up = ctx.wrap_socket(raw, server_hostname=sni)
+                except (ssl.SSLError, OSError):
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                    self._proxy_fail(502, "upstream tls failed", prefix)
+                    return
+            up.settimeout(PROXY_IDLE_TIMEOUT)
+            try:
+                head, _is_upgrade = self._proxy_request_head()
+                up.sendall(head)
+                if (self.headers.get("Expect") or "").strip().lower() == "100-continue":
+                    self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    self.wfile.flush()
+                self._proxy_send_body(up)
+                status, size = self._proxy_relay_response(up)
+            except _ProxyFail as e:
+                self._proxy_fail(e.status, e.message, prefix)
+                return
+            except (OSError, ssl.SSLError):
+                self._proxy_fail(502, "upstream io failed", prefix)
+                return
+        finally:
+            if up is not None:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+            _proxy_slots.release()
+        _log_access(self.db, method=self.command, path=proxy_log_path(prefix),
+                    host=self.headers.get("Host", ""), status=status,
+                    size=size, page="proxy",
+                    ip=self.client_address[0] if self.client_address else "")
+
+    def _proxy_request_head(self) -> tuple[bytes, bool]:
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        cls = self.headers.get_all("Content-Length") or []
+        if te and cls:
+            raise _ProxyFail(400, "Content-Length and Transfer-Encoding together")
+        if te and te != "chunked":
+            raise _ProxyFail(400, "unsupported Transfer-Encoding")
+        if len(cls) > 1 and len({v.strip() for v in cls}) > 1:
+            raise _ProxyFail(400, "conflicting Content-Length")
+        upgrade = (self.headers.get("Upgrade") or "").strip()
+        conn = {t.strip().lower()
+                for t in (self.headers.get("Connection") or "").split(",")}
+        is_up = bool(upgrade) and "upgrade" in conn
+        drop = {"connection", "proxy-connection", "keep-alive",
+                "proxy-authorization", "proxy-authenticate", "te", "trailer",
+                "expect"}
+        lines = [self.requestline]
+        for k, v in self.headers.items():
+            if k.lower() in drop:
+                continue
+            lines.append(f"{k}: {v}")
+        lines.append("Connection: Upgrade" if is_up else "Connection: close")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace"), is_up
+
+    def _proxy_send_body(self, up) -> None:
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te == "chunked":
+            self._proxy_relay_chunked(up)
+            return
+        cls = self.headers.get_all("Content-Length") or []
+        if not cls:
+            return
+        try:
+            n = int(cls[0])
+        except (TypeError, ValueError):
+            raise _ProxyFail(400, "invalid Content-Length") from None
+        if n < 0:
+            raise _ProxyFail(400, "invalid Content-Length")
+        if n > PROXY_MAX_BODY:
+            raise _ProxyFail(413, "request body too large")
+        remaining = n
+        while remaining:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                raise _ProxyFail(400, "client body ended early")
+            up.sendall(chunk)
+            remaining -= len(chunk)
+
+    def _proxy_relay_chunked(self, up) -> None:
+        total = 0
+        while True:
+            line = self.rfile.readline(65537)
+            if not line or len(line) > PROXY_MAX_HEAD:
+                raise _ProxyFail(400, "bad chunked request")
+            up.sendall(line)
+            try:
+                size = int(line.split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                raise _ProxyFail(400, "bad chunk size") from None
+            if size == 0:
+                while True:
+                    end = self.rfile.readline(65537)
+                    if not end:
+                        raise _ProxyFail(400, "bad chunk trailer")
+                    up.sendall(end)
+                    if end in (b"\r\n", b"\n"):
+                        return
+            total += size
+            if total > PROXY_MAX_BODY:
+                raise _ProxyFail(413, "request body too large")
+            remaining = size
+            while remaining:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    raise _ProxyFail(400, "client body ended early")
+                up.sendall(chunk)
+                remaining -= len(chunk)
+            crlf = self.rfile.read(2)
+            if crlf != b"\r\n":
+                raise _ProxyFail(400, "bad chunk terminator")
+            up.sendall(crlf)
+
+    def _proxy_relay_response(self, up) -> tuple[int, int]:
+        size = 0
+        while True:
+            head, rest = _proxy_read_head(up)
+            status = _proxy_status_of(head)
+            if 100 <= status < 200 and status != 101:
+                self._response_started = True
+                self.wfile.write(head + rest)
+                self.wfile.flush()
+                size += len(head) + len(rest)
+                continue
+            break
+        if status == 101:
+            self._response_started = True
+            self.close_connection = True
+            self.wfile.write(head + rest)
+            self.wfile.flush()
+            size += len(head) + len(rest)
+            self._proxy_relay_duplex(up)
+            return status, size
+        out = _proxy_force_close(head)
+        self._response_started = True
+        self.close_connection = True
+        self.wfile.write(out)
+        if rest:
+            self.wfile.write(rest)
+        self.wfile.flush()
+        size += len(out) + len(rest)
+        if self.command == "HEAD" or status in (204, 304):
+            return status, size
+        kind, declared = _proxy_framing(head)
+        if kind == "length":
+            # 已转发 rest，只补到 Content-Length 为止；上游 keep-alive 也不会拖住线程
+            remaining = max(0, declared - len(rest))
+            try:
+                while remaining > 0:
+                    chunk = up.recv(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    size += len(chunk)
+                    remaining -= len(chunk)
+            except (OSError, ssl.SSLError):
+                pass
+            return status, size
+        try:
+            while True:
+                chunk = up.recv(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                size += len(chunk)
+        except (OSError, ssl.SSLError):
+            pass
+        return status, size
+
+    def _proxy_relay_duplex(self, up) -> None:
+        def c2u():
+            try:
+                while True:
+                    data = self.rfile.read1(65536)
+                    if not data:
+                        break
+                    up.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    up.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        def u2c():
+            try:
+                while True:
+                    data = up.recv(65536)
+                    if not data:
+                        break
+                    self.wfile.write(data)
+                    self.wfile.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        t1 = threading.Thread(target=c2u, daemon=True, name="pcc-proxy-c2u")
+        t2 = threading.Thread(target=u2c, daemon=True, name="pcc-proxy-u2c")
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+    def _proxy_fail(self, status: int, message: str, prefix: str) -> None:
+        self._response_started = True
+        self.close_connection = True
+        body = (str(message) + "\n").encode("utf-8")
+        try:
+            self.send_response(int(status))
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+                self.wfile.flush()
+        except OSError:
+            pass
+        _note_error(f"proxy {int(status)}: {message}")
+        _log_access(self.db, method=self.command, path=proxy_log_path(prefix),
+                    host=self.headers.get("Host", ""), status=int(status),
+                    size=len(body), page="proxy",
+                    ip=self.client_address[0] if self.client_address else "")
 
     def _serve_inner(self, head: bool):
         host = normalize_host(self.headers.get("Host", ""))
@@ -1556,6 +2040,92 @@ def _kernel_node_names(project: str) -> tuple[bool, list[str], str]:
     return True, sorted(set(names)), ""
 
 
+def _node_matches(entry: dict, node: str) -> bool:
+    for key in ("id", "tag", "name", "node_key", "source", "file"):
+        if str(entry.get(key) or "") == str(node or ""):
+            return True
+    return False
+
+
+def _first_text(*values) -> str:
+    for value in values:
+        if value is not None and str(value).strip() != "":
+            return str(value).strip()
+    return ""
+
+
+def node_proxy_info(project: str, node: str, fallback: dict | None = None) -> dict:
+    """读回节点的真实 ``path/port/security/sni``（``server nodes`` 优先，创建回执兜底）。
+
+    返回 ``{"path","port","scheme","sni","source","reason"}``；读不到 path/port 时
+    ``reason`` 说明原因（调用方必须据此拒绝登记，不能猜默认值）。
+    """
+    fb = fallback if isinstance(fallback, dict) else {}
+    eff = fb.get("effective") if isinstance(fb.get("effective"), dict) else {}
+    entry: dict = {}
+    reason = ""
+    try:
+        from . import kernelcli
+        doc = kernelcli.call(project, "server", "nodes", timeout=30)
+    except Exception as e:                        # noqa: BLE001
+        doc, reason = None, f"读取节点表失败（{type(e).__name__}: {e}）"
+    if isinstance(doc, dict) and doc.get("ok"):
+        data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+        if data.get("degraded"):
+            reason = "节点表是降级视图（不含 path/sni），不能凭它登记"
+        else:
+            for n in (data.get("nodes") or []):
+                if isinstance(n, dict) and _node_matches(n, node):
+                    entry = n
+                    break
+            if not entry:
+                reason = reason or "节点表里没有这个节点"
+    elif isinstance(doc, dict):
+        reason = reason or str(doc.get("message") or doc.get("code") or "读取节点表失败")
+
+    path = _first_text(entry.get("path"), eff.get("path"), fb.get("path"))
+    port_raw = _first_text(entry.get("port"), fb.get("port"), eff.get("port"))
+    try:
+        port = int(port_raw) if port_raw else 0
+    except (TypeError, ValueError):
+        port = 0
+    security = _first_text(entry.get("security"), fb.get("security"),
+                           eff.get("security")).lower()
+    sni = _first_text(entry.get("sni"), fb.get("sni"), eff.get("sni"))
+    source = "nodes" if entry else ("receipt" if (path or port) else "")
+    if not path:
+        reason = reason or "节点 path 为空"
+    if not port:
+        reason = reason or "读不到节点端口"
+    return {"path": path, "port": port,
+            "scheme": "https" if security in ("tls", "self", "real") else "http",
+            "security": security, "sni": sni, "source": source, "reason": reason}
+
+
+def tunnel_origin_port(tunnel_name: str = "default") -> tuple[int | None, str]:
+    """只读 Argo 当前隧道的回源端口（``tunnels list``）；读不到就如实说读不到。"""
+    try:
+        from . import readers
+        doc = readers.argo_json(["tunnels", "list"], timeout=15)
+    except Exception as e:                        # noqa: BLE001
+        return None, f"读不到 Argo 隧道（{type(e).__name__}: {e}）"
+    if not isinstance(doc, dict) or not doc.get("ok"):
+        return None, "Argo 隧道列表读取失败"
+    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+    tunnels = data.get("tunnels") if isinstance(data.get("tunnels"), list) else []
+    pick = next((t for t in tunnels if isinstance(t, dict)
+                 and str(t.get("name") or "") == str(tunnel_name or "default")), None)
+    if pick is None:
+        pick = next((t for t in tunnels if isinstance(t, dict)), None)
+    if not pick:
+        return None, "Argo 没有隧道"
+    origin = pick.get("origin") if isinstance(pick.get("origin"), dict) else {}
+    try:
+        return int(origin.get("port")), ""
+    except (TypeError, ValueError):
+        return None, "隧道的 origin 没有回源端口"
+
+
 def use_for_node(db, *, project: str = "xray", node: str, page: str = "",
                  hosts: list[str] | None = None) -> dict:
     """把一个节点的回落目标指到本机静态服务（**只保证服务与规则，绝不假成功**）。
@@ -1728,6 +2298,15 @@ def register(router, ctx: Ctx) -> None:
     def landing_bindings(req: Request):
         _require_server()
         return bindings(ctx.db)
+
+    @router.get("/api/landing/proxies", auth="admin")
+    def landing_proxies(req: Request):
+        """只读：Argo 回源用的 path → 节点端口表。**path 即口令**，仅 admin 可见。"""
+        _require_server()
+        table = proxies(ctx.db)
+        return {"ok": True, "count": len(table),
+                "proxies": table,
+                "note": "path 是客户端入口口令：不要写进日志/工单；清空 landing.proxies 即全量回退"}
 
     @router.post("/api/landing/bind", auth="admin")
     def landing_bind(req: Request):

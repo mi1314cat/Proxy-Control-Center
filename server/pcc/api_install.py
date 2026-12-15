@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import secrets
+
 from . import argo_attach, kernel_install as ki, kernelcli, node_run, node_schema, \
     role as role_mod
 from .context import Ctx
@@ -19,6 +21,79 @@ from .web import Request
 def _require_admin(req: Request) -> None:
     if req.ctx.get("user", {}).get("role") != "admin":
         raise ApiError(403, "admin_required", "需要管理员账户")
+
+
+def _attach_path(doc: dict, params: dict) -> dict:
+    """挂 Argo 的节点必须有非根 path：字段表支持时自动补一个随机口令。
+
+    path 是客户端入口口令（会出现在分享链接里），这里只负责"没填就补"；
+    补出来的值**不写审计**（审计里脱敏成 ***）。字段表没有 path 就不猜，
+    由创建后读回的真实值决定能不能登记。
+    """
+    field = node_schema.field_index(doc).get("path")
+    if not field or field.get("derived"):
+        return params
+    current = params.get("path")
+    if current not in (None, "") and str(current).strip() not in ("", "/"):
+        return params
+    if not node_schema.is_visible(field, node_schema.effective_values(doc, params)):
+        return params
+    out = dict(params)
+    out["path"] = "/" + secrets.token_hex(12)
+    return out
+
+
+def _register_landing(db, project: str, res: dict, attach_req: dict) -> dict:
+    """Argo 挂上之后，把节点真实 path/port 登记进 ``landing.proxies``，并给出 ready。
+
+    任何一步不成立都写进 ``reason``（不静默）：path 为空/根路径、端口读不到、
+    landing 没在跑、Argo 回源端口与 landing 不一致。节点已经建好是既有事实。
+    """
+    from . import landing
+
+    argo = res.get("argo") if isinstance(res.get("argo"), dict) else {}
+    base = {"ok": False, "registered": False, "source": "",
+            "path_sha256": "", "reason": ""}
+    if not argo.get("ok"):
+        base["reason"] = "Argo 没挂上，未登记 landing 反代"
+        return base
+    info = landing.node_proxy_info(project, str(res.get("node") or ""), fallback=res)
+    base["source"] = info.get("source") or ""
+    path = info.get("path") or ""
+    if not landing.normalize_bind_path(path):
+        base["reason"] = ("未登记：" + (info.get("reason")
+                                    or "节点 path 为空或是根路径 /（/ 归 landing 静态页）"))
+        return base
+    if not info.get("port"):
+        base["reason"] = "未登记：" + (info.get("reason") or "读不到节点端口")
+        return base
+    try:
+        landing.register_node_proxy(
+            db, project=project, node=str(res.get("node") or ""), path=path,
+            port=info["port"], scheme=info.get("scheme") or "http",
+            sni=info.get("sni") or "", host=attach_req.get("host") or "")
+    except ApiError as e:
+        base["reason"] = "未登记：" + e.message
+        return base
+    base["registered"] = True
+    base["path_sha256"] = landing.proxy_log_path(path).rsplit("/", 1)[-1]
+    st = landing.status(db)
+    origin_port, origin_why = landing.tunnel_origin_port(
+        attach_req.get("tunnel") or "default")
+    base["landing_port"] = st.get("port")
+    base["argo_origin_port"] = origin_port
+    if not st.get("running"):
+        base["reason"] = "已登记，但 landing 没在运行（公网会 502）"
+        return base
+    if origin_port is None:
+        base["reason"] = "已登记，但" + (origin_why or "读不到 Argo 回源端口")
+        return base
+    if int(origin_port) != int(st.get("port") or 0):
+        base["reason"] = (f"已登记，但 Argo 回源端口 {origin_port} 与 landing 端口 "
+                          f"{st.get('port')} 不一致（公网会 502）")
+        return base
+    base["ok"] = True
+    return base
 
 
 def _mask_params(doc: dict | None, params: dict | None) -> dict:
@@ -200,12 +275,32 @@ def register(router, ctx: Ctx) -> None:
         actor = req.ctx["user"]["username"]
         target = f"{project}/{proto}"
 
+        def _scrub(value, secret: str):
+            if not secret or secret == "/":
+                return value
+            if isinstance(value, str):
+                return value.replace(secret, "***")
+            if isinstance(value, list):
+                return [_scrub(v, secret) for v in value]
+            if isinstance(value, dict):
+                return {k: _scrub(v, secret) for k, v in value.items()}
+            return value
+
         def _audit(result: str, detail: dict) -> None:
+            secret = str(params.get("path") or "") if attach_req else ""
             ctx.db.audit(actor, "nodes.custom.create", target=target,
-                         result=result, ip=req.client_ip, detail=detail)
+                         result=result, ip=req.client_ip,
+                         detail=_scrub(detail, secret))
 
         # 先取字段表（有缓存）：同源校验 + 审计脱敏都用同一份，不再各写一套规则
         doc = node_schema.get(project, proto)
+
+        def _audit_params(p: dict) -> dict:
+            out = _mask_params(doc, p)
+            # path 是客户端入口口令：attach_argo 这条路上审计里也不许留明文
+            if attach_req and isinstance(out, dict) and "path" in out:
+                out["path"] = "***"
+            return out
         # 挂 Argo 的**硬判据**：在真建节点之前判，不合格就整单拒（不留下半成品）。
         # 白名单只看"内核自己说的话"（预置 / 字段默认值 / 本次参数），不另存一份。
         attach_plan = None
@@ -214,7 +309,7 @@ def register(router, ctx: Ctx) -> None:
             verdict = argo_attach.judge(project, proto, **expect)
             if not verdict["eligible"]:
                 _audit("ineligible", {"project": project, "proto": proto,
-                                      "params": _mask_params(doc, params),
+                                      "params": _audit_params(params),
                                       "attach_argo": attach_req,
                                       "eligible": False,
                                       "reason": verdict["reason"]})
@@ -227,12 +322,16 @@ def register(router, ctx: Ctx) -> None:
                      "security": verdict["security"],
                      "data": {"eligible": False, "reason": verdict["reason"]}}) from None
             attach_plan = (expect, verdict)
+        if attach_req and attach_plan:
+            # 挂 Argo 的节点必须有非根 path：schema 支持就自动补随机值（进了 params
+            # 才会同时落到节点配置、分享链接与订阅里），不支持就留给创建后读回判定。
+            params = _attach_path(doc, params)
         try:
             with node_schema.exclusive(project=project, proto=proto, actor=actor):
                 res = node_schema.create(project, proto, params, schema=doc)
         except node_schema.Unsupported as e:
             _audit("unsupported", {"project": project, "proto": proto,
-                                   "params": _mask_params(doc, params),
+                                   "params": _audit_params(params),
                                    "reason": e.reason, "code": e.code})
             raise ApiError(409, "unsupported",
                            f"{project} 不能按字段表建节点：{e.reason}",
@@ -240,14 +339,14 @@ def register(router, ctx: Ctx) -> None:
                             "reason": e.reason, "code": e.code}) from None
         except node_schema.ParamsError as e:
             _audit("error", {"project": project, "proto": proto,
-                             "params": _mask_params(doc, params),
+                             "params": _audit_params(params),
                              "errors": e.errors})
             raise ApiError(400, "invalid_argument", str(e),
                            {"errors": e.errors}) from None
         except kernelcli.CliError as e:
             status = node_schema.KCTL_STATUS.get(e.code, 500)
             _audit("error", {"project": project, "proto": proto,
-                             "params": _mask_params(doc, params),
+                             "params": _audit_params(params),
                              "code": e.code, "message": e.message})
             raise ApiError(status, (e.code or "internal").lower(),
                            f"内核拒绝建节点（{e.code}）：{e.message or '没有给出原因'}",
@@ -259,8 +358,18 @@ def register(router, ctx: Ctx) -> None:
                 res, project=project, proto=proto,
                 tunnel_name=attach_req["tunnel"], host=attach_req["host"],
                 expected_values=attach_plan[0], params=params)
+            # 挂上之后才登记 landing 反代：读回真实 path/port，失败写进回执。
+            try:
+                res["argo"]["landing"] = _register_landing(ctx.db, project, res,
+                                                           attach_req)
+            except Exception as e:              # noqa: BLE001 —— 附加动作不反噬建节点
+                res["argo"]["landing"] = {
+                    "ok": False, "registered": False, "reason":
+                    f"登记 landing 反代时出错（{type(e).__name__}）；节点已创建"}
+            res["argo"]["ready"] = bool(res["argo"].get("ok")
+                                        and res["argo"]["landing"].get("ok"))
         _audit("ok", {"project": project, "proto": proto,
-                      "params": _mask_params(doc, params),
+                      "params": _audit_params(params),
                       "node": res.get("node"), "port": res.get("port"),
                       "used_defaults": res.get("used_defaults"),
                       "attach_argo": attach_req or {},

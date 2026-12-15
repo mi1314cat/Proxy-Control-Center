@@ -115,3 +115,81 @@ R6 更正了一条旧结论（旧代码里 ENC 被当成"直连特性"排除，�
 Argo 把公网流量导到隧道的**回源端口**（默认 `127.0.0.1:18080`）。那个口上没人监听
 → 域名一直 502，而面板上一切"正常"。`overview.origin_check` 专门盯这件事；
 伪装页没起或端口错位时，页面顶部会直接说。
+
+## 8. Argo 回源 = landing：已登记 path 才反代
+
+**拓扑（不引入 nginx）**：`cloudflared → 127.0.0.1:<landing 端口> → landing`。
+landing 对**已登记的非根 path 前缀**流式反代到 `127.0.0.1:<节点端口>`，其余路径
+仍走原来的静态伪装页（按 Host / path 选页、默认页，不改、不 404）。
+
+### 8.1 `landing.proxies` 的形状
+
+设置项 `landing.proxies` 是 JSON（复用 settings，无 DB 迁移）：
+
+```json
+{
+  "/k7Qp2mX9aB3cD4eF": {
+    "project": "xray", "node": "xray-vless-xhttp-xxxx",
+    "host": "tunnel.example.com",
+    "port": 30443, "scheme": "https", "sni": "node.example.com"
+  }
+}
+```
+
+归一化规则全部走 `landing.normalize_bind_path`：
+
+* 必须以 `/` 开头；`/` 永远不登记（留给静态页）；
+* 不能含 `..` / `\` / `?` / `#` / `//`；只收 `[A-Za-z0-9._~/-]`，长度 ≤ 63；
+* 最长前缀优先，且必须满足路径边界（`/abc` 命中 `/abc`、`/abc/x`，不吃 `/abcd`）；
+* **不按 Host 选路**（quick 隧道换域名后规则不失效）；
+* 同一 path 只能属于一个节点；与 `landing.paths` 的页面前缀互相包含时拒绝登记。
+
+### 8.2 创建节点时怎么接上
+
+`POST /api/nodes/create` 带 `attach_argo` 时：
+
+1. 内核字段表有 `path` 且用户没填或填了 `/` → 自动补 `/` + 24 位随机 hex
+   （同名 path 会同时进节点配置、分享链接与订阅）；
+2. 字段表没有 `path` 就不猜，交给创建后读回判断；
+3. 创建成功后从 `kctl server nodes` 读回真实的 `path/port/security/sni`
+   （读不到时退回本次创建回执 `effective`，再读不到就不登记）；
+4. Argo 挂上后登记进 `landing.proxies`，回执给 `argo.landing` 与
+   `argo.ready`；path 是 `/`、读不到 path/port、landing 没在跑、
+   Argo 回源端口与 landing 不一致时 **`ready=false` + 具体原因**，绝不静默成功。
+   `argo.landing` 里只回 `path_sha256`，不回完整 path。
+
+`GET /api/landing/proxies` 是只读清单（admin）：
+`{ok, count, proxies: {path: {project,node,host,port,scheme,sni}}, note}`。
+
+### 8.3 安全要求（path 即口令）
+
+* **path 就是客户端入口口令**：等价于凭据，不要截图、贴工单、写公开文档；
+* oplog/审计里**不出现完整 path**：节点创建审计把 `path` 记为 `***`，landing 访问日志
+  只写脱敏标签 `/~proxy/<sha256 前 16 位>`；
+* 上游只允许 `127.0.0.1:<登记端口>`，`landing.proxies` 只能由节点创建流程写入；
+  没有"Host → 任意端口"或用户手填 port 的入口；
+* 方法白名单 `GET / HEAD / POST / OPTIONS`；`CONNECT` / `TRACE` / 其它方法不反代；
+* 请求头过滤逐跳头；拒绝 `Content-Length` 与 `Transfer-Encoding` 同时出现/冲突；
+  `CONNECT` 不落地（landing 不是通用代理）；
+* 节点自己终结 TLS 时才走 `https`（回环上 `CERT_NONE`），`sni` 取节点元数据，
+  缺省用请求 Host；上游失败如实回 **502 / 504 / 503**，不伪装成静态页"未找到"。
+
+安全值（代码里的 `PROXY_*` 常量，改动同步本节）：
+
+| 项 | 值 |
+|---|---|
+| 向上游建连超时 | `10s` |
+| 建连后空闲/长连接 | `3600s`（`_Handler.timeout=15` 只约束静态页，不掐 ws/xhttp） |
+| 请求体上限 | `8 MiB`（`Content-Length` 提前拒；chunked 边转边数） |
+| 同时代理连接上限 | `64`（满了 503；静态页不受影响） |
+| 请求/响应头上限 | `64 KiB` |
+
+### 8.4 回退（Kill Switch）
+
+* **只摘一个节点**：删掉 `landing.proxies` 里对应键（或设置 `{}` 再保存）；该 path
+  立即回到静态页解析，landing 无需重启；
+* **全量回退**：把 `landing.proxies` 设为 `{}`（空对象/空串）→ 代码走"没有登记表就
+  完全走旧路径"；landing 根路径、Host 页面、默认页全部照旧（网站仍在）；
+* 不涉及 `argo-project`、cloudflared、nginx 文件；Argo 本来就是 `/` → landing，
+  没有需要拆除的 ingress route；
+* 代码回退：撤销本次 PCC 的 `landing.py` / `api_install.py` / 测试与本文档改动即可。
