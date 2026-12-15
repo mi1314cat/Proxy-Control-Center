@@ -3,6 +3,7 @@ import clsx from 'clsx'
 import { AlertTriangle, Code2, FileQuestion } from 'lucide-react'
 import type { NodeClientConfig as NodeClientConfigData, NodeClientFormat } from '../lib/api'
 import { Badge, CopyButton } from './ui'
+import { formatDisplayLabel, visibleFormats } from '../lib/shareFormats'
 
 const KIND_LABEL: Record<string, string> = {
   uri: 'URI',
@@ -11,8 +12,9 @@ const KIND_LABEL: Record<string, string> = {
   text: '文本',
 }
 
-function formatLabel(format: NodeClientFormat): string {
-  return format.label || KIND_LABEL[format.id] || format.id || '配置'
+function formatLabel(project: string | undefined, format: NodeClientFormat): string {
+  return formatDisplayLabel(project, format)
+    || KIND_LABEL[format.id] || format.id || '配置'
 }
 
 function sizeLabel(bytes: number | undefined): string {
@@ -30,7 +32,8 @@ function sizeLabel(bytes: number | undefined): string {
  */
 export function NodeClientConfig({ config, className }:
   { config?: NodeClientConfigData | null; className?: string }) {
-  const formats = useMemo(() => config?.formats ?? [], [config])
+  const formats = useMemo(() => visibleFormats(config?.project, config?.formats),
+    [config])
   const [active, setActive] = useState(0)
 
   useEffect(() => {
@@ -45,7 +48,8 @@ export function NodeClientConfig({ config, className }:
           <FileQuestion size={14} /> 还没有客户端配置
         </div>
         <div className="mt-1 text-[11.5px] leading-relaxed text-muted">
-          入口或节点已经建好，但这次响应没有带上配置。稍后重试，或到统一订阅页查看对应通道的订阅。
+          入口或节点已经建好，但这次响应没有带上这个节点的配置。
+          刷新页面或从节点表重新点「查看客户端配置」；这里不会拿别的节点顶替。
         </div>
       </div>
     )
@@ -76,7 +80,8 @@ export function NodeClientConfig({ config, className }:
           <FileQuestion size={14} /> 没有可展示的客户端配置
         </div>
         <div className="mt-1 text-[11.5px] leading-relaxed text-muted">
-          后端说读取成功，但一个格式也没有返回。请重新读取，或到统一订阅页查看对应通道的订阅。
+          这个节点没有「本内核格式」或「Mihomo YAML」的产物。
+          这里不会拿别的格式或别的节点顶替；产物生成后再试一次即可。
         </div>
       </div>
     )
@@ -96,7 +101,7 @@ export function NodeClientConfig({ config, className }:
               className={clsx('btn-sm rounded-md px-2 py-1 text-[11.5px]',
                 i === active ? 'btn-primary' : 'btn-ghost text-muted')}
               onClick={() => setActive(i)}>
-              {formatLabel(f)}
+              {formatLabel(config.project, f)}
             </button>
           ))}
         </div>
@@ -108,10 +113,10 @@ export function NodeClientConfig({ config, className }:
       </div>
 
       <div className="space-y-1.5 px-2.5 py-2" role="tabpanel"
-        aria-label={formatLabel(current)}>
+        aria-label={formatLabel(config.project, current)}>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-faint">
           <span className="inline-flex items-center gap-1">
-            <Code2 size={12} /> {formatLabel(current)}
+            <Code2 size={12} /> {formatLabel(config.project, current)}
           </span>
           {current.source && (
             <span className="max-w-full truncate font-mono" title={current.source}>

@@ -23,19 +23,30 @@ def _live(provider: str | None) -> list[dict]:
     res = bi.BUILTINS["share.list"]({}, lambda *a: None, lambda *a: None)
     items = res.get("shares") or []
     if provider:
-        items = [s for s in items if str(s.get("provider") or "") == provider]
+        items = [s for s in items
+                 if str(s.get("provider") or s.get("project_id") or "") == provider]
     return items
 
 
 def _public(item: dict) -> dict:
-    token = str(item.get("token") or "")
+    token = str(item.get("token") or item.get("share_id") or "")
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    # `share.list` 的每一行历史上用 `project_id` 标注 provider（`share_id` 是 token），
+    # 而本模块先前只读 `provider` / `token` → 整表 provider/token 都为空。
+    # 两种口径都认，统一输出稳定的 provider/token/share_id。
+    provider = str(item.get("provider") or item.get("project_id") or "")
     return {
+        "share_id": token,
         "token_masked": (token[:6] + "…") if token else "",
         "token": token,
-        "provider": item.get("provider") or "",
+        "provider": provider,
+        "project_id": provider,
         "type": item.get("type") or "",
-        "meta": item.get("meta") or {},
-        "url": item.get("url") or "",
+        "meta": meta,
+        "node": str(meta.get("node") or meta.get("tag") or ""),
+        "protocol": str(meta.get("kernel") or provider or ""),
+        "format": str(meta.get("format") or ""),
+        "url": item.get("url") or (f"/share/{token}" if token else ""),
         "state": item.get("state") or "",
         "created_at": item.get("created_at"),
         "expires_at": item.get("expires_at"),
@@ -43,6 +54,15 @@ def _public(item: dict) -> dict:
         "used_count": item.get("used_count"),
         "content_bytes": item.get("content_bytes"),
     }
+
+
+def _share_port() -> str:
+    """Share-Service 实际监听端口（公开链接要拼在它上面，不是 PCC 的 origin）。"""
+    try:
+        env = bi._share_env()
+        return str(env.get("port") or "")
+    except Exception:  # noqa: BLE001 —— 读不到端口就空着，前端会明确提示
+        return ""
 
 
 def register(router, ctx: Ctx) -> None:
@@ -55,11 +75,14 @@ def register(router, ctx: Ctx) -> None:
             items = _live(provider)
         except RuntimeError as e:
             return {"ok": False, "error": str(e), "shares": [], "service_ok": False}
+        all_items = _live(None)
         return {
             "ok": True,
             "service_ok": True,
             "shares": [_public(i) for i in items],
-            "providers": sorted({str(i.get("provider") or "") for i in _live(None)}),
+            "providers": sorted({str(i.get("provider") or i.get("project_id") or "")
+                                 for i in all_items}),
+            "share_port": _share_port(),
         }
 
     @router.post("/api/shares/live/action", auth="admin")

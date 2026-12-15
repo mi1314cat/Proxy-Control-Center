@@ -60,14 +60,15 @@ class ArgoPageSourceTests(unittest.TestCase):
         self.page = _read(WEB, "pages", "ArgoWorkspace.tsx")
 
     def test_no_kernel_template_vocabulary(self):
-        """P3 复验：内核模板的残留（添加节点 / 分享）Argo 页面一个都不许有。
+        """P3 复验：内核模板的残留（「添加节点」）Argo 页面不许有。
 
-        R6-C 起「协议」「传输」是**合法**用词了：用户要求的「新建公网入口」就是
-        "选择内核 → 选择协议和传输方式"，所以这两个词不再算模板残留（`节点` 仍然算 ——
-        Argo 侧的对象叫入口/挂载，不叫节点）。
+        R6-C 起「协议」「传输」是**合法**用词了；本轮起挂载表 kernel-node 行
+        也要有真正的「分享」按钮（NodeShareDialog，带 TTL/次数），所以「分享」
+        和「节点」不再是禁用词。仍然禁止把内核工作区的「添加节点」整块塞进来。
         """
-        for word in ("添加节点", "节点", "分享"):
-            self.assertNotIn(word, self.page, f"Argo 页面不许出现「{word}」")
+        self.assertNotIn("添加节点", self.page)
+        self.assertIn("分享", self.page, "挂载表必须有真正的分享入口")
+        self.assertIn("NodeShareDialog", self.page)
 
     def test_five_blocks_in_the_fixed_order(self):
         titles = ["安装与版本", "隧道", "新建隧道", "新建公网入口", "挂载与路由"]

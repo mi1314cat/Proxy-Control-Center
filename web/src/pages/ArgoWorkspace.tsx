@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import {
   Activity, AlertTriangle, ArrowLeftRight, ChevronLeft, CircleSlash, ExternalLink, Globe2,
   Link2, ListTree, Package, Play, Plus, RefreshCw, RotateCw, ScrollText, ShieldCheck,
-  Square, Stethoscope, Trash2, Waypoints, Zap, Share2,
+  Square, Stethoscope, Trash2, Waypoints, Zap, Share2, FileCode2,
 } from 'lucide-react'
 import {
   api, ApiError, fmtDuration, type ActionDef, type ArgoDomainMemory, type ArgoLoginStatus,
@@ -20,6 +20,7 @@ import {
 import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
 import { ArgoLoginCard, argoLoginBadge, isArgoLoggedIn } from '../components/ArgoLoginCard'
 import { NodeClientConfig } from '../components/NodeClientConfig'
+import { NodeShareDialog } from '../components/NodeShareDialog'
 
 /* ====================================================================== 数据形状
  * 全部来自 `/api/argo/overview`（= argo `kctl tunnels list / links list / journal /
@@ -332,6 +333,8 @@ export default function ArgoWorkspace() {
   /* 挂载与路由里，kernel-node 行原位查看客户端配置（从 links 的 project:node 取） */
   const [linkCfg, setLinkCfg] = useState<{ ref: string; project: string; node: string
     loading: boolean; data: NodeClientConfigData | null; error: string } | null>(null)
+  /** 挂载行 kernel-node 的「分享」：带有效期/次数，不是只读配置 */
+  const [shareTarget, setShareTarget] = useState<{ project: string; node: string } | null>(null)
   /* ---- 「新建公网入口」：清单来自后端，选中的档位决定提交什么参数 ------- */
   const [entry, setEntry] = useState<ArgoEntryOptions | null>(null)
   const [entryBusy, setEntryBusy] = useState(false)
@@ -577,6 +580,17 @@ export default function ArgoWorkspace() {
       setLinkCfg({ ref, project, node, loading: false, data: null,
         error: e instanceof Error ? e.message : String(e) })
     }
+  }, [push])
+
+  const openLinkShare = useCallback((ref: string) => {
+    const idx = ref.indexOf(':')
+    const project = idx > 0 ? ref.slice(0, idx) : ''
+    const node = idx > 0 ? ref.slice(idx + 1) : ref
+    if (!project || !node) {
+      push('err', `挂载对象 ${ref} 不是 project:node 形态，无法分享`)
+      return
+    }
+    setShareTarget({ project, node })
   }, [push])
 
   const loadRoutes = useCallback(async (name: string) => {
@@ -1445,10 +1459,16 @@ export default function ArgoWorkspace() {
                       <td className="text-[11px] text-muted">{l.synced_domain || l.updated_at || '—'}</td>
                       <td className="text-right">
                         {l.kind === 'kernel-node' ? (
-                          <button className="btn-outline btn-sm" title="查看这个节点的客户端配置并复制"
-                            onClick={() => void openLinkCfg(l.ref)}>
-                            <Share2 size={12} /> 分享配置
-                          </button>
+                          <div className="flex flex-wrap justify-end gap-1">
+                            <button className="btn-primary btn-sm" title="生成带有效期和次数的分享链接"
+                              onClick={() => openLinkShare(l.ref)}>
+                              <Share2 size={12} /> 分享
+                            </button>
+                            <button className="btn-outline btn-sm" title="查看这个节点的客户端配置并复制"
+                              onClick={() => void openLinkCfg(l.ref)}>
+                              <FileCode2 size={12} /> 配置
+                            </button>
+                          </div>
                         ) : <span className="text-[11px] text-faint">—</span>}
                       </td>
                     </tr>
@@ -1573,7 +1593,9 @@ export default function ArgoWorkspace() {
                   <div key={h.name} className="rounded-lg border border-line px-3 py-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-[12px] font-medium">{h.name}</span>
-                      <Badge tone={h.running ? 'ok' : 'warn'} dot>{h.running ? '运行中' : '已停止'}</Badge>
+                      <Badge tone={h.running === true ? 'ok' : h.running === false ? 'warn' : 'neutral'} dot>
+                        {h.running === true ? '运行中' : h.running === false ? '已停止' : '未知'}
+                      </Badge>
                       {h.domain_changed && <Badge tone="info">域名变了</Badge>}
                       {h.restarted && <Badge tone="info">已自动拉起</Badge>}
                       {h.domain && <span className="font-mono text-[11px] text-muted">{h.domain}</span>}
@@ -1602,6 +1624,11 @@ export default function ArgoWorkspace() {
             <NodeClientConfig config={linkCfg.data} />
           ) : null}
       </Modal>
+
+      {/* ============================================================ 单节点分享（挂载行） */}
+      <NodeShareDialog open={!!shareTarget} onClose={() => setShareTarget(null)}
+        project={shareTarget?.project || ''} node={shareTarget?.node}
+        label={shareTarget?.node} />
 
       {/* ============================================================ 日志（最近 20 条） */}
       <Modal open={journalOpen} onClose={() => setJournalOpen(false)} title="Argo 事件日志" width="lg"

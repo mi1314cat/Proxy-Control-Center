@@ -73,7 +73,15 @@ case "$cmd" in
     emit '{"ok":true,"code":"OK","message":"routes","data":{"tunnel":"default","mode":"quick","count":1,"routes":[{"host":"svc.example.com","path":"/","origin_port":30001,"origin_proto":"http","origin_host":"127.0.0.1","service":"http://127.0.0.1:30001","static":false,"static_dir":null,"updated_at":"2026-12-12T00:00:00Z"}],"config":null,"ingress_managed":"remote"}}'
     ;;
   health)
-    emit '{"ok":true,"code":"OK","message":"argo health (all)","data":{"all":true,"count":1,"tunnels":[{"name":"default","running":true,"domain":"tunnel.example.com","domain_changed":false,"restarted":false,"actions":"无需处理"}]}}'
+    hn=""
+    for ((hi=0; hi<${#_a[@]}; hi++)); do
+      if [ "${_a[$hi]}" = "--name" ]; then hn="${_a[$((hi+1))]:-}"; fi
+    done
+    if [ -n "$hn" ]; then
+      emit '{"ok":true,"code":"OK","message":"argo health","data":{"tunnel":"default","running":true,"domain":"tunnel.example.com","domain_changed":false,"restarted":false,"actions":"无需处理"}}'
+    else
+      emit '{"ok":true,"code":"OK","message":"argo health (all)","data":{"all":true,"count":1,"tunnels":[{"name":"default","running":true,"domain":"tunnel.example.com","domain_changed":false,"restarted":false,"actions":"无需处理"}]}}'
+    fi
     ;;
   *) fail ;;
 esac
@@ -305,6 +313,8 @@ class RegistrationTests(ArgoFake):
             ("GET", "/api/argo/domain-memory"),
             ("GET", "/api/argo/routes"),
             ("GET", "/api/argo/health"),
+            # 上一轮：挂载行查看节点客户端配置（只读）
+            ("GET", "/api/argo/link-config"),
             # R6-C：「新建公网入口」的清单（形状与"只给能挂的"见
             # test_argo_entry_options.py —— 它要打桩内核字段表，不在这份里跑）
             ("GET", "/api/argo/entry-options"),

@@ -1264,24 +1264,56 @@ def routes(name: str) -> dict:
 
 # --------------------------------------------------------------------------- health
 def health(name: str = "") -> dict:
-    """`kctl health [--name <t> | --all]`：原样透传每条隧道的探测结果。"""
+    """逐条调用 `kctl health --name <t>` 并聚合。
+
+    为什么不用 `kctl health --all`：随包的 kctl 在 `--all` 里用环境变量
+    `ARGO_TUNNEL_NAME` 切子进程作用域，但子进程里的 `cmd_health` 又无条件
+    `scope_for_name default`，于是每个隧道都被按 default 探测（3 条隧道全报
+    `running:false`，tunnel-01/02 的域名还成了 default 的域名）。PCC 侧改为
+    逐条 `--name`，结果仍是每条隧道自己的状态；同时不再依赖那条有缺陷的聚合路径。
+    """
     tunnel_name = str(name or "").strip()
     if tunnel_name and not _tunnel_name_ok(tunnel_name):
         return {"available": False, "count": 0, "tunnels": [],
                 "reason": f"隧道名不合法（1-{NAME_MAX} 个非空白字符）"}
-    args = ["health", "--name", tunnel_name] if tunnel_name else ["health", "--all"]
-    doc = _doc(args, 90)
-    if not doc.get("ok"):
-        return {"available": False, "count": 0, "tunnels": [],
-                "reason": _reason(doc, "argo health 读取失败"),
+    if tunnel_name:
+        args = ["health", "--name", tunnel_name]
+        doc = _doc(args, 90)
+        if not doc.get("ok"):
+            return {"available": False, "count": 0, "tunnels": [],
+                    "reason": _reason(doc, "argo health 读取失败"),
+                    "source": " ".join(["kctl", *args])}
+        data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+        row = dict(data)
+        row.setdefault("name", str(data.get("tunnel") or tunnel_name))
+        return {"available": True, "reason": "", "all": False,
+                "count": 1, "tunnels": [row],
                 "source": " ".join(["kctl", *args])}
-    data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
-    rows = data.get("tunnels") if isinstance(data.get("tunnels"), list) else []
-    return {
-        "available": True, "reason": "", "all": data.get("all"),
-        "count": int(data.get("count") or len(rows)), "tunnels": rows,
-        "source": " ".join(["kctl", *args]),
-    }
+
+    listing = _doc(["tunnels", "list"], 15)
+    if not listing.get("ok"):
+        return {"available": False, "count": 0, "tunnels": [],
+                "reason": _reason(listing, "argo tunnels list 读取失败"),
+                "source": "kctl health --name <每条隧道>"}
+    data = listing.get("data") if isinstance(listing.get("data"), dict) else {}
+    items = data.get("tunnels") if isinstance(data.get("tunnels"), list) else []
+    rows: list[dict] = []
+    for item in items:
+        n = str((item or {}).get("name") or "").strip()
+        if not n or not _tunnel_name_ok(n):
+            continue
+        doc = _doc(["health", "--name", n], 60)
+        if not doc.get("ok"):
+            rows.append({"name": n, "running": None,
+                         "actions": _reason(doc, "argo health 读取失败")})
+            continue
+        payload = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+        row = dict(payload)
+        row.setdefault("name", str(payload.get("tunnel") or n))
+        rows.append(row)
+    return {"available": True, "reason": "", "all": True,
+            "count": len(rows), "tunnels": rows,
+            "source": "kctl health --name <每条隧道>"}
 
 
 # --------------------------------------------------------------------------- 路由注册

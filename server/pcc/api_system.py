@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from . import actions as actions_mod, categories, activity, lan, node_client, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
+from . import actions as actions_mod, builtins as bi, categories, activity, lan, node_client, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -41,6 +41,63 @@ def _effective_public_url(db) -> tuple[str, str]:
     if env_value:
         return env_value, "env"
     return "", "auto"
+
+
+# ------------------------------------------------------------------ node shares
+_NODE_SHARE_FORMATS = ("native", "mihomo")
+
+
+def _noop(*_a, **_k):
+    return None
+
+
+def _share_positive_int(body: dict, key: str, default: int, label: str) -> int:
+    """读取正整数；0/负数明确拒绝（不静默改成默认值）。"""
+    raw = body.get(key, default)
+    if raw is None:
+        raw = default
+    if isinstance(raw, bool):
+        raise bad_request(f"{label}必须是正整数")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise bad_request(f"{label}必须是整数（收到 {raw!r}）") from None
+    if isinstance(raw, float) and raw != value:
+        raise bad_request(f"{label}必须是整数（收到 {raw!r}）")
+    if value <= 0:
+        raise bad_request(
+            f"{label}必须大于 0：PCC 不提供永久 / 不限次分享"
+            "（/share/<token> 无认证，永久链接等于永久泄露节点口令）")
+    return value
+
+
+def _node_share_artifact(project: str, artifacts: list[dict], fmt: str):
+    """按稳定 role 选产物；mihomo 的 native YAML 本身就是 Mihomo 格式。"""
+    role = "native" if (fmt == "mihomo" and project == "mihomo") else fmt
+    for artifact in artifacts:
+        if str(artifact.get("role") or "") == role:
+            return artifact
+    return None
+
+
+def _node_share_label(project: str, fmt: str, artifact: dict) -> str:
+    if fmt == "mihomo" or project == "mihomo":
+        return "Mihomo YAML"
+    return {"xray": "本内核（Xray URI）",
+            "sing-box": "本内核（Sing-box JSON）",
+            "hysteria2": "本内核（Hysteria2 YAML）"}.get(
+                project, str(artifact.get("label") or "本内核格式"))
+
+
+def _node_share_content_type(project: str, fmt: str, artifact: dict) -> str:
+    """Share-Service 的既有 Content-Type 契约：uri 纯文本、json、其它 YAML。"""
+    if fmt == "mihomo" or project in ("mihomo", "hysteria2"):
+        return "text/yaml; charset=utf-8"
+    if project == "xray" and artifact.get("id") == "uri":
+        return "text/plain; charset=utf-8"
+    if project == "sing-box" and artifact.get("id") == "json":
+        return "application/json; charset=utf-8"
+    return "text/plain; charset=utf-8"
 
 
 def register(router, ctx: Ctx) -> None:
@@ -328,6 +385,108 @@ def register(router, ctx: Ctx) -> None:
             str(d.get("project_id") or ""),
             name or str(d.get("name") or d.get("node_key") or ""),
             aliases=[str(d.get("name") or ""), str(d.get("node_key") or "")])
+
+    @router.post("/api/nodes/{node_id}/shares", auth="admin")
+    def create_node_share(req: Request, node_id: str):
+        """按「节点 + 时间 + 次数 + 两种格式」创建一个分享（admin / server）。
+
+        内容永远来自 `node_client.build()` 的内核产物；本接口只挑产物、调既有
+        Share-Service 的 `share.create`，不生成也不改写任何节点配置。
+        `ttl_hours` / `max_uses` 必须 > 0（与 HY2 同一安全口径：`/share/<token>` 无认证，
+        永久/不限等于永久泄露节点口令）；0 明确 400，不静默改成默认值。
+        """
+        _require_capability("share.manage")
+        row = ctx.db.q1("SELECT * FROM nodes WHERE id=?", (node_id,))
+        if row is None:
+            raise not_found("unknown node")
+        body = req.json({}) or {}
+        if not isinstance(body, dict):
+            raise bad_request("请求体必须是 JSON 对象")
+        ttl_hours = _share_positive_int(body, "ttl_hours", 24, "有效期（ttl_hours）")
+        max_uses = _share_positive_int(body, "max_uses", 1, "最大使用次数（max_uses）")
+        raw_formats = body.get("formats")
+        if raw_formats is None:
+            formats = list(_NODE_SHARE_FORMATS)
+        else:
+            if not isinstance(raw_formats, list) or not raw_formats:
+                raise bad_request("formats 至少选择一个格式（native / mihomo）")
+            formats = []
+            for raw in raw_formats:
+                fmt = str(raw or "").strip()
+                if fmt not in _NODE_SHARE_FORMATS:
+                    raise bad_request("formats 只支持 native / mihomo")
+                if fmt not in formats:
+                    formats.append(fmt)
+
+        d = to_dict(row)
+        project = str(d.get("project_id") or "")
+        name, _source = nodename.dispatch_name(d)
+        aliases = [str(d.get("name") or ""), str(d.get("node_key") or "")]
+        cfg = node_client.build(
+            project, name or str(d.get("name") or d.get("node_key") or ""), aliases=aliases)
+        if not cfg.get("ok"):
+            raise ApiError(409, "client_config_unavailable",
+                           str(cfg.get("reason") or "读不到这个节点的客户端产物"))
+        artifacts = node_client.with_roles(project, cfg.get("formats") or [])
+
+        plan = []
+        seen: set[int] = set()
+        for fmt in formats:
+            artifact = _node_share_artifact(project, artifacts, fmt)
+            if artifact is None or id(artifact) in seen:
+                continue
+            seen.add(id(artifact))
+            plan.append((fmt, artifact, _node_share_label(project, fmt, artifact)))
+        if not plan:
+            raise ApiError(409, "share_format_unavailable",
+                           "这个节点没有可发布的格式（请求 "
+                           + " / ".join(formats) + "）；不会拿别的格式或别的节点顶替")
+
+        node_name = str(d.get("name") or name or d.get("node_key") or "")
+        shares: list[dict] = []
+        for fmt, artifact, label in plan:
+            meta = {"node": node_name, "project": project, "format": fmt, "kernel": project}
+            try:
+                res = bi.BUILTINS["share.create"]({
+                    "provider": project,
+                    "type": "node",
+                    "content": str(artifact.get("content") or ""),
+                    "content_type": _node_share_content_type(project, fmt, artifact),
+                    "ttl": ttl_hours,
+                    "max_uses": max_uses,
+                    "meta": meta,
+                }, _noop, _noop)
+            except Exception as e:  # noqa: BLE001 —— 如实报错，不假装成功
+                raise ApiError(502, "share_create_failed",
+                               f"分享服务创建「{label}」失败：{e}") from None
+            token = str((res or {}).get("token") or "")
+            url = str((res or {}).get("url") or "")
+            if not token or not url:
+                raise ApiError(502, "share_create_failed",
+                               f"分享服务创建「{label}」后没有返回 token/链接")
+            payload = (res or {}).get("response")
+            payload = payload if isinstance(payload, dict) else {}
+            item = {"format": fmt, "label": label, "url": url}
+            if payload.get("expires_at") is not None:
+                item["expires_at"] = payload.get("expires_at")
+            if payload.get("max_uses") is not None:
+                item["max_uses"] = payload.get("max_uses")
+            shares.append(item)
+
+        share_port = ""
+        try:
+            share_port = str(bi._share_env().get("port") or "")
+        except Exception:  # noqa: BLE001 —— 端口读不到就空着，前端会明确提示
+            share_port = ""
+        # 凭据红线：审计只记元数据，token / URL / content 一个都不进。
+        ctx.db.audit(req.ctx["user"]["username"], "node.share_create", target=node_id,
+                     ip=req.client_ip,
+                     detail={"project": project, "node": node_name,
+                             "ttl_hours": ttl_hours, "max_uses": max_uses,
+                             "formats": [s["format"] for s in shares], "ok": True})
+        return {"ok": True, "node": node_name, "project": project,
+                "ttl_hours": ttl_hours, "max_uses": max_uses, "shares": shares,
+                "share_port": share_port}
 
     @router.patch("/api/nodes/{node_id}")
     def patch_node(req: Request, node_id: str):

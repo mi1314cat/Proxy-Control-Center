@@ -172,6 +172,8 @@ export interface NodeClientFormat {
   label: string
   language: 'text' | 'yaml' | 'json' | string
   content: string
+  /** 本内核格式 / Mihomo 格式 / 只作展示的额外格式（后端 node_client 给） */
+  role?: 'native' | 'mihomo' | 'extra' | string
   /** 产物来源（文件名 / 内核产物集合），仅用于说明"从哪读到的" */
   source?: string
   /** 内容超过后端上限（256KB）被截断；此时不能当成可直接导入的完整配置 */
@@ -190,6 +192,48 @@ export interface NodeClientConfig {
   formats?: NodeClientFormat[]
   reason?: string
   truncated?: boolean
+}
+
+/** `POST /api/nodes/{id}/shares` 的单条产物。 */
+export interface NodeShareLink {
+  format: 'native' | 'mihomo'
+  label: string
+  url: string
+  expires_at?: number | null
+  max_uses?: number | null
+}
+
+/** `POST /api/nodes/{id}/shares` 的回执（时间/次数 > 0，不提供永久/不限）。 */
+export interface NodeShareResult {
+  ok: boolean
+  node: string
+  project: string
+  ttl_hours: number
+  max_uses: number
+  shares: NodeShareLink[]
+  /** Share-Service 的实际端口（链接要拼在它上面） */
+  share_port?: string
+}
+
+/** `/api/shares/live` 的一条（真实数据来自 Share-Service）。 */
+export interface LiveShareRow {
+  share_id: string
+  token: string
+  token_masked: string
+  provider: string
+  project_id?: string
+  type: string
+  meta: Record<string, unknown>
+  node?: string
+  protocol?: string
+  format?: string
+  url: string
+  state: string
+  created_at?: number | null
+  expires_at?: number | null
+  max_uses?: number | null
+  used_count?: number | null
+  content_bytes?: number | null
 }
 
 export interface ShareRow {

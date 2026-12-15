@@ -2,158 +2,275 @@ import React, { useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import QRCode from 'qrcode'
 import {
-  Ban, Copy, ExternalLink, Link2, QrCode, RefreshCw, RotateCcw, Search, Share2, Trash2,
+  Ban, ExternalLink, Link2, QrCode, RefreshCw, RotateCcw, Search, Share2, Trash2,
 } from 'lucide-react'
-import { api, fmtTime, timeAgo, type ShareRow } from '../lib/api'
+import {
+  api, fmtTime, timeAgo, type LiveShareRow, type ShareRow,
+} from '../lib/api'
 import { useStore } from '../lib/store'
+import { absoluteShareUrl } from '../lib/shareUrl'
 import {
   Badge, Card, CardHeader, CopyButton, EmptyState, IconAction, LoadingState, Modal, ProjectMark,
   RowActions, Spinner, useToast,
 } from '../components/ui'
 import { AsyncButton } from '../components/AsyncButton'
 import { TaskDrawer } from '../components/ActionRunner'
+import { NodeShareDialog } from '../components/NodeShareDialog'
 
-const SHARE_PROVIDERS = ['xray', 'mihomo', 'sing-box', 'hysteria2', 'catmi']
+const UNKNOWN_PROVIDER = '__unknown__'
+const UNKNOWN_LABEL = '未知 / 历史'
+
+function providerLabel(pid: string | undefined): string {
+  return (pid || '').trim() || UNKNOWN_LABEL
+}
+
+function stateOf(r: LiveShareRow): { key: 'active' | 'disabled' | 'expired' | 'used_up' | 'other'
+  label: string; tone: 'ok' | 'warn' | 'neutral' } {
+  const now = Date.now()
+  if (r.expires_at && Number(r.expires_at) * 1000 < now) {
+    return { key: 'expired', label: '已过期', tone: 'warn' }
+  }
+  if (r.max_uses && Number(r.max_uses) > 0
+    && Number(r.used_count ?? 0) >= Number(r.max_uses)) {
+    return { key: 'used_up', label: '已用完', tone: 'warn' }
+  }
+  if (r.state === 'active') return { key: 'active', label: '有效', tone: 'ok' }
+  if (r.state === 'disabled') return { key: 'disabled', label: '已停用', tone: 'warn' }
+  return { key: 'other', label: r.state || '—', tone: 'neutral' }
+}
+
+function legacyToLive(r: ShareRow): LiveShareRow {
+  return {
+    share_id: r.share_id, token: r.share_id, token_masked: '',
+    provider: r.project_id || '', project_id: r.project_id || '',
+    type: 'node', meta: { node: r.node_id, kernel: r.protocol },
+    node: r.node_id || '', protocol: r.protocol || '', format: '',
+    url: r.url || '', state: r.state || '',
+    created_at: r.created_at, expires_at: r.expires_at,
+    max_uses: r.max_uses, used_count: r.used_count,
+  }
+}
 
 export default function Sharing() {
-  const { projects, hosts } = useStore()
+  const { projects } = useStore()
   const { push } = useToast()
-  const [rows, setRows] = useState<ShareRow[]>([])
-  const [stats, setStats] = useState({ total: 0, active: 0, disabled: 0 })
+  const [rows, setRows] = useState<LiveShareRow[]>([])
+  const [sharePort, setSharePort] = useState('')
+  const [serviceOk, setServiceOk] = useState<boolean | null>(null)
+  const [liveError, setLiveError] = useState('')
+  const [legacy, setLegacy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [q, setQ] = useState('')
   const [fProj, setFProj] = useState('')
   const [fState, setFState] = useState('')
-  const [qr, setQr] = useState<{ row: ShareRow; svg: string } | null>(null)
+  const [qr, setQr] = useState<{ row: LiveShareRow; svg: string } | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
-  const [health, setHealth] = useState<{ ok: boolean; port?: string; providers?: string[] } | null>(null)
+  const [shareProject, setShareProject] = useState<string | null>(null)
+
+  const kernelProjects = useMemo(
+    () => projects.filter((p) => p.kind === 'kernel'), [projects])
 
   const load = async () => {
     setLoading(true)
+    let liveRows: LiveShareRow[] = []
+    let liveOk = false
     try {
-      const qs = new URLSearchParams()
-      if (fProj) qs.set('project_id', fProj)
-      if (fState) qs.set('state', fState)
-      const r = await api.get<{ shares: ShareRow[]; stats: typeof stats }>(`/api/shares?${qs}`)
-      setRows(r.shares ?? []); setStats(r.stats ?? { total: 0, active: 0, disabled: 0 })
-    } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
-    finally { setLoading(false) }
+      const r = await api.get<{
+        ok: boolean; service_ok?: boolean; shares?: LiveShareRow[]
+        error?: string; share_port?: string
+      }>('/api/shares/live')
+      liveRows = r.shares ?? []
+      setSharePort(String(r.share_port || ''))
+      setServiceOk(Boolean(r.ok && r.service_ok !== false))
+      setLiveError(r.ok ? '' : (r.error || '分享服务不可用'))
+      liveOk = Boolean(r.ok)
+    } catch (e) {
+      setServiceOk(false)
+      setLiveError(e instanceof Error ? e.message : String(e))
+    }
+    // 兼容旧本地镜像表：只在 live 没数据/不可用时作为兜底，不抢真实数据源。
+    if (!liveOk || liveRows.length === 0) {
+      try {
+        const l = await api.get<{ shares?: ShareRow[] }>('/api/shares')
+        const old = (l.shares ?? []).map(legacyToLive)
+        if (old.length) {
+          setRows(old)
+          setLegacy(true)
+          setLoading(false)
+          return
+        }
+      } catch { /* 本地表也没有就保持 live 的结果 */ }
+    }
+    setRows(liveRows)
+    setLegacy(false)
+    setLoading(false)
   }
-  useEffect(() => { void load() }, [fProj, fState])
-
-  /** 分享管理只服务三个完整管理内核；share-service 等非内核条目不显示 */
-  const KERNEL_ONLY = ['xray', 'mihomo', 'sing-box']
+  useEffect(() => { void load() }, [])
 
   const filtered = useMemo(() => {
-    const base = rows.filter((r) => KERNEL_ONLY.includes(String(r.project_id ?? '')))
     const n = q.trim().toLowerCase()
-    if (!n) return base
-    return base.filter((r) =>
-      [r.share_id, r.node_id, r.protocol, r.project_id, r.url].some((v) =>
-        String(v ?? '').toLowerCase().includes(n)))
-  }, [rows, q])
+    return rows.filter((r) => {
+      if (fProj) {
+        if (fProj === UNKNOWN_PROVIDER) { if ((r.provider || '').trim()) return false }
+        else if ((r.provider || '') !== fProj) return false
+      }
+      if (fState && stateOf(r).key !== fState) return false
+      if (!n) return true
+      return [r.node, r.protocol, r.provider, r.url, r.token_masked, r.format,
+        String(r.meta?.kernel ?? '')].some((v) =>
+        String(v ?? '').toLowerCase().includes(n))
+    })
+  }, [rows, q, fProj, fState])
 
   const grouped = useMemo(() => {
-    const g: Record<string, ShareRow[]> = {}
+    const g: Record<string, LiveShareRow[]> = {}
     for (const r of filtered) {
-      const k = r.project_id || 'unknown'
+      const k = (r.provider || '').trim() || UNKNOWN_PROVIDER
       ;(g[k] ??= []).push(r)
     }
-    return Object.entries(g).sort((a, b) => a[0].localeCompare(b[0]))
+    return Object.entries(g).sort((a, b) => {
+      if (a[0] === UNKNOWN_PROVIDER) return 1
+      if (b[0] === UNKNOWN_PROVIDER) return -1
+      return a[0].localeCompare(b[0])
+    })
   }, [filtered])
 
-  const doQr = async (row: ShareRow) => {
+  const stats = useMemo(() => {
+    let active = 0
+    let disabled = 0
+    for (const r of rows) {
+      const s = stateOf(r).key
+      if (s === 'active') active += 1
+      else if (s === 'disabled') disabled += 1
+    }
+    return { total: rows.length, active, disabled }
+  }, [rows])
+
+  const urlFor = (r: LiveShareRow) => absoluteShareUrl(r.url, sharePort)
+
+  const doQr = async (row: LiveShareRow) => {
     try {
-      const svg = await QRCode.toString(absoluteUrl(row.url), { type: 'svg', margin: 1, width: 240 })
+      const svg = await QRCode.toString(urlFor(row), { type: 'svg', margin: 1, width: 240 })
       setQr({ row, svg })
     } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
   }
 
-  /** 行内动作：确认取消 → `false`（按钮回 idle，不闪对勾）；失败 → toast + error 态。 */
-  const act = async (row: ShareRow, op: string): Promise<boolean> => {
+  const act = async (row: LiveShareRow, op: string): Promise<boolean> => {
     const label = { disable: '停用', enable: '启用', revoke: '撤销', regenerate: '重新生成', delete: '删除' }[op] ?? op
     if (['delete', 'regenerate', 'revoke'].includes(op)) {
-      if (!window.confirm(`确认对分享 ${row.share_id.slice(0, 12)}… 执行「${label}」？${
+      if (!window.confirm(`确认对分享 ${row.token_masked || row.token.slice(0, 12)}… 执行「${label}」？${
         op === 'regenerate' ? '\n旧链接会立即失效。' : op === 'delete' ? '\n该操作不可恢复。' : ''}`)) return false
     }
     try {
-      const r = await api.post<{ task_id: string }>(`/api/shares/${row.share_id}/action`,
-        { op })
-      setTaskId(r.task_id)
-      push('ok', `已下发「${label}」`)
-      setTimeout(() => void load(), 2500)
+      if (legacy) {
+        // 旧本地镜像：保留原来的任务式入口（真实 live 数据走下面的 action）
+        const r = await api.post<{ task_id?: string }>(
+          `/api/shares/${encodeURIComponent(row.share_id)}/action`, { op })
+        if (r.task_id) setTaskId(r.task_id)
+        push('ok', `已下发「${label}」`)
+        setTimeout(() => void load(), 2000)
+        return true
+      }
+      const r = await api.post<{ ok?: boolean; response?: unknown }>('/api/shares/live/action', {
+        op, token: row.token, provider: row.provider,
+      })
+      if (r.ok === false) {
+        throw new Error(typeof r.response === 'string' ? r.response : JSON.stringify(r.response ?? r))
+      }
+      push('ok', `已执行「${label}」`)
+      await load()
       return true
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
-      push('err', `「${label}」没有下发成功：${msg}`)
+      push('err', `「${label}」没有完成：${msg}`)
       throw new Error(msg)
     }
   }
 
+  const openShare = () => {
+    if (fProj && fProj !== UNKNOWN_PROVIDER) { setShareProject(fProj); return }
+    const first = kernelProjects[0]?.id
+    if (!first) { push('err', '当前没有可用的内核项目'); return }
+    setShareProject(first)
+  }
+
   return (
     <div className="space-y-4">
-      {/* stats */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <MiniStat label="分享总数" value={stats.total} />
         <MiniStat label="有效" value={stats.active} tone="ok" />
         <MiniStat label="已停用" value={stats.disabled} tone="warn" />
-        <MiniStat label="覆盖内核" value={grouped.length} />
+        <MiniStat label="覆盖 provider" value={new Set(rows.map((r) => r.provider || '')).size} />
       </div>
 
       <Card>
         <div className="flex flex-col gap-2 p-3 lg:flex-row lg:items-center">
           <div className="relative flex-1">
             <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
-            <input className="input pl-8" placeholder="搜索 token / 节点 / 链接"
+            <input className="input pl-8" placeholder="搜索节点 / 协议 / 链接 / provider"
               value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
           <select className="input w-auto" value={fProj} onChange={(e) => setFProj(e.target.value)}>
-            <option value="">全部内核</option>
-            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            <option value="catmi">catmi（历史命名空间）</option>
+            <option value="">全部 provider</option>
+            {kernelProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            <option value="hysteria2">Hysteria2</option>
+            <option value={UNKNOWN_PROVIDER}>{UNKNOWN_LABEL}</option>
           </select>
           <select className="input w-auto" value={fState} onChange={(e) => setFState(e.target.value)}>
             <option value="">全部状态</option>
             <option value="active">有效</option>
             <option value="disabled">已停用</option>
+            <option value="expired">已过期</option>
+            <option value="used_up">已用完</option>
           </select>
+          <button className="btn-primary btn-sm" onClick={openShare}
+            title="选节点、有效期、次数与两种格式，不是 share.manage 的技术表单">
+            <Share2 size={13} /> 生成分享
+          </button>
           <button className="btn-outline btn-sm" onClick={() => void load()} disabled={loading}>
             {loading ? <Spinner /> : <RefreshCw size={13} />}
           </button>
         </div>
         <div className="border-t border-line/70 px-3 py-2 text-[11px] text-muted">
-          分享记录由独立的 Share-Service 持有，按 provider（内核命名空间）隔离。
-          本页只是索引与操作入口，不会重建或清空既有数据库。
+          数据优先来自 Share-Service（`/api/shares/live`）；provider 为空的历史记录显示为「{UNKNOWN_LABEL}」。
+          链接拼在分享服务端口 {sharePort || '（未读到）'} 上，不是 PCC 面板自己的地址。
+          {serviceOk === false && (
+            <span className="ml-1 text-warn">分享服务当前不可达：{liveError || '请确认 Share-Service 在运行'}</span>
+          )}
+          {legacy && <span className="ml-1 text-warn">当前展示的是旧本地镜像表（仅兼容），不是 Share-Service 实时数据。</span>}
         </div>
       </Card>
 
       {grouped.length === 0 && loading ? (
-        <Card>
-          <LoadingState label="正在读取分享记录…" />
-        </Card>
+        <Card><LoadingState label="正在读取分享记录…" /></Card>
       ) : grouped.length === 0 ? (
         <Card>
-          <EmptyState icon={<Share2 size={18} />} title="没有分享记录"
-            hint="分享由各内核调用 Share-Service 生成；Agent 上报后会出现在这里。" />
+          <EmptyState icon={<Share2 size={18} />} title="还没有分享链接"
+            hint="点右上「生成分享」选节点、有效期和次数；也可以在节点表或 Argo 挂载行直接点「分享」。" />
         </Card>
       ) : (
         grouped.map(([pid, list]) => {
-          const p = projects.find((x) => x.id === pid)
+          const isUnknown = pid === UNKNOWN_PROVIDER
+          const p = kernelProjects.find((x) => x.id === pid) ?? projects.find((x) => x.id === pid)
           return (
             <Card key={pid}>
               <CardHeader title={
                 <div className="flex items-center gap-2">
-                  <ProjectMark projectId={pid} size="sm" />
-                  <span>{p?.name ?? pid}</span>
+                  {isUnknown
+                    ? <Badge tone="neutral">?</Badge>
+                    : <ProjectMark projectId={pid} size="sm" />}
+                  <span>{isUnknown ? UNKNOWN_LABEL : (p?.name ?? pid)}</span>
                   <Badge tone="info">{list.length}</Badge>
                 </div>
-              } subtitle={`provider = ${pid} · 与其他内核的分享相互隔离`} />
+              } subtitle={isUnknown
+                ? 'provider 为空的旧记录（无法确认归属内核）：如实显示，不静默隐藏'
+                : `provider = ${pid} · 与其他内核的分享相互隔离`} />
               <div className="table-wrap">
                 <table className="w-full min-w-[900px]">
                   <thead className="bg-elevated/40">
                     <tr>
-                      <th className="th">Token</th>
-                      <th className="th">节点 / tag</th>
+                      <th className="th">节点</th>
+                      <th className="th">格式</th>
                       <th className="th">类型</th>
                       <th className="th">链接</th>
                       <th className="th">使用</th>
@@ -163,60 +280,61 @@ export default function Sharing() {
                     </tr>
                   </thead>
                   <tbody>
-                    {list.map((r) => (
-                      <tr key={r.id} className="row">
-                        <td className="td font-mono text-[11px]">
-                          {r.share_id.slice(0, 14)}…
-                        </td>
-                        <td className="td max-w-[12rem]">
-                          <div className="truncate text-[12px]">{r.node_id ?? '—'}</div>
-                          <div className="truncate text-[10px] text-muted">{r.protocol ?? '—'}</div>
-                        </td>
-                        <td className="td text-[11px] text-muted">{(r as any).type ?? 'node'}</td>
-                        <td className="td">
-                          <div className="flex items-center gap-1">
-                            <span className="max-w-[14rem] truncate font-mono text-[10.5px] text-muted">
-                              {r.url}
-                            </span>
-                            <CopyButton text={absoluteUrl(r.url)} label="" />
-                          </div>
-                        </td>
-                        <td className="td font-mono text-[11px]">
-                          {r.used_count ?? 0}/{r.max_uses ? r.max_uses : '∞'}
-                        </td>
-                        <td className="td">
-                          {r.state === 'active'
-                            ? <Badge tone="ok" dot>有效</Badge>
-                            : <Badge tone="warn" dot>已停用</Badge>}
-                          {r.expires_at ? (
-                            <div className="mt-0.5 text-[10px] text-muted">
-                              {r.expires_at * 1000 < Date.now() ? '已过期' : `${fmtTime(r.expires_at)} 到期`}
+                    {list.map((r) => {
+                      const st = stateOf(r)
+                      const abs = urlFor(r)
+                      return (
+                        <tr key={r.token || r.share_id} className="row">
+                          <td className="td max-w-[12rem]">
+                            <div className="truncate text-[12px]">{r.node || '—'}</div>
+                            <div className="truncate text-[10px] text-muted">{r.protocol || '—'}</div>
+                          </td>
+                          <td className="td text-[11px] text-muted">{r.format || r.type || '—'}</td>
+                          <td className="td text-[11px] text-muted">{r.type || 'node'}</td>
+                          <td className="td">
+                            <div className="flex items-center gap-1">
+                              <span className="max-w-[14rem] truncate font-mono text-[10.5px] text-muted"
+                                title={abs}>{r.url}</span>
+                              <CopyButton text={abs} label="" />
                             </div>
-                          ) : null}
-                        </td>
-                        <td className="td text-[10.5px] text-muted">{timeAgo(r.created_at)}</td>
-                        <td className="td">
-                          <RowActions>
-                            <IconAction title="二维码" onClick={() => void doQr(r)}>
-                              <QrCode size={14} />
-                            </IconAction>
-                            <a className="btn-ghost btn-sm icon-action" title="打开链接" href={absoluteUrl(r.url)}
-                              target="_blank" rel="noreferrer"><ExternalLink size={14} /></a>
-                            <AsyncButton variant="ghost" size="sm" className="icon-action"
-                              title="重新生成" aria-label="重新生成" icon={<RotateCcw size={14} />}
-                              onAction={() => act(r, 'regenerate')} />
-                            <AsyncButton variant="ghost" size="sm" className="icon-action"
-                              title={r.state === 'active' ? '停用' : '启用'}
-                              aria-label={r.state === 'active' ? '停用' : '启用'}
-                              icon={r.state === 'active' ? <Ban size={14} /> : <RefreshCw size={14} />}
-                              onAction={() => act(r, r.state === 'active' ? 'disable' : 'enable')} />
-                            <AsyncButton variant="ghost" size="sm" className="icon-action is-danger"
-                              title="删除" aria-label="删除" icon={<Trash2 size={14} />}
-                              onAction={() => act(r, 'delete')} />
-                          </RowActions>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="td font-mono text-[11px]">
+                            {r.used_count ?? 0}/{r.max_uses ? r.max_uses : '—'}
+                          </td>
+                          <td className="td">
+                            <Badge tone={st.tone} dot>{st.label}</Badge>
+                            {r.expires_at ? (
+                              <div className="mt-0.5 text-[10px] text-muted">{fmtTime(r.expires_at)} 到期</div>
+                            ) : null}
+                          </td>
+                          <td className="td text-[10.5px] text-muted">{timeAgo(r.created_at)}</td>
+                          <td className="td">
+                            <RowActions>
+                              <IconAction title="二维码" onClick={() => void doQr(r)}>
+                                <QrCode size={14} />
+                              </IconAction>
+                              <a className="btn-ghost btn-sm icon-action" title="打开链接" href={abs}
+                                target="_blank" rel="noreferrer"><ExternalLink size={14} /></a>
+                              {!legacy && (
+                                <>
+                                  <AsyncButton variant="ghost" size="sm" className="icon-action"
+                                    title="重新生成" aria-label="重新生成" icon={<RotateCcw size={14} />}
+                                    onAction={() => act(r, 'regenerate')} />
+                                  <AsyncButton variant="ghost" size="sm" className="icon-action"
+                                    title={r.state === 'active' ? '停用' : '启用'}
+                                    aria-label={r.state === 'active' ? '停用' : '启用'}
+                                    icon={r.state === 'active' ? <Ban size={14} /> : <RefreshCw size={14} />}
+                                    onAction={() => act(r, r.state === 'active' ? 'disable' : 'enable')} />
+                                  <AsyncButton variant="ghost" size="sm" className="icon-action is-danger"
+                                    title="删除" aria-label="删除" icon={<Trash2 size={14} />}
+                                    onAction={() => act(r, 'delete')} />
+                                </>
+                              )}
+                            </RowActions>
+                          </td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -233,23 +351,20 @@ export default function Sharing() {
             <div className="rounded-xl bg-white p-3"
               dangerouslySetInnerHTML={{ __html: qr.svg }} />
             <div className="w-full break-all rounded-lg bg-elevated/60 p-2 text-center font-mono text-[10.5px]">
-              {absoluteUrl(qr.row.url)}
+              {urlFor(qr.row)}
             </div>
-            <CopyButton text={absoluteUrl(qr.row.url)} label="复制链接" />
-            <div className="text-[10.5px] text-muted">provider: {qr.row.project_id}</div>
+            <CopyButton text={urlFor(qr.row)} label="复制链接" />
+            <div className="text-[10.5px] text-muted">provider: {providerLabel(qr.row.provider)}</div>
           </div>
         )}
       </Modal>
 
+      <NodeShareDialog open={!!shareProject} onClose={() => setShareProject(null)}
+        project={shareProject || ''} />
+
       <TaskDrawer taskId={taskId} onClose={() => { setTaskId(null); void load() }} />
     </div>
   )
-}
-
-function absoluteUrl(u: string | null): string {
-  if (!u) return ''
-  if (/^https?:\/\//.test(u)) return u
-  return `${window.location.origin}${u.startsWith('/') ? '' : '/'}${u}`
 }
 
 function MiniStat({ label, value, tone }: { label: string; value: number; tone?: 'ok' | 'warn' }) {

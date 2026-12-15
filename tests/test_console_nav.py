@@ -294,7 +294,7 @@ class SourceWiringTest(unittest.TestCase):
         # 旧的「在 NodesTab 里内联判断 HY2」写法必须已经消失
         self.assertNotIn("if (isHy2) { setTab('hy2nodes')", src)
         # ProtocolsTab 自己也把创建交给 onCreate，而不是直接 onRun
-        self.assertIn("onCreate: (a?: ActionDef | null) => void", src)
+        self.assertIn("onCreate: (a?: ActionDef | null, proto?: string) => void", src)
 
     def test_run_action_checks_hy2_before_the_pty_branch(self):
         src = _read(WEB, "pages", "KernelWorkspace.tsx")

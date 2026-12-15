@@ -705,6 +705,7 @@ function TunnelCard({ hostId }: { hostId?: string }) {
 
           {t.journal.length > 0 && (
             <div className="mt-2 space-y-0.5 text-[10.5px] text-faint">
+              <div className="font-medium">最近事件（历史，不代表当前状态）</div>
               {t.journal.slice(-2).map((e, i) => (
                 <div key={i} className="truncate">
                   {e.ts ? `${e.ts} · ` : ''}{e.event || '—'}

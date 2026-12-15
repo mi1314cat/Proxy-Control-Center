@@ -131,10 +131,49 @@ def _fail(project: str, node: str, reason: str) -> dict:
             "truncated": False}
 
 
+#: 每种内核产物在"本内核格式 / Mihomo 格式"里的角色。
+#: 前端与分享接口都按这个稳定字段挑格式，不靠 label 猜。
+FORMAT_ROLES = ("native", "mihomo", "extra")
+
+
+def format_role(project: str, fmt: dict) -> str:
+    """这条客户端产物是**本内核格式**、**Mihomo 格式**，还是只作展示的额外格式。
+
+    只按内核/格式 id/内核自己的标签判断，不解析内容：
+      * xray: uri=native, yaml(mihomo)=mihomo；
+      * sing-box: json=native, yaml=mihomo, uri=额外；
+      * mihomo: 它的 YAML 就是本内核格式（Mihomo YAML）；
+      * hysteria2: 两份都是 YAML，靠内核给的标签区分原生 / Mihomo。
+    """
+    project = str(project or "").strip()
+    fid = str(fmt.get("id") or "")
+    label = str(fmt.get("label") or "")
+    if project == "xray":
+        return "native" if fid == "uri" else ("mihomo" if fid == "yaml" else "extra")
+    if project == "sing-box":
+        return "native" if fid == "json" else ("mihomo" if fid == "yaml" else "extra")
+    if project == "mihomo":
+        return "native" if fid == "yaml" else "extra"
+    if project == "hysteria2":
+        return "mihomo" if "mihomo" in label.lower() else "native"
+    return "extra"
+
+
+def with_roles(project: str, formats: list[dict]) -> list[dict]:
+    """给每个格式补上 `role`（不丢原字段；只新增稳定标识）。"""
+    out: list[dict] = []
+    for f in formats or []:
+        item = dict(f)
+        item["role"] = format_role(project, item)
+        out.append(item)
+    return out
+
+
 def _ok(project: str, node: str, formats: list[dict]) -> dict:
+    decorated = with_roles(project, formats)
     return {"ok": True, "project": str(project or ""), "node": str(node or ""),
-            "formats": formats, "reason": "",
-            "truncated": any(bool(f.get("truncated")) for f in formats)}
+            "formats": decorated, "reason": "",
+            "truncated": any(bool(f.get("truncated")) for f in decorated)}
 
 
 def _dump_proxies(proxies: list[dict]) -> str:

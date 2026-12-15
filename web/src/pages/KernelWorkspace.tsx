@@ -46,6 +46,7 @@ import { DownloadButton } from '../components/DownloadButton'
 import { NodeTableSkeleton } from '../components/Skeleton'
 import { NodeSchemaForm } from '../components/NodeSchemaForm'
 import { NodeClientConfig } from '../components/NodeClientConfig'
+import { NodeShareDialog } from '../components/NodeShareDialog'
 import {
   fieldsOf as nodeFieldsOf, presetsOf as nodePresetsOf, protocolsOf as nodeProtocolsOf,
   type NodeSchemaDoc, type NodeSchemaField,
@@ -630,6 +631,8 @@ export default function KernelWorkspace() {
   const [upgradeOpen, setUpgradeOpen] = useState(false)
   /** "这条命令要在机器上执行"的说明弹窗（重新分发 kctl / 更新 PCC） */
   const [cmdSpec, setCmdSpec] = useState<CommandSpec | null>(null)
+  /** 单节点分享弹窗：节点表行 / 分享 Tab / 创建回执共用同一个组件 */
+  const [shareTarget, setShareTarget] = useState<{ project: string; node?: string; label?: string } | null>(null)
 
   /* ---------------- 「添加节点」= 富表单（预设优先 + 内核默认值） ----------------
    *
@@ -934,8 +937,11 @@ export default function KernelWorkspace() {
   const nodeProtoOptions = useMemo(() => {
     const fromAction = (nodeQuick?.params?.proto?.values ?? []).map((v) => String(v))
     const fromSchema = nodeProtocolsOf(nodeSchema)
-    return Array.from(new Set([...fromAction, ...fromSchema].filter(Boolean)))
-  }, [nodeQuick, nodeSchema])
+    // 协议页点名了某个协议（例如 reality / socks5）时，即使清单的创建动作里
+    // 没有这个字符串，也要把它显示为当前值 —— 绝不能悄悄换成第一个默认协议。
+    const explicit = nodeProto ? [nodeProto] : []
+    return Array.from(new Set([...explicit, ...fromAction, ...fromSchema].filter(Boolean)))
+  }, [nodeQuick, nodeSchema, nodeProto])
 
   /** 这个协议的字段表里有没有"节点名"字段（xray/sing-box 是 `tag`）。
    *  没有时名字由内核自动生成 —— 表单不替用户编一个（那会变成 PCC 的默认值）。 */
@@ -982,7 +988,7 @@ export default function KernelWorkspace() {
    *  协议清单与默认协议都来自内核清单；`node.create.machine` 降级成弹窗里的一行
    *  「只填端口」，pty 的 `node.create` 降级成「进终端（高级）」。
    */
-  const openNodeCreate = useCallback((a?: ActionDef | null) => {
+  const openNodeCreate = useCallback((a?: ActionDef | null, explicitProto?: string | null) => {
     if (readonly) { push('err', 'PCC 里为只读：请通过 SSH 用内核自己的菜单管理'); return }
     if (nodeCreateGoesToForm(projectId, a?.id ?? null)) {
       setTab(HY2_NODE_FORM_TAB as TabId)
@@ -999,6 +1005,7 @@ export default function KernelWorkspace() {
     const pick = a ?? machine
     const protoParam = pick?.params?.proto ?? machine?.params?.proto
     const values = (protoParam?.values ?? []).map((v) => String(v))
+    const requested = String(explicitProto ?? '').trim()
     const first = String(protoParam?.default ?? '').trim() || values[0] || ''
     if (!pick && !values.length) {
       // 清单里连"创建"都没登记：如实说，不打开一张既没协议也没动作的空表单
@@ -1006,11 +1013,11 @@ export default function KernelWorkspace() {
       return
     }
     setNodeQuick(machine ?? null)
-    setNodeProto((prev) => (values.includes(prev) ? prev : first))
+    setNodeProto(requested || (values.includes(nodeProto) ? nodeProto : first))
     setNodeSchema(null)
     setNodeSchemaError('')
     setNodeFormOpen(true)
-  }, [readonly, projectId, structuredOf, nodeActions, push, ptySet])
+  }, [readonly, projectId, structuredOf, nodeActions, push, ptySet, nodeProto])
 
   /** ① / 顶部操作条共用的上下文（内核名、单元名、版本、安装目录）。 */
   const dangerCtx = useMemo<DangerCtx>(() => ({
@@ -1082,6 +1089,12 @@ export default function KernelWorkspace() {
         badge={<StatusPill state={installed ? (core?.service_status ?? '') : 'n/a'} />}
         actions={
           <>
+            {!readonly && (
+              <button className="btn-primary btn-sm" data-create-node
+                onClick={() => openNodeCreate()}>
+                <Plus size={13} /> 创建节点
+              </button>
+            )}
             <button className="btn-outline btn-sm" onClick={() => void load()}>
               <RefreshCw size={13} /> 刷新
             </button>
@@ -1192,6 +1205,8 @@ export default function KernelWorkspace() {
             <NodesTab nodes={nodes} readonly={readonly} kernelLabel={dangerCtx.name}
               onChanged={load}
               onAdd={() => openNodeCreate()}
+              onShare={(n) => setShareTarget({ project: projectId, node: n.id,
+                label: n.name || n.node_key })}
               onTask={setTaskId}
               onNativeDelete={(n) => {
                 // 内核没有非交互删除入口（如 sing-box 的 kctl 根本没有
@@ -1403,6 +1418,13 @@ export default function KernelWorkspace() {
           </div>
         )}
       </Modal>
+
+      <NodeShareDialog
+        open={!!shareTarget}
+        onClose={() => setShareTarget(null)}
+        project={shareTarget?.project || projectId}
+        node={shareTarget?.node}
+        label={shareTarget?.label} />
 
       {project && (
         <ActionRunner
@@ -1766,9 +1788,10 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
 }
 
 /* ------------------------------------------------------------------ 节点 */
-function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNativeDelete }:
+function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onShare, onTask, onNativeDelete }:
   { nodes: NodeRow[]; readonly: boolean; kernelLabel: string; onChanged: () => void
     onNativeDelete?: (n: NodeRow) => void
+    onShare?: (n: NodeRow) => void
     onAdd: () => void; onTask: (id: string) => void }) {
   const { push } = useToast()
   const [q, setQ] = useState('')
@@ -1981,6 +2004,7 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
                 </th>
                 <th>名称</th><th>协议</th><th>传输</th><th>地址</th>
                 <th className="text-right">端口</th><th>状态</th><th>来源</th>
+                <th className="text-right">分享</th>
                 <th className="w-10 text-right">
                   <span className="sr-only">删除</span>
                 </th>
@@ -2000,6 +2024,13 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
                   <td>{n.config_state ? <Badge tone={n.config_state === 'ok' ? 'ok' : 'warn'}>{n.config_state}</Badge> : <span className="text-faint">—</span>}</td>
                   <td className="max-w-[180px] truncate font-mono text-[10.5px] text-faint" title={n.source_config_ref ?? ''}>
                     {n.source_config_ref || '—'}
+                  </td>
+                  <td className="text-right">
+                    <button type="button" className="btn-outline btn-sm" data-node-share={n.id}
+                      title="用这个节点生成带有效期和次数的分享链接"
+                      onClick={() => onShare?.(n)}>
+                      <Share2 size={12} /> 分享
+                    </button>
                   </td>
                   {/* 逐行删除：以前只有"勾选 → 删除选中"，容易误删隔壁行；
                       现在每行有独立的垃圾桶，走同一条后端链路、同样二次确认。
@@ -2078,7 +2109,7 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
 function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, currentRole,
                         structuredOf }:
   { project: ProjectDef | null; actions: ActionDef[]; readonly: boolean
-    onRun: (a: ActionDef) => void; onCreate: (a?: ActionDef | null) => void
+    onRun: (a: ActionDef) => void; onCreate: (a?: ActionDef | null, proto?: string) => void
     nodeForm: boolean
     currentRole: 'server' | 'client'
     structuredOf: (l: ActionDef[]) => ActionDef[] }) {
@@ -2097,9 +2128,9 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
               <span className="text-[12px]">{p}</span>
               {readonly ? <Badge tone="neutral">只读</Badge>
                 : <button className="btn-ghost btn-sm" onClick={() => {
-                  const a = creators.find((x) => (x.params?.protocol?.values ?? []).includes(p))
-                    ?? primaryCreate
-                  onCreate(a)
+                  // 协议标识**原样**传下去：清单可能列出 reality / socks5，
+                  // 而创建动作的 proto 枚举用 socks；找不到时绝不能回退成 vless。
+                  onCreate(primaryCreate, p)
                 }}>{nodeForm ? '新建' : '创建'}</button>}
             </div>
           )) : <div className="text-[11.5px] text-faint">清单未登记协议列表</div>}
@@ -2112,21 +2143,17 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
         <div className="p-3">
           {readonly ? (
             <div data-keep className="text-[11.5px] text-muted">只读内核，无创建入口</div>
-          ) : nodeForm ? (
-            /* HY2：建节点走 kctl 的非交互写命令，Web 里有带默认值/校验的表单，
-               不需要（也不应该）再把人扔进控制台。 */
+          ) : (
+            /* 统一走 Web 表单（所有内核）：PTY 的 node.create 只是逃生门，
+               不再把终端菜单当协议页的唯一创建入口。 */
             <>
               <button className="btn-primary btn-sm w-full" onClick={() => onCreate(primaryCreate)}>
                 <Plus size={14} /> 在 Web 里新建节点
               </button>
+              <div className="mt-1.5 text-[10.5px] leading-relaxed text-faint">
+                选协议后可以填字段、选预置档与回源；只想改端口时表单顶部还有「只填端口」。
+              </div>
             </>
-          ) : creators.length ? (
-            /* 这张卡只有三分栏宽，两列会把标题挤成省略号，所以单列 8px 间距。 */
-            <ActionList list={creators} onRun={onRun} single />
-          ) : (
-            <div data-keep className="text-[11.5px] text-faint">
-              该项目未登记节点创建动作，请使用「原生菜单 / 控制台」
-            </div>
           )}
         </div>
       </Card>
@@ -2455,11 +2482,8 @@ function ServerShareManage({ kernel, actions, onRun }:
     } finally { setBusy(null) }
   }
 
-  const generate = () => {
-    const a = actions.find((x) => /share/i.test(x.id)) ?? actions[0]
-    if (a) onRun(a)
-    else push('err', '该项目未登记分享动作')
-  }
+  const [shareOpen, setShareOpen] = useState(false)
+  const generate = () => setShareOpen(true)
 
   return (
     <div className="space-y-3">
@@ -2489,7 +2513,7 @@ function ServerShareManage({ kernel, actions, onRun }:
           <div className="flex h-24 items-center justify-center"><Spinner /></div>
         ) : shares.length === 0 ? (
           <EmptyState compact icon={<Share2 size={18} />} title="还没有分享"
-            hint="点右上「生成分享」进入原项目分享菜单；生成后的链接会出现在这里" />
+            hint="点右上「生成分享」选节点、有效期和次数；也可以在节点表或 Argo 挂载行直接分享" />
         ) : (
           <div className="overflow-x-auto">
             <table className="table">
@@ -2555,6 +2579,9 @@ function ServerShareManage({ kernel, actions, onRun }:
           <input className="input" value={value} onChange={(e) => setValue(e.target.value)} />
         </Field>
       </Modal>
+
+      <NodeShareDialog open={shareOpen} onClose={() => setShareOpen(false)}
+        project={kernel} />
     </div>
   )
 }

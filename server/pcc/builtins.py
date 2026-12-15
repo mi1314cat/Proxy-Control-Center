@@ -478,6 +478,7 @@ def _read_shares(log_cb) -> list[dict]:
             meta = s.get("meta") or {}
             out.append({
                 "share_id": token,
+                "provider": provider,
                 "project_id": provider,
                 "role": meta.get("role") or "",
                 "node_id": meta.get("tag") or "",
@@ -576,6 +577,11 @@ def _share_create(params, log_cb, progress_cb):
         "ttl": int(params.get("ttl") or 0) * 3600,   # UI passes hours; API wants seconds
         "max_uses": int(params.get("max_uses") or 0),
     }
+    # 内容类型是 Share-Service 的既有契约（yaml/json/plain）；没给就让它用默认值，
+    # 不替调用方猜。
+    content_type = str(params.get("content_type") or "").strip()
+    if content_type:
+        body["content_type"] = content_type
     log_cb("meta", f"creating share for provider={provider} type={body['type']}")
     code, payload = _share_call("POST", "/api/v1/shares", body)
     if code not in (200, 201):

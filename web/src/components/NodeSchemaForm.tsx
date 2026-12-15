@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import { AlertTriangle, CheckCircle2, Play, XCircle } from 'lucide-react'
-import { api, ApiError } from '../lib/api'
+import { api, ApiError, type NodeClientConfig as NodeClientConfigData } from '../lib/api'
 import { notifyNodesChanged } from '../lib/nodesChanged'
 import { Field, Help, Spinner, useToast } from './ui'
+import { NodeClientConfig } from './NodeClientConfig'
+import { NodeShareDialog } from './NodeShareDialog'
 import {
   applyPreset, fieldLabel, isRangePort, isRequired, issuesByField, jsonFieldIssue,
   localValidate, presetsOf, toParams, toText, initialValues, visibleGroups, bootForm,
@@ -73,6 +75,8 @@ interface LandingPicker {
   error: string
   /** 非空 = 这一档不能用回落（内核声明的互斥），文案直接给用户看 */
   blocked: string
+  /** 协议/安全层/tier/ENC 是否满足「回源到本机伪装页」的支持条件 */
+  supported: boolean
 }
 
 /** 隧道只读全景里我们用到的几项（`GET /api/tunnel/status`）。 */
@@ -106,6 +110,8 @@ export interface NodeCreateResult {
   message?: string
   /** 勾了「创建后挂到 Argo 隧道」才有：挂载结果（失败也带原因） */
   argo?: ArgoAttachResult
+  /** 建成功后回执自带的**这个节点**的客户端配置（本内核 + Mihomo） */
+  client?: NodeClientConfigData
 }
 
 export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPreset = false }: {
@@ -127,6 +133,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
   const [serverError, setServerError] = useState('')
   const [result, setResult] = useState<NodeCreateResult | null>(null)
   const [busy, setBusy] = useState(false)
+  const [shareOpen, setShareOpen] = useState(false)
   // ---- 可选的「创建后挂到 Argo 隧道」（默认关；一键全协议那条路不带它）
   const [tunnel_, setTunnel] = useState<TunnelLite | null>(null)
   const [attachArgo, setAttachArgo] = useState(false)
@@ -151,6 +158,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
     setIssues([])
     setServerError('')
     setResult(null)
+    setShareOpen(false)
     setPickedCertPath('')
     setCertNote('')
     setCertNoteBad(false)
@@ -252,12 +260,8 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
   const presetNow = (values.preset || activePreset || '').trim()
   const fallbackBlocked = useMemo(() => (presetBlocksFallback(schema, presetNow)
     ? '当前预置档带 ML-KEM 会话加密：内核不让它和回落同时出现（填了也不会写进配置）。'
-      + '换一个不带 ML-KEM 的 TLS 预置档再点这个按钮；手填端口仍然可用。'
+      + '换一个不带 ML-KEM 的 TLS 预置档再勾选「回源到本机伪装页」；手填端口仍然可用。'
     : ''), [schema, presetNow])
-  const landingPicker: LandingPicker = {
-    status: landing, error: landingError, blocked: fallbackBlocked,
-  }
-
   // 派生只读字段（传输 / 安全层 / 加密增强 / Flow）的**显示值**要跟着当前预置档走：
   // 它们的 `default` 只属于内核默认预置（xray ①）—— 点了 ④ 还显示 raw/reality 就是撒谎。
   // 只影响显示，提交仍走 `toParams()`（派生字段一个都不提交）。
@@ -269,6 +273,26 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
     }
     return out
   }, [schema, values.preset, activePreset])
+
+  // 「回源到本机伪装页」只在 VLESS/Trojan + TLS + tier=cdn + 未开 ML-KEM 时成立。
+  // 判定依据仍是内核 schema 的字段/预置值，不另抄白名单：protocol/security/tier。
+  const protoNow = String(values.proto || proto || '').trim().toLowerCase()
+  const securityNow = String(derivedText.security || values.security || '')
+    .trim().toLowerCase()
+  const tierNow = String(values.tier || 'cdn').trim().toLowerCase()
+  const fallbackSupported = ['vless', 'trojan'].includes(protoNow)
+    && securityNow === 'tls' && tierNow === 'cdn' && !fallbackBlocked
+  const landingPicker: LandingPicker = {
+    status: landing, error: landingError, blocked: fallbackBlocked,
+    supported: fallbackSupported,
+  }
+
+  // 切到带 ML-KEM 的预置档：回源与内核硬互斥，自动取消并清掉 fallback_dest。
+  // 说明文字由 `landingPicker.blocked` 在原字段旁显示（不静默生效）。
+  useEffect(() => {
+    if (!fallbackBlocked) return
+    setValues((prev) => (prev.fallback_dest ? { ...prev, fallback_dest: '' } : prev))
+  }, [fallbackBlocked])
 
   const setValue = (name: string, value: string) => {
     setValues((prev) => ({ ...prev, [name]: value }))
@@ -304,6 +328,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
     setBusy(true)
     setServerError('')
     setResult(null)
+    setShareOpen(false)
     try {
       const params = toParams(schema, values)
       const body: Record<string, unknown> = { project, proto, params }
@@ -519,7 +544,22 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
               </div>
             )
           )}
+          <div className="mt-2 space-y-2">
+            <NodeClientConfig config={result.client} />
+            {result.node && (
+              <button type="button" className="btn-outline btn-sm"
+                data-node-share-cta
+                onClick={() => setShareOpen(true)}>
+                分享这个节点
+              </button>
+            )}
+          </div>
         </div>
+      )}
+
+      {result?.node && (
+        <NodeShareDialog open={shareOpen} onClose={() => setShareOpen(false)}
+          project={project} node={result.node} label={result.node} />
       )}
     </div>
   )
@@ -553,7 +593,11 @@ function Row({ field, values, error, onChange, cert, landing, derived }: {
 }) {
   // `json` 字段的失焦错误（就地显示）。hook 必须在任何早退之前无条件调用。
   const [jsonError, setJsonError] = useState('')
-  useEffect(() => { setJsonError('') }, [field.name])
+  useEffect(() => { setJsonError('') }, [field?.name])
+  // 防御：字段表形状异常 / 上游传了空项时不要把整页打成 ErrorBoundary。
+  // （sing-box 曾因 `field.default` 读空项触发过白屏；缺的是哪一项要让调用方补，
+  //  这里先保证不崩，别的字段照常渲染。）
+  if (!field) return null
 
   const value = values[field.name] ?? ''
   const label = fieldLabel(field)
@@ -720,6 +764,8 @@ function Row({ field, values, error, onChange, cert, landing, derived }: {
     const fill = landingFallbackDest(landing?.status, landing?.error)
     const why = (landing?.blocked || '').trim() || fill.blocked
     const canFill = !why
+    const supported = landing?.supported !== false
+    const checked = canFill && !!fill.value && value.trim() === fill.value
     return (
       <div className="min-w-0" data-fallback-dest={field.name}>
         <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-muted">
@@ -727,23 +773,39 @@ function Row({ field, values, error, onChange, cert, landing, derived }: {
           {required && <span className="text-danger">*</span>}
           {hint && <Help what={hint} />}
         </div>
+        {supported && (
+          <label className="mb-1.5 flex cursor-pointer items-start gap-2 text-[12px] leading-relaxed">
+            <input type="checkbox" className="mt-0.5" checked={checked}
+              data-landing-checkbox={field.name}
+              disabled={!canFill}
+              title={why || '回源到本机伪装页（把 fallback_dest 填成伪装页实际端口）'}
+              onChange={(e) => { if (canFill) onChange(e.target.checked ? fill.value : '') }} />
+            <span>
+              回源到本机伪装页
+              {canFill && (
+                <span className="ml-1 font-mono text-[11px] text-muted">
+                  → 127.0.0.1:{fill.value}
+                </span>
+              )}
+            </span>
+          </label>
+        )}
         <div className="flex items-center gap-1.5">
           <input className="input min-w-0 flex-1" value={value}
             placeholder="留空 = 不回落（也可手填端口或 127.0.0.1:端口）"
             data-landing-input={field.name}
             onChange={(e) => onChange(e.target.value)} />
-          <button type="button" className="btn-outline btn-sm shrink-0"
-            data-landing-fill={field.name}
-            disabled={!canFill}
-            title={why || '把这个值填成伪装页实际监听的端口（纯端口，等价 127.0.0.1:端口）'}
-            onClick={() => { if (canFill) onChange(fill.value) }}>
-            用伪装页
-          </button>
         </div>
         <div className="mt-1 text-[11px] leading-relaxed text-faint"
           data-landing-note={field.name}>
           {why || fill.note}
         </div>
+        {!supported && !(landing?.blocked || '').trim() && (
+          <div className="mt-1 text-[11px] leading-relaxed text-faint">
+            只有 VLESS / Trojan + TLS + 接入方式 CDN 时才支持回源到本机伪装页；
+            需要多路回落仍然在「高级 → 回落数组」里手填 JSON。
+          </div>
+        )}
         {error && <ErrLine text={error} />}
       </div>
     )

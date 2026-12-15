@@ -94,6 +94,7 @@ class XrayNodeConfigTests(_TempRoots):
         self.assertEqual(cfg["reason"], "")
         ids = [f["id"] for f in cfg["formats"]]
         self.assertEqual(ids, ["uri", "yaml"])
+        self.assertEqual([f["role"] for f in cfg["formats"]], ["native", "mihomo"])
         uri = next(f for f in cfg["formats"] if f["id"] == "uri")
         self.assertIn("#ALPHA", uri["content"])
         self.assertNotIn("BETA", uri["content"])
@@ -145,6 +146,7 @@ class SingBoxNodeConfigTests(_TempRoots):
         cfg = node_client.build("sing-box", "ALPHA")
         self.assertTrue(cfg["ok"], cfg)
         js = next(f for f in cfg["formats"] if f["id"] == "json")
+        self.assertEqual(js["role"], "native")
         parsed = json.loads(js["content"])
         self.assertEqual([o["tag"] for o in parsed["outbounds"]], ["ALPHA"])
         self.assertNotIn("BETA", js["content"])
@@ -196,6 +198,7 @@ class MihomoNodeConfigTests(_TempRoots):
         self.assertEqual(len(cfg["formats"]), 1)
         fmt = cfg["formats"][0]
         self.assertEqual(fmt["id"], "yaml")
+        self.assertEqual(fmt["role"], "native", "Mihomo 的 YAML 就是本内核格式")
         self.assertIn("name: ALPHA", fmt["content"])
         for leaked in ("BETA", "bbb", "198.51.100.11"):
             self.assertNotIn(leaked, fmt["content"])

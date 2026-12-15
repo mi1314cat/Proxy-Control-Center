@@ -261,29 +261,31 @@ class FormSourceTests(unittest.TestCase):
         # 用 assertTrue 而不是 assertIn：后者失败时会把 20KB 源码整段打进日志
         self.assertTrue(needle in src, f"{why}（缺：{needle}）")
 
-    def test_button_lives_next_to_fallback_dest(self):
+    def test_checkbox_lives_next_to_fallback_dest(self):
         src = _read(FORM_TSX)
         self._has(src, "const LANDING_API = '/api/landing/status'",
                   "伪装页状态的取数口")
         self._has(src, "api.get<LandingStatusLite>(LANDING_API)",
                   "进页面读一次伪装页状态")
         self._has(src, "field.name === 'fallback_dest'", "只挂在回落目标这一格")
-        self._has(src, "用伪装页", "按钮文案")
+        self._has(src, "回源到本机伪装页", "勾选文案")
         self._has(src, "landingFallbackDest(landing?.status, landing?.error)",
                   "填什么由纯逻辑算（可被 node 真值测试覆盖）")
         self._has(src, "presetBlocksFallback(schema, presetNow)",
                   "档位互斥的判据也走同一份纯逻辑")
+        self._has(src, "data-landing-checkbox={field.name}", "勾选控件")
 
     def test_disabled_reason_is_visible_not_only_a_tooltip(self):
         src = _read(FORM_TSX)
-        self._has(src, "disabled={!canFill}", "不能填时按钮必须禁用")
+        self._has(src, "disabled={!canFill}", "不能填时勾选必须禁用")
         self._has(src, "data-landing-note={field.name}",
                   "原因必须渲染出来（只写在 title 里等于点了没反应）")
         self._has(src, "title={why ||", "悬停也再说一遍")
 
-    def test_click_only_fills_the_value(self):
+    def test_check_only_fills_the_value(self):
         src = _read(FORM_TSX)
-        self._has(src, "onClick={() => { if (canFill) onChange(fill.value) }}",
-                  "点击只能填值：不许直接提交、不许静默合并")
+        self._has(src, "onChange={(e) => { if (canFill) onChange(e.target.checked ? fill.value : '') }}",
+                  "勾选只能填/清值：不许直接提交、不许静默合并")
         self._has(src, "data-landing-input={field.name}",
                   "输入框必须还在（手填完全照旧）")
+        self._has(src, "fallbacks", "高级 JSON 回落数组仍然保留")
