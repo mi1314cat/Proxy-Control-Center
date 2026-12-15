@@ -92,9 +92,12 @@ def _load_probes() -> dict:
 
 def build_app(ctx: Ctx) -> App:
     router = Router()
-    for mod in (api_auth, api_hosts, api_tasks, api_system, api_pull,
+    # api_share_live 必须在 api_system 之前注册：`/api/shares/live/action`
+    # 是静态路径，若先注册 `/api/shares/{share_id}/action` 会被动态路由吃掉，
+    # 所有 live 分享的 disable/revoke/delete 都变成 "unknown share"（RN 2026-12-16 复现）。
+    for mod in (api_auth, api_hosts, api_tasks, api_share_live, api_system, api_pull,
                 api_clients, api_pty, inventory, api_sub, api_sub_admin,
-                api_deploy, api_client, api_panels, api_prefs, api_share_live,
+                api_deploy, api_client, api_panels, api_prefs,
                 api_configs, api_hy2, api_kernel_upgrade, api_install,
                 api_vendor,
                 api_tunnel, api_argo, api_mcp, landing):
