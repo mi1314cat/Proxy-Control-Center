@@ -335,20 +335,18 @@ class NamedTunnelFlowTests(unittest.TestCase):
         self.assertIn("const rootCandidates = useMemo", self.page)
         self.assertIn("const hostnameCandidates = useMemo", self.page)
         self.assertIn("setNamedRootDomain((cur) => (cur.trim() ? cur : memoryRoot))", self.page)
-        self.assertIn("setNamedHostname((cur) => (cur.trim() ? cur : memoryHost))", self.page)
 
     def test_name_auto_numbers_but_stays_editable(self):
         self.assertIn("if (!namedNameTouched) setNamedName(nextNamedName)", self.page)
         self.assertIn("setNamedNameTouched(true)", self.page)
 
     def test_root_domain_suggests_default_hostname(self):
-        """用户只输入根域名时，hostname 自动给一个默认值（隧道名.根域名），可改。"""
+        """输入根域名后 hostname 自动给默认值（隧道名.根域名），同名隧道有 host 则复用。"""
         self.assertIn("const [namedHostnameTouched, setNamedHostnameTouched] = useState(false)", self.page)
-        self.assertIn("const [namedRootTouched, setNamedRootTouched] = useState(false)", self.page)
         self.assertIn("const [namedHostnameAuto, setNamedHostnameAuto] = useState(false)", self.page)
-        self.assertIn("if (!namedRootTouched || namedHostnameTouched) return", self.page)
-        self.assertIn("setNamedHostname(`${name}.${root}`)", self.page)
-        self.assertIn("!curHost.endsWith(`.${rootLower}`)", self.page)
+        self.assertIn("if (namedHostnameTouched) return", self.page)
+        self.assertIn("const desired = `${name}.${root}`", self.page)
+        self.assertIn("const same = tunnels.find((t) => String(t.name) === (namedName.trim() || nextNamedName))", self.page)
         self.assertIn("输入根域名会自动给出默认 hostname（隧道名.根域名），可改。", self.page)
         self.assertIn("setNamedHostnameTouched(true)", self.page)
 

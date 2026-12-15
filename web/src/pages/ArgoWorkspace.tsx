@@ -345,7 +345,6 @@ export default function ArgoWorkspace() {
   const [namedRootDomain, setNamedRootDomain] = useState('')
   const [namedHostname, setNamedHostname] = useState('')
   const [namedHostnameTouched, setNamedHostnameTouched] = useState(false)
-  const [namedRootTouched, setNamedRootTouched] = useState(false)
   const [namedHostnameAuto, setNamedHostnameAuto] = useState(false)
   const [namedPort, setNamedPort] = useState('')
   const [namedPortTouched, setNamedPortTouched] = useState(false)
@@ -441,28 +440,32 @@ export default function ArgoWorkspace() {
   useEffect(() => {
     if (memoryRoot) setNamedRootDomain((cur) => (cur.trim() ? cur : memoryRoot))
   }, [memoryRoot])
+  /* 默认 hostname：<隧道名>.<根域名>（可改）。同名隧道已有 host 时复用它的；
+     用户手改过 hostname 后不再自动覆盖。记忆里的 last_hostname 仍作为候选。 */
   useEffect(() => {
-    if (memoryHost) setNamedHostname((cur) => (cur.trim() ? cur : memoryHost))
-  }, [memoryHost])
-
-  /* 用户输入/选择根域名后自动给出一个默认 hostname：<隧道名>.<根域名>（可改）。
-     只在用户动过根域名、且没手改 hostname 时生效；已有记忆/候选 hostname 保留。 */
-  useEffect(() => {
-    if (!namedRootTouched || namedHostnameTouched) return
+    if (namedHostnameTouched) return
     const root = namedRootDomain.trim().replace(/^\.+|\.+$/g, '')
     if (!root) {
       if (namedHostnameAuto) { setNamedHostname(''); setNamedHostnameAuto(false) }
       return
     }
-    const curHost = namedHostname.trim().toLowerCase()
-    const rootLower = root.toLowerCase()
-    if (!curHost || namedHostnameAuto || !curHost.endsWith(`.${rootLower}`)) {
-      const name = (namedName.trim() || nextNamedName).replace(/[^A-Za-z0-9._-]/g, '') || 'tunnel'
-      setNamedHostname(`${name}.${root}`)
+    const name = (namedName.trim() || nextNamedName).replace(/[^A-Za-z0-9._-]/g, '') || 'tunnel'
+    const rootLower = `.${root.toLowerCase()}`
+    const same = tunnels.find((t) => String(t.name) === (namedName.trim() || nextNamedName))
+    const existing = [...(same?.hosts ?? []), same?.domain ?? '']
+      .find((h) => String(h || '').trim().toLowerCase().endsWith(rootLower))
+    if (existing) {
+      setNamedHostname(String(existing).trim())
+      setNamedHostnameAuto(false)
+      return
+    }
+    const desired = `${name}.${root}`
+    if (namedHostname.trim() !== desired) {
+      setNamedHostname(desired)
       setNamedHostnameAuto(true)
     }
-  }, [namedRootDomain, namedName, namedRootTouched, namedHostnameTouched,
-      namedHostnameAuto, namedHostname, nextNamedName])
+  }, [namedRootDomain, namedName, namedHostnameTouched, namedHostnameAuto,
+      namedHostname, nextNamedName, tunnels])
 
   const hostnameCandidates = useMemo(() => {
     const out: string[] = []
@@ -1001,7 +1004,6 @@ export default function ArgoWorkspace() {
                   <input className="input" placeholder="例如 example.com" value={namedRootDomain}
                     onChange={(e) => {
                       setNamedRootDomain(e.target.value)
-                      setNamedRootTouched(true)
                       setNamedErr('')
                     }} />
                   {rootCandidates.length > 0 && (
@@ -1010,7 +1012,7 @@ export default function ArgoWorkspace() {
                       {rootCandidates.map((c) => (
                         <button type="button" key={c}
                           className="btn-ghost btn-sm rounded-md px-1.5 py-0.5 text-[11px] font-mono"
-                          onClick={() => { setNamedRootDomain(c); setNamedRootTouched(true) }}>{c}</button>
+                          onClick={() => setNamedRootDomain(c)}>{c}</button>
                       ))}
                     </div>
                   )}
