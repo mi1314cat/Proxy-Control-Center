@@ -66,7 +66,7 @@ class FakeSystemd:
             return 0, ""
         if op == "is-enabled":
             return (0 if self.enabled else 1), ("enabled" if self.enabled else "disabled")
-        if op == "start":
+        if op in ("start", "restart"):
             self.started = True
             return 0, ""
         if op == "stop":
@@ -115,6 +115,10 @@ class ConvergeBase(unittest.TestCase):
         os.environ.update(self._env)
         self._has_systemd = mock.patch.object(ki, "has_systemd", lambda: True)
         self._has_systemd.start()
+        from pcc import kctldist
+        self._kdist = mock.patch.object(kctldist, "dist_project",
+                                       lambda *a, **kw: [])
+        self._kdist.start()
         # ExecStart 指向的二进制要真的存在（否则会被"二进制不存在"分支提前拦下）
         self.bin = os.path.join(self.tmp, "kernel-bin")
         with open(self.bin, "w", encoding="utf-8") as fh:
@@ -122,6 +126,8 @@ class ConvergeBase(unittest.TestCase):
         os.chmod(self.bin, 0o755)
 
     def tearDown(self):
+        if getattr(self, "_kdist", None) is not None:
+            self._kdist.stop()
         self._has_systemd.stop()
         for k, v in self._saved.items():
             setattr(self.ki, k, v)
@@ -161,6 +167,18 @@ class ConvergeTests(ConvergeBase):
         self.assertTrue(fake.did("start"), "必须自己补 start")
         self.assertEqual(svc["suggestion"], "")
         self.assertIn("已安装✓", self.ki.service_summary_text(svc))
+
+    def test_restart_flag_uses_restart_instead_of_start(self):
+        """恢复过旧配置 → 必须 systemctl restart（start 对已 active 是空操作）。"""
+        self.write_unit("mihomo.service")
+        fake = FakeSystemd("ok")
+        with mock.patch.object(self.ki, "_systemctl", fake),                 mock.patch.object(self.ki, "listening_ports",
+                                  lambda unit, pid=0: list(fake.pids_ports)):
+            svc = self.ki.converge_service("mihomo", "server", restart=True)
+        self.assertTrue(svc["ok"], svc)
+        self.assertTrue(fake.did("restart"), svc["actions"])
+        self.assertFalse(fake.did("start"), "restart=True 不应再走 start")
+        self.assertIn("restart mihomo.service", svc["actions"])
 
     def test_enable_failure_is_reported_not_hidden(self):
         """② enable 失败 → enabled=False 如实回报（不许因为 start 成功就说"成功"）。"""

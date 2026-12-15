@@ -724,6 +724,29 @@ def apply(items: list[dict], *, dry_run: bool = False,
     return out
 
 
+# --------------------------------------------------------------------------- 单项目分发（安装动作调用）
+def dist_project(project: str, role: str, *,
+                 manifests_dir: str | None = None,
+                 vendor_dir: str | None = None,
+                 dry_run: bool = False) -> list[dict]:
+    """只分发**一个内核**（该角色）的 kctl.sh 与附件，返回逐项结果。
+
+    为什么要有这个入口：`install.sh` 里的 `dist` 发生在 PCC 安装当时 ——
+    内核还没装（安装根不存在）→ 全部 `skip-absent`；之后面板「一键安装」
+    只跑内核安装器，xray/mihomo/sing-box 的 kctl 各自来路不一（xray 自带，
+    mihomo/sing-box 不落，hysteria2 完全不落），于是新机稳定缺 2~3 份 kctl
+    （RN 2026-12-15 P0-1）。安装编排在每个内核装完后直接调这里补发。
+    """
+    mdir = manifests_dir or default_manifests_dir()
+    vdir = vendor_dir or default_vendor_dir()
+    items = [i for i in plan(role, mdir, vdir) if i.get("project") == project]
+    items += [i for i in plan_artifacts(role, mdir, vdir)
+              if i.get("project") == project]
+    if not items:
+        return []
+    return apply(items, dry_run=dry_run)
+
+
 # --------------------------------------------------------------------------- bootstrap
 def _exec_texts(exec_spec: dict) -> list[str]:
     """动作里所有"可能是路径"的文本：program / path / args（含条件参数）。"""

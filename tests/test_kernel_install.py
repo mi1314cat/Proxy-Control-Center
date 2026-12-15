@@ -142,8 +142,16 @@ class KernelInstallRunTests(unittest.TestCase):
         # （真正验证 enable/start/监听 的用例在 test_install_service_converge.py）
         self._nosystemd = mock.patch.object(ki, "has_systemd", lambda: False)
         self._nosystemd.start()
+        # 单元测试不往本机真实安装根（/root/catmi/*）分发 kctl：
+        # 分发行为由 test_kctldist 用临时目录单独覆盖。
+        from pcc import kctldist
+        self._kdist = mock.patch.object(kctldist, "dist_project",
+                                       lambda *a, **kw: [])
+        self._kdist.start()
 
     def tearDown(self):
+        if getattr(self, "_kdist", None) is not None:
+            self._kdist.stop()
         self._probes.stop()
         if getattr(self, "_nosystemd", None) is not None:
             self._nosystemd.stop()
@@ -184,6 +192,45 @@ class KernelInstallRunTests(unittest.TestCase):
         # 日志真的落库了（刷新页面/服务重启后还能展开）
         rows = self.db.q("SELECT line FROM task_logs WHERE task_id=?", (run_id,))
         self.assertTrue(any("installing xray" in r["line"] for r in rows), rows)
+
+    def test_distributes_kctl_and_restarts_after_restore(self):
+        """安装完后补发 kctl；恢复过旧配置 → converge 必须带 restart=True。"""
+        from pcc import kctldist, restore
+        self._script("xray", "bin/xray_install.sh", "#!/bin/bash\necho ok\n")
+        dist_calls = []
+
+        def fake_dist(project, role, **kw):
+            dist_calls.append((project, role))
+            return [{"project": project, "role": role, "name": "kctl.sh",
+                     "result": "created", "message": "ok"}]
+
+        conv_kwargs = {}
+        conv_result = {"judged": False, "ok": False, "enabled": None,
+                       "running": None, "listening": None, "actions": [],
+                       "detail": "", "suggestion": ""}
+
+        def fake_conv(kernel, role, log=None, **kw):
+            conv_kwargs.update(kw)
+            return dict(conv_result)
+
+        def fake_restore(*a, **kw):
+            return {"found": True, "restored": [
+                        "/root/catmi/xray/conf/n1.json"],
+                    "skipped": [], "nodes": 1,
+                    "out_files": 0, "flattened": [],
+                    "reason": "", "dir": "/tmp/bak",
+                    "archive": "/tmp/bak/a.tar.gz"}
+
+        with mock.patch.object(kctldist, "dist_project", fake_dist), \
+                mock.patch.object(restore, "restore_missing", fake_restore), \
+                mock.patch.object(self.ki, "converge_service", fake_conv):
+            run_id, _ = self.ki.start(self.ctx, ["xray"], "server", "tester")
+            snap = self._wait(run_id)
+        self.assertEqual(snap["state"], "succeeded", snap)
+        self.assertEqual(dist_calls, [("xray", "server")])
+        self.assertTrue(conv_kwargs.get("restart"), conv_kwargs)
+        k = snap["kernels"][0]
+        self.assertEqual(k["kctl_dist"][0]["result"], "created")
 
     def test_failure_does_not_block_other_kernels_and_summary_is_human(self):
         self._script("xray", "bin/xray_install.sh",
@@ -443,12 +490,18 @@ class KernelInstallApiTests(unittest.TestCase):
             {f"{k}.server": (lambda kk=k: _fake_report(kk, "server"))
              for k in ("xray", "mihomo", "sing-box", "hysteria2")})
         self._probes.start()
+        from pcc import kctldist
+        self._kdist = mock.patch.object(kctldist, "dist_project",
+                                       lambda *a, **kw: [])
+        self._kdist.start()
         script = os.path.join(CONFIG.local_scripts_base, "xray", "bin", "xray_install.sh")
         os.makedirs(os.path.dirname(script), exist_ok=True)
         with open(script, "w", encoding="utf-8") as fh:
             fh.write("#!/bin/bash\necho ok\n")
 
     def tearDown(self):
+        if getattr(self, "_kdist", None) is not None:
+            self._kdist.stop()
         self._probes.stop()
         if getattr(self, "_nosystemd", None) is not None:
             self._nosystemd.stop()

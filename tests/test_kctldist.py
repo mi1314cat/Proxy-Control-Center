@@ -323,6 +323,27 @@ class ApplyTests(Sandbox):
         self.assertFalse(os.path.exists(row["dest"]))
 
 
+class DistProjectTests(Sandbox):
+    def test_dist_project_only_touches_target_kernel(self):
+        """一键安装后的补发只动当前内核（kctl + hy2 面板附件）。"""
+        self.install_kernel("xray", "server")
+        self.install_kernel("mihomo", "server")
+        self.install_kernel("hysteria2", "server")
+        rows = kctldist.dist_project("hysteria2", "server",
+                                     manifests_dir=self.manifests,
+                                     vendor_dir=self.vendor)
+        names = {(r["project"], r["name"]) for r in rows if r.get("result") == "created"}
+        self.assertIn(("hysteria2", "kctl.sh"), names)
+        self.assertIn(("hysteria2", "hy2-panel-b.sh"), names)
+        self.assertFalse([n for n in names if n[0] != "hysteria2"])
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.kernels, "hysteria2", "server", "kctl.sh")))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.kernels, "mihomo", "server", "kctl.sh")))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.kernels, "xray", "server", "kctl.sh")))
+
+
 # ---------------------------------------------------------------- 4. 状态与 CLI
 class StatusTests(Sandbox):
     def test_status_covers_four_projects_both_roles(self):

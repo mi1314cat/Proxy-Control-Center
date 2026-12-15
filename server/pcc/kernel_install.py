@@ -535,7 +535,8 @@ def wait_listening(unit: str, main_pid: int = 0,
 
 def converge_service(kernel: str, role: str,
                      log: Callable[[str], None] | None = None,
-                     *, enable: bool = True, start: bool = True) -> dict:
+                     *, enable: bool = True, start: bool = True,
+                     restart: bool = False) -> dict:
     """装完之后把内核**真正**跑起来 + 开机自启，并如实回报四态。
 
     返回：
@@ -547,6 +548,9 @@ def converge_service(kernel: str, role: str,
       enabled/running/listening 全是 None，调用方按"判不了"处理而不是当成失败。
     * 任一项为 False 时 `ok=False`，`detail` 带内核原文（journal 最后几行），
       `suggestion` 给该内核最可能的下一步。
+    * `restart=True`：把「启动」换成「重启」一次 —— 用于安装器已经先启动过、
+      随后 PCC 又恢复了旧节点配置的场景（`start` 对已 active 的单元是空操作，
+      配置不会重载，RN 2026-12-15 现场 xray/mihomo 因此 0 节点在听）。
     """
     say = log or (lambda _line: None)
     out: dict = {
@@ -633,11 +637,12 @@ def converge_service(kernel: str, role: str,
             out["actions"].append("skip start（服务配置还是上游样例，启动会用内置 :443）")
             return out
     if start:
-        code, text = _systemctl("start", unit, timeout=60)
-        say(f"systemctl start {unit} → rc={code}")
-        out["actions"].append(f"start {unit}")
+        verb = "restart" if restart else "start"
+        code, text = _systemctl(verb, unit, timeout=60)
+        say(f"systemctl {verb} {unit} → rc={code}")
+        out["actions"].append(f"{verb} {unit}")
         if code != 0:
-            out["detail"] = f"systemctl start {unit} 失败：{text[-400:]}"
+            out["detail"] = f"systemctl {verb} {unit} 失败：{text[-400:]}"
     run = wait_running(unit)
     out.update(running=bool(run["ok"]), active_state=run.get("active_state", ""),
                sub_state=run.get("sub_state", ""), main_pid=int(run.get("main_pid") or 0))
@@ -706,6 +711,69 @@ def instance_state(unit: str) -> dict:
     ports = listening_ports(unit, int(info["main_pid"] or 0)) if alive else []
     return {"unit": unit, "running": alive, "ports": list(ports or []),
             "active_state": info["active_state"]}
+
+
+def hy2_node_names(paths: list[str]) -> list[str]:
+    """从恢复出来的文件路径里挑出 hy2 节点名（`/etc/hysteria/<name>.yaml`）。
+
+    `config.yaml` 是主单元用的样例/默认配置，不算「节点实例」。
+    """
+    out: set[str] = set()
+    for path in paths or ():
+        p = str(path or "")
+        if os.path.dirname(p) != "/etc/hysteria":
+            continue
+        if not p.endswith((".yaml", ".yml")):
+            continue
+        name = os.path.basename(p).rsplit(".", 1)[0]
+        if name and name != "config":
+            out.add(name)
+    return sorted(out)
+
+
+def start_instance_units(kernel: str, role: str, names: list[str] | None = None,
+                         *, log: Callable[[str], None] | None = None,
+                         include_existing: bool = False) -> list[dict]:
+    """把（恢复出来的 / 现存的）实例单元重启一次并回读状态。
+
+    HY2 是「一个节点一个 unit」：恢复出 `pcc-hy2.yaml` 只是文件回来了，
+    `hysteria-server@pcc-hy2.service` 不会自己出现 —— 必须 enable + restart。
+    2026-12-15 RN 现场：旧节点恢复成功后实例仍是 inactive（0 个节点在听）。
+    """
+    say = log or (lambda _line: None)
+    out: list[dict] = []
+    if not has_systemd():
+        return out
+    candidates = unit_candidates(kernel, role)
+    template = next((u for u in candidates
+                     if "@" in u and unit_present(u)), "")
+    if not template:
+        return out
+    prefix = template.split("@", 1)[0] + "@"
+    units: set[str] = set()
+    if include_existing:
+        units.update(instance_units(template))
+    for name in names or ():
+        if name:
+            units.add(f"{prefix}{name}.service")
+    for unit in sorted(units):
+        code, text = _systemctl("enable", unit, timeout=30)
+        enable_ok = code == 0
+        code2, text2 = _systemctl("restart", unit, timeout=60)
+        info = unit_show(unit)
+        alive = (info.get("active_state") == "active"
+                 and int(info.get("main_pid") or 0) > 0)
+        row = {"unit": unit, "enabled": enable_ok, "restarted": code2 == 0,
+               "running": alive, "active_state": info.get("active_state", ""),
+               "main_pid": int(info.get("main_pid") or 0),
+               "detail": (text if code != 0 else (text2 if code2 != 0 else ""))}
+        out.append(row)
+        say(f"实例 {unit}: enable={'ok' if enable_ok else 'fail'} "
+            f"restart={'ok' if code2 == 0 else 'fail'} "
+            f"state={row['active_state'] or 'unknown'}")
+        if not alive and row["detail"]:
+            say(f"  原文：{row['detail'][-400:]}")
+    return out
 
 
 def service_summary_text(svc: dict) -> str:
@@ -1169,6 +1237,29 @@ class InstallRun:
                      stream="meta")
         return True
 
+    def _distribute_kctl(self, kernel: str) -> list[dict]:
+        """把 vendor/kctl/<kernel>/kctl.sh（+ 附件）补发到安装根。
+
+        安装脚本不落 kctl 的内核（mihomo/sing-box/hysteria2）以前只能靠
+        ``proxyctl kctl dist`` 或 PCC 重装时那一次分发；而 PCC 安装当时内核
+        还没装 → skip-absent。装在「一键安装」完成后补这一步（RN 2026-12-15 P0-1）。
+        """
+        try:
+            from . import kctldist
+            rows = kctldist.dist_project(kernel, self.role)
+        except Exception as e:  # noqa: BLE001 - kctl 是可选通道，不能拖垮安装
+            self.add_log(kernel, f"kctl 分发异常：{type(e).__name__}: {e}",
+                         stream="stderr")
+            return []
+        for r in rows:
+            name = str(r.get("name") or "kctl.sh")
+            result = str(r.get("result") or "")
+            msg = str(r.get("message") or "")
+            self.add_log(kernel, f"kctl 分发：{name} → {result}"
+                                 + (f"（{msg}）" if msg else ""),
+                         stream="stderr" if result == "failed" else "meta")
+        return rows
+
     def _run_kernel(self, kernel: str) -> None:
         item = self.kernels[kernel]
         t0 = time.time()
@@ -1222,6 +1313,10 @@ class InstallRun:
                 return
             # 脚本树：kctl 的安装根判据要它（见 SCRIPT_TREES 的注释）
             self._stage_script_tree(kernel, item)
+            # ---- kctl.sh / 附件（hy2 面板）补发：安装器不保证落这些文件
+            dist = self._distribute_kctl(kernel)
+            with self.lock:
+                self.kernels[kernel]["kctl_dist"] = dist
             # 校验：让 PCC 自己的只读探测确认"装上了"
             self.set_state(kernel, progress=95, message="校验安装结果")
             probe_key = RECIPES.get((kernel, self.role), {}).get("probe")
@@ -1286,12 +1381,27 @@ class InstallRun:
             except Exception as e:  # noqa: BLE001
                 self.add_log(kernel, f"节点配置恢复失败（不影响安装）："
                                      f"{type(e).__name__}: {e}", stream="stderr")
+            # ---- 恢复出来的 HY2 实例：enable + restart 一次（文件回来不等于节点在听）
+            if kernel == "hysteria2" and self.role == "server":
+                inst_names = hy2_node_names(restore_res.get("restored") or [])
+                try:
+                    inst_rows = start_instance_units(
+                        kernel, self.role, inst_names,
+                        log=self._make_logger(kernel), include_existing=True)
+                    with self.lock:
+                        self.kernels[kernel]["instances"] = inst_rows
+                except Exception as e:  # noqa: BLE001
+                    self.add_log(kernel, f"HY2 节点实例重启失败："
+                                         f"{type(e).__name__}: {e}", stream="stderr")
             # ---- 服务收敛：补 enable / start，轮询 active+MainPID+监听。
             # 这一步是"装了但没跑/没自启"的修复点：四个内核的安装器行为不一致
             # （sing-box 只 enable 不 start；HY2 官方安装器 enable/start 都不做），
             # 只看脚本退出码 + installed 会把它们报成"安装成功"。
             self.set_state(kernel, progress=97, message="收敛服务（开机自启 + 启动）")
-            svc = converge_service(kernel, self.role, self._make_logger(kernel))
+            # 恢复过旧配置 → 必须 restart（installer 先启动过，start 是空操作）
+            svc = converge_service(
+                kernel, self.role, self._make_logger(kernel),
+                restart=bool(restore_res.get("restored")))
             with self.lock:
                 self.kernels[kernel]["service"] = svc
             detail = service_summary_text(svc)

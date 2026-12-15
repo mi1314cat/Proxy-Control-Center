@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
 
@@ -99,12 +100,71 @@ def _safe_join(base: str, rel: str) -> str:
     return target
 
 
+def _member_name(name: str) -> str:
+    """归档成员的规范相对路径；绝对路径 / `..` 越界一律拒绝。"""
+    text = str(name or "").replace("\\", "/")
+    if text.startswith("/"):
+        raise ValueError(f"归档里出现绝对路径：{name!r}")
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"归档路径越界（含 ..）：{name!r}")
+    return "/".join(parts)
+
+
 def _extract(archive: str, dest: str) -> None:
+    """解包到临时目录：**允许绝对符号链接**（证书软链），其它安全边界不放松。
+
+    为什么不用 `filter="data"`（RN 2026-12-15 P0-2）：
+    hy2 的 `/etc/hysteria/cert-*.crt` 是指向 `/home/web/certs/*` 的**绝对软链**，
+    `data_filter` 对「symlink 目标是绝对路径」直接抛 `AbsoluteLinkError`，整包
+    解不开 → 3 个旧 hy2 节点全丢。软链本身不会写文件；真正的风险是「后续成员
+    沿着这个软链写到归档外」，所以这里做的是：
+      * 成员名只收相对路径，拒绝绝对路径与 `..`；
+      * 拒绝设备文件 / FIFO 等特殊类型；
+      * 硬链接目标必须是归档内的相对路径；
+      * 不允许任何成员的路径穿过另一个 symlink 成员；
+      * 清掉 setuid/setgid/sticky 位，属主统一成 root。
+    满足这些后，绝对 symlink 目标只是「链接指向哪」，不会造成解包写越界。
+    """
     with tarfile.open(archive, "r:gz") as tf:
+        members: list[tarfile.TarInfo] = []
+        symlinks: set[str] = set()
+        for raw in tf.getmembers():
+            norm = _member_name(raw.name)
+            if not norm:
+                continue
+            raw.name = norm
+            if raw.issym():
+                if not raw.linkname:
+                    raise ValueError(f"符号链接没有目标：{norm}")
+                symlinks.add(norm)
+            elif raw.islnk():
+                raw.linkname = _member_name(raw.linkname)   # 硬链接只能是归档内相对路径
+            elif not (raw.isdir() or raw.isfile()):
+                raise ValueError(f"拒绝特殊归档成员类型：{norm}")
+            raw.mode &= ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+            raw.uid = raw.gid = 0
+            raw.uname = raw.gname = ""
+            members.append(raw)
+        # 硬链接/普通文件都不能落到 symlink 成员下面（防「解包写穿软链」）
+        for m in members:
+            bits = m.name.split("/")
+            for i in range(1, len(bits)):
+                if "/".join(bits[:i]) in symlinks:
+                    raise ValueError(f"归档成员路径穿过符号链接：{m.name}")
         try:
-            tf.extractall(dest, filter="data")   # py>=3.12 的默认安全过滤
+            # 成员已经逐条校验过；这里用 fully_trusted 只是让它接受绝对 symlink。
+            tf.extractall(dest, members=members, filter="fully_trusted")
         except TypeError:                         # py<3.12 没有 filter 参数
-            tf.extractall(dest)
+            tf.extractall(dest, members=members)
+
+
+def _copy_entry(src: str, dst: str) -> None:
+    """拷贝一个归档条目：符号链接原样重建，普通文件才 copy2（不跟随软链）。"""
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst)
 
 
 def _is_node_file(name: str) -> bool:
@@ -114,12 +174,12 @@ def _is_node_file(name: str) -> bool:
 def _restore_file(src: str, dst: str, restored: list[str],
                   skipped: list[dict], nodes: int) -> tuple[list[str], list[dict], int]:
     """单文件项：目标已存在就不覆盖；不存在才补一份。"""
-    if os.path.exists(dst):
+    if os.path.lexists(dst):
         skipped.append({"path": dst, "why": "已存在（不覆盖新装文件）"})
         return restored, skipped, nodes
     try:
         os.makedirs(os.path.dirname(dst) or ".", mode=0o755, exist_ok=True)
-        shutil.copy2(src, dst)
+        _copy_entry(src, dst)
     except OSError as e:  # noqa: BLE001
         skipped.append({"path": dst, "why": f"拷贝失败：{e}"})
         return restored, skipped, nodes
@@ -141,7 +201,7 @@ def _restore_tree(src: str, dst: str) -> tuple[list[str], list[dict], int]:
         return _restore_file(src, dst, restored, skipped, nodes)
     if not os.path.exists(dst):
         try:
-            shutil.copytree(src, dst)
+            shutil.copytree(src, dst, symlinks=True)
         except OSError as e:  # noqa: BLE001
             skipped.append({"path": dst, "why": f"拷贝失败：{e}"})
             return restored, skipped, nodes
@@ -166,11 +226,11 @@ def _restore_tree(src: str, dst: str) -> tuple[list[str], list[dict], int]:
         for f in files:
             s = os.path.join(dirpath, f)
             d = os.path.join(target_dir, f)
-            if os.path.exists(d):
+            if os.path.lexists(d):
                 skipped.append({"path": d, "why": "已存在（不覆盖新装文件）"})
                 continue
             try:
-                shutil.copy2(s, d)
+                _copy_entry(s, d)
             except OSError as e:  # noqa: BLE001
                 skipped.append({"path": d, "why": f"拷贝失败：{e}"})
                 continue
@@ -248,7 +308,7 @@ def _restore_out(src: str, dst: str) -> tuple[list[str], list[dict], list[dict],
             except OSError as e:  # noqa: BLE001
                 skipped.append({"path": d, "why": f"建目录失败：{e}"})
                 continue
-            if os.path.exists(d):
+            if os.path.lexists(d):
                 if d not in written:
                     # 目标里原本就有（新装自己写的产物/上一次恢复）→ 不覆盖
                     skipped.append({"path": d, "why": "已存在（不覆盖新装文件）"})
@@ -266,7 +326,7 @@ def _restore_out(src: str, dst: str) -> tuple[list[str], list[dict], list[dict],
                 if not keep_new:
                     continue
             try:
-                shutil.copy2(s, d)
+                _copy_entry(s, d)
             except OSError as e:  # noqa: BLE001
                 skipped.append({"path": d, "why": f"拷贝失败：{e}"})
                 continue
