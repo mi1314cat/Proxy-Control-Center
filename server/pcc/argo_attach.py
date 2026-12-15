@@ -192,19 +192,53 @@ def _find_enh(res: dict) -> str:
     return ""
 
 
+def _fallback_present(value) -> str:
+    """回落字段是否真的配了内容。
+
+    xray 的创建回执里 `fallbacks` 是一个统计对象
+    `{"source":null,"requested":0,"applied":0,"entries":[]}`，`effective.fallbacks`
+    是数字 0；它们都表示"没配回落"，不能因为对象非空就判成有回落
+    （2026-12-15 RN 真机：ENC 预置 5 建好后 attach 被误判 ENC+回落）。
+    """
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return "" if value == 0 else str(value)
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple, set)):
+        parts = [_fallback_present(v) for v in value]
+        return ",".join(p for p in parts if p)
+    if isinstance(value, dict):
+        if "entries" in value or "requested" in value or "applied" in value:
+            parts = []
+            for k in ("entries", "requested", "applied"):
+                got = _fallback_present(value.get(k))
+                if got:
+                    parts.append(got)
+            return ",".join(parts)
+        for k in ("dest", "dest_port", "path", "name", "alpn", "server_names"):
+            got = _fallback_present(value.get(k))
+            if got:
+                return got
+        return ""
+    return _text(value)
+
+
 def _find_fallbacks(res: dict, params: dict | None) -> str:
     """从创建回执 / 本次参数里取"配了回落没有"。
 
     xray 有两条通道，语义等价：`fallbacks`（数组）与 `fallback_dest`（单条老字段，
-    等价于数组末尾一条 `{dest, xver:0}`）。任何一条非空就算"配了回落"——
-    ENC 与它互斥，所以这里宁严不宽。
+    等价于数组末尾一条 `{dest, xver:0}`）。任何一条真有内容才算"配了回落"——
+    ENC 与它互斥；但创建回执里的空统计对象 / 0 必须视为"没有"。
     """
     for src in (res, res.get("effective"), params or {}):
         if not isinstance(src, dict):
             continue
         for name in ("fallbacks", "fallback_dest", "fallback_port"):
-            if not _blank(src.get(name)):
-                return _text(src.get(name))
+            got = _fallback_present(src.get(name))
+            if got:
+                return got
     return ""
 
 

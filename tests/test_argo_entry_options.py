@@ -81,7 +81,7 @@ XRAY_VLESS = {
         {"name": "domain", "label": "域名 / SNI", "type": "domain", "default": "",
          "group": "security"},
         {"name": "tier", "label": "接入方式", "type": "enum", "default": "cdn",
-         "group": "basic", "values": ["cdn", "nginx"]},
+         "group": "basic", "values": ["cdn", "nginx", "loopback"]},
     ],
     "meta": {"schema": 1},
 }
@@ -268,7 +268,7 @@ class EntryOptionsTests(unittest.TestCase):
         self.assertEqual(p["transports"], ["ws", "httpupgrade", "xhttp"])
         self.assertTrue(p["port"])
         self.assertTrue(p["domain"])
-        self.assertEqual(p["tier"], "cdn")
+        self.assertEqual(p["tier"], "loopback")
         for o in p["options"]:
             self.assertEqual(set(o), {"label", "transport", "security", "enc",
                                       "fallback", "params"})

@@ -258,6 +258,27 @@ class JudgeWhitelistTests(unittest.TestCase):
         self.assertFalse(verdict["enc"])
         self.assertTrue(verdict["fallbacks"])
 
+    def test_empty_fallback_receipt_is_not_configured(self):
+        """创建回执里的空 fallbacks 统计对象/0 不能被当成"配了回落"。"""
+        res = {
+            "protocol": "vless", "transport": "xhttp", "security": "tls",
+            "enh": "mlkem,ech", "decryption": "mlkem768x25519plus.native.600s.x",
+            "fallbacks": {"source": None, "requested": 0, "applied": 0,
+                          "entries": [], "dropped": None},
+            "effective": {"fallbacks": 0, "enh": "mlkem,ech"},
+            "fallback": {"dest": "", "name": "", "alpn": "", "path": "",
+                         "xver": 0, "applied": False},
+        }
+        self.assertEqual(argo_attach._find_fallbacks(res, {"preset": "5"}), "")
+        self.assertTrue(argo_attach.judge(
+            "xray", "vless", transport="xhttp", security="tls",
+            enh="mlkem,ech", decryption="mlkem768x25519plus.native.600s.x")["eligible"])
+        res["fallbacks"]["entries"] = [{"dest": 18080, "xver": 0}]
+        self.assertTrue(argo_attach._find_fallbacks(res, {"preset": "5"}))
+        res["fallbacks"]["entries"] = []
+        res["fallbacks"]["requested"] = 1
+        self.assertTrue(argo_attach._find_fallbacks(res, {"preset": "5"}))
+
     def test_unknown_project_rejected(self):
         self.assertRejected("nginx", "vless", transport="ws", security="tls")
 
