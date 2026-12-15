@@ -139,8 +139,9 @@ class Hy2SampleConfigContractTests(unittest.TestCase):
         self.assertIn("hy2_sample_config_reason", src)
         self.assertIn("skipped_start", src)
         # 判定必须发生在 systemctl start 之前
+        # 启动调用传的是动词（start/restart 取决于是否刚从旧配置恢复）
         self.assertLess(src.index("hy2_sample_config_reason"),
-                        src.index('_systemctl("start"'))
+                        src.index("_systemctl(verb, unit, timeout=60)"))
 
 
 if __name__ == "__main__":
