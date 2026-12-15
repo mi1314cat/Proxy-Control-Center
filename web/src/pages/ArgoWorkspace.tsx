@@ -454,7 +454,9 @@ export default function ArgoWorkspace() {
       if (namedHostnameAuto) { setNamedHostname(''); setNamedHostnameAuto(false) }
       return
     }
-    if (!namedHostname.trim() || namedHostnameAuto) {
+    const curHost = namedHostname.trim().toLowerCase()
+    const rootLower = root.toLowerCase()
+    if (!curHost || namedHostnameAuto || !curHost.endsWith(`.${rootLower}`)) {
       const name = (namedName.trim() || nextNamedName).replace(/[^A-Za-z0-9._-]/g, '') || 'tunnel'
       setNamedHostname(`${name}.${root}`)
       setNamedHostnameAuto(true)

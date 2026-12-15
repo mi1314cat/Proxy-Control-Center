@@ -348,6 +348,7 @@ class NamedTunnelFlowTests(unittest.TestCase):
         self.assertIn("const [namedHostnameAuto, setNamedHostnameAuto] = useState(false)", self.page)
         self.assertIn("if (!namedRootTouched || namedHostnameTouched) return", self.page)
         self.assertIn("setNamedHostname(`${name}.${root}`)", self.page)
+        self.assertIn("!curHost.endsWith(`.${rootLower}`)", self.page)
         self.assertIn("输入根域名会自动给出默认 hostname（隧道名.根域名），可改。", self.page)
         self.assertIn("setNamedHostnameTouched(true)", self.page)
 
