@@ -345,6 +345,8 @@ export default function ArgoWorkspace() {
   const [namedRootDomain, setNamedRootDomain] = useState('')
   const [namedHostname, setNamedHostname] = useState('')
   const [namedHostnameTouched, setNamedHostnameTouched] = useState(false)
+  const [namedRootTouched, setNamedRootTouched] = useState(false)
+  const [namedHostnameAuto, setNamedHostnameAuto] = useState(false)
   const [namedPort, setNamedPort] = useState('')
   const [namedPortTouched, setNamedPortTouched] = useState(false)
   const [namedOverwriteDns, setNamedOverwriteDns] = useState(false)
@@ -443,19 +445,22 @@ export default function ArgoWorkspace() {
     if (memoryHost) setNamedHostname((cur) => (cur.trim() ? cur : memoryHost))
   }, [memoryHost])
 
-  /* 输入根域名后自动给出一个默认 hostname：<隧道名>.<根域名>（可改）。
-     用户手动改过 hostname 后不再自动覆盖；已有同根域名的 hostname 保留。 */
+  /* 用户输入/选择根域名后自动给出一个默认 hostname：<隧道名>.<根域名>（可改）。
+     只在用户动过根域名、且没手改 hostname 时生效；已有记忆/候选 hostname 保留。 */
   useEffect(() => {
-    if (namedHostnameTouched) return
+    if (!namedRootTouched || namedHostnameTouched) return
     const root = namedRootDomain.trim().replace(/^\.+|\.+$/g, '')
-    if (!root) return
-    const name = (namedName.trim() || nextNamedName).replace(/[^A-Za-z0-9._-]/g, '') || 'tunnel'
-    setNamedHostname((cur) => {
-      const curTrim = cur.trim()
-      if (!curTrim || curTrim.endsWith(`.${root}`)) return `${name}.${root}`
-      return cur
-    })
-  }, [namedRootDomain, namedName, namedHostnameTouched, nextNamedName])
+    if (!root) {
+      if (namedHostnameAuto) { setNamedHostname(''); setNamedHostnameAuto(false) }
+      return
+    }
+    if (!namedHostname.trim() || namedHostnameAuto) {
+      const name = (namedName.trim() || nextNamedName).replace(/[^A-Za-z0-9._-]/g, '') || 'tunnel'
+      setNamedHostname(`${name}.${root}`)
+      setNamedHostnameAuto(true)
+    }
+  }, [namedRootDomain, namedName, namedRootTouched, namedHostnameTouched,
+      namedHostnameAuto, namedHostname, nextNamedName])
 
   const hostnameCandidates = useMemo(() => {
     const out: string[] = []
@@ -992,14 +997,18 @@ export default function ArgoWorkspace() {
                 <div className="min-w-0">
                   <div className="mb-1 text-[11.5px] font-medium text-muted">根域名</div>
                   <input className="input" placeholder="例如 example.com" value={namedRootDomain}
-                    onChange={(e) => { setNamedRootDomain(e.target.value); setNamedErr('') }} />
+                    onChange={(e) => {
+                      setNamedRootDomain(e.target.value)
+                      setNamedRootTouched(true)
+                      setNamedErr('')
+                    }} />
                   {rootCandidates.length > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-faint">
                       <span>候选：</span>
                       {rootCandidates.map((c) => (
                         <button type="button" key={c}
                           className="btn-ghost btn-sm rounded-md px-1.5 py-0.5 text-[11px] font-mono"
-                          onClick={() => setNamedRootDomain(c)}>{c}</button>
+                          onClick={() => { setNamedRootDomain(c); setNamedRootTouched(true) }}>{c}</button>
                       ))}
                     </div>
                   )}
@@ -1010,6 +1019,7 @@ export default function ArgoWorkspace() {
                     onChange={(e) => {
                       setNamedHostname(e.target.value)
                       setNamedHostnameTouched(true)
+                      setNamedHostnameAuto(false)
                       setNamedErr('')
                     }} />
                   {hostnameCandidates.length > 0 && (
@@ -1018,7 +1028,7 @@ export default function ArgoWorkspace() {
                       {hostnameCandidates.map((h) => (
                         <button type="button" key={h}
                           className="btn-ghost btn-sm rounded-md px-1.5 py-0.5 text-[11px] font-mono"
-                          onClick={() => { setNamedHostname(h); setNamedHostnameTouched(true) }}>{h}</button>
+                          onClick={() => { setNamedHostname(h); setNamedHostnameTouched(true); setNamedHostnameAuto(false) }}>{h}</button>
                       ))}
                     </div>
                   )}
