@@ -896,6 +896,17 @@ def check_kctl_root(kernel: str, role: str) -> dict:
     meta = doc.get("meta") or {}
     root = str(meta.get("root") or "")
     out["root"] = root
+    # xray / mihomo 的 kctl `version` 不回报 root/root_valid（只有 PCC 会为
+    # hy2/sing-box 注入，见 kernelcli.call 的 kctlroot 分支）。这两个内核的
+    # kctl.sh 就在 expected 里且 `version` 成功 —— 这已经证明它可用；不能拿
+    # "缺 root 字段"当成"找不到根"，否则一键安装会被误标 degraded
+    # （RN 2026-12-15 P0-1 补发 kctl 后现场：xray/mihomo 全部节点在听，却被
+    # 这条警告判成"有警告"）。
+    if "root" not in meta and "root_valid" not in meta:
+        out["ok"] = True
+        out["reason"] = (f"kctl version 未回报 root（该内核不提供根探测）；"
+                         f"kctl 在安装根内且 version 成功，按可用处理")
+        return out
     if meta.get("root_valid") is False or not root:
         out["ok"] = False
         out["reason"] = (f"安装了但 kctl 找不到根（期望 {expected}）："

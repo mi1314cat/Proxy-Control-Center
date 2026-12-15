@@ -527,6 +527,22 @@ class KctlRootTests(_KernelSideTest):
         self.assertTrue(ki.share_unit_touched({"present": False, "mtime": 0, "size": 0})
                         in (True, False))   # 宿主机没有该单元时也不该抛错
 
+    def test_version_without_root_fields_is_accepted(self):
+        """xray/mihomo 的 kctl version 不回报 root —— 不能因此判成"找不到根"。"""
+        from pcc import kernel_install as ki
+        root = os.path.join(self.tmp, "xray-root")
+        os.makedirs(root, exist_ok=True)
+        self.make_kctl("xray", root, {"server.node.remove": {"supported": True}},
+                       FAKE_ROOT=root)
+        self.setenv(FAKE_VER_DOC=json.dumps({
+            "ok": True, "code": "OK", "message": "", "data": {"version": "1.0"},
+            "meta": {"schema": 1}}))
+        with mock.patch.dict(ki.INSTALL_ROOTS, {("xray", "server"): root}):
+            res = ki.check_kctl_root("xray", "server")
+        self.assertTrue(res["checked"])
+        self.assertTrue(res["ok"], res)
+        self.assertIn("未回报 root", res["reason"])
+
     def test_install_root_check_ok(self):
         from pcc import kernel_install as ki
         root = os.path.join(self.tmp, "xray-root")
