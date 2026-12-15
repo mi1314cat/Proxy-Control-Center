@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-15T10:38:24Z",
+  "generated_at": "2026-12-15T12:53:28Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -74,10 +74,10 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "c5553af039f33eddb9b9a5d33208f12d14f57646",
-      "commit_short": "c5553af",
-      "commit_date": "2026-12-15T18:38:15+08:00",
-      "commit_subject": "fix(login): 服务进程没有 HOME 时不再 unbound；面板端口措辞改为回源",
+      "commit": "90b1670032120f3afb5d49df625fbb245773b194",
+      "commit_short": "90b1670",
+      "commit_date": "2026-12-15T20:53:20+08:00",
+      "commit_subject": "fix(named): 模板实例 argo-tunnel@<name>.service 不再被误判「单元未落地」",
       "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
       "files": [
         {
@@ -92,8 +92,8 @@
         },
         {
           "path": "lib/common.sh",
-          "bytes": 15933,
-          "sha256": "f405ee9fd935c38c5dcffd5cfa5745972fc0aa6ba838adaaca56de09f6a053e8"
+          "bytes": 16487,
+          "sha256": "581e8d7f842735afecc720a3e49254f0b3efb98729cbc33145e9b7bf89529a61"
         },
         {
           "path": "lib/domain.sh",

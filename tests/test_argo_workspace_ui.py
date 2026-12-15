@@ -341,6 +341,14 @@ class NamedTunnelFlowTests(unittest.TestCase):
         self.assertIn("if (!namedNameTouched) setNamedName(nextNamedName)", self.page)
         self.assertIn("setNamedNameTouched(true)", self.page)
 
+    def test_root_domain_suggests_default_hostname(self):
+        """用户只输入根域名时，hostname 自动给一个默认值（隧道名.根域名），可改。"""
+        self.assertIn("const [namedHostnameTouched, setNamedHostnameTouched] = useState(false)", self.page)
+        self.assertIn("if (namedHostnameTouched) return", self.page)
+        self.assertIn("curTrim.endsWith(`.${root}`)", self.page)
+        self.assertIn("输入根域名会自动给出默认 hostname（隧道名.根域名），可改。", self.page)
+        self.assertIn("setNamedHostnameTouched(true)", self.page)
+
 
 class ActionRunnerTests(unittest.TestCase):
     """`advanced` 折叠 + `show_if` 联动 + 默认值提交（契约 §1.4）。"""

@@ -344,6 +344,7 @@ export default function ArgoWorkspace() {
   const [namedNameTouched, setNamedNameTouched] = useState(false)
   const [namedRootDomain, setNamedRootDomain] = useState('')
   const [namedHostname, setNamedHostname] = useState('')
+  const [namedHostnameTouched, setNamedHostnameTouched] = useState(false)
   const [namedPort, setNamedPort] = useState('')
   const [namedPortTouched, setNamedPortTouched] = useState(false)
   const [namedOverwriteDns, setNamedOverwriteDns] = useState(false)
@@ -441,6 +442,20 @@ export default function ArgoWorkspace() {
   useEffect(() => {
     if (memoryHost) setNamedHostname((cur) => (cur.trim() ? cur : memoryHost))
   }, [memoryHost])
+
+  /* 输入根域名后自动给出一个默认 hostname：<隧道名>.<根域名>（可改）。
+     用户手动改过 hostname 后不再自动覆盖；已有同根域名的 hostname 保留。 */
+  useEffect(() => {
+    if (namedHostnameTouched) return
+    const root = namedRootDomain.trim().replace(/^\.+|\.+$/g, '')
+    if (!root) return
+    const name = (namedName.trim() || nextNamedName).replace(/[^A-Za-z0-9._-]/g, '') || 'tunnel'
+    setNamedHostname((cur) => {
+      const curTrim = cur.trim()
+      if (!curTrim || curTrim.endsWith(`.${root}`)) return `${name}.${root}`
+      return cur
+    })
+  }, [namedRootDomain, namedName, namedHostnameTouched, nextNamedName])
 
   const hostnameCandidates = useMemo(() => {
     const out: string[] = []
@@ -992,17 +1007,24 @@ export default function ArgoWorkspace() {
                 <div className="min-w-0">
                   <div className="mb-1 text-[11.5px] font-medium text-muted">hostname <span className="text-danger">*</span></div>
                   <input className="input" placeholder="例如 app.example.com" value={namedHostname}
-                    onChange={(e) => { setNamedHostname(e.target.value); setNamedErr('') }} />
+                    onChange={(e) => {
+                      setNamedHostname(e.target.value)
+                      setNamedHostnameTouched(true)
+                      setNamedErr('')
+                    }} />
                   {hostnameCandidates.length > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-faint">
                       <span>候选：</span>
                       {hostnameCandidates.map((h) => (
                         <button type="button" key={h}
                           className="btn-ghost btn-sm rounded-md px-1.5 py-0.5 text-[11px] font-mono"
-                          onClick={() => setNamedHostname(h)}>{h}</button>
+                          onClick={() => { setNamedHostname(h); setNamedHostnameTouched(true) }}>{h}</button>
                       ))}
                     </div>
                   )}
+                  <div className="mt-1 text-[11px] text-faint">
+                    输入根域名会自动给出默认 hostname（隧道名.根域名），可改。
+                  </div>
                 </div>
                 <div className="min-w-0">
                   <div className="mb-1 text-[11.5px] font-medium text-muted">名称 <span className="text-danger">*</span></div>
