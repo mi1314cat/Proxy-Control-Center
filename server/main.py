@@ -73,18 +73,10 @@ def build() -> Ctx:
     except Exception as e:  # noqa: BLE001
         print(f"[pcc] host normalize failed: {e}", flush=True)
     print(f"[pcc] role={current_role} base_path={CONFIG.mount_path or '/'}", flush=True)
-    # 伪装页：单例静态服务，只在服务端存在。默认不拉起；上次是开着的（且已有页面）
-    # 才自动恢复 —— 否则 PCC 重启会让已经指向 127.0.0.1:18080 的域名变成 502，
-    # 那比"不回落"更显眼。失败只警告，不拖垮服务启动。
-    if current_role == "server":
-        try:
-            booted = landing.boot(db)
-            if booted.get("started"):
-                print(f"[pcc] landing started on {booted.get('bind')}", flush=True)
-            elif booted.get("reason"):
-                print(f"[pcc] landing not started: {booted['reason']}", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"[pcc] landing boot skipped: {e}", flush=True)
+    # 伪装页自动恢复交给 serve 路径的 `_maybe_autostart_landing`（后台线程、
+    # wait_s=60）。这里不再先同步 start()：旧实现用默认 3s 等端口，systemd
+    # 重启时旧进程还没放掉 18080 就会先回退到 18081；等后台线程再启动时
+    # `_srv` 已在跑，autostart 直接 already_running，端口永久错位 → Argo 502。
     return ctx
 
 

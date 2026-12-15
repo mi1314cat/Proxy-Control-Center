@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-15T12:53:28Z",
+  "generated_at": "2026-12-15T16:17:07Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -74,10 +74,10 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "90b1670032120f3afb5d49df625fbb245773b194",
-      "commit_short": "90b1670",
-      "commit_date": "2026-12-15T20:53:20+08:00",
-      "commit_subject": "fix(named): 模板实例 argo-tunnel@<name>.service 不再被误判「单元未落地」",
+      "commit": "fec22a4e6256ef131cd3a9c954b44053e296d2e5",
+      "commit_short": "fec22a4",
+      "commit_date": "2026-12-16T00:14:01+08:00",
+      "commit_subject": "fix(health): 探测恢复后清掉旧的 last_error",
       "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
       "files": [
         {
@@ -137,8 +137,8 @@
         },
         {
           "path": "lib/tunnel.sh",
-          "bytes": 39406,
-          "sha256": "b5afa918d80aa0d6a5aaf14ef7d9d85c54bf497886114af7713eb7345cb3c6aa"
+          "bytes": 39645,
+          "sha256": "a6f392817d59e4ec486df4259617e3ba8555bfa94f70a1a33730b2f4fb325c26"
         },
         {
           "path": "lib/tunnels.sh",
