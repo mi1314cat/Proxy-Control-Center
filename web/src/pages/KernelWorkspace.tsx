@@ -1392,7 +1392,7 @@ export default function KernelWorkspace() {
                 只有「添加节点」传它；「一键部署 → 自定义」保持原样。 */}
             <NodeSchemaForm project={projectId} proto={nodeProto} schema={nodeSchema}
               autoFirstPreset
-              onCreated={() => { void load() }} />
+              onCreated={() => { void reloadNodes() }} />
             {/* 内核没给节点名字段 → 名字由内核自动生成。PCC 不编一个假默认名。 */}
             {!nodeNameField && (
               <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11px] leading-relaxed text-muted"

@@ -111,6 +111,11 @@ class NodeShareDialogSourceTests(unittest.TestCase):
         # 旧本地表只作兼容兜底
         self.assertIn("legacyToLive", self.sharing)
 
+    def test_create_callback_refreshes_nodes_without_unmounting_receipt(self):
+        """创建回执必须留在页面上：onCreated 只 reloadNodes，不能整页 load() 卸载表单。"""
+        self.assertIn("onCreated={() => { void reloadNodes() }}", self.workspace)
+        self.assertNotIn("onCreated={() => { void load() }}", self.workspace)
+
     def test_node_client_config_filters_to_native_and_mihomo(self):
         self.assertIn("visibleFormats(config?.project, config?.formats)", self.client)
         self.assertIn("formatLabel(config.project, f)", self.client)
