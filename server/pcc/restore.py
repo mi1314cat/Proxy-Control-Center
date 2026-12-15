@@ -160,11 +160,36 @@ def _extract(archive: str, dest: str) -> None:
 
 
 def _copy_entry(src: str, dst: str) -> None:
-    """拷贝一个归档条目：符号链接原样重建，普通文件才 copy2（不跟随软链）。"""
+    """拷贝一个归档条目：符号链接原样重建，普通文件才 copy2（不跟随软链）。
+
+    同时**保留属主**（best-effort）：hy2 的 `server-tokyo.key` 在备份里是
+    `root:hysteria 0640`，服务以 `User=hysteria` 运行；只 copy2 会变成
+    root:root 0640，节点起来就 FATAL permission denied（RN 2026-12-15 现场）。
+    """
+    st = os.lstat(src)
     if os.path.islink(src):
         os.symlink(os.readlink(src), dst)
+        try:
+            os.lchown(dst, st.st_uid, st.st_gid)
+        except OSError:
+            pass
     else:
         shutil.copy2(src, dst)
+        try:
+            os.chown(dst, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+
+
+def _copy_regular(src: str, dst: str, *, follow_symlinks: bool = True) -> str:
+    """copytree 的 copy_function：copy2 + 保留属主（best-effort）。"""
+    st = os.stat(src, follow_symlinks=follow_symlinks)
+    out = shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+    try:
+        os.chown(out, st.st_uid, st.st_gid, follow_symlinks=follow_symlinks)
+    except OSError:
+        pass
+    return out
 
 
 def _is_node_file(name: str) -> bool:
@@ -201,7 +226,8 @@ def _restore_tree(src: str, dst: str) -> tuple[list[str], list[dict], int]:
         return _restore_file(src, dst, restored, skipped, nodes)
     if not os.path.exists(dst):
         try:
-            shutil.copytree(src, dst, symlinks=True)
+            shutil.copytree(src, dst, symlinks=True,
+                            copy_function=_copy_regular)
         except OSError as e:  # noqa: BLE001
             skipped.append({"path": dst, "why": f"拷贝失败：{e}"})
             return restored, skipped, nodes

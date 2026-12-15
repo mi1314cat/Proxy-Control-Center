@@ -101,6 +101,24 @@ class RestoreTreeSymlinkTests(unittest.TestCase):
                          "/home/web/certs/x.crt")
         self.assertEqual(nodes, 1)
 
+    @unittest.skipUnless(os.geteuid() == 0, "需要 root 才能验证属主保留")
+    def test_restore_tree_preserves_owner(self):
+        """hy2 的 key 是 root:hysteria 0640 —— 不保留属主服务起不来。"""
+        from pcc import restore
+        tmp = tempfile.mkdtemp(prefix="pcc-restore-owner-")
+        src = os.path.join(tmp, "src")
+        dst = os.path.join(tmp, "dst")
+        os.makedirs(src)
+        key = os.path.join(src, "server-tokyo.key")
+        with open(key, "w") as fh:
+            fh.write("KEY")
+        os.chown(key, 12345, 12345)
+        os.chmod(key, 0o640)
+        restore._restore_tree(src, dst)
+        st = os.stat(os.path.join(dst, "server-tokyo.key"))
+        self.assertEqual((st.st_uid, st.st_gid), (12345, 12345))
+        self.assertEqual(st.st_mode & 0o777, 0o640)
+
 
 if __name__ == "__main__":
     unittest.main()
