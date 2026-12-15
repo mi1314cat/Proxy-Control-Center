@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import secrets
 
-from . import argo_attach, kernel_install as ki, kernelcli, node_run, node_schema, \
+from . import argo_attach, inventory, kernel_install as ki, kernelcli, node_run, node_schema, \
     role as role_mod
 from .context import Ctx
 from .util import ApiError, bad_request
@@ -368,6 +368,18 @@ def register(router, ctx: Ctx) -> None:
                     f"登记 landing 反代时出错（{type(e).__name__}）；节点已创建"}
             res["argo"]["ready"] = bool(res["argo"].get("ok")
                                         and res["argo"]["landing"].get("ok"))
+        # 节点已写进内核，但 DB 台账是快照：立刻重扫本机，否则刚建的节点
+        # 在「节点」列表里看不到（用户会以为没建成；RN 2026-12-15 复现）。
+        try:
+            host = (ctx.db.q1("SELECT * FROM hosts WHERE kind='local' LIMIT 1")
+                    or ctx.db.q1("SELECT * FROM hosts LIMIT 1"))
+            if host is not None:
+                res["rescan"] = inventory.scan_host(ctx, dict(host)) or {}
+            else:
+                res["rescan"] = {"ok": False, "reason": "找不到本机 host 行，未能刷新节点台账"}
+        except Exception as e:  # noqa: BLE001 —— 刷新失败不回滚已建好的节点
+            res["rescan"] = {"ok": False,
+                             "reason": f"{type(e).__name__}: {e}"}
         _audit("ok", {"project": project, "proto": proto,
                       "params": _audit_params(params),
                       "node": res.get("node"), "port": res.get("port"),

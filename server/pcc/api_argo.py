@@ -1113,11 +1113,10 @@ def _protocol_entry(project: str, proto: str, doc: dict) -> dict:
         # 这三格是"前端可以把哪些值补进 params"的提示（字段表里真有这一项才为真）
         "port": bool(idx.get("port")) and not (idx.get("port") or {}).get("derived"),
         "domain": bool(idx.get("domain")) and not (idx.get("domain") or {}).get("derived"),
-        # Argo 回源应只听本机：节点由 landing 反代，没必再把入站暴露到 0.0.0.0。
-        # 有 loopback 就优先它；没有 loopback 内核才退回 cdn（兼容旧字段表）。
-        "tier": next((t for t in ("loopback", "cdn")
-                      if t in [str(v) for v in
-                               ((idx.get("tier") or {}).get("values") or [])]), ""),
+        # 先沿用 cdn：旧内核的 mknode 还不认 loopback（新 kctl + 旧脚本会拒），
+        # 等内核脚本随安装器一起升级后再把默认切到 loopback。
+        "tier": "cdn" if "cdn" in [str(v) for v in
+                                   ((idx.get("tier") or {}).get("values") or [])] else "",
     }
 
 

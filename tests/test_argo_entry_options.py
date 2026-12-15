@@ -268,7 +268,7 @@ class EntryOptionsTests(unittest.TestCase):
         self.assertEqual(p["transports"], ["ws", "httpupgrade", "xhttp"])
         self.assertTrue(p["port"])
         self.assertTrue(p["domain"])
-        self.assertEqual(p["tier"], "loopback")
+        self.assertEqual(p["tier"], "cdn")
         for o in p["options"]:
             self.assertEqual(set(o), {"label", "transport", "security", "enc",
                                       "fallback", "params"})
