@@ -26,7 +26,7 @@ from __future__ import annotations
 import os
 import time
 
-from . import argo_attach, node_schema, readers, util
+from . import argo_attach, node_client, node_schema, readers, util
 from .context import Ctx
 from .util import ApiError
 from .web import Request, json_response
@@ -990,7 +990,7 @@ OPTIONS_TTL = 60.0
 #: 只有这些内核的 ENC（ML-KEM 会话加密）做过"能过 CDN"的真机验证（R6 D 线：
 #: xray VLESS 预置 ⑤ 建得出来、`decryption` 真落地、整树 `config validate` 通过）。
 #: 别处的 ENC 字段不在这里变成开关 —— 没验过的组合不假装能挂。
-ENC_KERNELS = ("xray",)
+ENC_KERNELS = ("xray", "mihomo")
 
 #: 页面上的内核名字（**只用于显示**；"能挂什么"的真源永远是 WHITELIST）
 KERNEL_LABELS = {"xray": "Xray", "mihomo": "Mihomo", "sing-box": "Sing-box"}
@@ -1090,6 +1090,25 @@ def _protocol_entry(project: str, proto: str, doc: dict) -> dict:
             if not verdict["eligible"]:
                 continue
             options.append(_option(project, params, f"{transport.upper()} 档", verdict))
+
+    # 没有预置、但字段表有布尔 `enc` 的内核（mihomo）：同一传输再生成一条
+    # 带 ENC 的档位，页面才会出现"开 ENC"开关；字段表仍是唯一真源。
+    enc_field = idx.get("enc") or {}
+    if (not presets and project in ENC_KERNELS
+            and str(enc_field.get("type") or "") == "bool"):
+        for transport in transports:
+            base = _plain_params(idx, transport)
+            if base is None:
+                continue
+            enc_params = dict(base)
+            enc_params["enc"] = True
+            exp = argo_attach.expected(doc, enc_params)
+            exp["transport"] = exp.get("transport") or transport
+            verdict = argo_attach.judge(project, proto, **exp)
+            if verdict["eligible"]:
+                options.append(_option(
+                    project, enc_params,
+                    f"{transport.upper()} + 后量子 ENC", verdict))
 
     # 同一个 (传输, 是否 ENC) 只留第一条：档位名不同、效果一样的不占两行
     seen: set[tuple[str, bool]] = set()
@@ -1343,6 +1362,16 @@ def register(router, ctx: Ctx) -> None:
         _require_admin(ctx, req)
         db = getattr(ctx, "db", None) if ctx is not None else None
         return domain_memory(db, account=req.q("account"), zone=req.q("zone"))
+
+    @router.get("/api/argo/link-config", auth="admin")
+    def argo_link_config(req: Request):
+        """挂载关系里某个内核节点的客户端配置（links 页面原位分享）。"""
+        project = str(req.q("project") or "").strip().lower()
+        node = str(req.q("node") or "").strip()
+        if not project or not node:
+            raise ApiError(400, "invalid_argument",
+                           "project 和 node 都必须给（links 的 ref：project:node）")
+        return node_client.build(project, node)
 
     @router.get("/api/argo/routes")
     def argo_routes(req: Request):

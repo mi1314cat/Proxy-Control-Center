@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import {
   Activity, AlertTriangle, ArrowLeftRight, ChevronLeft, CircleSlash, ExternalLink, Globe2,
   Link2, ListTree, Package, Play, Plus, RefreshCw, RotateCw, ScrollText, ShieldCheck,
-  Square, Stethoscope, Trash2, Waypoints, Zap,
+  Square, Stethoscope, Trash2, Waypoints, Zap, Share2,
 } from 'lucide-react'
 import {
   api, ApiError, fmtDuration, type ActionDef, type ArgoDomainMemory, type ArgoLoginStatus,
@@ -329,6 +329,9 @@ export default function ArgoWorkspace() {
   const [healthBusy, setHealthBusy] = useState(false)
   const [journalOpen, setJournalOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  /* 挂载与路由里，kernel-node 行原位查看客户端配置（从 links 的 project:node 取） */
+  const [linkCfg, setLinkCfg] = useState<{ ref: string; project: string; node: string
+    loading: boolean; data: NodeClientConfigData | null; error: string } | null>(null)
   /* ---- 「新建公网入口」：清单来自后端，选中的档位决定提交什么参数 ------- */
   const [entry, setEntry] = useState<ArgoEntryOptions | null>(null)
   const [entryBusy, setEntryBusy] = useState(false)
@@ -556,6 +559,25 @@ export default function ArgoWorkspace() {
     }
   }, [loginReady, namedName, namedHostname, namedPort, namedRootDomain,
     namedOverwriteDns, push, load])
+
+  const openLinkCfg = useCallback(async (ref: string) => {
+    const idx = ref.indexOf(':')
+    const project = idx > 0 ? ref.slice(0, idx) : ''
+    const node = idx > 0 ? ref.slice(idx + 1) : ref
+    if (!project || !node) {
+      push('err', `挂载对象 ${ref} 不是 project:node 形态，读不到客户端配置`)
+      return
+    }
+    setLinkCfg({ ref, project, node, loading: true, data: null, error: '' })
+    try {
+      const data = await api.get<NodeClientConfigData>(
+        `/api/argo/link-config?project=${encodeURIComponent(project)}&node=${encodeURIComponent(node)}`)
+      setLinkCfg({ ref, project, node, loading: false, data, error: '' })
+    } catch (e) {
+      setLinkCfg({ ref, project, node, loading: false, data: null,
+        error: e instanceof Error ? e.message : String(e) })
+    }
+  }, [push])
 
   const loadRoutes = useCallback(async (name: string) => {
     if (!name) { setRoutes(null); return }
@@ -1408,7 +1430,7 @@ export default function ArgoWorkspace() {
                 <thead>
                   <tr>
                     <th>类型</th><th>对象</th><th>隧道</th><th>域名</th>
-                    <th>路径</th><th>回源</th><th>同步</th>
+                    <th>路径</th><th>回源</th><th>同步</th><th className="text-right">分享</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1421,6 +1443,14 @@ export default function ArgoWorkspace() {
                       <td className="font-mono text-[11px]">{l.path || '/'}</td>
                       <td className="font-mono text-[11px]">{l.origin?.url || l.service || `127.0.0.1:${l.origin_port}`}</td>
                       <td className="text-[11px] text-muted">{l.synced_domain || l.updated_at || '—'}</td>
+                      <td className="text-right">
+                        {l.kind === 'kernel-node' ? (
+                          <button className="btn-outline btn-sm" title="查看这个节点的客户端配置并复制"
+                            onClick={() => void openLinkCfg(l.ref)}>
+                            <Share2 size={12} /> 分享配置
+                          </button>
+                        ) : <span className="text-[11px] text-faint">—</span>}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1558,6 +1588,20 @@ export default function ArgoWorkspace() {
           </div>
         </Card>
       )}
+
+      {/* ============================================================ 挂载节点的客户端配置 */}
+      <Modal open={!!linkCfg} onClose={() => setLinkCfg(null)}
+        title={`客户端配置 · ${linkCfg?.node || ''}`} width="lg"
+        footer={<button className="btn-outline" onClick={() => setLinkCfg(null)}>关闭</button>}>
+        {linkCfg?.loading ? <LoadingState label="正在读取该节点的客户端配置…" />
+          : linkCfg?.error ? (
+            <div className="tone-danger tone-panel rounded-md border px-2.5 py-2 text-[11.5px]">
+              {linkCfg.error}
+            </div>
+          ) : linkCfg?.data ? (
+            <NodeClientConfig config={linkCfg.data} />
+          ) : null}
+      </Modal>
 
       {/* ============================================================ 日志（最近 20 条） */}
       <Modal open={journalOpen} onClose={() => setJournalOpen(false)} title="Argo 事件日志" width="lg"

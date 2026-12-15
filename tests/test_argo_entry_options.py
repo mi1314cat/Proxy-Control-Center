@@ -340,8 +340,11 @@ class EntryOptionsTests(unittest.TestCase):
         self.assertTrue(p["enc"], "Xray VLESS 有 ENC 档（预置 ⑤），必须报出来")
         enc = [o for o in p["options"] if o["enc"]]
         self.assertEqual([str(o["params"].get("preset")) for o in enc], ["5"])
-        # Mihomo 的 enc 字段没做过 CDN 真机验证 → 不出开关（不假装能挂）
-        self.assertFalse(self.proto(doc, "mihomo", "vless")["enc"])
+        # Mihomo 的字段表有布尔 enc → 同一传输要出现一条带 ENC 的档位
+        m = self.proto(doc, "mihomo", "vless")
+        self.assertTrue(m["enc"])
+        self.assertTrue(any(o["enc"] and o["params"].get("enc") is True
+                            for o in m["options"]))
 
     def test_enc_option_never_claims_fallback(self):
         """ENC 与回落内核级互斥：带 ENC 的档位不许同时说"能配回落"。"""

@@ -372,6 +372,16 @@ def expected(schema, params) -> dict:
         if not _blank(default):
             out[name] = _text(default)
 
+    # mihomo：ENC 是布尔字段 `enc`（不是 enh/decryption 字符串）。把它映射成
+    # enh=mlkem，后续 judge/选项才能看到"带 ENC"；不打开时仍按普通档判。
+    if not out.get("enh"):
+        enc_field = idx.get("enc") or {}
+        if enc_field.get("type") == "bool":
+            for src in (params, preset):
+                if isinstance(src, dict) and src.get("enc") in (True, "true", "1", 1):
+                    out["enh"] = "mlkem"
+                    break
+
     # sing-box：`cert=reality` 就是 Reality 安全层（字段名不同，语义相同）
     if "security" not in out:
         field = idx.get("cert") or {}

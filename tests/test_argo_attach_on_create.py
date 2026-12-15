@@ -359,6 +359,18 @@ class ExpectedFromSchemaTests(unittest.TestCase):
         exp = argo_attach.expected(schema, {"transport": "raw"})
         self.assertEqual(exp["transport"], "raw")
 
+    def test_mihomo_enc_bool_maps_to_enh(self):
+        schema = {"kernel": "mihomo", "proto": "vless", "presets": [],
+                  "fields": [{"name": "port", "type": "port"},
+                             {"name": "enc", "type": "bool", "default": False}]}
+        exp = argo_attach.expected(schema, {"enc": True})
+        self.assertEqual(exp["enh"], "mlkem")
+        exp["transport"] = "ws"
+        v = argo_attach.judge("mihomo", "vless", **exp)
+        self.assertTrue(v["eligible"])
+        self.assertTrue(v["enc"])
+        self.assertFalse(argo_attach.expected(schema, {})["enh"])
+
 
 # =========================================================================== 3. 请求字段
 class ParseRequestTests(unittest.TestCase):
