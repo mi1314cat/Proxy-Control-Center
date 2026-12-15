@@ -8,7 +8,8 @@ import {
 } from 'lucide-react'
 import {
   api, ApiError, fmtDuration, type ActionDef, type ArgoDomainMemory, type ArgoLoginStatus,
-  type ArgoNamedResult, type Host, type ProjectDef,
+  type ArgoNamedResult, type Host, type NodeClientConfig as NodeClientConfigData,
+  type ProjectDef,
 } from '../lib/api'
 import { autoTunnelName } from '../lib/actionParams'
 import { useStore } from '../lib/store'
@@ -18,6 +19,7 @@ import {
 } from '../components/ui'
 import { ActionRunner, TaskDrawer } from '../components/ActionRunner'
 import { ArgoLoginCard, argoLoginBadge, isArgoLoggedIn } from '../components/ArgoLoginCard'
+import { NodeClientConfig } from '../components/NodeClientConfig'
 
 /* ====================================================================== 数据形状
  * 全部来自 `/api/argo/overview`（= argo `kctl tunnels list / links list / journal /
@@ -209,6 +211,8 @@ interface ArgoEntryReceipt {
   security?: string | null
   /** 挂载回执：失败也带 `reason`（argo 的原文，原样展示，不改写成"失败"） */
   argo?: { ok: boolean; host: string; reason?: string } | null
+  /** 入口建好后这个入口自己的客户端配置；挂载失败也照常有，读不到时 ok:false */
+  client?: NodeClientConfigData
 }
 
 /* ====================================================================== 人话
@@ -1061,6 +1065,12 @@ export default function ArgoWorkspace() {
                       ? `默认取当前回源实测值 ${realtimeOriginPort}`
                       : '回源端口没读到实测值，必须手填'}
                   </div>
+                  {realtimeOriginPort != null && parsePort(namedPort) != null
+                    && parsePort(namedPort) !== realtimeOriginPort && (
+                    <div className="tone-warn tone-panel mt-1 rounded-md border px-2.5 py-2 text-[11px] leading-relaxed">
+                      Argo 回源通常应是当前伪装页端口 {realtimeOriginPort}；填成别的服务（例如 8788 是 PCC 面板）会把那个服务暴露到公网，确认是你想要的服务再提交。
+                    </div>
+                  )}
                 </div>
               </div>
               <label className="flex cursor-pointer items-start gap-2 text-[11.5px] leading-relaxed">
@@ -1345,6 +1355,12 @@ export default function ArgoWorkspace() {
                   ) : (
                     <div className="mt-0.5 text-faint">没有挂载回执</div>
                   )}
+                  <div className="mt-2">
+                    <div className="mb-1 text-[11px] text-faint">
+                      这个入口的客户端配置（建好就能直接复制，不用再去统一订阅页找）
+                    </div>
+                    <NodeClientConfig config={entryResult.client} />
+                  </div>
                 </div>
               )}
 

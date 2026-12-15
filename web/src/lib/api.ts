@@ -162,6 +162,36 @@ export interface NodeRow {
   delete_reason?: string
   native_delete?: { action_id: string; label: string; title?: string } | null
 }
+
+/** 单个节点的客户端配置中的一种形态。
+ *
+ *  内容来自内核自己写出的产物（`server/pcc/node_client.py` 只按 name/tag 过滤），
+ *  前端只负责展示/复制，**不解析也不改写**。 */
+export interface NodeClientFormat {
+  id: string
+  label: string
+  language: 'text' | 'yaml' | 'json' | string
+  content: string
+  /** 产物来源（文件名 / 内核产物集合），仅用于说明"从哪读到的" */
+  source?: string
+  /** 内容超过后端上限（256KB）被截断；此时不能当成可直接导入的完整配置 */
+  truncated?: boolean
+  bytes?: number
+}
+
+/** `GET /api/nodes/{id}/client-config` 与创建回执里的 `client`。
+ *
+ *  `ok:false` 是"这次读不到"（产物还没生成/解析不了），不是节点不存在；
+ *  此时 `formats` 为空，页面必须原样显示 `reason`，不能拿别的节点顶替。 */
+export interface NodeClientConfig {
+  ok: boolean
+  project?: string
+  node?: string | null
+  formats?: NodeClientFormat[]
+  reason?: string
+  truncated?: boolean
+}
+
 export interface ShareRow {
   id: string; share_id: string; host_id: string; host_name?: string
   project_id: string; role: string | null; node_id: string | null

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
@@ -10,7 +10,8 @@ import {
 } from 'lucide-react'
 import {
   api, ApiError, fmtBytes, fmtTime, timeAgo, KERNEL_LABEL, NODE_DELETE_CONFIRM, STATE_LABEL,
-  type ActionDef, type CoreState, type Host, type NodeRow, type ProjectDef,
+  type ActionDef, type CoreState, type Host, type NodeClientConfig as NodeClientConfigData,
+  type NodeRow, type ProjectDef,
 } from '../lib/api'
 import { withBase } from '../lib/base'
 import { useStore } from '../lib/store'
@@ -44,6 +45,7 @@ import { Hy2Doctor } from '../components/Hy2Doctor'
 import { DownloadButton } from '../components/DownloadButton'
 import { NodeTableSkeleton } from '../components/Skeleton'
 import { NodeSchemaForm } from '../components/NodeSchemaForm'
+import { NodeClientConfig } from '../components/NodeClientConfig'
 import {
   fieldsOf as nodeFieldsOf, presetsOf as nodePresetsOf, protocolsOf as nodeProtocolsOf,
   type NodeSchemaDoc, type NodeSchemaField,
@@ -1772,6 +1774,14 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
   const [q, setQ] = useState('')
   const [sel, setSel] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState(false)
+  /* 「客户端配置」弹窗：加载 / 错误 / 内容三态都来自真实接口，
+     绝不在请求失败时把上一行或假数据留在弹窗里。 */
+  const [clientOpen, setClientOpen] = useState(false)
+  const [clientLoading, setClientLoading] = useState(false)
+  const [clientError, setClientError] = useState('')
+  const [clientConfig, setClientConfig] = useState<NodeClientConfigData | null>(null)
+  const [clientLabel, setClientLabel] = useState('')
+  const clientReq = useRef(0)
 
   const filtered = useMemo(() => {
     const s = q.trim().toLowerCase()
@@ -1787,6 +1797,41 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
     return n
   })
   const allChecked = filtered.length > 0 && filtered.every((n) => sel.has(n.id))
+
+  /** 行内「客户端配置」：只读这一个节点的内核产物。
+   *
+   *  用户的原话是「在哪里建的，就在哪里直接拿到配置」，所以入口放在每一行上，
+   *  不再要求用户先跳去统一订阅页。请求带序号：快速连点不同行时，只认最后一次，
+   *  避免把上一行的配置显示在新标题下。
+   */
+  const openClientConfig = async (n: NodeRow) => {
+    const seq = clientReq.current + 1
+    clientReq.current = seq
+    setClientOpen(true)
+    setClientLoading(true)
+    setClientError('')
+    setClientConfig(null)
+    setClientLabel(n.name || n.node_key)
+    try {
+      const cfg = await api.get<NodeClientConfigData>(
+        `/api/nodes/${encodeURIComponent(n.id)}/client-config`)
+      if (seq !== clientReq.current) return
+      setClientConfig(cfg)
+    } catch (e) {
+      if (seq !== clientReq.current) return
+      setClientError(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (seq === clientReq.current) setClientLoading(false)
+    }
+  }
+
+  const closeClientConfig = () => {
+    clientReq.current += 1
+    setClientOpen(false)
+    setClientLoading(false)
+    setClientError('')
+    setClientConfig(null)
+  }
 
   /** 删除失败统一翻成人话：「删除选中」与逐行删除**共用这一份**，别各写一份。
    *
@@ -1896,6 +1941,7 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
   }
 
   return (
+    <>
     <Card>
       <Toolbar
         right={
@@ -1960,6 +2006,12 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
                       操作默认藏在 hover 之后（.row-actions），红色图标按钮统一语义色。 */}
                   <td className="w-10 text-right">
                     <RowActions>
+                      <button type="button" className="icon-action"
+                        title="查看客户端配置" aria-label="查看客户端配置"
+                        disabled={clientLoading}
+                        onClick={() => void openClientConfig(n)}>
+                        <FileCode2 size={14} />
+                      </button>
                       {n.delete_available === false && n.native_delete ? (
                         // 审计 P0-3：这个内核没有非交互删除入口 → 按钮改成
                         // 「打开原生菜单删除（需终端）」，不再让用户点了才发现删不掉。
@@ -1990,6 +2042,23 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onTask, onNa
         </div>
       )}
     </Card>
+    <Modal open={clientOpen} onClose={closeClientConfig}
+      title={`客户端配置 · ${clientLabel || '这个节点'}`} width="lg">
+      {clientLoading ? (
+        <LoadingState label="正在从内核产物里读取这个节点的客户端配置…" compact />
+      ) : clientError ? (
+        <div className="tone-danger tone-panel rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
+          <div className="font-medium">读取失败</div>
+          <div className="mt-1 whitespace-pre-wrap break-words">{clientError}</div>
+          <div className="mt-1 text-faint">
+            没有展示任何占位数据；稍后重试，或到统一订阅页查看对应通道的订阅。
+          </div>
+        </div>
+      ) : (
+        <NodeClientConfig config={clientConfig} />
+      )}
+    </Modal>
+    </>
   )
 }
 

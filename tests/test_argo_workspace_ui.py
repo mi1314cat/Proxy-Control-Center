@@ -351,6 +351,64 @@ class NamedTunnelFlowTests(unittest.TestCase):
         self.assertIn("setNamedHostnameTouched(true)", self.page)
 
 
+class ClientConfigAtCreationTests(unittest.TestCase):
+    """用户在哪儿建，就在哪儿直接拿到配置：Argo 创建回执原位展示。
+
+    用户抱怨「我在哪里建的，就应该在哪里直接拿到客户端配置」。所以入口创建成功后
+    回执下方必须直接渲染 `entryResult.client`（后端 `POST /api/nodes/create` 已带回
+    这个节点自己的配置）；挂载失败也不影响拿配置。
+    """
+
+    def setUp(self):
+        self.page = _read(WEB, "pages", "ArgoWorkspace.tsx")
+        self.card = _read(WEB, "components", "NodeClientConfig.tsx")
+
+    def test_receipt_type_and_jsx_carry_the_client_config(self):
+        self.assertIn("type NodeClientConfig as NodeClientConfigData", self.page)
+        self.assertIn("client?: NodeClientConfigData", self.page)
+        self.assertIn("<NodeClientConfig config={entryResult.client} />", self.page)
+
+    def test_client_is_rendered_below_the_receipt_not_only_on_success(self):
+        idx = self.page.index("<NodeClientConfig config={entryResult.client} />")
+        before = self.page[max(0, idx - 1500):idx]
+        self.assertIn("入口已创建", before)
+        self.assertIn("没挂上（入口本身已经建好）", before)
+        # 回执保留后端原样返回的 client，不能丢掉只留 argo
+        self.assertIn("setEntryResult({ ...res, argo: res.argo ?? null })", self.page)
+
+    def test_component_has_tabs_copy_and_collapsed_preview(self):
+        for marker in ('role="tablist"', 'role="tab"', 'aria-selected={i === active}',
+                       '<CopyButton text={current.content} label="复制配置" />',
+                       '<details className="rounded-md border', '展开查看内容'):
+            self.assertIn(marker, self.card, f"NodeClientConfig 缺少 {marker}")
+        # 大内容默认不铺满：内容放进默认折叠的 details，而不是直接裸 <pre>
+        self.assertIn("config.reason || '后端没有给出原因'", self.card,
+                      "ok:false 必须原样显示后端 reason")
+        self.assertIn("已截断", self.card, "截断标记要显示出来")
+        self.assertIn("这里不会用别的节点或整份订阅顶替", self.card)
+
+
+class EntryNamedPortWarningTests(unittest.TestCase):
+    """named 表单端口：与实测回源不同时警告，但不自动改用户输入。"""
+
+    def setUp(self):
+        self.page = _read(WEB, "pages", "ArgoWorkspace.tsx")
+
+    def test_mismatch_warning_is_shown_with_the_live_port(self):
+        self.assertIn(
+            "Argo 回源通常应是当前伪装页端口 {realtimeOriginPort}；"
+            "填成别的服务（例如 8788 是 PCC 面板）会把那个服务暴露到公网，"
+            "确认是你想要的服务再提交。", self.page)
+        self.assertIn("parsePort(namedPort) !== realtimeOriginPort", self.page)
+
+    def test_warning_does_not_auto_rewrite_the_named_port_input(self):
+        idx = self.page.index("parsePort(namedPort) !== realtimeOriginPort")
+        # 警告块本身只提示；没有在 mismatch 分支里 setNamedPort 改写用户输入
+        tail = self.page[idx:idx + 700]
+        self.assertNotIn("setNamedPort(", tail)
+        self.assertIn('value={namedPort}', self.page[max(0, idx - 900):idx])
+
+
 class ActionRunnerTests(unittest.TestCase):
     """`advanced` 折叠 + `show_if` 联动 + 默认值提交（契约 §1.4）。"""
 

@@ -470,6 +470,18 @@ class FrontendRowDeleteTests(unittest.TestCase):
         self.assertIn('aria-label="删除这个节点"', page)
         self.assertIn("<Trash2 size={13} />", page)
 
+    def test_row_has_a_client_config_icon_button_and_modal(self):
+        """节点表的每行也要有原地「客户端配置」入口，不逼用户去订阅页找。"""
+        page = self._page()
+        self.assertIn('title="查看客户端配置"', page)
+        self.assertIn('aria-label="查看客户端配置"', page)
+        self.assertIn("/api/nodes/${encodeURIComponent(n.id)}/client-config", page)
+        self.assertIn("<NodeClientConfig config={clientConfig} />", page)
+        self.assertIn("<Modal open={clientOpen}", page)
+        # 加载/错误/内容三态都有真实处理，不拿假数据占位
+        self.assertIn("正在从内核产物里读取这个节点的客户端配置", page)
+        self.assertIn("没有展示任何占位数据", page)
+
     def test_row_button_uses_the_same_delete_chain(self):
         page = self._page()
         self.assertIn("/api/nodes/${encodeURIComponent(n.id)}/delete", page)

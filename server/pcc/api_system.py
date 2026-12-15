@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from . import actions as actions_mod, categories, activity, lan, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
+from . import actions as actions_mod, categories, activity, lan, node_client, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -308,6 +308,26 @@ def register(router, ctx: Ctx) -> None:
             "share": bool(_action_for(ctx, d["project_id"], d["role"], "share.create")),
         }
         return d
+
+    @router.get("/api/nodes/{node_id}/client-config", auth="admin")
+    def get_node_client_config(req: Request, node_id: str):
+        """这个节点**自己的**客户端配置（admin；只读）。
+
+        用户不想为了拿配置再跳到统一订阅页：建节点的地方就应该能直接复制。
+        内容由 `node_client.build()` 从内核自己的产物里按 name/tag 过滤出来，
+        这里只负责把 DB 行翻译成内核认的名字（xray 的 node_key 是片段文件名）。
+        节点不存在 → 404；产物里找不到/解析不了 → 200 + `ok:false + reason`
+        （这是"暂时拿不到"，不是节点不存在，也不拿别的节点顶替）。
+        """
+        row = ctx.db.q1("SELECT * FROM nodes WHERE id=?", (node_id,))
+        if row is None:
+            raise not_found("unknown node")
+        d = to_dict(row)
+        name, _source = nodename.dispatch_name(d)
+        return node_client.build(
+            str(d.get("project_id") or ""),
+            name or str(d.get("name") or d.get("node_key") or ""),
+            aliases=[str(d.get("name") or ""), str(d.get("node_key") or "")])
 
     @router.patch("/api/nodes/{node_id}")
     def patch_node(req: Request, node_id: str):

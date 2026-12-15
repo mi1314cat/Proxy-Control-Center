@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import secrets
 
-from . import argo_attach, inventory, kernel_install as ki, kernelcli, node_run, node_schema, \
-    role as role_mod
+from . import argo_attach, inventory, kernel_install as ki, kernelcli, node_client, node_run, \
+    node_schema, role as role_mod
 from .context import Ctx
 from .util import ApiError, bad_request
 from .web import Request
@@ -380,6 +380,18 @@ def register(router, ctx: Ctx) -> None:
         except Exception as e:  # noqa: BLE001 —— 刷新失败不回滚已建好的节点
             res["rescan"] = {"ok": False,
                              "reason": f"{type(e).__name__}: {e}"}
+        # 「在哪里建的，就在哪里拿配置」：回执直接带上这个节点自己的客户端配置。
+        # 构建失败只写 `ok:false + reason`，不影响创建结果；client 里含密钥真值，
+        # **绝不写进审计**（审计只记 node/port 这些元数据）。
+        try:
+            created_node = str(res.get("node") or "").strip()
+            res["client"] = (node_client.build(project, created_node)
+                             if created_node else
+                             {"ok": False,
+                              "reason": "内核回执里没有节点名，取不到这个节点的客户端配置"})
+        except Exception as e:  # noqa: BLE001 —— 附加展示不反噬建节点
+            res["client"] = {"ok": False,
+                             "reason": f"读取客户端配置时出错（{type(e).__name__}）；节点已创建"}
         _audit("ok", {"project": project, "proto": proto,
                       "params": _audit_params(params),
                       "node": res.get("node"), "port": res.get("port"),
