@@ -28,7 +28,7 @@
 | project | 内核仓库 | commit | 日期 | 字节 | sha256 |
 |---|---|---|---|---|---|
 | `xray` | kernel-projects/xray--core | `8456bdc` | 2026-12-16 | 254793 | `70b880824b75fea497707a6f85765a616a2c12ae3ebddea3c30d5164131d8857` |
-| `mihomo` | kernel-projects/mihomo--core | `2559685` | 2026-12-16 | 256389 | `f2161d95a059ad15e570e2543df7a7f096b5d5a539f831da55acf03e0f3025a6` |
+| `mihomo` | kernel-projects/mihomo--core | `36bcebb` | 2026-12-16 | 257048 | `477cac5dc33f0ac0d0062a887dbbf35a0024bcebc6f5e988b20f3b273f77606a` |
 | `sing-box` | kernel-projects/sing-box-core | `86035f7` | 2026-12-16 | 215282 | `ed26f9c920689f303592bfea012af5e282b08e43273080644f477ebb4aedda8d` |
 | `hysteria2` | kernel-projects/hysteria2-core | `f3761b6` | 2026-12-15 | 488066 | `17ea42771de741b1459294a1d9cd02fddc9a94047631e2a9b4d076e3ef2909b9` |
 

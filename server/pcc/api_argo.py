@@ -1094,21 +1094,38 @@ def _protocol_entry(project: str, proto: str, doc: dict) -> dict:
     # 没有预置、但字段表有布尔 `enc` 的内核（mihomo）：同一传输再生成一条
     # 带 ENC 的档位，页面才会出现"开 ENC"开关；字段表仍是唯一真源。
     enc_field = idx.get("enc") or {}
-    if (not presets and project in ENC_KERNELS
+    if (project in ENC_KERNELS
             and str(enc_field.get("type") or "") == "bool"):
-        for transport in transports:
-            base = _plain_params(idx, transport)
-            if base is None:
-                continue
-            enc_params = dict(base)
-            enc_params["enc"] = True
-            exp = argo_attach.expected(doc, enc_params)
-            exp["transport"] = exp.get("transport") or transport
-            verdict = argo_attach.judge(project, proto, **exp)
-            if verdict["eligible"]:
-                options.append(_option(
-                    project, enc_params,
-                    f"{transport.upper()} + 后量子 ENC", verdict))
+        if presets:
+            # 有预置的内核（mihomo）：同一预置再给一条带 ENC 的档位；不能因为
+            # 现在有 presets 就把 ENC 选项丢掉（v0.2.95 真机回归）。
+            for o in list(options):
+                base = dict(o.get("params") or {})
+                if not base.get("preset"):
+                    continue
+                enc_params = dict(base)
+                enc_params["enc"] = True
+                exp = argo_attach.expected(doc, enc_params)
+                exp["transport"] = exp.get("transport") or o.get("transport") or ""
+                verdict = argo_attach.judge(project, proto, **exp)
+                if verdict["eligible"]:
+                    options.append(_option(
+                        project, enc_params,
+                        f"{o.get('label') or base['preset']} + 后量子 ENC", verdict))
+        else:
+            for transport in transports:
+                base = _plain_params(idx, transport)
+                if base is None:
+                    continue
+                enc_params = dict(base)
+                enc_params["enc"] = True
+                exp = argo_attach.expected(doc, enc_params)
+                exp["transport"] = exp.get("transport") or transport
+                verdict = argo_attach.judge(project, proto, **exp)
+                if verdict["eligible"]:
+                    options.append(_option(
+                        project, enc_params,
+                        f"{transport.upper()} + 后量子 ENC", verdict))
 
     # 同一个 (传输, 是否 ENC) 只留第一条：档位名不同、效果一样的不占两行
     seen: set[tuple[str, bool]] = set()

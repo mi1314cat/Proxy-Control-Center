@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-16T02:35:26Z",
+  "generated_at": "2026-12-16T03:00:34Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -18,13 +18,13 @@
     "mihomo": {
       "repo": "https://github.com/mi1314cat/mihomo--core",
       "worktree": "kernel-projects/mihomo--core",
-      "commit": "2559685e4d88a8ae0833a24fc7f9abc15bb350cf",
-      "commit_short": "2559685",
-      "commit_date": "2026-12-16T10:35:11+08:00",
-      "commit_subject": "chore(version): 更新内容哈希 9b74583b1d01",
+      "commit": "36bcebbe678ca8cdb0242700f77234cb0f3fb683",
+      "commit_short": "36bcebb",
+      "commit_date": "2026-12-16T11:00:22+08:00",
+      "commit_subject": "chore(version): 更新内容哈希 c028881f0782",
       "path": "kctl.sh",
-      "bytes": 256389,
-      "sha256": "f2161d95a059ad15e570e2543df7a7f096b5d5a539f831da55acf03e0f3025a6",
+      "bytes": 257048,
+      "sha256": "477cac5dc33f0ac0d0062a887dbbf35a0024bcebc6f5e988b20f3b273f77606a",
       "schema": 1
     },
     "sing-box": {
