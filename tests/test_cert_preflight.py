@@ -19,6 +19,17 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server"))
 
+
+def _kc(project: str, rel: str):
+    """定位内核仓库文件；兼容仓库布局（../../kernel-projects）和容器（../kernel-projects）。"""
+    for base in (os.path.join(ROOT, "..", "kernel-projects"),
+                 os.path.join(ROOT, "..", "..", "kernel-projects"),
+                 os.path.join(ROOT, "kernel-projects")):
+        p = os.path.normpath(os.path.join(base, project, rel))
+        if os.path.isfile(p):
+            return p
+    return None
+
 from pcc import cert_preflight  # noqa: E402
 from pcc import certs as pcc_certs  # noqa: E402
 
@@ -253,9 +264,9 @@ class VendoredCopyTests(unittest.TestCase):
     """三个内核仓库的 vendored 副本必须与 PCC 规范源逐字节一致。"""
 
     COPIES = (
-        "../../kernel-projects/xray--core/conf/lib/cert_preflight.py",
-        "../../kernel-projects/mihomo--core/src/lib/cert_preflight.py",
-        "../../kernel-projects/sing-box-core/src/conf/cert_preflight.py",
+        ("xray--core", "conf/lib/cert_preflight.py"),
+        ("mihomo--core", "src/lib/cert_preflight.py"),
+        ("sing-box-core", "src/conf/cert_preflight.py"),
     )
 
     def test_copies_identical(self):
@@ -263,9 +274,9 @@ class VendoredCopyTests(unittest.TestCase):
         with open(src, "rb") as fh:
             want = fh.read()
         seen = 0
-        for rel in self.COPIES:
-            p = os.path.join(ROOT, rel)
-            if not os.path.isfile(p):
+        for project, rel in self.COPIES:
+            p = _kc(project, rel)
+            if not p:
                 continue
             seen += 1
             with open(p, "rb") as fh:
@@ -297,18 +308,18 @@ class TlsVerificationNotDisabledTests(unittest.TestCase):
     """静态门禁：不允许再用 CERT_NONE / proxy_ssl_verify off 掩盖证书问题。"""
 
     KERNELS = (
-        ("../../kernel-projects/xray--core/conf/lib/nginx_apply.py", "proxy_ssl_verify off"),
-        ("../../kernel-projects/mihomo--core/src/lib/cdn.sh", "proxy_ssl_verify off"),
-        ("../../kernel-projects/sing-box-core/src/conf/cdn.sh", "proxy_ssl_verify off"),
-        ("server/pcc/landing.py", "CERT_NONE"),
-        ("server/pcc/landing.py", "check_hostname = False"),
+        ("xray--core", "conf/lib/nginx_apply.py", "proxy_ssl_verify off"),
+        ("mihomo--core", "src/lib/cdn.sh", "proxy_ssl_verify off"),
+        ("sing-box-core", "src/conf/cdn.sh", "proxy_ssl_verify off"),
+        ("", "server/pcc/landing.py", "CERT_NONE"),
+        ("", "server/pcc/landing.py", "check_hostname = False"),
     )
 
     def test_no_disabled_tls_verification(self):
         seen = 0
-        for rel, needle in self.KERNELS:
-            p = os.path.join(ROOT, rel)
-            if not os.path.isfile(p):
+        for project, rel, needle in self.KERNELS:
+            p = _kc(project, rel) if project else os.path.join(ROOT, rel)
+            if not p or not os.path.isfile(p):
                 continue
             seen += 1
             with open(p, encoding="utf-8", errors="replace") as fh:
@@ -319,21 +330,21 @@ class TlsVerificationNotDisabledTests(unittest.TestCase):
         self.assertTrue(seen >= 2)
 
     def test_nginx_origin_verify_on(self):
-        for rel in ("../../kernel-projects/mihomo--core/src/lib/cdn.sh",
-                    "../../kernel-projects/sing-box-core/src/conf/cdn.sh"):
-            p = os.path.join(ROOT, rel)
-            if not os.path.isfile(p):
+        for project, rel in (("mihomo--core", "src/lib/cdn.sh"),
+                             ("sing-box-core", "src/conf/cdn.sh")):
+            p = _kc(project, rel)
+            if not p:
                 continue
             with open(p, encoding="utf-8", errors="replace") as fh:
                 self.assertIn("proxy_ssl_verify on", fh.read(), rel)
 
     def test_kernel_cdn_cli_surface(self):
         """内核 install-preset 必须接受统一参数（空格/等号、none/auto/fallback/cert-path）。"""
-        for rel in ("../../kernel-projects/xray--core/install-preset.sh",
-                    "../../kernel-projects/mihomo--core/install-preset.sh",
-                    "../../kernel-projects/sing-box-core/install-preset.sh"):
-            p = os.path.join(ROOT, rel)
-            if not os.path.isfile(p):
+        for project, rel in (("xray--core", "install-preset.sh"),
+                             ("mihomo--core", "install-preset.sh"),
+                             ("sing-box-core", "install-preset.sh")):
+            p = _kc(project, rel)
+            if not p:
                 continue
             with open(p, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
@@ -343,8 +354,8 @@ class TlsVerificationNotDisabledTests(unittest.TestCase):
             self.assertIn("--*=*", text, f"{rel} 没有 --name=value 解析")
 
     def test_xray_nginx_site_is_tls(self):
-        p = os.path.join(ROOT, "../../kernel-projects/xray--core/conf/lib/nginx_apply.py")
-        if not os.path.isfile(p):
+        p = _kc("xray--core", "conf/lib/nginx_apply.py")
+        if not p:
             self.skipTest("kernel-projects 未检出")
         with open(p, encoding="utf-8") as fh:
             text = fh.read()
@@ -353,9 +364,8 @@ class TlsVerificationNotDisabledTests(unittest.TestCase):
         self.assertNotIn("f\"    listen 80;", text)
 
     def test_singbox_installed_and_repo_cert_preflight_paths(self):
-        p = os.path.join(ROOT,
-                         "../../kernel-projects/sing-box-core/install-preset.sh")
-        if not os.path.isfile(p):
+        p = _kc("sing-box-core", "install-preset.sh")
+        if not p:
             self.skipTest("kernel-projects 未检出")
         with open(p, encoding="utf-8") as fh:
             text = fh.read()

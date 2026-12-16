@@ -70,6 +70,9 @@ class ApiBase(unittest.TestCase):
         self._old_data = CONFIG.data_dir
         self._old_role = CONFIG.role
         CONFIG.data_dir = tempfile.mkdtemp(prefix="pcc-argo-landing-")
+        self.node_cert = os.path.join(CONFIG.data_dir, "node.example.com.crt")
+        with open(self.node_cert, "w", encoding="utf-8") as fh:
+            fh.write("test-pin\n")
         CONFIG.role = "server"
         self.db = Database(os.path.join(CONFIG.data_dir, "pcc.db"))
         self.db.init()
@@ -136,7 +139,7 @@ class ApiBase(unittest.TestCase):
                              "port": 30001, "transport": "xhttp", "security": "tls",
                              "effective": {"transport": "xhttp", "security": "tls",
                                            "enh": "none",
-                                           "cert": "/tmp/node.example.com.crt",
+                                           "cert": self.node_cert,
                                            "path": payload.get("path") or None}}}
         return {"ok": True, "code": "OK", "data": {}}
 

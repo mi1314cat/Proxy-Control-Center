@@ -78,7 +78,7 @@ class CliContractTests(_CliBase):
         doc = self.json_stdout(proc)
         self.assertTrue(doc["ok"])
         self.assertEqual(doc["code"], "OK")
-        self.assertEqual(doc["data"]["version"], "0.2.96")
+        self.assertEqual(doc["data"]["version"], "0.2.97")
         self.assertIn("pcc-v", doc["data"]["release"])
         self.assertNotIn("\x1b[", proc.stdout)
 
