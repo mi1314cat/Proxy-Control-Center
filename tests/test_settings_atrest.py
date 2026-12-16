@@ -139,6 +139,23 @@ class AtRestTests(unittest.TestCase):
                     client_sub.Source(id="s1", url=URL, token=TOKEN)])
         self.assertEqual(self._raw(client_sub.SOURCES_KEY), "")
 
+    def test_required_mode_refuses_legacy_plaintext_migration(self):
+        """required 下旧明文不能因为加密不可用而被静默读出/留在库里。"""
+        from pcc import atrest, client_sub
+        legacy = {"sources": [{"id": "s1", "label": "legacy", "url": URL,
+                               "token": TOKEN, "enabled": True}]}
+        self.db.insert("settings", {"key": client_sub.SOURCES_KEY,
+                                    "value": json.dumps(legacy)})
+        self.CONFIG.settings_encryption = "required"
+        with mock.patch.object(atrest, "_master_key",
+                               side_effect=atrest.AtRestError("no key")):
+            with self.assertRaises(atrest.AtRestError):
+                client_sub.migrate_settings(self.db)
+            with self.assertRaises(atrest.AtRestError):
+                client_sub.load_sources(self.db)
+        # 失败时不能删除或改写旧明文；token 也不进 stderr（由 AtRestError 保证）。
+        self.assertIn(TOKEN, self._raw(client_sub.SOURCES_KEY))
+
     def test_normal_empty_settings_no_key_side_effect(self):
         from pcc import client_sub
         self.assertEqual(client_sub.load_sources(self.db), [])

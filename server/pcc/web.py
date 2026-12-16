@@ -478,7 +478,8 @@ class _Handler(BaseHTTPRequestHandler):
         req.method = self.command.upper()
         req.headers = {k.lower(): v for k, v in self.headers.items()}
         req.peer = self.client_address[0] if self.client_address else ""
-        req.is_tls = isinstance(self.connection, ssl.SSLSocket)
+        # 测试/嵌入式 handler 可能没有 connection；真实连接仍是 SSLSocket。
+        req.is_tls = isinstance(getattr(self, "connection", None), ssl.SSLSocket)
         req.client_ip = self._client_ip()
         req.body = self._read_body()
         parse_cookies_into(req, self.headers.get("cookie") or "")

@@ -155,6 +155,8 @@ def _read_settings_json(db, key: str):
         # 不输出密文/密钥；损坏的数据按不可用处理，不覆盖原值。
         sys.stderr.write(
             f"[pcc] settings decode failed key={key}: {type(e).__name__}\n")
+        if atrest._mode() == "required":
+            raise
         return None
     if not encrypted:
         # 旧明文：读取成功后立刻迁成密文；加密不可用（auto 降级）时留在原地。
@@ -163,8 +165,9 @@ def _read_settings_json(db, key: str):
             if atrest.is_encrypted(migrated):
                 db.execute("UPDATE settings SET value=? WHERE key=?",
                            (migrated, key))
-        except Exception:  # noqa: BLE001 - 迁移失败不破坏读取
-            pass
+        except Exception:  # noqa: BLE001 - auto 模式迁移失败不破坏读取
+            if atrest._mode() == "required":
+                raise
     return obj
 
 
@@ -186,7 +189,8 @@ def migrate_settings(db) -> None:
         try:
             _read_settings_json(db, key)
         except Exception:  # noqa: BLE001
-            pass
+            if atrest._mode() == "required":
+                raise
 
 
 def load_sources(db) -> list[Source]:
