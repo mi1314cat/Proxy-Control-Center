@@ -268,8 +268,12 @@ export default function ClientSubPanel() {
       </div>
 
       {Object.keys(cliInfo).length > 0 && (
-        <Card>
-          <CardHeader title="各内核导入路径" icon={<Link2 size={13} />} dense
+        <details className="rounded-xl border border-line bg-surface">
+          <summary className="cursor-pointer select-none px-4 py-2 text-[11.5px] font-medium text-muted">
+            高级 / 详情：各内核导入路径与能力
+          </summary>
+          <Card className="border-0 shadow-none">
+            <CardHeader title="各内核导入路径" icon={<Link2 size={13} />} dense
             subtitle="PCC 如何把订阅写进内核：走它的 CLI，还是回退到 PCC 写片段"
             right={
               <button className="btn-ghost btn-sm" onClick={() => void refreshCaps()}
@@ -308,8 +312,9 @@ export default function ClientSubPanel() {
                 </div>
               )
             })}
-          </div>
-        </Card>
+            </div>
+          </Card>
+        </details>
       )}
 
       {cert && (
@@ -332,7 +337,7 @@ export default function ClientSubPanel() {
           <CardHeader title="添加订阅来源" icon={<Plus size={13} />} dense
             subtitle="每个来源代表一台服务端；不同来源写不同片段，不会互相覆盖" />
           <div className="grid gap-3 p-4 sm:grid-cols-2">
-            <Field label="订阅地址" hint="形如 https://<server>/sub/<token>">
+            <Field label="订阅地址" hint="形如 https://<server>/sub/<订阅令牌>">
               <input className="input" value={url} onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://…/sub/…" />
             </Field>

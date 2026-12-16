@@ -4,6 +4,7 @@ from __future__ import annotations
 import secrets
 
 from . import role as role_mod
+from . import selfhost
 from . import util
 from .config import CONFIG
 from .context import Ctx
@@ -90,25 +91,38 @@ def register(router, ctx: Ctx) -> None:
             raise bad_request("host name must match [A-Za-z0-9._@-], max 63 chars")
         if ctx.db.q1("SELECT id FROM hosts WHERE name=?", (name,)):
             raise conflict(f"host '{name}' already exists")
+        kind = str(body.get("kind") or "").strip().lower()
+        transport = str(body.get("transport") or "").strip().lower()
+        address = check_host_address(body.get("address"))
+        # 单机定位：当前版本只管理本机。任何远程/SSH 创建都在这里明确拒绝，
+        # 绝不能落成一条「以后可能被本机 Runner 当成本机任务执行」的记录。
+        # 旧请求可能只带 loopback 地址、不带 kind/transport，按本机记录处理。
+        if transport == "ssh":
+            # 仍先校验 SSH 字段，让参数注入返回参数错误（400），而不是
+            # 被一条「不支持远程」盖掉；但最终仍然不会创建该主机。
+            check_ssh_user(body.get("ssh_user"))
+        wants_local = (kind in ("", "local") and transport in ("", "local")
+                       and selfhost.is_loopback(address))
+        if not wants_local:
+            raise ApiError(
+                409, "remote_host_unsupported",
+                "当前版本只管理本机：不能创建远程/SSH 主机记录，也不会把远程主机"
+                "上的节点、安装或动作排入本机执行队列。多台服务器请分别在每台机器"
+                "上安装独立的 PCC 实例。",
+                {"supported": False, "kind": kind or "remote",
+                 "transport": transport or "ssh"})
         hid = util.new_id("host", 10)
         now = util.now()
-        kind = "local" if body.get("kind") == "local" else "remote"
-        address = check_host_address(body.get("address"))
-        # 关键：不能把远程主机默认成 local —— 那会让动作静默跑在 PCC 自己身上。
-        # 本机 → local；远程 → 默认 ssh（用户可以随后在详情里改，但不会默默跑错机器）。
-        transport = (body.get("transport") or "").strip().lower()
-        loopback = address.lower() in ("127.0.0.1", "::1", "localhost", "")
-        if transport not in ("local", "ssh"):
-            transport = "local" if (kind == "local" or loopback) else "ssh"
+        kind = "local"
+        transport = "local"
         ctx.db.insert("hosts", {
             "id": hid, "name": name,
             "address": address,
             "kind": kind,
             "transport": transport,
-            "ssh_user": (check_ssh_user(body.get("ssh_user"))
-                         if transport == "ssh" else None),
-            "ssh_port": body.get("ssh_port") or (22 if transport == "ssh" else None),
-            "ssh_key": (body.get("ssh_key") or "").strip() or None,
+            "ssh_user": None,
+            "ssh_port": None,
+            "ssh_key": None,
             "notes": (body.get("notes") or "")[:2000],
             "enabled": 1, "created_at": now, "updated_at": now,
         })
@@ -131,8 +145,19 @@ def register(router, ctx: Ctx) -> None:
     @router.patch("/api/hosts/{host_id}", auth="admin")
     def update_host(req: Request, host_id: str):
         role_mod.require_capability("hosts.manage")
-        ctx.host_or_404(host_id)
+        current = ctx.host_or_404(host_id)
         body = req.json()
+        if "kind" in body and str(body.get("kind") or "").strip().lower() != \
+                str(current.get("kind") or "").strip().lower():
+            raise ApiError(
+                409, "host_kind_immutable",
+                "主机类型不能修改：本机记录固定为本机，历史远程记录也不会被改成"
+                "本机。要管理那台机器，请在它上面安装独立的 PCC 实例。")
+        if str(current.get("kind") or "").strip().lower() != "local":
+            raise ApiError(
+                409, "remote_host_readonly",
+                "当前版本只管理本机：历史远程/SSH 主机记录是只读的，不能修改。"
+                "要清理可以删除这条记录；要管理那台机器，请在那里安装独立的 PCC。")
         upd = {}
         if "name" in body:
             name = (body.get("name") or "").strip()
@@ -145,27 +170,33 @@ def register(router, ctx: Ctx) -> None:
         for field in ("address", "notes"):
             if field in body:
                 if field == "address":
-                    upd[field] = check_host_address(str(body[field] or ""))
+                    addr = check_host_address(str(body[field] or ""))
+                    if not selfhost.is_loopback(addr):
+                        raise ApiError(
+                            409, "remote_host_unsupported",
+                            "本机记录只能使用本机地址（127.0.0.1 / ::1 / localhost）："
+                            "当前版本不把任何远程地址绑定到本机记录，也不提供远程执行。",
+                            {"supported": False, "address": addr})
+                    upd[field] = addr
                 else:
                     upd[field] = str(body[field] or "")[:2000]
-        # 执行方式：local（PCC 本机）或 ssh（远端零安装）
+        # 执行方式：当前版本只允许 local（PCC 所在本机）；ssh 明确拒绝。
         if "transport" in body:
             tr = str(body["transport"] or "local").strip().lower()
             if tr not in ("local", "ssh"):
                 raise bad_request("transport must be local or ssh")
+            if tr != "local":
+                raise ApiError(
+                    409, "remote_host_unsupported",
+                    "本机记录永远在本机执行：不能改成 SSH/远程执行方式。当前版本"
+                    "不提供远程主机上的节点、安装或动作。",
+                    {"supported": False, "transport": tr})
             upd["transport"] = tr
-        if "ssh_user" in body:
-            upd["ssh_user"] = check_ssh_user(str(body["ssh_user"] or "root"))
-        if "ssh_port" in body:
-            try:
-                port = int(body["ssh_port"] or 22)
-            except Exception:
-                raise bad_request("ssh_port must be an integer")
-            if not (1 <= port <= 65535):
-                raise bad_request("ssh_port out of range")
-            upd["ssh_port"] = port
-        if "ssh_key" in body:
-            upd["ssh_key"] = check_ssh_key(str(body["ssh_key"] or ""))
+        if any(field in body for field in ("ssh_user", "ssh_port", "ssh_key")):
+            raise ApiError(
+                409, "remote_host_unsupported",
+                "本机记录不使用 SSH 凭据：当前版本不提供远程主机执行。",
+                {"supported": False})
         if "enabled" in body:
             upd["enabled"] = 1 if body["enabled"] else 0
         upd["updated_at"] = util.now()
@@ -230,6 +261,12 @@ def register(router, ctx: Ctx) -> None:
     def check_host(req: Request, host_id: str):
         """Queue a host-level diagnostic round-trip through the executor."""
         host = ctx.host_or_404(host_id)
+        allowed, why = selfhost.execution_supported(host)
+        if not allowed:
+            raise ApiError(409, "remote_execution_unsupported", why,
+                           {"supported": False, "host_id": host_id,
+                            "kind": host.get("kind"),
+                            "transport": host.get("transport")})
         reachable, why = util.host_reachable(host)
         if not reachable:
             return {"ok": False, "online": False, "message": why}

@@ -13,7 +13,7 @@
 # 用户用数字选一次；菜单按本机状态动态生成（装过 → 第一项就是"进入我的面板"）。
 set -uo pipefail
 
-PCC_VERSION="0.2.0"
+PCC_VERSION="0.2.97"
 PCC_CODENAME="atlas-2"
 REPO_SLUG="mi1314cat/Proxy-Control-Center"
 REPO_URL="https://github.com/${REPO_SLUG}"
@@ -49,6 +49,7 @@ PURGE=0
 FORCE_ROLE_SWITCH=0
 WITH_KERNELS=0
 MODE=""
+NO_WEB="${PCC_NO_WEB:-0}"     # 1 = 跳过 Web UI 静态产物（headless；API 与 /sub 仍在）
 PCC_SRC="${PCC_SRC:-}"
 # ---------------------------------------------------------------- 供应链 pin
 # 联网取源码时**只认已发布的 tag**：跟随 main 意味着上游一改（或分支漂移），
@@ -60,7 +61,7 @@ PCC_SRC="${PCC_SRC:-}"
 # ⚠️ 发布纪律：**每次打新 tag 就同步改这一行**，让它指向最新发布版。
 #    否则 `bash <(curl …/main/install.sh)` 这种"裸装"会装到上一个版本，
 #    而 BUILD_INFO 里的 pin= 也会记成旧 tag（本轮 v0.2.2 就踩到过一次）。
-PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.96}"
+PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.97}"
 PCC_PIN_SHA="${PCC_PIN_SHA:-}"
 # 本次实际安装的提交（resolve_src 解析后填入，写进 BUILD_INFO）
 SRC_COMMIT=""
@@ -1630,9 +1631,19 @@ install_role() {
   rm -rf "$ROOT/server"
   cp -a "$SRC_DIR/server" "$ROOT/server"
   cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || mkdir -p "$ROOT/manifests"
+  # 回填脚本随安装根分发（只复制这一个运维脚本，不带测试/开发脚本）。
+  mkdir -p "$ROOT/scripts"
+  install -m 0755 "$SRC_DIR/scripts/landing_tls_backfill.py" \
+    "$ROOT/scripts/landing_tls_backfill.py" 2>/dev/null || true
   # 前端产物单独处理：保留上一版 assets（升级后旧缓存仍能加载，见 install_web_dist）
-  install_web_dist "$SRC_DIR/web/dist" "$ROOT"
+  if [[ "$NO_WEB" == 1 ]]; then
+    info "已按 --no-web 跳过 Web UI 静态产物（headless：API 与 /sub 订阅端点仍由 pcc-server 提供）"
+    [[ -n "$ROOT" ]] && rm -rf "$ROOT/web/dist" 2>/dev/null || true
+  else
+    install_web_dist "$SRC_DIR/web/dist" "$ROOT"
+  fi
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  install -m 0755 "$SRC_DIR/pcc" /usr/local/bin/pcc 2>/dev/null || true
   # 把安装器自己也放到安装根：`proxyctl status|diag` 会调 `install.sh --mode ...`，
   # 必须用**本机这一份**，不能去 GitHub 拉 main（离线/版本不一致都会出事）。
   install -m 0755 "$SRC_DIR/install.sh" "$ROOT/install.sh" 2>/dev/null || true
@@ -2034,9 +2045,18 @@ update_role() {
   #   导致 manifest 更新永远不生效（实测：协议清单一直停在旧版本）。
   rm -rf "$ROOT/manifests"
   cp -a "$SRC_DIR/manifests" "$ROOT/manifests" 2>/dev/null || true
+  mkdir -p "$ROOT/scripts"
+  install -m 0755 "$SRC_DIR/scripts/landing_tls_backfill.py" \
+    "$ROOT/scripts/landing_tls_backfill.py" 2>/dev/null || true
   # 前端产物单独处理：保留上一版 assets（升级后旧缓存仍能加载，见 install_web_dist）
-  install_web_dist "$SRC_DIR/web/dist" "$ROOT"
+  if [[ "$NO_WEB" == 1 ]]; then
+    info "已按 --no-web 跳过 Web UI 静态产物（headless：API 与 /sub 订阅端点仍由 pcc-server 提供）"
+    [[ -n "$ROOT" ]] && rm -rf "$ROOT/web/dist" 2>/dev/null || true
+  else
+    install_web_dist "$SRC_DIR/web/dist" "$ROOT"
+  fi
   install -m 0755 "$SRC_DIR/proxyctl" /usr/local/bin/proxyctl 2>/dev/null || true
+  install -m 0755 "$SRC_DIR/pcc" /usr/local/bin/pcc 2>/dev/null || true
   # 把安装器自己也放到安装根：`proxyctl status|diag` 会调 `install.sh --mode ...`，
   # 必须用**本机这一份**，不能去 GitHub 拉 main（离线/版本不一致都会出事）。
   install -m 0755 "$SRC_DIR/install.sh" "$ROOT/install.sh" 2>/dev/null || true
@@ -2674,6 +2694,8 @@ TLS（默认不生成任何证书）:
 
 其它:
   --no-interactive       强制非交互（不问访问方式，默认回环）
+  --no-web               不安装 Web UI 静态产物（headless：API 与 /sub 订阅端点
+                         仍由 pcc-server 提供；可用 pcc install --no-web 再安装）
   --purge                卸载时连数据一起删
   --force-role-switch    允许在同一台机器切换角色（默认禁止）
   --tag NAME             部署标记，便于测试后清理
@@ -2695,6 +2717,7 @@ parse_args() {   # 用 "$@" 解析，便于 tests/ 单独调用
       --bind) BIND="$2"; BIND_SOURCE="flag"; shift 2 ;;
       --allow-public) ALLOW_PUBLIC=1; shift ;;
       --no-interactive|--non-interactive) INTERACTIVE=0; shift ;;
+      --no-web) NO_WEB=1; shift ;;
       --port) PORT="$2"; shift 2 ;;
       --port-range) PORT_RANGE="$2"; shift 2 ;;
       --base-path) BASE_PATH="$2"; shift 2 ;;

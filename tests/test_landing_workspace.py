@@ -67,9 +67,12 @@ class WorkspaceRoutingTests(unittest.TestCase):
                       self.layout)
         landing = self.layout.index("to: '/services/landing'")
         argo = self.layout.index("to: '/cores/argo'")
-        next_group = self.layout.index("{ label: '分发'")
-        # 与「隧道（Argo）」同组：在 Argo 之后、下一个分组标题之前
-        self.assertLess(argo, landing)
+        # 目标 IA：伪装页与「隧道（Argo）」同属「公共服务」分组
+        public = self.layout.index("{ label: '公共服务'")
+        next_group = self.layout.index("{ label: '运维'")
+        self.assertLess(public, argo)
+        self.assertLess(public, landing)
+        self.assertLess(argo, next_group)
         self.assertLess(landing, next_group)
         self.assertIn("'/services/landing': '伪装页'", self.layout)
 

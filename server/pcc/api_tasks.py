@@ -6,6 +6,7 @@ import time
 from . import backup as backup_mod
 from . import actions as actions_mod
 from . import role as role_mod
+from . import selfhost
 from . import util
 from .config import CONFIG
 from .context import Ctx
@@ -91,6 +92,14 @@ def register(router, ctx: Ctx) -> None:
         host = ctx.host_or_404(host_id)
         if not host["enabled"]:
             raise forbidden("host is disabled")
+        # 单机定位：远程/SSH 主机上的节点、安装、动作不在当前能力范围。
+        # 必须在入队前拒绝，不能留下一个以后被本机 Runner 抢走的远程任务。
+        allowed, why = selfhost.execution_supported(host)
+        if not allowed:
+            raise ApiError(409, "remote_execution_unsupported", why,
+                           {"supported": False, "host_id": host_id,
+                            "kind": host.get("kind"),
+                            "transport": host.get("transport")})
         # 不再看 Agent 心跳：本机恒可达；SSH 主机看最近一次成功扫描
         reachable, why = util.host_reachable(host)
         if not reachable:

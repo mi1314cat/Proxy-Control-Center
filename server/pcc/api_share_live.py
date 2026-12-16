@@ -41,6 +41,7 @@ def _public(item: dict) -> dict:
         "token": token,
         "provider": provider,
         "project_id": provider,
+        "owner": str(item.get("owner") or ""),
         "type": item.get("type") or "",
         "meta": meta,
         "node": str(meta.get("node") or meta.get("tag") or ""),
@@ -72,10 +73,16 @@ def register(router, ctx: Ctx) -> None:
         _require_server(req)
         provider = (req.q("provider") or "").strip() or None
         try:
-            items = _live(provider)
-        except RuntimeError as e:
-            return {"ok": False, "error": str(e), "shares": [], "service_ok": False}
-        all_items = _live(None)
+            # 一次读取, 再按 provider 过滤 —— 原来第二次 _live(None) 在 try 外,
+            # 而且 _read_shares 吞异常, 服务挂掉也会返回 ok=true.
+            all_items = _live(None)
+        except Exception as e:  # noqa: BLE001 —— 任何读取失败都必须如实报出来
+            return {"ok": False, "error": str(e), "shares": [], "providers": [],
+                    "service_ok": False, "share_port": _share_port()}
+        items = all_items
+        if provider:
+            items = [s for s in all_items
+                     if str(s.get("provider") or s.get("project_id") or "") == provider]
         return {
             "ok": True,
             "service_ok": True,
@@ -107,20 +114,27 @@ def register(router, ctx: Ctx) -> None:
             patch: dict = {}
             if op == "set_max_uses":
                 try:
-                    patch["max_uses"] = max(0, int(body.get("max_uses") or 0))
+                    max_uses = int(body.get("max_uses") or 0)
                 except (TypeError, ValueError):
                     raise bad_request("max_uses 必须是整数")
+                if max_uses <= 0:
+                    raise bad_request(
+                        "max_uses 必须 > 0（拒绝永久/不限次公开分享；撤销请用 revoke）")
+                patch["max_uses"] = max_uses
             else:
                 try:
                     hours = float(body.get("ttl_hours") or 0)
                 except (TypeError, ValueError):
                     raise bad_request("ttl_hours 必须是数字")
-                patch["ttl"] = int(hours * 3600) if hours > 0 else 0
+                if hours <= 0:
+                    raise bad_request(
+                        "ttl_hours 必须 > 0（拒绝永久公开分享；撤销请用 revoke）")
+                patch["ttl"] = int(hours * 3600)
             code, payload = bi._share_call(
                 "PUT", f"/api/v1/shares/{token}?provider={provider}", patch)
             ok = code == 200
             ctx.db.audit(req.ctx["user"]["username"], f"share.{op}",
-                         target=token[:12], ip=req.client_ip,
+                         target=token[:8], ip=req.client_ip,
                          detail={"ok": ok, "provider": provider, **patch})
             return {"ok": ok, "status": code, "response": payload}
 
@@ -130,5 +144,5 @@ def register(router, ctx: Ctx) -> None:
             {"op": op, "share_id": token, "provider": provider},
             lambda *a: None, lambda *a: None)
         ctx.db.audit(req.ctx["user"]["username"], f"share.{op}",
-                     target=token[:12], ip=req.client_ip, detail={"ok": res.get("ok")})
+                     target=token[:8], ip=req.client_ip, detail={"ok": res.get("ok")})
         return res

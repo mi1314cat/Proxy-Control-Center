@@ -4,6 +4,7 @@ import clsx from 'clsx'
 import {
   LayoutDashboard, Boxes, Rocket, Link2, Share2, ListChecks, Settings,
   Moon, Sun, LogOut, Menu, X, TerminalSquare, Plug, Download, Cloud, Globe, Bot,
+  Server, ShieldCheck, MonitorSmartphone,
   type LucideIcon,
 } from 'lucide-react'
 import { useStore, useTheme } from '../lib/store'
@@ -14,46 +15,54 @@ import { PageSkeleton, RouteProgress } from './Loading'
 interface NavItem { to: string; icon: LucideIcon; text: string; end?: boolean; adminOnly?: boolean }
 interface NavGroup { label?: string; items: NavItem[] }
 
-/** Server Web 主导航（产品要求 §8） */
+/** Server Web 主导航（目标 IA：资源 / 公共服务 / 运维 / 系统）。 */
 const SERVER_NAV: NavGroup[] = [
   { items: [
     { to: '/', icon: LayoutDashboard, text: '总览', end: true },
-    { to: '/cores', icon: Boxes, text: '内核管理' },
-    { to: '/deploy', icon: Rocket, text: '一键部署' },
-    /* Argo 有自己的工作区（/cores/argo）。以前侧边栏没有入口，用户只能从
-       「隧道」区块点进**终端** —— 于是"专属工作区"根本没人发现得了。
-       end:true 让它在 /cores/argo 精确高亮，不跟「内核管理」抢。 */
-    { to: '/cores/argo', icon: Cloud, text: '隧道（Argo）', end: true },
-    /* 伪装页（landing）不是内核，是 PCC 自己的单例静态服务：跟「隧道」同组，
-       end:true 保证 /services/landing 精确高亮。 */
-    { to: '/services/landing', icon: Globe, text: '伪装页', end: true },
   ] },
-  { label: '分发', items: [
+  { label: '资源', items: [
+    { to: '/cores', icon: Boxes, text: '内核管理' },
+    /* 服务器/客户端管理：当前版本单机双角色，页面如实说明只列本机。 */
+    { to: '/hosts', icon: Server, text: '服务器与客户端' },
+    { to: '/deploy', icon: Rocket, text: '部署与安装' },
+  ] },
+  { label: '公共服务', items: [
     { to: '/subscription', icon: Link2, text: '统一订阅' },
-    { to: '/sharing', icon: Share2, text: '分享管理' },
+    { to: '/sharing', icon: Share2, text: '分享服务' },
+    /* 伪装页（landing）不是内核，是 PCC 自己的单例静态服务。 */
+    { to: '/services/landing', icon: Globe, text: '伪装页', end: true },
+    /* Argo 有自己的工作区（/cores/argo）。 */
+    { to: '/cores/argo', icon: Cloud, text: '隧道（Argo）', end: true },
+  ] },
+  { label: '运维', items: [
+    { to: '/operations', icon: ListChecks, text: '运维中心' },
   ] },
   { label: '系统', items: [
-    { to: '/operations', icon: ListChecks, text: '活动与日志' },
-    /* MCP 接入：外部 Agent 的独立凭据/端点管理。后端是 auth="admin"，
-       所以普通用户看不到这个入口（不给"点了才 403"的体验）。 */
+    /* 账号/密码/会话与审计入口；审计日志本身只在运维中心。 */
+    { to: '/security', icon: ShieldCheck, text: '账号与安全' },
+    /* MCP 接入：后端 auth="admin"，普通用户不显示入口。 */
     { to: '/system/mcp', icon: Bot, text: 'MCP 接入', adminOnly: true },
     { to: '/settings', icon: Settings, text: '系统设置' },
   ] },
 ]
 
-/** Client Web 主导航（产品要求 §8） */
+/** Client Web 主导航（本机 / 运维 / 系统）。 */
 const CLIENT_NAV: NavGroup[] = [
   { items: [
     { to: '/', icon: LayoutDashboard, text: '总览', end: true },
-    { to: '/cores', icon: Boxes, text: '内核管理' },
   ] },
   { label: '本机', items: [
+    { to: '/cores', icon: Boxes, text: '内核管理' },
+    { to: '/clients', icon: MonitorSmartphone, text: '客户端状态' },
     { to: '/setup', icon: Download, text: '一键安装' },
     { to: '/subscription', icon: Link2, text: '订阅管理' },
     { to: '/egress', icon: Plug, text: '代理出口' },
   ] },
+  { label: '运维', items: [
+    { to: '/operations', icon: ListChecks, text: '运维中心' },
+  ] },
   { label: '系统', items: [
-    { to: '/operations', icon: ListChecks, text: '活动与日志' },
+    { to: '/security', icon: ShieldCheck, text: '账号与安全' },
     { to: '/system/mcp', icon: Bot, text: 'MCP 接入', adminOnly: true },
     { to: '/settings', icon: Settings, text: '系统设置' },
   ] },
@@ -154,7 +163,10 @@ export default function Layout() {
             <Avatar name={me?.user.username} avatar={me?.avatar} size={26} />
             <div className="min-w-0 flex-1 leading-tight">
               <div className="truncate text-[12px] font-medium">{me?.user.username}</div>
-              <div className="truncate text-[10px] text-faint">v{me?.version.version}</div>
+              <div className="truncate text-[10px] text-faint"
+                title={me ? `发布 ${me.version.pin || me.version.release || ''} · 提交 ${me.version.commit || '未知'}` : ''}>
+                v{me?.version.version}
+              </div>
             </div>
             <button className="btn-ghost btn-sm" title="切换主题" onClick={toggle}>
               {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
@@ -205,22 +217,20 @@ function pageTitle(path: string): string {
     '/cores': '内核管理',
     '/cores/argo': '隧道（Argo）',
     '/services/landing': '伪装页',
-    '/deploy': '一键部署',
+    '/deploy': '部署与安装',
     '/subscription': '订阅',
     '/setup': '一键安装',
-    '/sharing': '分享管理',
+    '/sharing': '分享服务',
+    '/hosts': '服务器与客户端',
+    '/clients': '客户端状态',
     '/egress': '代理出口',
-    '/operations': '活动与日志',
+    '/operations': '运维中心',
     '/settings': '系统设置',
-    '/security': '安全与审计',
+    '/security': '账号与安全',
     '/system/mcp': 'MCP 接入',
     '/console': '原生菜单 / 控制台',
-    '/nodes': '节点',
-    '/hosts': '主机',
-    '/clients': '客户端',
-    '/lan': '局域网分发',
-    '/pull': '拉取配置',
   }
   if (path.startsWith('/cores/')) return '内核工作区'
+  if (path.startsWith('/hosts/')) return '服务器详情'
   return map[path] ?? 'Proxy Control Center'
 }

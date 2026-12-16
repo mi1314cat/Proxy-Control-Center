@@ -10,6 +10,12 @@
   * 客户端数据**必须显式写 role='client'**，不能依赖默认值，
     否则会重演「把 client 状态显示成内核状态」的串角色问题。
 
+凭据边界：
+  * 本接口**绝不返回局域网分发的原始 token**：``clients`` 里的 ``lan`` 只带
+    ``token_masked`` / ``url_masked``；需要复制可用的局域网完整地址时走专门的
+    ``GET /api/hosts/{id}/lan``（管理员面）。
+  * 客户端失败按各自 Adapter 隔离：一个探测炸了，其余三个仍返回真实状态。
+
 配置预览的边界：
   * 默认脱敏（uuid / password / private key / token / auth / obfs password / PEM 私钥 …）；
   * 只有管理员显式带 `reveal=1` 才返回原文，并写审计；
@@ -160,10 +166,14 @@ def config_payload(bundle: dict, *, reveal: bool) -> dict:
     }
 
 
-def _lan_public(lan: dict) -> dict:
-    """列表接口用的 LAN 片段：绝不含原始 token。"""
-    out = dict(lan or {})
-    out.pop("token", None)
+def _client_public(snap: dict) -> dict:
+    """客户端列表/刷新接口的公开形状：剔除 LAN 原始 token（含内嵌 token 的 url）。"""
+    out = dict(snap or {})
+    lan = dict(out.get("lan") or {})
+    lan.pop("token", None)
+    # `url` 原始值里带 `<…>/sub/<token>`；公开接口只保留脱敏地址。
+    lan["url"] = lan.get("url_masked") or ""
+    out["lan"] = lan
     return out
 
 
@@ -175,6 +185,8 @@ def register(router, ctx: Ctx) -> None:
         reg = _registry_for(ctx, host)
         out = reg.refresh_all()
         _persist(ctx, host, out["clients"])
+        out["clients"] = {cid: _client_public(snap)
+                          for cid, snap in (out.get("clients") or {}).items()}
         out["host"] = {"id": host["id"], "name": host["name"],
                        "transport": transport.describe(host)}
         out["client_ids"] = list(CLIENT_IDS)
@@ -194,6 +206,8 @@ def register(router, ctx: Ctx) -> None:
         reg = _registry_for(ctx, host)
         out = reg.refresh_all(only or None)
         _persist(ctx, host, out["clients"])
+        out["clients"] = {cid: _client_public(snap)
+                          for cid, snap in (out.get("clients") or {}).items()}
         ctx.db.audit(req.ctx["user"]["username"], "clients.refresh", target=host_id,
                      ip=req.client_ip,
                      detail={"clients": list(out["clients"].keys()),
@@ -209,6 +223,7 @@ def register(router, ctx: Ctx) -> None:
         snap = reg.refresh_one(cid)
         payload = snap.to_dict()
         _persist(ctx, host, {cid: payload})
+        public = _client_public(payload)
         ctx.db.audit(req.ctx["user"]["username"], "clients.refresh_one",
                      target=host_id, ip=req.client_ip,
                      detail={"client": cid, "status": payload.get("status"),
@@ -216,7 +231,7 @@ def register(router, ctx: Ctx) -> None:
         return {
             "host": {"id": host["id"], "name": host["name"],
                      "transport": transport.describe(host)},
-            "clients": {cid: payload},
+            "clients": {cid: public},
             "summary": summarize_clients({cid: snap}),
         }
 

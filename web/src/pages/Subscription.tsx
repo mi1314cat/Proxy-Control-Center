@@ -255,10 +255,7 @@ export default function Subscription() {
             </pre>
           </div>
           <div className="flex justify-end">
-            <button className="btn-primary btn-sm"
-              onClick={() => { void navigator.clipboard?.writeText(justCreated?.url ?? ''); push('ok', '已复制') }}>
-              <Copy size={13} /> 复制链接
-            </button>
+            <CopyButton text={justCreated?.url ?? ''} label="复制链接" className="btn-primary btn-sm" />
           </div>
         </div>
       </Modal>

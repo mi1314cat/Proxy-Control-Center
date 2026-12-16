@@ -249,22 +249,23 @@ def revoke_shares(ctx, task: dict, host: dict, project: str, name: str) -> dict:
         token = str(s.get("share_id") or s.get("token_id") or "")
         if not token:
             continue
+        token_hint = token[:8] + ".."      # task_logs/结果不保留完整 token
         if manage is None:
-            out["manual"].append({"token": token, "why": "share.manage 不可用"})
+            out["manual"].append({"token": token_hint, "why": "share.manage 不可用"})
             continue
         try:
             res = manage({"op": "revoke", "share_id": token, "provider": provider},
                          lambda st, ln: _log(ctx, task["id"], ln, st),
                          lambda *a, **k: None) or {}
             if res.get("ok"):
-                out["revoked"].append({"token": token, "state": res.get("state")})
+                out["revoked"].append({"token": token_hint, "state": res.get("state")})
                 _log(ctx, task["id"],
-                     f"内核没吊销的分享已由 PCC 吊销：{token}（provider={provider}）")
+                     f"内核没吊销的分享已由 PCC 吊销：{token_hint}（provider={provider}）")
             else:
-                out["manual"].append({"token": token,
+                out["manual"].append({"token": token_hint,
                                       "why": f"HTTP {res.get('status')}"})
         except Exception as e:  # noqa: BLE001
-            out["manual"].append({"token": token, "why": f"{type(e).__name__}: {e}"})
+            out["manual"].append({"token": token_hint, "why": f"{type(e).__name__}: {e}"})
     if not targets and not out["manual"]:
         out["manual"].append({"token": "", "why": "没有找到属于该节点的分享记录"})
     if out["manual"] or not out["revoked"]:

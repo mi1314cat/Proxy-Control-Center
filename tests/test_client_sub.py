@@ -206,7 +206,7 @@ class NormalizeContentTests(Base):
         """实测 bug：HY2 下发 JSON 信封，直接应用会被判"缺少 server"。"""
         from pcc import client_sub
         envelope = json.dumps({
-            "format": "hy2-client-yaml",
+            "format": "hy2-client-json",
             "hysteria": "server: 1.2.3.4:59860\nauth: pw\ntls:\n  sni: e.com\n",
             "mihomo": "proxies:\n  - name: x\n",
             "nodes": [{"name": "n1", "hysteria": "server: 1.2.3.4:59860\nauth: pw\n"}],

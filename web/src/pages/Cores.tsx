@@ -316,6 +316,12 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
                   {c.healthReason || (c.stateHealth === 'failed'
                     ? '服务单元处于 failed：启动失败'
                     : '这套安装不完整（单元/内核/目录缺一件），需要清理残留或重新安装')}
+                  {c.stateHealth === 'failed' && (
+                    <div className="mt-1 text-muted">
+                      启动失败常见原因：端口被占用（例如 443/UDP 被 nginx 占用）、证书或权限不足。
+                      请进入工作区「日志」看内核原文；改端口或停掉占用方后再启动。
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -469,9 +475,10 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
           它们只在服务端实例上有意义，所以客户端角色不渲染。 */}
       {currentRole === 'server' && (
         <>
-          <SharedServiceBlock cores={cores} hostId={localHost?.id}
+          <SharedServiceBlock cores={cores} hostId={localHost?.id} readOnly
+            onRefresh={() => { void load() }}
             onChanged={() => { void load() }} />
-          <TunnelBlock cores={cores} hostId={localHost?.id}
+          <TunnelBlock cores={cores} hostId={localHost?.id} readOnly
             onChanged={() => { void load() }} />
         </>
       )}

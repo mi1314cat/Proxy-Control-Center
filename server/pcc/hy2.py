@@ -4597,7 +4597,7 @@ def _share_create(node: str, fmt: str, content: str, *, ttl_hours: int,
         "content_encoding": "utf-8",
         "content_type": _SUB_CONTENT_TYPES.get(fmt, "text/plain; charset=utf-8"),
         "meta": {"kernel": KERNEL, "node": node, "format": fmt, "source": SHARE_SOURCE,
-                 "scope": scope},
+                 "scope": scope, "owner": "pcc", "tag": node},
         "ttl": int(ttl_hours) * 3600,
         "max_uses": int(max_uses),
     }

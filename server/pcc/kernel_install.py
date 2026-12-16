@@ -1028,10 +1028,14 @@ def plan_one(kernel: str, role: str) -> dict:
 
 # --------------------------------------------------------------------------- 运行
 class InstallRun:
-    def __init__(self, task_id: str, kernels: list[str], role: str, actor: str):
+    def __init__(self, task_id: str, kernels: list[str], role: str, actor: str,
+                 *, allow_pty: bool = True):
         self.id = task_id
         self.role = role
         self.actor = actor
+        #: CLI/自动化默认禁用 PTY 回退；Web 维持允许（由调用方显式传入）。
+        self.allow_pty = bool(allow_pty)
+        self._lock_handle = None
         self.started_at = _now()
         self.ended_at: float | None = None
         self.state = "running"
@@ -1152,6 +1156,16 @@ class InstallRun:
         return "；".join(bad)[:2000]
 
     # ---- 执行线程
+    def _release_lock(self) -> None:
+        """释放跨进程写锁（幂等）；终态对外可见前先释放，避免「看到结束但下一个还冲突」。"""
+        handle = getattr(self, "_lock_handle", None)
+        if handle is not None:
+            self._lock_handle = None
+            try:
+                handle.release()
+            except Exception:  # noqa: BLE001
+                pass
+
     def run(self) -> None:
         try:
             for kernel in list(self.kernels):
@@ -1159,6 +1173,7 @@ class InstallRun:
                     self.set_state(kernel, state="skipped", message="运行被取消")
                     continue
                 self._run_kernel(kernel)
+            self._release_lock()
             self.state = "succeeded"
             with self.lock:
                 if any(v["state"] == "failed" for v in self.kernels.values()):
@@ -1167,6 +1182,7 @@ class InstallRun:
                     # 装上了但没跑起来：任务整体**不算成功**（用户要的就是这层）
                     self.state = "degraded"
         except Exception as e:  # noqa: BLE001
+            self._release_lock()
             self.state = "failed"
             for kernel in self.kernels:
                 if self.kernels[kernel]["state"] in ("pending", "running"):
@@ -1188,6 +1204,7 @@ class InstallRun:
             with _LOCK:
                 if _ACTIVE.get("id") == self.id:
                     _ACTIVE["id"] = ""
+            self._release_lock()
             self.flush_logs(force=True)
 
     def _sync_source_then_replan(self, kernel: str) -> bool:
@@ -1286,6 +1303,15 @@ class InstallRun:
             self.set_state(kernel, state="manual", progress=0,
                            message=item.get("reason") or "没有可用的自动安装入口")
             self.add_log(kernel, f"跳过自动安装：{item.get('reason')}", stream="meta")
+            return
+        if mode == "pty" and not self.allow_pty:
+            msg = ("本次调用已禁用 PTY 回退（自动化安全默认）；该内核只有交互式菜单入口。"
+                   "请显式加 --allow-pty，或补齐非交互入口后再试")
+            self.set_state(kernel, state="failed", progress=100,
+                           message=msg, blocked="pty_disabled",
+                           duration=round(time.time() - t0, 1))
+            self.add_log(kernel, "已禁用 PTY 回退：" + str(item.get("script") or ""),
+                         stream="stderr")
             return
         self.set_state(kernel, state="running", progress=5, message="准备安装",
                        duration=0.0)
@@ -1738,38 +1764,55 @@ def _download(url: str, dest: str, log: Callable[[str], None]) -> None:
 
 
 # --------------------------------------------------------------------------- 对外 API
-def start(ctx, kernels: list[str], role: str, actor: str) -> tuple[str, dict]:
+def start(ctx, kernels: list[str], role: str, actor: str,
+          *, allow_pty: bool = True) -> tuple[str, dict]:
     """创建一次后台安装任务并启动线程。返回 (task_id, 计划快照)。"""
     wanted = [k for k in (kernels or list(KERNELS)) if k in KERNELS]
     if not wanted:
         raise util.bad_request("至少选择一个内核")
     if role not in ROLES:
         raise util.bad_request("role 只能是 server / client")
-    with _LOCK:
-        active = _ACTIVE.get("id") or ""
-        if active and active in _RUNS and _RUNS[active].state == "running":
-            raise util.conflict("已经有一个内核安装任务在跑，等它结束再试")
-        task_id = util.new_id("task", 14)
-        run = InstallRun(task_id, wanted, role, actor)
-        run._ctx = ctx
-        # 直接落一条 state=running 的任务行：runner 只捡 queued，不会重复执行
-        local = ctx.db.q1("SELECT id FROM hosts WHERE id='local'")
-        ctx.db.insert("tasks", {
-            "id": task_id, "host_id": (local["id"] if local else "local"),
-            "project_id": None, "role": role, "action": "kernels.install",
-            "title": f"内核安装（{len(wanted)} 个）",
-            "params": util.dumps({"kernels": wanted, "role": role}),
-            "state": "running", "progress": 0, "created_by": actor,
-            "created_at": _now(), "started_at": _now(),
-        })
-        _RUNS[task_id] = run
-        _ACTIVE["id"] = task_id
+    # 跨进程写锁：CLI 与 pcc-server 同时安装内核时只允许一个开始。
+    from .services import locks
+    lock_handle = locks.acquire("kernels.install",
+                                what=f"kernel install ({','.join(wanted)}/{role})")
+    try:
+        with _LOCK:
+            active = _ACTIVE.get("id") or ""
+            if active and active in _RUNS and _RUNS[active].state == "running":
+                raise util.conflict("已经有一个内核安装任务在跑，等它结束再试")
+            task_id = util.new_id("task", 14)
+            run = InstallRun(task_id, wanted, role, actor, allow_pty=allow_pty)
+            run._ctx = ctx
+            run._lock_handle = lock_handle
+            # 直接落一条 state=running 的任务行：runner 只捡 queued，不会重复执行
+            local = ctx.db.q1("SELECT id FROM hosts WHERE id='local'")
+            ctx.db.insert("tasks", {
+                "id": task_id, "host_id": (local["id"] if local else "local"),
+                "project_id": None, "role": role, "action": "kernels.install",
+                "title": f"内核安装（{len(wanted)} 个）",
+                "params": util.dumps({"kernels": wanted, "role": role}),
+                "state": "running", "progress": 0, "created_by": actor,
+                "created_at": _now(), "started_at": _now(),
+            })
+            _RUNS[task_id] = run
+            _ACTIVE["id"] = task_id
+    except Exception:
+        lock_handle.release()
+        raise
     ctx.db.audit(actor, "kernels.install.start", target=f"{role}",
                  detail={"task_id": task_id, "kernels": wanted,
                          "modes": {k: run.kernels[k]["mode"] for k in wanted}})
     th = threading.Thread(target=run.run, name=f"pcc-install-{task_id[-6:]}",
                           daemon=True)
-    th.start()
+    try:
+        th.start()
+    except Exception:
+        lock_handle.release()
+        with _LOCK:
+            if _ACTIVE.get("id") == task_id:
+                _ACTIVE["id"] = ""
+        raise
     return task_id, run.snapshot()
 
 

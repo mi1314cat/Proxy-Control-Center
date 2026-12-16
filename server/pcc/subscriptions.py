@@ -618,8 +618,10 @@ def _content_type(fmt: str | None) -> str:
         "mihomo-proxies-yaml": "text/yaml; charset=utf-8",
         # sing-box 通道是 {"outbounds": [...]}
         "sing-box-outbounds-json": "application/json; charset=utf-8",
-        # hysteria2 通道是**完整**客户端 YAML
-        "hy2-client-yaml": "text/yaml; charset=utf-8",
+        # hysteria2 通道是 JSON 信封（hysteria 原生段 + mihomo 段 + nodes）。
+        # 旧 format 名 hy2-client-yaml 的正文其实一直是 JSON，保留别名并纠正类型。
+        "hy2-client-json": "application/json; charset=utf-8",
+        "hy2-client-yaml": "application/json; charset=utf-8",
         # 聚合通道：拉下来就是一份完整 mihomo 客户端配置，按 YAML 下发。
         "mihomo-config-yaml": "text/yaml; charset=utf-8",
     }

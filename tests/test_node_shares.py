@@ -161,7 +161,9 @@ class NodeShareEndpointTests(unittest.TestCase):
         self.assertIn("#ALPHA", native["content"])
         self.assertEqual(native["content_type"], "text/plain; charset=utf-8")
         self.assertEqual(native["meta"], {"node": "ALPHA", "project": "xray",
-                                          "format": "native", "kernel": "xray"})
+                                          "format": "native", "kernel": "xray",
+                                          "owner": "pcc", "tag": "ALPHA",
+                                          "scope": "single-node"})
         self.assertEqual(mihomo["content_type"], "text/yaml; charset=utf-8")
         self.assertEqual(mihomo["meta"]["format"], "mihomo")
         self.assertIn("ALPHA", mihomo["content"])

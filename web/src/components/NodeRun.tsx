@@ -6,6 +6,11 @@ import {
 import { api, KERNEL_LABEL, kernelFullName } from '../lib/api'
 import { notifyNodesChanged } from '../lib/nodesChanged'
 import { protocolsOf, type NodeSchemaDoc } from '../lib/nodeSchema'
+import { useStore } from '../lib/store'
+import {
+  buildProtocolChoices, groupProtocolChoices, protocolOptionLabel,
+} from '../lib/protocolChoices'
+import { useProtocolSupport } from '../lib/protocolAvailability'
 import { Badge, Card, CardHeader, Field, Help, Spinner, useToast } from './ui'
 import { NodeSchemaForm, type NodeCreateResult } from './NodeSchemaForm'
 
@@ -150,6 +155,8 @@ function certLine(c: CertOption): string {
 
 export function NodeRunPanel() {
   const { push } = useToast()
+  const { role, projects } = useStore()
+  const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
   const [def, setDef] = useState<Defaults | null>(null)
   const [loading, setLoading] = useState(true)
   const [kernels, setKernels] = useState<string[]>([])
@@ -245,17 +252,33 @@ export function NodeRunPanel() {
    *  取值与显示必须同一个真源，所以下拉、字段表、请求全部用 `activeProject`。 */
   const activeProject = customProject || def?.kernels[0] || ''
 
-  const customProtoOptions = useMemo(() => {
+  const customFromKernel = useMemo(() => protocolsOf(customSchema), [customSchema])
+  const customBase = useMemo(() => {
     // 读了字段表就以内核的协议清单为准（`proto` 字段的 values / 顶层 protocols）；
     // 还没读时用后端 `node_protocols`（真协议 id 清单，三级回落到内核 capabilities / 动作清单）。
     // ⚠ 别用 `protocols`：那是左栏「预设」卡的**派发模式**（default = 整组创建），
     //   过滤掉 'default' 后一定为空 → 下拉被清空 → 掉回手输协议 id（2026-12-14 P0）。
-    const fromKernel = protocolsOf(customSchema)
-    const base = fromKernel.length
-      ? fromKernel
+    const base = customFromKernel.length
+      ? customFromKernel
       : (def?.kernels_meta[activeProject]?.node_protocols ?? [])
     return base.filter((p) => p !== 'default')
-  }, [def, activeProject, customSchema])
+  }, [def, activeProject, customFromKernel])
+  // 协议下拉 = 项目清单 + 内核字段表 + 动作枚举（项目清单补齐 Sing-box 的 11 个协议）。
+  const customProtoChoices = useMemo(() => buildProtocolChoices({
+    projectProtocols: projects.find((p) => p.id === activeProject)?.roles?.[currentRole]?.protocols ?? [],
+    actionValues: customBase,
+    schemaProtocols: customFromKernel,
+    explicit: customProto,
+  }), [projects, activeProject, currentRole, customBase, customFromKernel, customProto])
+  const customProtoGroups = useMemo(
+    () => groupProtocolChoices(customProtoChoices), [customProtoChoices])
+  const customProtoOptions = useMemo(
+    () => customProtoChoices.map((c) => c.value), [customProtoChoices])
+  const probeProtos = useMemo(
+    () => (projects.find((p) => p.id === activeProject)?.roles?.[currentRole]?.protocols ?? [])
+      .filter((p) => !customBase.includes(p)),
+    [projects, activeProject, currentRole, customBase])
+  const customProtoSupport = useProtocolSupport(activeProject, probeProtos, Boolean(def))
 
   useEffect(() => {
     setCustomProto((prev) => (customProtoOptions.includes(prev) ? prev
@@ -675,11 +698,21 @@ export function NodeRunPanel() {
                 <Help name="协议"
                   what="协议 id 由内核的建节点入口定义（例如 vless / trojan / vless-ws）；下面只列内核声明的几个。"
                   when="字段表、枚举与默认值全部来自内核；内核没实现字段表时这里会如实显示原因，而不是画一张空表。" /></>}>
-                {customProtoOptions.length > 0 ? (
+                {customProtoChoices.length > 0 ? (
                   <select className="input" value={customProto}
                     onChange={(e) => setCustomProto(e.target.value)}>
-                    {customProtoOptions.map((p) => (
-                      <option key={p} value={p}>{p}</option>
+                    {customProtoGroups.map((g) => (
+                      <optgroup key={g.group} label={g.label}>
+                        {g.items.map((c) => {
+                          const support = customProtoSupport[c.value]
+                          const missing = support ? !support.supported : false
+                          return (
+                            <option key={c.value} value={c.value}>
+                              {protocolOptionLabel(c, missing ? '内核 schema 未提供，暂不可建' : undefined)}
+                            </option>
+                          )
+                        })}
+                      </optgroup>
                     ))}
                   </select>
                 ) : (

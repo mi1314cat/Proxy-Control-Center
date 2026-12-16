@@ -136,6 +136,7 @@ class ApiBase(unittest.TestCase):
                              "port": 30001, "transport": "xhttp", "security": "tls",
                              "effective": {"transport": "xhttp", "security": "tls",
                                            "enh": "none",
+                                           "cert": "/tmp/node.example.com.crt",
                                            "path": payload.get("path") or None}}}
         return {"ok": True, "code": "OK", "data": {}}
 

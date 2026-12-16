@@ -886,6 +886,7 @@ class NodeRun:
         self.id = task_id
         self.actor = actor
         self.plan = plan
+        self._lock_handle = None
         self.started_at = util.now()
         self.ended_at: float | None = None
         self.state = "running"
@@ -989,6 +990,16 @@ class NodeRun:
         return "；".join(bad)[:2000]
 
     # ---- 执行
+    def _release_lock(self) -> None:
+        """释放跨进程写锁（幂等）；终态对外可见前先释放，避免误判仍在运行。"""
+        handle = getattr(self, "_lock_handle", None)
+        if handle is not None:
+            self._lock_handle = None
+            try:
+                handle.release()
+            except Exception:  # noqa: BLE001
+                pass
+
     def run(self) -> None:
         try:
             for kernel in list(self.kernels):
@@ -996,6 +1007,7 @@ class NodeRun:
                     self.set_state(kernel, state="skipped", message="运行被取消")
                     continue
                 self._run_kernel(kernel)
+            self._release_lock()
             self.state = "succeeded"
             with self.lock:
                 if any(v["state"] == "failed" for v in self.kernels.values()):
@@ -1004,6 +1016,7 @@ class NodeRun:
                     # 有内核 0 新增（已存在被跳过）：整轮**不算成功**（P1-2）
                     self.state = "degraded"
         except Exception as e:  # noqa: BLE001
+            self._release_lock()
             self.state = "failed"
             for kernel in self.kernels:
                 if self.kernels[kernel]["state"] in ("pending", "running"):
@@ -1021,6 +1034,7 @@ class NodeRun:
                     inventory.scan_host(self._ctx, to_dict(row))
             except Exception:  # noqa: BLE001 —— 清点失败不影响建节点结论
                 pass
+            self._release_lock()
             self.flush_logs(force=True)
 
     def _run_kernel(self, kernel: str) -> None:
@@ -1389,30 +1403,46 @@ def start(ctx, params: dict, actor: str) -> tuple[str, dict]:
         raise util.ApiError(409, "nothing_to_create",
                             plan_doc.get("reason")
                             or "没有任何可执行的内核（看每核的门控原因）")
-    with _LOCK:
-        active = _ACTIVE.get("id") or ""
-        if active and active in _RUNS and _RUNS[active].state == "running":
-            raise util.conflict("已经有一个建节点任务在跑，等它结束再试")
-        task_id = util.new_id("task", 14)
-        run = NodeRun(task_id, plan_doc, actor)
-        run._ctx = ctx
-        local = ctx.db.q1("SELECT id FROM hosts WHERE id='local'")
-        ctx.db.insert("tasks", {
-            "id": task_id, "host_id": (local["id"] if local else "local"),
-            "project_id": None, "role": "server", "action": "nodes.create",
-            "title": f"一键建节点（{len(plan_doc['kernels'])} 个内核）",
-            "params": util.dumps({k: v for k, v in params.items()}),
-            "state": "running", "progress": 0, "created_by": actor,
-            "created_at": util.now(), "started_at": util.now(),
-        })
-        _RUNS[task_id] = run
-        _ACTIVE["id"] = task_id
+    # 与自定义建节点 `node_schema.create` 共用同一把跨进程锁。
+    from .services import locks
+    lock_handle = locks.acquire("nodes.create",
+                                what=f"node run ({','.join(params.get('kernels') or [])})")
+    try:
+        with _LOCK:
+            active = _ACTIVE.get("id") or ""
+            if active and active in _RUNS and _RUNS[active].state == "running":
+                raise util.conflict("已经有一个建节点任务在跑，等它结束再试")
+            task_id = util.new_id("task", 14)
+            run = NodeRun(task_id, plan_doc, actor)
+            run._ctx = ctx
+            run._lock_handle = lock_handle
+            local = ctx.db.q1("SELECT id FROM hosts WHERE id='local'")
+            ctx.db.insert("tasks", {
+                "id": task_id, "host_id": (local["id"] if local else "local"),
+                "project_id": None, "role": "server", "action": "nodes.create",
+                "title": f"一键建节点（{len(plan_doc['kernels'])} 个内核）",
+                "params": util.dumps({k: v for k, v in params.items()}),
+                "state": "running", "progress": 0, "created_by": actor,
+                "created_at": util.now(), "started_at": util.now(),
+            })
+            _RUNS[task_id] = run
+            _ACTIVE["id"] = task_id
+    except Exception:
+        lock_handle.release()
+        raise
     ctx.db.audit(actor, "nodes.create.start", target="server",
                  detail={"task_id": task_id, "params": params,
                          "base_port": plan_doc.get("base_port"),
                          "cert": (plan_doc.get("cert") or {}).get("domain", "")})
-    threading.Thread(target=run.run, name=f"pcc-nodes-{task_id[-6:]}",
-                     daemon=True).start()
+    try:
+        threading.Thread(target=run.run, name=f"pcc-nodes-{task_id[-6:]}",
+                         daemon=True).start()
+    except Exception:
+        lock_handle.release()
+        with _LOCK:
+            if _ACTIVE.get("id") == task_id:
+                _ACTIVE["id"] = ""
+        raise
     return task_id, run.snapshot()
 
 

@@ -7,7 +7,7 @@ import { KernelInstallPanel } from '../components/KernelInstall'
 /**
  * 一键安装（Client 角色）。
  *
- * 客户端没有「协议部署」的概念：这里只负责调用三个原项目自己的**客户端安装脚本**，
+ * 客户端没有「协议部署」的概念：这里只负责调用四个原项目自己的**客户端安装脚本**，
  * 把内核与服务文件装好。装完后由「订阅管理」把配置同步下来。
  */
 export default function Setup() {
@@ -19,8 +19,8 @@ export default function Setup() {
       <PageHeader
         title={isClient ? '一键安装' : '安装内核'}
         subtitle={isClient
-          ? '安装三个客户端内核与服务文件（不含协议/节点配置）'
-          : '安装三个服务端内核与服务文件；装好后即可进行一键全协议部署'}
+          ? '安装四个客户端内核与服务文件（不含协议/节点配置）'
+          : '安装四个服务端内核与服务文件；装好后即可进行一键全协议部署'}
         badge={<Badge tone={isClient ? 'info' : 'accent'}>{isClient ? 'Client' : 'Server'}</Badge>}
       />
 

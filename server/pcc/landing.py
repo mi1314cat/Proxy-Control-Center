@@ -181,6 +181,47 @@ def normalize_host(raw: str) -> str:
     return host if _HOST_RE.match(host) else ""
 
 
+_TLS_NAME_CACHE: dict = {}
+
+
+def _tls_cert_default_name(cert_path: str) -> str:
+    """给回源 TLS 选一个可校验的主机名：取被钉证书里具体的 SAN（或 CN）。
+
+    不取请求 Host（Argo 下 Host 是公网域名，与节点证书无关）。通配符 SAN
+    不能直接当 server_hostname；没有具体 SAN 时退回 CN；都取不到返回空，
+    由调用方明确失败（通常需要在 landing.proxies 里登记 ``sni``）。
+    """
+    try:
+        st = os.stat(cert_path)
+        key = (os.path.abspath(cert_path), st.st_mtime_ns, st.st_size)
+        hit = _TLS_NAME_CACHE.get(key)
+        if hit is not None:
+            return hit
+    except OSError:
+        return ""
+    from . import cert_preflight
+    fields = cert_preflight._parse_fields(cert_path) or {}
+    picked = ""
+    for s in fields.get("sans") or []:
+        s = str(s).strip().lower()
+        if s and "*" not in s and (cert_preflight.valid_hostname(s)
+                                   or cert_preflight._is_ip(s)):
+            picked = s
+            break
+    if not picked:
+        for s in fields.get("ip_sans") or []:
+            if cert_preflight._is_ip(s):
+                picked = s
+                break
+    if not picked:
+        cn = str(fields.get("cn") or "").strip().lower()
+        if cn and "*" not in cn and (cert_preflight.valid_hostname(cn)
+                                     or cert_preflight._is_ip(cn)):
+            picked = cn
+    _TLS_NAME_CACHE[key] = picked
+    return picked
+
+
 def normalize_route_host(raw: str) -> str:
     """规则表用的 host：与请求 Host 同规则，但允许多一个 ``*.`` 前缀。"""
     host = (raw or "").strip().lower()
@@ -451,6 +492,9 @@ def proxies(db) -> dict[str, dict]:
             "port": port,
             "scheme": scheme,
             "sni": str(v.get("sni") or ""),
+            # 上游节点证书（用于 pin 信任锚）；空 = 不关闭校验，握手时按系统 CA
+            # + SNI 校验，失败明确 502（不再有 CERT_NONE 兜底）。
+            "tls_cert": str(v.get("tls_cert") or ""),
         }
     return clean
 
@@ -488,7 +532,7 @@ def _path_overlaps(a: str, b: str) -> bool:
 
 def register_node_proxy(db, *, project: str, node: str, path: str, port,
                         scheme: str = "http", sni: str = "",
-                        host: str = "") -> dict:
+                        host: str = "", tls_cert: str = "") -> dict:
     """把节点的非根 path 登记到 ``landing.proxies``（唯一写入者）。
 
     硬拒（抛 ApiError，**不静默**）：path 为空 / 是 ``/`` / 含 ``..``；
@@ -535,10 +579,12 @@ def register_node_proxy(db, *, project: str, node: str, path: str, port,
         "port": port,
         "scheme": scheme,
         "sni": str(sni or "").strip(),
+        "tls_cert": str(tls_cert or "").strip(),
     }
     _save_proxies(db, table)
     return {"ok": True, "path": p, "project": project, "node": node,
-            "port": port, "scheme": scheme, "sni": table[p]["sni"]}
+            "port": port, "scheme": scheme, "sni": table[p]["sni"],
+            "tls_cert": table[p]["tls_cert"]}
 
 
 def bind(db, *, page: str, host: str = "", path: str = "") -> dict:
@@ -1246,12 +1292,49 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             up = raw
             if route.get("scheme") == "https":
+                # 上游 TLS 必须真校验：绝不 CERT_NONE / check_hostname=False。
+                # 节点若是自签，登记时把它的证书路径写进 landing.proxies[*].tls_cert
+                # 作为信任锚（pin）；没有 pin 就明确 502，而不是静默不验证。
+                tls_cert = str(route.get("tls_cert") or "").strip()
+                if not tls_cert:
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                    self._proxy_fail(
+                        502, "upstream tls verification refused: no pinned certificate", prefix)
+                    return
+                if not os.path.isfile(tls_cert):
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                    self._proxy_fail(
+                        502, "upstream tls verification failed: pinned certificate missing", prefix)
+                    return
                 try:
                     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE    # 只连回环；证书链由客户端/CF 负责
-                    sni = (str(route.get("sni") or "").strip()
-                           or normalize_host(self.headers.get("Host", "")) or "localhost")
+                    ctx.verify_mode = ssl.CERT_REQUIRED
+                    ctx.check_hostname = True
+                    # 节点证书可能由 CA 签发（LE / Cloudflare Origin CA）而这里只把
+                    # 这一张叶子作为信任锚：默认链校验会报 unable to get local issuer。
+                    # PARTIAL_CHAIN 让"信任锚本身即可终止链"，同时仍真校验
+                    # 有效期/签名/主机名（不是关闭校验）。
+                    partial = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+                    if partial:
+                        ctx.verify_flags |= partial
+                    ctx.load_verify_locations(cafile=tls_cert)
+                    # SNI/主机名校验：优先登记值；没有登记值就用被钉证书自己的
+                    # 具体 SAN/CN。**不用请求 Host** 去给节点证书做校验 —— 经
+                    # Argo 进来时 Host 是公网域名，通常与节点证书无关。
+                    sni = str(route.get("sni") or "").strip()
+                    if not sni:
+                        try:
+                            sni = _tls_cert_default_name(tls_cert)
+                        except Exception:          # noqa: BLE001
+                            sni = ""
+                    if not sni:
+                        raise ssl.SSLError("no server name for upstream certificate")
                     up = ctx.wrap_socket(raw, server_hostname=sni)
                 except (ssl.SSLError, OSError):
                     try:
@@ -2054,6 +2137,36 @@ def _first_text(*values) -> str:
     return ""
 
 
+def _reader_node_extra(project: str, node: str) -> dict:
+    """本机节点配置里的 path/sni/cert_files（mihomo/sb 的 kctl nodes 字段较薄）。
+
+    只读；失败返回空（不抛）。xray 也支持，用于 kctl 是降级视图时补读。
+    """
+    try:
+        from . import readers
+    except Exception:                             # noqa: BLE001
+        return {}
+    fn = {"xray": getattr(readers, "probe_xray_server", None),
+          "mihomo": getattr(readers, "probe_mihomo", None),
+          "sing-box": getattr(readers, "probe_singbox", None)}.get(project)
+    if fn is None:
+        return {}
+    try:
+        rep = fn() if project == "xray" else fn("server")
+    except Exception:                             # noqa: BLE001
+        return {}
+    for n in (getattr(rep, "nodes", None) or []):
+        if isinstance(n, dict) and _node_matches(n, node):
+            extra = n.get("extra") if isinstance(n.get("extra"), dict) else {}
+            out = dict(extra)
+            if n.get("security") and not out.get("security"):
+                out["security"] = n.get("security")
+            if n.get("port") and not out.get("port"):
+                out["port"] = n.get("port")
+            return out
+    return {}
+
+
 def node_proxy_info(project: str, node: str, fallback: dict | None = None) -> dict:
     """读回节点的真实 ``path/port/security/sni``（``server nodes`` 优先，创建回执兜底）。
 
@@ -2064,6 +2177,7 @@ def node_proxy_info(project: str, node: str, fallback: dict | None = None) -> di
     eff = fb.get("effective") if isinstance(fb.get("effective"), dict) else {}
     entry: dict = {}
     reason = ""
+    degraded = False
     try:
         from . import kernelcli
         doc = kernelcli.call(project, "server", "nodes", timeout=30)
@@ -2073,6 +2187,7 @@ def node_proxy_info(project: str, node: str, fallback: dict | None = None) -> di
         data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
         if data.get("degraded"):
             reason = "节点表是降级视图（不含 path/sni），不能凭它登记"
+            degraded = True
         else:
             for n in (data.get("nodes") or []):
                 if isinstance(n, dict) and _node_matches(n, node):
@@ -2083,23 +2198,51 @@ def node_proxy_info(project: str, node: str, fallback: dict | None = None) -> di
     elif isinstance(doc, dict):
         reason = reason or str(doc.get("message") or doc.get("code") or "读取节点表失败")
 
-    path = _first_text(entry.get("path"), eff.get("path"), fb.get("path"))
-    port_raw = _first_text(entry.get("port"), fb.get("port"), eff.get("port"))
+    # 降级/cert 字段不足时，从本机节点配置补读（mihomo / sing-box 的 kctl
+    # nodes 原本没有 path/security/sni，xray 降级视图也没有 cert_files）。
+    _have_path = _first_text(entry.get("path"), eff.get("path"), fb.get("path"))
+    _have_sec = _first_text(entry.get("security"), fb.get("security"),
+                            eff.get("security"))
+    _have_cert = _first_text(
+        eff.get("cert_file"), eff.get("certificate_path"), eff.get("cert_path"),
+        entry.get("cert_files")[0] if isinstance(entry.get("cert_files"), list) else "")
+    rextra = ({} if (_have_path and _have_sec and _have_cert)
+              else _reader_node_extra(project, node))
+    cfiles = entry.get("cert_files") if isinstance(entry.get("cert_files"), list) else []
+    rcfiles = rextra.get("cert_files") if isinstance(rextra.get("cert_files"), list) else []
+    tls_cert = _first_text(
+        cfiles[0] if cfiles else "", rcfiles[0] if rcfiles else "",
+        eff.get("cert_file"), eff.get("certificate_path"), eff.get("cert_path"),
+        eff.get("cert") if str(eff.get("cert") or "").startswith("/") else "")
+
+    path = _first_text(entry.get("path"), rextra.get("path"),
+                       eff.get("path"), fb.get("path"))
+    port_raw = _first_text(entry.get("port"), rextra.get("port"),
+                           fb.get("port"), eff.get("port"))
     try:
         port = int(port_raw) if port_raw else 0
     except (TypeError, ValueError):
         port = 0
-    security = _first_text(entry.get("security"), fb.get("security"),
+    security = _first_text(entry.get("security"), rextra.get("security"),
+                           fb.get("security"),
                            eff.get("security")).lower()
-    sni = _first_text(entry.get("sni"), fb.get("sni"), eff.get("sni"))
-    source = "nodes" if entry else ("receipt" if (path or port) else "")
+    sni = _first_text(entry.get("sni"), rextra.get("sni"), fb.get("sni"),
+                      eff.get("sni"))
+    if not sni and tls_cert and os.path.isfile(tls_cert):
+        sni = _tls_cert_default_name(tls_cert)
+    source = ("nodes" if entry else
+              ("config" if (rextra and (path or port or tls_cert)) else
+               ("receipt" if (path or port) else "")))
     if not path:
         reason = reason or "节点 path 为空"
     if not port:
         reason = reason or "读不到节点端口"
+    if degraded and path and port:
+        reason = ""            # 已从本机配置补读成功；降级本身不再阻塞登记
     return {"path": path, "port": port,
             "scheme": "https" if security in ("tls", "self", "real") else "http",
-            "security": security, "sni": sni, "source": source, "reason": reason}
+            "security": security, "sni": sni, "source": source,
+            "tls_cert": tls_cert, "degraded": degraded, "reason": reason}
 
 
 def tunnel_origin_port(tunnel_name: str = "default") -> tuple[int | None, str]:

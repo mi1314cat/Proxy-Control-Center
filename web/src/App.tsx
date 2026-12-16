@@ -34,6 +34,9 @@ const NodeConsole = lazy(() => import('./pages/NodeConsole'))
 /** MCP 接入：外部 Agent 的独立入口（令牌 / 连接信息 / 调用日志）。
  *  它不是内核、也不是分发渠道，所以路由挂在「系统」下的 `/system/mcp`。 */
 const McpAccess = lazy(() => import('./pages/McpAccess'))
+const Hosts = lazy(() => import('./pages/Hosts'))
+const Clients = lazy(() => import('./pages/Clients'))
+const RouteNotice = lazy(() => import('./pages/RouteNotice'))
 
 export default function App() {
   const { me, loading, role } = useStore()
@@ -56,14 +59,25 @@ export default function App() {
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/cores" element={<Cores />} />
-          {/* 静态段优先于动态段：/cores/argo 走 Argo 自己的工作区 */}
+          {/* 静态段优先于动态段：/cores/argo 走 Argo 自己的工作区；页面内部按角色门控。 */}
           <Route path="/cores/argo" element={<ArgoWorkspace />} />
-          {/* 伪装页（landing）是 PCC 的服务、不是内核：独立在 /services/* 下。
-              它只在服务端实例存在（client 实例没有入口层，后端会 403）。 */}
-          {isServer && <Route path="/services/landing" element={<LandingWorkspace />} />}
+          {/* 伪装页（landing）是 PCC 的服务、不是内核：独立在 /services/* 下；页面内部按角色门控。 */}
+          <Route path="/services/landing" element={<LandingWorkspace />} />
           <Route path="/cores/:projectId" element={<KernelWorkspace />} />
-          <Route path="/setup" element={<Setup />} />
+          {/* Server 的 /setup 合并到 /deploy（唯一安装入口）；Client 保留一键安装。 */}
+          <Route path="/setup" element={isServer ? <Navigate to="/deploy" replace /> : <Setup />} />
           <Route path="/subscription" element={<Subscription />} />
+          <Route path="/hosts" element={isServer ? <Hosts /> : (
+            <RouteNotice title="服务器管理仅服务端可用"
+              message="客户端实例只管理本机客户端；服务器列表与多机管理在 Server 实例。"
+              links={[{ to: '/clients', label: '客户端状态' }]} />
+          )} />
+          <Route path="/hosts/:hostId" element={isServer ? <Hosts /> : (
+            <RouteNotice title="服务器管理仅服务端可用"
+              message="客户端实例不管理远程服务器。"
+              links={[{ to: '/clients', label: '客户端状态' }]} />
+          )} />
+          <Route path="/clients" element={<Clients />} />
           <Route path="/operations" element={<Operations />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/security" element={<Security />} />
@@ -77,11 +91,39 @@ export default function App() {
           } />
 
           {/* 角色专属 */}
-          {isServer && <Route path="/deploy" element={<Deploy />} />}
-          {isServer && <Route path="/sharing" element={<Sharing />} />}
+          <Route path="/deploy" element={isServer ? <Deploy /> : (
+            <RouteNotice title="部署与安装仅服务端可用"
+              message="安装服务端内核、建节点只在 Server 实例。客户端请用「一键安装」装客户端内核。"
+              links={[{ to: '/setup', label: '一键安装' }, { to: '/cores', label: '内核管理' }]} />
+          )} />
+          <Route path="/sharing" element={isServer ? <Sharing /> : (
+            <RouteNotice title="分享服务仅服务端可用"
+              message="公共分享服务属于服务端实例；客户端不需要分享服务。"
+              links={[{ to: '/cores', label: '内核管理' }]} />
+          )} />
           {!isServer && <Route path="/egress" element={<Egress />} />}
 
-          <Route path="*" element={<Navigate to="/" replace />} />
+          {/* 旧路径：明确解释去哪了，不再静默 Navigate 回总览。 */}
+          <Route path="/nodes" element={(
+            <RouteNotice title="节点管理已移入内核工作区"
+              message="节点不再有独立页面：请到「内核管理」选择内核，在工作区的「节点」Tab 查看/创建/分享。"
+              links={[{ to: '/cores', label: '去内核管理' }]} />
+          )} />
+          <Route path="/lan" element={(
+            <RouteNotice title="局域网入口已并入客户端状态与运维中心"
+              message="局域网分发摘要现在在「客户端状态」；本机监听端口在「运维中心」的局域网入口。"
+              links={[{ to: '/clients', label: '客户端状态' }, { to: '/operations', label: '运维中心' }]} />
+          )} />
+          <Route path="/pull" element={(
+            <RouteNotice title="拉取配置已并入订阅管理"
+              message="客户端订阅/配置拉取统一在「订阅管理」；服务端订阅在「统一订阅」。"
+              links={[{ to: '/subscription', label: '订阅管理' }]} />
+          )} />
+          <Route path="*" element={(
+            <RouteNotice title="页面不存在"
+              message="这个地址没有对应页面，可能是旧书签或输入有误。请从左侧导航进入。"
+              links={[{ to: '/', label: '回总览' }]} />
+          )} />
         </Route>
       </Routes>
     </Suspense>

@@ -51,6 +51,10 @@ import {
   fieldsOf as nodeFieldsOf, presetsOf as nodePresetsOf, protocolsOf as nodeProtocolsOf,
   type NodeSchemaDoc, type NodeSchemaField,
 } from '../lib/nodeSchema'
+import {
+  buildProtocolChoices, groupProtocolChoices, protocolDisplay, protocolOptionLabel,
+} from '../lib/protocolChoices'
+import { useProtocolSupport } from '../lib/protocolAvailability'
 
 interface ConfigFileRow { path: string; name: string; size: number; size_h: string; mtime: number }
 interface BackupRow {
@@ -130,6 +134,7 @@ interface KctlInfo {
 /** PCC 自身的版本（`GET /api/system` 的 server.version）。 */
 interface PccVersion {
   version: string; codename: string; commit: string; protocol_version: number
+  release?: string; pin?: string
 }
 
 /** 危险动作的二次确认：**同一份**弹窗实现，供停止 / 更新内核 / 卸载共用。
@@ -933,15 +938,29 @@ export default function KernelWorkspace() {
     void loadNodeSchema(nodeProto)
   }, [nodeFormOpen, nodeProto, loadNodeSchema])
 
-  /** 协议下拉的选项：先取内核清单里的，再并上字段表自报的 `protocols`（去重、保序）。 */
-  const nodeProtoOptions = useMemo(() => {
-    const fromAction = (nodeQuick?.params?.proto?.values ?? []).map((v) => String(v))
-    const fromSchema = nodeProtocolsOf(nodeSchema)
-    // 协议页点名了某个协议（例如 reality / socks5）时，即使清单的创建动作里
-    // 没有这个字符串，也要把它显示为当前值 —— 绝不能悄悄换成第一个默认协议。
-    const explicit = nodeProto ? [nodeProto] : []
-    return Array.from(new Set([...explicit, ...fromAction, ...fromSchema].filter(Boolean)))
-  }, [nodeQuick, nodeSchema, nodeProto])
+  /** 协议下拉的选项：**项目清单 + 当前 schema + 动作枚举**合并（去重、分组）。
+   *
+   *  项目清单是「这个内核支持哪些协议」的真源；动作枚举和 schema 只补缺/补别名。
+   *  以前只取动作枚举+schema，结果 Xray 少 reality/socks5、Sing-box 少 5 个协议 ——
+   *  用户以为内核不能建。默认协议仍取清单里的 default（保持首档不变）。 */
+  const nodeActionProtoValues = useMemo(
+    () => (nodeQuick?.params?.proto?.values ?? []).map((v) => String(v)),
+    [nodeQuick])
+  const nodeProtoChoices = useMemo(() => buildProtocolChoices({
+    projectProtocols: project?.roles?.[currentRole]?.protocols ?? [],
+    actionValues: nodeActionProtoValues,
+    schemaProtocols: nodeProtocolsOf(nodeSchema),
+    explicit: nodeProto,
+  }), [project, currentRole, nodeActionProtoValues, nodeSchema, nodeProto])
+  const nodeProtoGroups = useMemo(
+    () => groupProtocolChoices(nodeProtoChoices), [nodeProtoChoices])
+  /** 只探测项目清单里有、动作枚举里没有的协议（通常 ≤5 个）：
+   *  内核 schema 没提供时仍列出来，并在下拉里标「暂不可建」而不是消失。 */
+  const nodeProbeProtos = useMemo(
+    () => (project?.roles?.[currentRole]?.protocols ?? [])
+      .filter((x) => !nodeActionProtoValues.includes(x)),
+    [project, currentRole, nodeActionProtoValues])
+  const nodeProtoSupport = useProtocolSupport(projectId, nodeProbeProtos, nodeFormOpen)
 
   /** 这个协议的字段表里有没有"节点名"字段（xray/sing-box 是 `tag`）。
    *  没有时名字由内核自动生成 —— 表单不替用户编一个（那会变成 PCC 的默认值）。 */
@@ -1004,20 +1023,23 @@ export default function KernelWorkspace() {
     // （xray 的批量动作用的是 `protocol`）→ 回落到机器动作那份协议清单。
     const pick = a ?? machine
     const protoParam = pick?.params?.proto ?? machine?.params?.proto
-    const values = (protoParam?.values ?? []).map((v) => String(v))
+    const actionValues = (protoParam?.values ?? []).map((v) => String(v))
+    // 动作清单没给协议枚举时，项目清单仍是「这个内核支持什么」的真源。
+    const projectValues = project?.roles?.[currentRole]?.protocols ?? []
+    const candidates = [...actionValues, ...projectValues]
     const requested = String(explicitProto ?? '').trim()
-    const first = String(protoParam?.default ?? '').trim() || values[0] || ''
-    if (!pick && !values.length) {
-      // 清单里连"创建"都没登记：如实说，不打开一张既没协议也没动作的空表单
+    const first = String(protoParam?.default ?? '').trim() || actionValues[0] || projectValues[0] || ''
+    if (!pick && !candidates.length) {
+      // 清单里既没有创建动作也没有协议：如实说，不打开一张既没协议也没动作的空表单
       push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
       return
     }
     setNodeQuick(machine ?? null)
-    setNodeProto(requested || (values.includes(nodeProto) ? nodeProto : first))
+    setNodeProto(requested || (candidates.includes(nodeProto) ? nodeProto : first))
     setNodeSchema(null)
     setNodeSchemaError('')
     setNodeFormOpen(true)
-  }, [readonly, projectId, structuredOf, nodeActions, push, ptySet, nodeProto])
+  }, [readonly, projectId, project, currentRole, structuredOf, nodeActions, push, ptySet, nodeProto])
 
   /** ① / 顶部操作条共用的上下文（内核名、单元名、版本、安装目录）。 */
   const dangerCtx = useMemo<DangerCtx>(() => ({
@@ -1089,7 +1111,7 @@ export default function KernelWorkspace() {
         badge={<StatusPill state={installed ? (core?.service_status ?? '') : 'n/a'} />}
         actions={
           <>
-            {!readonly && (
+            {!readonly && currentRole === 'server' && nodeActions.length > 0 && (
               <button className="btn-primary btn-sm" data-create-node
                 onClick={() => openNodeCreate()}>
                 <Plus size={13} /> 创建节点
@@ -1203,6 +1225,7 @@ export default function KernelWorkspace() {
         {activeTab === 'nodes' && (
           isHy2 ? <Hy2NodesTab /> : (
             <NodesTab nodes={nodes} readonly={readonly} kernelLabel={dangerCtx.name}
+              canManage={!readonly && currentRole === 'server' && nodeActions.length > 0}
               onChanged={load}
               onAdd={() => openNodeCreate()}
               onShare={(n) => setShareTarget({ project: projectId, node: n.id,
@@ -1341,11 +1364,23 @@ export default function KernelWorkspace() {
             <input className="input" value={dangerCtx.name} readOnly disabled />
           </Field>
           <Field label="协议"
-            hint="协议 id 来自内核清单（kctl capabilities 的 server.node.create.protocols），不是 PCC 编的；换协议会整表重读">
-            {nodeProtoOptions.length > 0 ? (
+            hint="来自项目清单与内核上报的协议全集；换协议会重新读取字段表。">
+            {nodeProtoChoices.length > 0 ? (
               <select className="input" value={nodeProto} data-node-proto
                 onChange={(e) => setNodeProto(e.target.value)}>
-                {nodeProtoOptions.map((p) => <option key={p} value={p}>{p}</option>)}
+                {nodeProtoGroups.map((g) => (
+                  <optgroup key={g.group} label={g.label}>
+                    {g.items.map((c) => {
+                      const support = nodeProtoSupport[c.value]
+                      const missing = support ? !support.supported : false
+                      return (
+                        <option key={c.value} value={c.value}>
+                          {protocolOptionLabel(c, missing ? '内核 schema 未提供，暂不可建' : undefined)}
+                        </option>
+                      )
+                    })}
+                  </optgroup>
+                ))}
               </select>
             ) : (
               <input className="input" value={nodeProto} placeholder="输入协议 id（例如 vless）"
@@ -1372,20 +1407,25 @@ export default function KernelWorkspace() {
           <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed text-muted">
             <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
             <span>
-              内核对 {nodeSchema.kernel || projectId} 的 {nodeProto} 没有给出字段表，
-              所以这里不能自定义：{nodeSchema.reason || nodeSchema.code || '内核没有说明原因'}。
-              这条协议只能用上面那一行「只填端口」，或进内核自己的菜单。
+              {nodeSchema.kernel || projectId} 的 {protocolDisplay(nodeProto)}：
+              内核 schema 未提供，暂不可建。{nodeSchema.reason || nodeSchema.code || '内核没有说明原因'}。
+              可以先用上面那一行「只填端口」，或在该内核的原生菜单里创建。
             </span>
           </div>
         )}
 
         {!nodeSchemaBusy && nodeSchema && nodeSchema.supported && (
           <div className="space-y-2">
-            <div className="text-[10.5px] leading-relaxed text-faint">
-              {nodeSchema.kernel || projectId} · {nodeSchema.protocol_label || nodeProto}
-              {' · '}内核自报 {(nodeSchema.fields ?? []).length} 个字段、{nodePresetsOf(nodeSchema).length} 个预置档。
-              字段、枚举、默认值与联动条件全部来自内核的 `server node schema`；没填的由内核补，
-              建完回执里会写清哪些是内核替你决定的（`used_defaults`）。
+            <div className="flex flex-wrap items-center gap-2 text-[10.5px] leading-relaxed text-faint">
+              <span>{nodeSchema.kernel || projectId} · {protocolDisplay(nodeProto)} · 字段与默认值由内核提供</span>
+              <details className="text-[10.5px] text-faint">
+                <summary className="cursor-pointer select-none">高级 / 详情</summary>
+                <div className="mt-1 leading-relaxed">
+                  内核自报 {(nodeSchema.fields ?? []).length} 个字段、{nodePresetsOf(nodeSchema).length} 个预置档；
+                  字段、枚举、默认值与联动条件来自内核的 server node schema；没填的由内核补，
+                  回执里会写明内核替你决定的项（used_defaults）。
+                </div>
+              </details>
             </div>
             {/* `autoFirstPreset`：打开就把**内核给的第 ① 档**应用上并点亮那个按钮
                 （底座仍是 `initialValues` = 内核默认值，PCC 不硬编码任何默认值）。
@@ -1424,7 +1464,8 @@ export default function KernelWorkspace() {
         onClose={() => setShareTarget(null)}
         project={shareTarget?.project || projectId}
         node={shareTarget?.node}
-        label={shareTarget?.label} />
+        label={shareTarget?.label}
+        role={currentRole} />
 
       {project && (
         <ActionRunner
@@ -1769,6 +1810,7 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
           subtitle="PCC 控制台（server / web / manifests）· 与上面两者完全分开" />
         <div className="space-y-2 p-3">
           <KV k="当前版本" v={pcc ? `v${pcc.version}（${pcc.codename}）` : '未知'} />
+          <KV k="发布" v={pcc?.pin || pcc?.release || '—'} mono />
           <KV k="提交" v={pcc?.commit || '未知'} mono />
           <KV k="对内核的影响" v={<Badge tone="ok">无：更新 PCC 不影响内核</Badge>} />
           <TouchNote
@@ -1788,8 +1830,10 @@ function InstallSemantics({ name, projectId, role, roleLabel, core, installed, l
 }
 
 /* ------------------------------------------------------------------ 节点 */
-function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onShare, onTask, onNativeDelete }:
-  { nodes: NodeRow[]; readonly: boolean; kernelLabel: string; onChanged: () => void
+function NodesTab({ nodes, readonly, kernelLabel, canManage, onChanged, onAdd, onShare, onTask,
+                    onNativeDelete }:
+  { nodes: NodeRow[]; readonly: boolean; kernelLabel: string; canManage: boolean
+    onChanged: () => void
     onNativeDelete?: (n: NodeRow) => void
     onShare?: (n: NodeRow) => void
     onAdd: () => void; onTask: (id: string) => void }) {
@@ -1968,19 +2012,23 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onShare, onT
     <Card>
       <Toolbar
         right={
-          <>
-            {sel.size > 0 && (
-              <AsyncButton variant="danger" size="sm" icon={<Trash2 size={14} />}
-                title="删除选中的节点（不可撤销）"
-                successLabel={`已提交 ${sel.size} 个`}
-                onAction={bulkDelete}>
-                删除选中（{sel.size}）
-              </AsyncButton>
-            )}
-            <button className="btn-primary btn-sm" onClick={onAdd}>
-              <Plus size={14} /> 添加节点
-            </button>
-          </>
+          canManage ? (
+            <>
+              {sel.size > 0 && (
+                <AsyncButton variant="danger" size="sm" icon={<Trash2 size={14} />}
+                  title="删除选中的节点（不可撤销）"
+                  successLabel={`已提交 ${sel.size} 个`}
+                  onAction={bulkDelete}>
+                  删除选中（{sel.size}）
+                </AsyncButton>
+              )}
+              <button className="btn-primary btn-sm" onClick={onAdd}>
+                <Plus size={14} /> 添加节点
+              </button>
+            </>
+          ) : (
+            <Badge tone="neutral">客户端角色 · 只读</Badge>
+          )
         }>
         <div className="relative">
           <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint" />
@@ -1992,30 +2040,35 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onShare, onT
 
       {filtered.length === 0 ? (
         <EmptyState compact icon={<ListTree size={18} />} title={nodes.length ? '没有匹配的节点' : '还没有节点'}
-          hint={nodes.length ? '换个关键词试试' : '点右上角「添加节点」开始'} />
+          hint={nodes.length ? '换个关键词试试'
+            : (canManage ? '点右上角「添加节点」开始' : '客户端节点由订阅同步维护，请在服务端创建或到订阅管理同步')} />
       ) : (
         <div className="overflow-x-auto">
           <table className="table">
             <thead>
               <tr>
-                <th className="w-8">
-                  <input type="checkbox" checked={allChecked}
-                    onChange={() => setSel(allChecked ? new Set() : new Set(filtered.map((n) => n.id)))} />
-                </th>
+                {canManage && (
+                  <th className="w-8">
+                    <input type="checkbox" checked={allChecked}
+                      onChange={() => setSel(allChecked ? new Set() : new Set(filtered.map((n) => n.id)))} />
+                  </th>
+                )}
                 <th>名称</th><th>协议</th><th>传输</th><th>地址</th>
                 <th className="text-right">端口</th><th>状态</th><th>来源</th>
-                <th className="text-right">分享</th>
+                {canManage && <th className="text-right">分享</th>}
                 <th className="w-10 text-right">
-                  <span className="sr-only">删除</span>
+                  <span className="sr-only">{canManage ? '删除' : '操作'}</span>
                 </th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((n) => (
                 <tr key={n.id} className={sel.has(n.id) ? 'is-selected' : undefined}>
-                  <td>
-                    <input type="checkbox" checked={sel.has(n.id)} onChange={() => toggle(n.id)} />
-                  </td>
+                  {canManage && (
+                    <td>
+                      <input type="checkbox" checked={sel.has(n.id)} onChange={() => toggle(n.id)} />
+                    </td>
+                  )}
                   <td className="font-medium">{n.name || n.node_key}</td>
                   <td><span className="tag">{n.protocol || '—'}</span></td>
                   <td className="text-muted">{n.transport || '—'}</td>
@@ -2025,13 +2078,15 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onShare, onT
                   <td className="max-w-[180px] truncate font-mono text-[10.5px] text-faint" title={n.source_config_ref ?? ''}>
                     {n.source_config_ref || '—'}
                   </td>
-                  <td className="text-right">
-                    <button type="button" className="btn-outline btn-sm" data-node-share={n.id}
-                      title="用这个节点生成带有效期和次数的分享链接"
-                      onClick={() => onShare?.(n)}>
-                      <Share2 size={12} /> 分享
-                    </button>
-                  </td>
+                  {canManage && (
+                    <td className="text-right">
+                      <button type="button" className="btn-outline btn-sm" data-node-share={n.id}
+                        title="用这个节点生成带有效期和次数的分享链接"
+                        onClick={() => onShare?.(n)}>
+                        <Share2 size={12} /> 分享
+                      </button>
+                    </td>
+                  )}
                   {/* 逐行删除：以前只有"勾选 → 删除选中"，容易误删隔壁行；
                       现在每行有独立的垃圾桶，走同一条后端链路、同样二次确认。
                       操作默认藏在 hover 之后（.row-actions），红色图标按钮统一语义色。 */}
@@ -2043,7 +2098,7 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onShare, onT
                         onClick={() => void openClientConfig(n)}>
                         <FileCode2 size={14} />
                       </button>
-                      {n.delete_available === false && n.native_delete ? (
+                      {canManage && (n.delete_available === false && n.native_delete ? (
                         // 审计 P0-3：这个内核没有非交互删除入口 → 按钮改成
                         // 「打开原生菜单删除（需终端）」，不再让用户点了才发现删不掉。
                         <button type="button" className="icon-action"
@@ -2063,7 +2118,7 @@ function NodesTab({ nodes, readonly, kernelLabel, onChanged, onAdd, onShare, onT
                             disabled={busy || n.delete_available === false}
                             onAction={() => deleteOne(n)} />
                         </span>
-                      )}
+                      ))}
                     </RowActions>
                   </td>
                 </tr>
@@ -2117,6 +2172,7 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
   const creators = structuredOf(actions.filter((a) => /create|add|batch/.test(a.id)))
   /** 只把真正"建节点"的动作当创建入口（`node.batch_create` 在 HY2 里是导出全部） */
   const primaryCreate = creators.find((a) => isNodeCreateAction(a.id)) ?? creators[0] ?? null
+  const canCreate = !readonly && currentRole === 'server' && primaryCreate !== null
   return (
     <div className="grid gap-3 lg:grid-cols-3">
       <Card className="lg:col-span-2">
@@ -2125,8 +2181,8 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
         <div className="grid gap-2 p-3 sm:grid-cols-2">
           {protocols.length ? protocols.map((p) => (
             <div key={p} className="flex items-center justify-between rounded-lg border border-line px-2.5 py-1.5">
-              <span className="text-[12px]">{p}</span>
-              {readonly ? <Badge tone="neutral">只读</Badge>
+              <span className="text-[12px]">{protocolDisplay(p)}</span>
+              {!canCreate ? <Badge tone="neutral">{readonly ? '只读' : '客户端角色'}</Badge>
                 : <button className="btn-ghost btn-sm" onClick={() => {
                   // 协议标识**原样**传下去：清单可能列出 reality / socks5，
                   // 而创建动作的 proto 枚举用 socks；找不到时绝不能回退成 vless。
@@ -2141,8 +2197,12 @@ function ProtocolsTab({ project, actions, readonly, onRun, onCreate, nodeForm, c
         <CardHeader title="创建入口" icon={<Plus size={13} />} dense
           subtitle={nodeForm ? 'Web 表单' : `${creators.length} 个`} />
         <div className="p-3">
-          {readonly ? (
-            <div data-keep className="text-[11.5px] text-muted">只读内核，无创建入口</div>
+          {!canCreate ? (
+            <div data-keep className="text-[11.5px] leading-relaxed text-muted">
+              {readonly
+                ? '只读内核，无创建入口'
+                : '客户端角色不创建服务端节点；请在服务端创建后，到「订阅管理」同步。'}
+            </div>
           ) : (
             /* 统一走 Web 表单（所有内核）：PTY 的 node.create 只是逃生门，
                不再把终端菜单当协议页的唯一创建入口。 */
@@ -2489,7 +2549,7 @@ function ServerShareManage({ kernel, actions, onRun }:
     <div className="space-y-3">
       <Card>
         <CardHeader title="分享管理" icon={<Share2 size={13} />} dense
-          subtitle={`provider = ${kernel} · 数据来自 Share-Service（实时）`}
+          subtitle={`来源内核：${KERNEL_LABEL[kernel] ?? kernel} · 数据来自分享服务（实时）`}
           right={
             <div className="flex items-center gap-1.5">
               <button className="btn-ghost btn-sm" onClick={() => void load()}>
@@ -2519,7 +2579,7 @@ function ServerShareManage({ kernel, actions, onRun }:
             <table className="table">
               <thead>
                 <tr>
-                  <th>Token</th><th>类型</th><th>已用 / 上限</th><th>到期</th>
+                  <th>分享标识（脱敏）</th><th>类型</th><th>已用 / 上限</th><th>到期</th>
                   <th>状态</th><th>链接</th><th className="text-right">操作</th>
                 </tr>
               </thead>

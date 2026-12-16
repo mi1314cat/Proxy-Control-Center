@@ -24,7 +24,7 @@ import threading
 import time
 
 from . import actions as actions_mod
-from . import backup, scripts, transport, util
+from . import backup, scripts, selfhost, transport, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -90,6 +90,12 @@ def register(router, ctx: Ctx) -> None:
             raise ApiError(404, "not_found", f"unknown host {host_id}")
         if not host.get("enabled", 1):
             raise ApiError(403, "host_disabled", "host is disabled in the control center")
+        allowed, why = selfhost.execution_supported(host)
+        if not allowed:
+            raise ApiError(409, "remote_execution_unsupported", why,
+                           {"supported": False, "host_id": host_id,
+                            "kind": host.get("kind"),
+                            "transport": host.get("transport")})
         ok, where = transport.pty_supported(host)
         if not ok:
             raise ApiError(400, "pty_unavailable", where)

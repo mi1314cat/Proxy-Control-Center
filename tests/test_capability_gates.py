@@ -177,14 +177,23 @@ class ServerIsAllowedTest(GateTestBase):
     site = "server"
 
     def test_host_crud_works(self):
+        # 单机定位：能力闸门放行后，remote 创建/修改由业务层明确拒绝（409），
+        # 不是 403 role_denied；删除历史记录用于清理，仍然允许。
         status, payload = self._call("api_hosts", "POST", "/api/hosts",
                                      {"name": "added-2", "kind": "remote",
                                       "address": "10.0.0.10"})
+        self.assertEqual(status, 409, payload)
+        self.assertEqual(payload.get("code"), "remote_host_unsupported")
+        self.assertNotIn("added-2", self._host_names())
+        status, payload = self._call("api_hosts", "PATCH", "/api/hosts/h1",
+                                     {"address": "10.0.0.11"})
+        self.assertEqual(status, 409, payload)
+        self.assertEqual(payload.get("code"), "remote_host_readonly")
+        status, payload = self._call("api_hosts", "POST", "/api/hosts",
+                                     {"name": "local-2", "kind": "local",
+                                      "address": "127.0.0.1"})
         self.assertEqual(status, 200, payload)
-        self.assertIn("added-2", self._host_names())
-        status, _ = self._call("api_hosts", "PATCH", "/api/hosts/h1",
-                               {"address": "10.0.0.11"})
-        self.assertEqual(status, 200)
+        self.assertIn("local-2", self._host_names())
         status, _ = self._call("api_hosts", "DELETE", "/api/hosts/h1")
         self.assertEqual(status, 200)
         self.assertNotIn("remote-1", self._host_names())

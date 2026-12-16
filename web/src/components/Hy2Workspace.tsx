@@ -9,7 +9,7 @@ import { api, ApiError, type CoreState, type Role } from '../lib/api'
 import { copyText } from '../lib/clipboard'
 import { lanShareHint, listenRowLabel, parseHy2ClientListen } from '../lib/coreCards'
 import {
-  Badge, Card, CardHeader, EmptyState, Field, Help, KV, Modal, RiskBadge, Spinner,
+  Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, KV, Modal, RiskBadge, Spinner,
 } from './ui'
 import { Hy2ShareDrawer } from './Hy2ShareDrawer'
 import {
@@ -2165,11 +2165,11 @@ export function Hy2CreateNode({ view, onCreated }:
                     <Lock size={10} /> 已自动生成 ECH 密钥；<b>客户端需要这个 configList</b>
                     <Help what="这是本节点 ECH 密钥 pem 里的 ECH CONFIGS 块，客户端填到 tls.ech（官方 hysteria 内核才认）。"
                       when="内层 SNI 仍然是证书域名，不因 ECH 而改变。" />
-                    <button type="button" className="ml-auto flex items-center gap-1 text-muted hover:text-ink"
+                    <CopyButton text={result.node.ech_config_list ?? ''} label="复制"
                       title="复制 configList（填到客户端 tls.ech）"
-                      onClick={() => void navigator.clipboard?.writeText(result.node.ech_config_list ?? '')}>
+                      className="ml-auto flex items-center gap-1 text-muted hover:text-ink">
                       <Copy size={11} /> 复制
-                    </button>
+                    </CopyButton>
                   </div>
                   <code className="block max-h-24 overflow-auto break-all font-mono text-[10px] text-ink">
                     {result.node.ech_config_list}
@@ -2187,11 +2187,11 @@ export function Hy2CreateNode({ view, onCreated }:
                 <code className="min-w-0 break-all font-mono">
                   kctl.sh {result.command.join(' ')}
                 </code>
-                <button type="button" className="shrink-0 text-muted hover:text-ink"
+                <CopyButton text={`bash kctl.sh ${result.command.join(' ')}`} label="复制命令"
                   title="复制这条命令（obfs 口令已打码）"
-                  onClick={() => void navigator.clipboard?.writeText(`bash kctl.sh ${result.command.join(' ')}`)}>
+                  className="shrink-0 text-muted hover:text-ink">
                   <Copy size={11} />
-                </button>
+                </CopyButton>
               </div>
             </div>
           )}

@@ -30,6 +30,20 @@ MAX_AGENT_BODY = 4 * 1024 * 1024
 _PARAM_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
+_TOKEN_PATH_RE = re.compile(r"(/(?:sub|share)/)([^/?#]+)")
+_HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32,}(?![0-9a-fA-F])")
+
+
+def _log_safe_path(path: str) -> str:
+    """访问日志里的路径脱敏。
+
+    ``/sub/<token>`` 的 token 是订阅凭据（43 字符 urlsafe），``/share/<token>``
+    同理；它们不应进入 stderr/journal。只保留路径结构（以及后面的 channel）。
+    """
+    text = _TOKEN_PATH_RE.sub(lambda m: m.group(1) + "<redacted>", str(path or ""))
+    return _HEX_TOKEN_RE.sub("<redacted>", text)
+
+
 def parse_cookies_into(req: "Request", header: str) -> None:
     """解析 Cookie 头：``cookies`` 保留最后一个（兼容旧调用），
     ``cookie_values`` 保留**全部**同名值并保持头部顺序。
@@ -497,7 +511,8 @@ class _Handler(BaseHTTPRequestHandler):
         resp.send(self)
         dur = (time.time() - t0) * 1000
         if dur > 1500 or resp.status >= 500:
-            sys.stderr.write(f"[pcc] {method} {req.path} -> {resp.status} {dur:.0f}ms\n")
+            safe_path = _log_safe_path(req.path)
+            sys.stderr.write(f"[pcc] {method} {safe_path} -> {resp.status} {dur:.0f}ms\n")
 
     def _try_ws(self, app: "App") -> bool:
         """匹配 ws 路由 → Origin 校验 → 认证 → 交给 handler 接管 socket。

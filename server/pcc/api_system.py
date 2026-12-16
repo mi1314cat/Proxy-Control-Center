@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from . import actions as actions_mod, builtins as bi, categories, activity, lan, node_client, node_shares, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, sub_content, util
+from . import actions as actions_mod, builtins as bi, categories, activity, lan, node_client, node_shares, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, selfhost, sub_content, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -445,7 +445,9 @@ def register(router, ctx: Ctx) -> None:
         node_name = str(d.get("name") or name or d.get("node_key") or "")
         shares: list[dict] = []
         for fmt, artifact, label in plan:
-            meta = {"node": node_name, "project": project, "format": fmt, "kernel": project}
+            meta = {"node": node_name, "project": project, "format": fmt,
+                    "kernel": project, "owner": "pcc", "tag": node_name,
+                    "scope": "single-node"}
             try:
                 res = bi.BUILTINS["share.create"]({
                     "provider": project,
@@ -572,7 +574,7 @@ def register(router, ctx: Ctx) -> None:
             fmt = str(artifact.get("format") or "")
             fmt_label = str(artifact.get("label") or fmt)
             meta = {"node": label, "project": project, "format": fmt,
-                    "kernel": project,
+                    "kernel": project, "owner": "pcc", "tag": label,
                     "scope": "all-nodes" if scope == "all" else "selected-nodes"}
             try:
                 res = bi.BUILTINS["share.create"]({
@@ -643,7 +645,8 @@ def register(router, ctx: Ctx) -> None:
 
         label = str(artifact.get("label") or channel)
         meta = {"node": label, "project": channel, "format": channel,
-                "kernel": channel, "scope": "channel"}
+                "kernel": channel, "scope": "channel", "owner": "pcc",
+                "tag": channel}
         try:
             res = bi.BUILTINS["share.create"]({
                 "provider": channel,
@@ -788,7 +791,12 @@ def register(router, ctx: Ctx) -> None:
         if action is None:
             raise forbidden("the share-service manifest does not expose share.manage")
         _h = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (row["host_id"],))
-        _ok, _why = util.host_reachable(to_dict(_h) if _h else {})
+        _host_exec = to_dict(_h) if _h else {}
+        _allowed, _why = selfhost.execution_supported(_host_exec)
+        if not _allowed:
+            raise ApiError(409, "remote_execution_unsupported", _why,
+                           {"supported": False, "host_id": row["host_id"]})
+        _ok, _why = util.host_reachable(_host_exec)
         if not _ok:
             raise ApiError(409, "host_unreachable", _why)
         tid = ctx.hub.create_task(action.id, row["host_id"], "share-service", None,
@@ -934,7 +942,10 @@ def register(router, ctx: Ctx) -> None:
         node = str(body.get("node") or "").strip()
 
         row = ctx.db.q1(
-            "SELECT * FROM cores WHERE project_id=? AND role=? ORDER BY last_check DESC LIMIT 1",
+            "SELECT c.* FROM cores c JOIN hosts h ON h.id=c.host_id "
+            "WHERE c.project_id=? AND c.role=? AND h.kind='local' "
+            "AND (h.transport IS NULL OR h.transport='' OR h.transport='local') "
+            "ORDER BY c.last_check DESC LIMIT 1",
             (project_id, role))
         unit = (to_dict(row).get("service_name") or "") if row is not None else ""
         if not node and "@" in unit:
@@ -1472,7 +1483,14 @@ def _dispatch_hy2_delete(ctx: Ctx, req: Request, host_id: str, role: str,
             {"count": len(group), "action_id": NODE_DELETE_HY2_ACTION,
              "confirm": NODE_DELETE_CONFIRM})
     _host = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
-    reachable, reach_why = util.host_reachable(to_dict(_host) if _host else {})
+    _host_exec = to_dict(_host) if _host else {}
+    _allowed, _why = selfhost.execution_supported(_host_exec)
+    if not _allowed:
+        out["skipped"].append({"project_id": hy2.KERNEL, "role": role,
+                               "code": "remote_execution_unsupported",
+                               "reason": _why})
+        return out
+    reachable, reach_why = util.host_reachable(_host_exec)
     if not reachable:
         out["skipped"].append({"project_id": hy2.KERNEL, "role": role,
                                "code": "host_unreachable",
@@ -1555,6 +1573,14 @@ def _dispatch_node_delete(ctx: Ctx, req: Request, nodes: list[dict], confirm) ->
     #: 否则 DB 留下幽灵行，用户要手动 scan 才能看到少一行（A4/C11 ❌-3）。
     synced: list[tuple[str, list[dict]]] = []
     for (host_id, project_id, role), group in grouped.items():
+        _host_row = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (host_id,))
+        _host_exec = to_dict(_host_row) if _host_row else {}
+        _allowed, _why = selfhost.execution_supported(_host_exec)
+        if not _allowed:
+            skipped.append({"project_id": project_id, "role": role,
+                            "code": "remote_execution_unsupported",
+                            "reason": _why})
+            continue
         act, why = _pick_node_delete(ctx, project_id, role)
         if act is None and project_id == "hysteria2":
             # hy2 只有 pty 菜单，但它有自己的非交互旁路：改走那条。

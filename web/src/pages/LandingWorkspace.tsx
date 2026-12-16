@@ -8,6 +8,8 @@ import {
 import {
   api, ApiError, fmtBytes, fmtTime,
 } from '../lib/api'
+import { useStore } from '../lib/store'
+import RouteNotice from './RouteNotice'
 import {
   Badge, BlankState, Card, CardHeader, Field, IconAction, LoadingState, Modal,
   PageHeader, SectionTitle, Spinner, StatCard, useToast,
@@ -214,6 +216,18 @@ function extOf(name: string): string {
 }
 
 export default function LandingWorkspace() {
+  const { role } = useStore()
+  if (role === 'client') {
+    return (
+      <RouteNotice title="伪装页仅服务端可用"
+        message="伪装页是服务端的公网入口组件；客户端实例没有它。"
+        links={[{ to: '/cores', label: '回内核管理' }]} />
+    )
+  }
+  return <LandingWorkspaceView />
+}
+
+function LandingWorkspaceView() {
   const { push } = useToast()
   const [st, setSt] = useState<LandingStatus | null>(null)
   const [argo, setArgo] = useState<ArgoOverviewLite | null>(null)

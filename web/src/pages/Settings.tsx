@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, CheckCircle2, Globe, Info, Link2, Server, Terminal, UserRound } from 'lucide-react'
+import { AlertTriangle, ArrowRight, CheckCircle2, Globe, Info, Link2, Server, Terminal, UserRound } from 'lucide-react'
 import { api, fmtBytes } from '../lib/api'
 import { useStore } from '../lib/store'
 import { Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, KV, PageHeader, ProjectMark, SectionTitle, Spinner, Toggle, useToast } from '../components/ui'
@@ -8,7 +8,8 @@ import { AppearanceCard } from '../components/AppearanceCard'
 
 interface SystemInfo {
   server: {
-    version: { version: string; codename: string; commit: string; protocol_version: number }
+    version: { version: string; codename: string; commit: string; protocol_version: number
+      release?: string; pin?: string }
     bind: string; port: number; public_base_url: string
     /** 对外地址的来源：settings（设置里填的）/ env（启动环境变量）/ auto */
     public_url_source?: string
@@ -64,7 +65,9 @@ export default function Settings() {
           <CardHeader title="控制中心" subtitle="服务端运行信息" icon={<Info size={13} />} />
           <div className="space-y-0.5 p-4">
             <KV k="版本" v={`v${info?.server.version.version ?? me?.version.version} (${info?.server.version.codename ?? me?.version.codename})`} />
-            <KV k="提交" v={info?.server.version.commit || '—'} mono />
+            <KV k="发布" v={info?.server.version.pin || info?.server.version.release
+              || me?.version.pin || me?.version.release || '—'} mono />
+            <KV k="提交" v={info?.server.version.commit || me?.version.commit || '—'} mono />
             <KV k="监听" v={`${info?.server.bind ?? '—'}:${info?.server.port ?? '—'}`} mono />
             <KV k="对外地址（生效值）" mono v={
               <span title={PUBLIC_URL_SOURCE[info?.server.public_url_source ?? 'auto'] ?? ''}>
@@ -233,9 +236,6 @@ function ProfileCard() {
   const [username, setUsername] = useState(me?.user.username ?? '')
   const [preset, setPreset] = useState(me?.avatar?.preset ?? 'accent')
   const [text, setText] = useState(me?.avatar?.text ?? '')
-  const [curPw, setCurPw] = useState('')
-  const [newPw, setNewPw] = useState('')
-  const [newPw2, setNewPw2] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const presets = ['accent', 'ok', 'warn', 'info', 'danger', 'violet', 'slate']
 
@@ -252,23 +252,10 @@ function ProfileCard() {
     } finally { setBusy(null) }
   }
 
-  const changePw = async () => {
-    if (newPw !== newPw2) { push('err', '两次输入的新密码不一致'); return }
-    if (newPw.length < 10) { push('err', '新密码至少 10 位'); return }
-    setBusy('pw')
-    try {
-      await api.post('/api/me/password', { current: curPw, new: newPw })
-      push('ok', '密码已修改，请重新登录')
-      window.location.reload()
-    } catch (e) {
-      push('err', e instanceof Error ? e.message : String(e))
-    } finally { setBusy(null) }
-  }
-
   return (
     <Card>
       <CardHeader title="我的账户" icon={<UserRound size={13} />}
-        subtitle="头像、用户名与密码" />
+        subtitle="头像、用户名与账户资料" />
       <div className="space-y-3 p-4">
         <div className="flex items-center gap-3">
           <Avatar name={username} avatar={{ preset, text }} size={44} />
@@ -295,21 +282,12 @@ function ProfileCard() {
           {busy === 'profile' ? <Spinner /> : null} 保存资料
         </button>
 
-        <div className="border-t border-line pt-3">
-          <div className="mb-2 text-[12px] font-medium">修改密码</div>
-          <div className="space-y-2">
-            <input className="input" type="password" placeholder="当前密码" value={curPw}
-              autoComplete="current-password" onChange={(e) => setCurPw(e.target.value)} />
-            <div className="grid gap-2 sm:grid-cols-2">
-              <input className="input" type="password" placeholder="新密码（≥10 位）" value={newPw}
-                autoComplete="new-password" onChange={(e) => setNewPw(e.target.value)} />
-              <input className="input" type="password" placeholder="确认新密码" value={newPw2}
-                autoComplete="new-password" onChange={(e) => setNewPw2(e.target.value)} />
-            </div>
-            <button className="btn-outline btn-sm" disabled={busy === 'pw'} onClick={() => void changePw()}>
-              {busy === 'pw' ? <Spinner /> : null} 更新密码
-            </button>
-          </div>
+        <div className="border-t border-line pt-3 text-[11.5px] leading-relaxed text-muted">
+          修改密码、查看会话数量请到
+          <Link to="/security" className="ml-1 inline-flex items-center gap-1 font-medium text-accent-ink">
+            账号与安全 <ArrowRight size={12} />
+          </Link>
+          （唯一的改密入口；改密后全部会话失效）。
         </div>
       </div>
     </Card>

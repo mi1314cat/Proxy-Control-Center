@@ -10,7 +10,8 @@ import {
 export interface Me {
   user: { id: number; username: string; role: string }
   csrf: string
-  version: { version: string; codename: string; commit: string; protocol_version: number }
+  version: { version: string; codename: string; commit: string; protocol_version: number
+    release?: string; pin?: string }
   demo_mode?: boolean
   session_expires_at?: number
   role: PccRole

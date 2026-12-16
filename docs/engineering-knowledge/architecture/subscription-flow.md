@@ -16,7 +16,7 @@
   ├── sing-box : out/sb_client-<tag>.json / sb_client-all.json   → format: sing-box-outbounds-json
   ├── mihomo   : out/*_client-*.yaml（proxies 列表）              → format: mihomo-proxies-yaml
   ├── xray     : out/*_share-*.txt（URI 列表）                    → format: xray-uri-list
-  └── hy2      : nodes/<n>/client.yaml（完整客户端 YAML）          → format: hy2-client-yaml
+  └── hy2      : nodes/<n>/client.yaml（原生段 + mihomo 段）      → format: hy2-client-json
         │
         ▼  sub_content.py（只读、按 mtime 缓存、找不到就 available=false + reason）
    GET /sub/{token}            ← 唯一扣额度的地方（一次同步 = 一次额度）
@@ -53,7 +53,7 @@
 | xray | `xray-uri-list` | `xbd import-file` 接受的正是 URI 列表，不是"完整配置" |
 | mihomo | `mihomo-proxies-yaml` | Clash 订阅的原生形态（`proxies:` 列表） |
 | sing-box | `sing-box-outbounds-json` | 原生节点来源（outbounds 数组） |
-| hysteria2 | `hy2-client-yaml` | **完整**客户端 YAML（含 TLS/ECH/obfs/端口跳跃） |
+| hysteria2 | `hy2-client-json` | JSON 信封（hysteria 原生段 + mihomo 段 + nodes；TLS/ECH/obfs/端口跳跃在原生段里） |
 
 > hysteria2 是唯一给出"完整客户端配置"的通道，其余三个都是"节点列表"。
 > 把 URI 列表当"完整配置"展示是错的，PCC 明确避免。

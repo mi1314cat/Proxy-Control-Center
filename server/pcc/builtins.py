@@ -166,7 +166,13 @@ def _inventory(params, log_cb, progress_cb):
     progress_cb(10, "probing projects")
     data = readers.detect_all()
     progress_cb(80, "probing share service")
-    data["shares"] = _read_shares(log_cb)
+    try:
+        data["shares"] = _read_shares(log_cb)
+    except RuntimeError as e:
+        # 分享服务挂了不能挡住整机巡检; 但要如实留下原因, 不能伪装成"0 条分享".
+        log_cb("meta", f"share service unavailable: {e}")
+        data["shares"] = []
+        data["shares_error"] = str(e)
     progress_cb(100, "done")
     return data
 
@@ -447,41 +453,82 @@ def _share_call(method: str, path: str, body: dict | None = None, timeout: int =
 SHARE_PROVIDERS = ["xray", "mihomo", "sing-box", "hysteria2", "mihomo-all", "catmi"]
 
 
-def _read_shares(log_cb) -> list[dict]:
-    """Read every provider's shares. Providers are namespaced by design."""
+def _share_owner(provider: str, meta: dict) -> str:
+    """一条分享记录的所有者（隔离键）。
+
+    新记录显式写 ``meta.owner``：PCC 建的 = ``pcc``，内核建的 = 内核 id。
+    旧记录的兼容推断必须和内核 share 脚本的判据**完全一致**，否则会出现
+    "内核以为不是自己的、PCC 又以为是内核的"这种两边都不管/抢着管：
+      * 旧内核记录一定有 tag/tags (mihomo/sing-box ``meta.tag``, xray ``meta.tags``);
+      * 旧 PCC 记录 (v0.2.96 及以前) 没有 tag、没有 owner。
+    """
+    owner = str((meta or {}).get("owner") or "").strip()
+    if owner:
+        return owner
+    tags = (meta or {}).get("tags")
+    if (meta or {}).get("tag") or (isinstance(tags, list) and tags) or tags:
+        return str(provider or "kernel")
+    return "pcc"
+
+
+def _share_node_id(meta: dict) -> str:
+    """记录指向的节点名。旧 xray 的内核记录用 ``tags``，旧 PCC 记录用 ``node``."""
+    meta = meta if isinstance(meta, dict) else {}
+    node = meta.get("tag") or meta.get("node")
+    if not node:
+        tags = meta.get("tags")
+        if isinstance(tags, list) and tags:
+            node = tags[0]
+        elif isinstance(tags, str):
+            node = tags
+    if not node:
+        node = meta.get("name")
+    return str(node or "")
+
+
+def _read_shares(log_cb, owner: str | None = None) -> list[dict]:
+    """Read every provider's shares. Providers are namespaced by design.
+
+    服务不可用 / 不健康 / 任一 provider 拉取失败都**抛 RuntimeError**，不再
+    吞成空列表 —— 否则上层 `/api/shares/live` 会把"服务挂了"显示成
+    "0 条分享、service_ok=true"。可选 ``owner`` 用来只保留某个所有者的记录。
+    """
     out: list[dict] = []
-    try:
-        env = _share_env()
-    except Exception:
-        return out
+    env = _share_env()
     if not os.path.isfile("/etc/proxy-share-service/env") or not env.get("token"):
-        log_cb("meta", "share service not installed on this host")
-        return out
-    try:
-        code, health = _share_call("GET", "/api/v1/health", timeout=6)
-        if code != 200:
-            log_cb("meta", f"share service health returned {code}")
-    except Exception as e:  # noqa: BLE001
-        log_cb("meta", f"share service unavailable: {e}")
-        return out
+        raise RuntimeError("share service not installed on this host")
+    code, health = _share_call("GET", "/api/v1/health", timeout=6)
+    if code != 200:
+        raise RuntimeError(f"share service health returned HTTP {code}")
+    errors: list[str] = []
     for provider in SHARE_PROVIDERS:
         try:
             code, payload = _share_call("GET", f"/api/v1/shares?provider={provider}", timeout=15)
         except Exception as e:  # noqa: BLE001
+            errors.append(f"{provider}: {e}")
             log_cb("meta", f"provider {provider}: {e}")
             continue
         if code != 200:
+            errors.append(f"{provider}: HTTP {code}")
+            log_cb("meta", f"provider {provider}: HTTP {code}")
             continue
-        shares = payload.get("shares") or []
+        shares = payload.get("shares") if isinstance(payload, dict) else None
+        shares = shares if isinstance(shares, list) else []
         for s in shares:
+            if not isinstance(s, dict):
+                continue
             token = s.get("token") or ""
-            meta = s.get("meta") or {}
+            meta = s.get("meta") if isinstance(s.get("meta"), dict) else {}
+            this_owner = _share_owner(provider, meta)
+            if owner and this_owner != owner:
+                continue
             out.append({
                 "share_id": token,
                 "provider": provider,
                 "project_id": provider,
+                "owner": this_owner,
                 "role": meta.get("role") or "",
-                "node_id": meta.get("tag") or "",
+                "node_id": _share_node_id(meta),
                 "protocol": meta.get("kernel") or provider,
                 "token_id": token,
                 "url": f"/share/{token}",
@@ -493,6 +540,8 @@ def _read_shares(log_cb) -> list[dict]:
                 "meta": meta, "type": s.get("type"),
                 "created_at": s.get("created_at"), "last_used_at": s.get("last_used_at"),
             })
+    if errors:
+        raise RuntimeError("share service read failed: " + "; ".join(errors))
     log_cb("meta", f"share index: {len(out)} record(s) across {len(SHARE_PROVIDERS)} providers")
     return out
 
@@ -500,7 +549,7 @@ def _read_shares(log_cb) -> list[dict]:
 @builtin("share.list")
 def _share_list(params, log_cb, progress_cb):
     progress_cb(20, "reading providers")
-    shares = _read_shares(log_cb)
+    shares = _read_shares(log_cb, owner=(params or {}).get("owner"))
     progress_cb(100, "done")
     return {"shares": shares, "count": len(shares)}
 
@@ -510,6 +559,7 @@ def _share_manage(params, log_cb, progress_cb):
     op = params.get("op")
     token = params.get("share_id") or ""
     provider = params.get("provider") or ""
+    owner_want = str(params.get("owner") or "").strip()
     if op not in ("disable", "enable", "revoke", "regenerate", "delete"):
         raise RuntimeError(f"unsupported share operation '{op}'")
     if not token:
@@ -518,14 +568,32 @@ def _share_manage(params, log_cb, progress_cb):
         # find the provider that owns this token by scanning the index
         for cand in SHARE_PROVIDERS:
             code, payload = _share_call("GET", f"/api/v1/shares?provider={cand}")
-            if code == 200 and any((s.get("token") == token)
-                                   for s in (payload.get("shares") or [])):
+            if code != 200:
+                continue
+            for s in (payload.get("shares") or []):
+                if s.get("token") != token:
+                    continue
+                meta = s.get("meta") if isinstance(s.get("meta"), dict) else {}
+                if owner_want and _share_owner(cand, meta) != owner_want:
+                    continue
                 provider = cand
+                break
+            if provider:
                 break
         if not provider:
             raise RuntimeError("could not determine the provider for this share token")
+    if owner_want:
+        code, one = _share_call("GET", f"/api/v1/shares/{token}?provider={provider}")
+        if code != 200:
+            raise RuntimeError(f"cannot read the share record (HTTP {code})")
+        meta = one.get("meta") if isinstance(one, dict) and isinstance(one.get("meta"), dict) else {}
+        got_owner = _share_owner(provider, meta)
+        if got_owner != owner_want:
+            raise RuntimeError(
+                f"share {token[:8]}.. belongs to {got_owner}, not {owner_want}")
 
-    log_cb("meta", f"{op} share {token} (provider={provider})")
+    # 日志只写 token 前缀: task_logs 不是泄露凭据的地方.
+    log_cb("meta", f"{op} share {token[:8]}.. (provider={provider})")
     if op in ("disable", "enable"):
         code, payload = _share_call("PUT", f"/api/v1/shares/{token}?provider={provider}",
                                     {"enabled": op == "enable"})
@@ -538,25 +606,16 @@ def _share_manage(params, log_cb, progress_cb):
         code, payload = _share_call("PUT", f"/api/v1/shares/{token}?provider={provider}",
                                     {"enabled": False, "max_uses": 0})
         return {"ok": code == 200, "status": code, "response": payload, "state": "disabled"}
-    # regenerate: the service has no atomic primitive; documented 3-call recipe
-    code, one = _share_call("GET", f"/api/v1/shares/{token}?provider={provider}")
+    # regenerate: 原子换 token (Share-Service rotate)。content 只存在于服务端,
+    # 单条 GET 的 public_view 不给 content; 旧的"建新+删旧"不仅取不到内容, 还用
+    # ttl=0 造出永久链接. rotate 原样保留 TTL / 次数 / used_count / meta.
+    code, created = _share_call(
+        "POST", f"/api/v1/shares/{token}/rotate?provider={provider}")
     if code != 200:
-        raise RuntimeError(f"cannot read the original share (HTTP {code})")
-    src = one if isinstance(one, dict) and one.get("content") else one.get("share", {})
-    content = src.get("content")
-    if not content:
-        raise RuntimeError("original share has no content to re-issue")
-    body = {"provider": provider, "type": src.get("type") or "node",
-            "content": content,
-            "content_encoding": src.get("content_encoding") or "utf-8",
-            "meta": src.get("meta") or {},
-            "max_uses": src.get("max_uses") or 0,
-            "ttl": 0}
-    code, created = _share_call("POST", "/api/v1/shares", body)
-    if code != 201 and code != 200:
         raise RuntimeError(f"re-issue failed (HTTP {code}): {created}")
     new_token = created.get("token") or ""
-    _share_call("DELETE", f"/api/v1/shares/{token}?provider={provider}")
+    if not new_token:
+        raise RuntimeError("re-issue failed: share service returned no new token")
     return {"ok": True, "old_token": token, "new_token": new_token,
             "url": f"/share/{new_token}",
             "note": "the old link stops working; update it where you published it"}
@@ -568,14 +627,30 @@ def _share_create(params, log_cb, progress_cb):
     content = params.get("content") or ""
     if not provider or not content:
         raise RuntimeError("provider and content are required")
+    try:
+        ttl_hours = int(params.get("ttl") or 0)     # UI/CLI 传小时
+        max_uses = int(params.get("max_uses") or 0)
+    except (TypeError, ValueError):
+        raise RuntimeError("ttl and max_uses must be integers") from None
+    if ttl_hours <= 0 or max_uses <= 0:
+        # 与 PCC 单节点/聚合/通道/HY2 接口同一口径: 分享链接无认证,
+        # 永久/不限次 = 永久泄露节点凭据. 这里也拦住旧 CLI/manifest 的 0/0.
+        raise RuntimeError(
+            "refuse to create a permanent/unlimited share: ttl and max_uses must be > 0")
+    meta = params.get("meta") or {}
+    if not isinstance(meta, dict):
+        raise RuntimeError("meta must be an object")
+    meta = dict(meta)
+    # PCC 建的分享必须带唯一 owner; 内核只动自己 owner 的记录.
+    meta.setdefault("owner", "pcc")
     body = {
         "provider": provider,
         "type": params.get("type") or "node",
         "content": content,
         "content_encoding": "utf-8",
-        "meta": params.get("meta") or {},
-        "ttl": int(params.get("ttl") or 0) * 3600,   # UI passes hours; API wants seconds
-        "max_uses": int(params.get("max_uses") or 0),
+        "meta": meta,
+        "ttl": ttl_hours * 3600,   # UI passes hours; API wants seconds
+        "max_uses": max_uses,
     }
     # 内容类型是 Share-Service 的既有契约（yaml/json/plain）；没给就让它用默认值，
     # 不替调用方猜。

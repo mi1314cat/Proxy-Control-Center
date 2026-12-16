@@ -434,17 +434,21 @@ export function HostLinkBadge({ online, lastScanAt, transport, reason }:
   return <Badge tone="bad" dot>未连接</Badge>
 }
 
-export function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
+export function CopyButton({ text, label = '复制', className, title, children }: {
+  text: string; label?: string; className?: string; title?: string
+  children?: React.ReactNode
+}) {
   const { push } = useToast()
   return (
-    <button className="btn-outline btn-sm" onClick={async () => {
-      try {
-        const ok = await copyText(text)
-        push(ok ? 'ok' : 'info', copyHint(ok))
-      } catch {
-        push('err', '浏览器拒绝了剪贴板访问')
-      }
-    }}>{label}</button>
+    <button type="button" className={className ?? 'btn-outline btn-sm'} title={title}
+      aria-label={title || label || '复制'} onClick={async () => {
+        try {
+          const ok = await copyText(text)
+          push(ok ? 'ok' : 'info', copyHint(ok))
+        } catch {
+          push('err', '浏览器拒绝了剪贴板访问')
+        }
+      }}>{children ?? label}</button>
   )
 }
 

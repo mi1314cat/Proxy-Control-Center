@@ -20,6 +20,14 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
+try:
+    from . import cert_preflight
+except ImportError:                       # 源码被拼进 `python3 -`（远端探测）时没有父包
+    try:
+        import cert_preflight             # inventory 会把 cert_preflight 源码一并注入
+    except ImportError:
+        cert_preflight = None
+
 
 # --------------------------------------------------------------------------- helpers
 def _exists(*paths: str) -> str:
@@ -490,12 +498,14 @@ def probe_xray_server() -> CoreReport:
                 continue
             if protocol:
                 protos.add(protocol)
+            _extra = {"listen": ib.get("listen"), "flow": _xray_flow(ib)}
+            _extra.update(_xray_stream_extra(stream))
             rep.nodes.append(_node(
                 "xray", "server", key, name=tag, protocol=protocol, transport=network,
                 security=security, port=ib.get("port"),
                 address=ib.get("listen") or "0.0.0.0",
                 status="", source=path,
-                extra={"listen": ib.get("listen"), "flow": _xray_flow(ib)}))
+                extra=_extra))
     rep.protocols = sorted(protos)
     return rep
 
@@ -506,6 +516,27 @@ def _xray_flow(inbound: dict) -> str:
         if isinstance(c, dict) and c.get("flow"):
             return str(c["flow"])
     return ""
+
+
+def _xray_stream_extra(stream: dict) -> dict:
+    """xray inbound 里 landing/Argo 需要的非密路径信息（只读）。"""
+    stream = stream or {}
+    tls = stream.get("tlsSettings") or {}
+    xhttp = stream.get("xhttpSettings") or {}
+    ws = stream.get("wsSettings") or {}
+    upgrade = stream.get("httpupgradeSettings") or {}
+    grpc = stream.get("grpcSettings") or {}
+    path = (xhttp.get("path") or ws.get("path") or upgrade.get("path")
+            or grpc.get("serviceName") or "")
+    certs = []
+    for c in (tls.get("certificates") or []):
+        if isinstance(c, dict) and c.get("certificateFile"):
+            certs.append(str(c["certificateFile"]))
+    return {
+        "path": str(path or ""),
+        "sni": str(tls.get("serverName") or ""),
+        "cert_files": certs,
+    }
 
 
 def probe_xray_client() -> CoreReport:
@@ -718,6 +749,21 @@ def _mihomo_listener_meta(lst: dict) -> tuple[str, str, str]:
     return protocol, transport, security
 
 
+def _mihomo_listener_extra(lst: dict) -> dict:
+    """mihomo listener 的 path/sni/certificate（YAML 索引读取的扁平键）。"""
+    lst = lst or {}
+    path = (_yaml_scalar(lst.get("path", ""))
+            or _yaml_scalar(lst.get("ws-path", ""))
+            or _yaml_scalar(lst.get("http-path", ""))
+            or _yaml_scalar(lst.get("grpc-service-name", ""))
+            or _yaml_scalar(lst.get("service-name", "")))
+    cert = _yaml_scalar(lst.get("certificate", ""))
+    sni = (_yaml_scalar(lst.get("sni", ""))
+           or _yaml_scalar(lst.get("server-name", "")))
+    return {"path": str(path or ""), "sni": str(sni or ""),
+            "cert_files": [cert] if cert else []}
+
+
 def probe_mihomo(role: str) -> CoreReport:
     rep = CoreReport("mihomo", role)
     dirs = MIHOMO_SERVER_DIRS if role == "server" else MIHOMO_CLIENT_DIRS
@@ -790,7 +836,8 @@ def probe_mihomo(role: str) -> CoreReport:
         rep.nodes.append(_node("mihomo", role, name, name=name, protocol=protocol,
                                transport=transport, security=security, port=port,
                                address=_yaml_scalar(lst.get("listen", "0.0.0.0")),
-                               source=rep.config_path))
+                               source=rep.config_path,
+                               extra=_mihomo_listener_extra(lst)))
     if role == "server":
         frag_dir = _isdir(os.path.join(conf, "config.d"))
         if frag_dir:
@@ -823,7 +870,7 @@ def probe_mihomo(role: str) -> CoreReport:
                         transport=transport, security=security,
                         port=_int_or_none(_yaml_scalar(lst.get("port", ""))),
                         address=_yaml_scalar(lst.get("listen", "0.0.0.0")),
-                        source=path))
+                        source=path, extra=_mihomo_listener_extra(lst)))
     rep.protocols = sorted(p for p in protos if p)
     return rep
 
@@ -927,13 +974,19 @@ def probe_singbox(role: str) -> CoreReport:
                         break
                 if proto in ("hysteria2", "tuic", "hysteria"):
                     transport = "quic"
+                _tr = ib.get("transport") if isinstance(ib.get("transport"), dict) else {}
+                _cert = (tls.get("certificate_path") or tls.get("certificate") or ""
+                         if isinstance(tls, dict) else "")
                 rep.nodes.append(_node(
                     "sing-box", role, key, name=tag, protocol=proto,
                     transport=transport,
                     security=("tls" if tls.get("enabled") else
                               ("reality" if (tls.get("reality") or {}).get("enabled") else "none")),
                     address=str(ib.get("listen") or ""),
-                    port=_int_or_none(ib.get("listen_port")), source=path))
+                    port=_int_or_none(ib.get("listen_port")), source=path,
+                    extra={"path": str(_tr.get("path") or ""),
+                           "sni": str(tls.get("server_name") or ""),
+                           "cert_files": [str(_cert)] if _cert else []}))
     rep.protocols = sorted(p for p in protos if p)
     return rep
 
@@ -1659,33 +1712,34 @@ def detect_all(only_role: str | None = None) -> dict:
 
 
 # =========================================================================== 证书扫描（只读）
-# 复刻三个项目各自的证书搜索目录；只读取，不复制、不改权限、不动证书。
-# 只扫三个项目自身会用的证书目录（不含系统根证书库）
-CERT_SCAN_DIRS = [
-    "/root/catmi/certs",
-    # 四核自己的证书落点（2026-12-12：以前不在清单里 → 这些证书进不了选择器）
-    "/root/catmi/xray/certs",
-    "/root/catmi/sing-box/cert",
-    "/root/catmi/sing-box/certs",
-    "/root/catmi/hy2/certmeta",
-    "/root/catmi/hy2/certs",
-    "/root/catmi/mihomo/certs",
-    "/root/catmi/cloudflare/certs",
-    "/root/catmi/mihomo/conf/certs",
-    "/etc/hysteria",
-    "/etc/nginx/certs",
-    "/etc/v2ray-agent/tls",
-    "/home/web/certs",
-    "/root/.acme.sh",
+# 目录与规则唯一真源在 cert_preflight（certs.py 也引用同一份）。
+# 以前这里和 certs.py 各写一份，结果两边漏的目录不同、下拉看不全。
+#: 仅在源码被单独拼进远端 payload 且注入模块失败时使用的兜底清单；
+#: 正常（包内 import / inventory 注入 cert_preflight）走 cert_preflight 的唯一真源。
+_FALLBACK_CERT_SCAN_DIRS = [
+    "/home/web/certs", "/etc/nginx/certs", "/root/catmi/certs",
+    "/root/catmi/xray/certs", "/root/catmi/mihomo/certs",
+    "/root/catmi/mihomo/conf/certs", "/root/catmi/sing-box/cert",
+    "/root/catmi/sing-box/certs", "/root/catmi/hy2/certmeta",
+    "/root/catmi/hy2/certs", "/root/catmi/cloudflare/certs",
+    "/etc/letsencrypt/live/*", "/root/.acme.sh/*",
+    "/etc/hysteria", "/etc/v2ray-agent/tls",
 ]
-CERT_SKIP_NAMES = ("ca-certificates.crt", "ca-bundle.crt", "tls-ca-bundle.pem")
-CERT_EXT = (".crt", ".pem", ".cer")
+if cert_preflight is not None:
+    CERT_SCAN_DIRS = list(cert_preflight.CERT_SCAN_DIRS)
+    CERT_SKIP_NAMES = cert_preflight.CERT_SKIP_NAMES
+    CERT_EXT = cert_preflight.CERT_EXT
+else:
+    CERT_SCAN_DIRS = list(_FALLBACK_CERT_SCAN_DIRS)
+    CERT_SKIP_NAMES = ("ca-certificates.crt", "ca-bundle.crt", "tls-ca-bundle.pem")
+    CERT_EXT = (".crt", ".pem", ".cer")
 KEY_EXT = (".key", ".pem")
 
 
 def _cert_domain(path: str) -> dict:
     """用 openssl 读证书的 CN/SAN 与到期时间（只读）。"""
-    info = {"domain": "", "expires_at": None, "trusted": False, "self_signed": None}
+    info = {"domain": "", "domains": [], "expires_at": None, "trusted": False,
+            "self_signed": None}
     code, out = run(["openssl", "x509", "-in", path, "-noout", "-subject",
                      "-enddate", "-ext", "subjectAltName"], timeout=6)
     if code != 0:
@@ -1694,13 +1748,19 @@ def _cert_domain(path: str) -> dict:
     # 域名**必须是真域名**。CN 写成 "common name"/"localhost" 的自签证书会把这两个词
     # 原样吐出来，写进客户端就成了伪 SNI（mihomo 内核那边踩过同一个坑，见
     # mihomo--core/src/conf/all.sh 的 find_cert：域名一律从证书内容里读 + 正则校验）。
-    def _pick(pat):
-        mm = re.search(pat, text)
-        if not mm:
-            return ""
-        cand = mm.group(1).strip().strip('"').lower()
-        return cand if CERT_DOMAIN_RE.match(cand) else ""
-    info["domain"] = _pick(r"DNS:([^,\s]+)") or _pick(r"CN\s*=\s*([^,\n]+)")
+    # 多 SAN 证书必须遍历**全部** SAN（以前只取第一个，第二个域名会被判成"没证书"）；
+    # 通配符只接受单层最左 `*.example.com`，不接受 `*` 出现在别处。
+    dns = [x.strip().strip('"').lower() for x in re.findall(r"DNS:([^,\s]+)", text)]
+    good = [d for d in dns if CERT_DOMAIN_RE.match(d)]
+    if good:
+        info["domains"] = good
+        info["domain"] = good[0]
+    else:
+        mm = re.search(r"CN\s*=\s*([^,\n]+)", text)
+        cand = mm.group(1).strip().strip('"').lower() if mm else ""
+        if cand and CERT_DOMAIN_RE.match(cand):
+            info["domain"] = cand
+            info["domains"] = [cand]
     m = re.search(r"notAfter\s*=\s*(.+)", text)
     if m:
         info["expires_at"] = m.group(1).strip()
@@ -1709,8 +1769,10 @@ def _cert_domain(path: str) -> dict:
     return info
 
 
-#: 证书域名只认这种形状（拒绝 "common name" / "localhost" 这类 CN）
-CERT_DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9._-]*[a-z0-9])?\.[a-z]{2,}$")
+#: 证书域名只认这种形状（拒绝 "common name" / "localhost" 这类 CN）；
+#: 允许最左一层通配符（*.example.com），其它位置出现 * 一律拒绝。
+CERT_DOMAIN_RE = re.compile(
+    r"^(\*\.)?[a-z0-9]([a-z0-9._-]*[a-z0-9])?\.[a-z]{2,}$")
 
 
 def _pem_kind(path: str) -> str:
@@ -1784,14 +1846,38 @@ def _samestem_keys(cert_path: str, want: str) -> list[str]:
     return sorted(cands, key=lambda p: (not p.endswith(".key"), p))
 
 
+def _spki_match_fallback(cert_path: str, key_path: str) -> bool:
+    """独立运行（没有 cert_preflight 模块）时的 SPKI SHA256 配对判断。"""
+    def _run(argv, inp=None):
+        try:
+            p = subprocess.run(argv, input=inp, capture_output=True, timeout=8)
+            return p.returncode, p.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return 1, b""
+    rc, pub = _run(["openssl", "x509", "-in", cert_path, "-noout", "-pubkey"])
+    if rc != 0 or not pub:
+        return False
+    rc, a = _run(["openssl", "pkey", "-pubin", "-outform", "DER"], pub)
+    if rc != 0 or not a:
+        return False
+    rc, b = _run(["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"])
+    return rc == 0 and bool(b) and a == b
+
+
 def scan_certs() -> list[dict]:
     """列出本机可用证书（域名 / 证书 / 私钥 / 到期）。纯只读。"""
     import glob as _glob
     seen = set()
     out: list[dict] = []
+    # 统一清单里有 `/etc/letsencrypt/live/*`、`/root/.acme.sh/*` 这类通配目录；
+    # 以前直接 os.path.isdir() 永远为假 → inventory 的 certs 表看不到 LE/acme。
+    dirs: list[str] = []
     for base in CERT_SCAN_DIRS:
-        if not os.path.isdir(base):
-            continue
+        if any(ch in base for ch in "*?["):
+            dirs.extend(g for g in sorted(_glob.glob(base)) if os.path.isdir(g))
+        elif os.path.isdir(base) and base not in dirs:
+            dirs.append(base)
+    for base in dirs:
         for path in sorted(_glob.glob(os.path.join(base, "**", "*"), recursive=True)):
             if not os.path.isfile(path):
                 continue
@@ -1815,7 +1901,9 @@ def scan_certs() -> list[dict]:
             key = ""
             want = _cert_pair_stem(path)
             for cand in _samestem_keys(path, want):
-                if _pem_kind(cand) == "key":
+                _match = (cert_preflight.spki_match if cert_preflight is not None
+                          else _spki_match_fallback)
+                if _pem_kind(cand) == "key" and _match(path, cand):
                     key = cand
                     break
             out.append({

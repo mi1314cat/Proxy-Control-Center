@@ -285,13 +285,13 @@
         },
         "ttl": {
           "kind": "int",
-          "min": 0,
-          "default": 0
+          "min": 1,
+          "default": 24
         },
         "max_uses": {
           "kind": "int",
-          "min": 0,
-          "default": 0
+          "min": 1,
+          "default": 1
         }
       },
       "exec": {

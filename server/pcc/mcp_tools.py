@@ -71,8 +71,10 @@ def core_status(ctx, args, token_row) -> dict:
     if args.get("refresh"):
         try:
             from . import inventory
-            host = ctx.db.q1("SELECT * FROM hosts WHERE kind='local' LIMIT 1") \
-                or ctx.db.q1("SELECT * FROM hosts LIMIT 1")
+            # 只刷新本机：历史远程主机记录只读保留，不能拿它的数据刷新成本机快照。
+            host = ctx.db.q1(
+                "SELECT * FROM hosts WHERE kind='local' "
+                "AND (transport IS NULL OR transport='' OR transport='local') LIMIT 1")
             if host is not None:
                 inventory.scan_host(ctx, dict(host))
         except Exception as e:  # noqa: BLE001 —— 刷新失败也要回已有数据，但要说清楚

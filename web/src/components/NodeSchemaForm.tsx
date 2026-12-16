@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import { AlertTriangle, CheckCircle2, Play, XCircle } from 'lucide-react'
 import { api, ApiError, type NodeClientConfig as NodeClientConfigData } from '../lib/api'
+import { useStore } from '../lib/store'
 import { notifyNodesChanged } from '../lib/nodesChanged'
 import { Field, Help, Spinner, useToast } from './ui'
 import { NodeClientConfig } from './NodeClientConfig'
@@ -53,9 +54,6 @@ export interface ArgoAttachResult {
   host: string
   reason?: string
 }
-
-/** 证书清单的取数口（`certs` 表；只回路径与域名，不回证书内容）。 */
-const CERTS_API = '/api/hosts/local/certs'
 
 /** 伪装页状态的取数口（PCC 自己的单例静态服务，不是内核）。 */
 const LANDING_API = '/api/landing/status'
@@ -114,6 +112,9 @@ export interface NodeCreateResult {
   client?: NodeClientConfigData
 }
 
+/** 证书清单的取数口（`certs` 表；只回路径与域名，不回证书内容）。 */
+const CERTS_API = '/api/hosts/local/certs'
+
 export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPreset = false }: {
   project: string
   proto: string
@@ -127,6 +128,12 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
   autoFirstPreset?: boolean
 }) {
   const { push } = useToast()
+  const { hosts } = useStore()
+  /** 当前主机上下文：PCC 当前单机双角色，hosts 里只有 local 一行；取真实 id，
+   *  取不到才回落 local。证书/清点都跟着它，不再由组件各自写死。 */
+  const hostId = useMemo(
+    () => hosts.find((h) => h.kind === 'local')?.id ?? hosts[0]?.id ?? 'local',
+    [hosts])
   const [values, setValues] = useState<FormValues>(() => bootForm(schema, autoFirstPreset).values)
   const [activePreset, setActivePreset] = useState(() => bootForm(schema, autoFirstPreset).presetId)
   const [issues, setIssues] = useState<FieldIssue[]>([])
@@ -177,9 +184,13 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
   }, [schema, autoFirstPreset])
 
   // 证书清单：读不到就降级成"手输路径 + 一句原因"，**绝不挡建节点**（不弹错、不崩）
+  // 取数口跟随当前 host（不再写死 local）。
+  const certsApi = hostId === 'local'
+    ? CERTS_API
+    : `/api/hosts/${encodeURIComponent(hostId)}/certs`
   useEffect(() => {
     let alive = true
-    void api.get<{ certs?: CertEntry[] }>(CERTS_API)
+    void api.get<{ certs?: CertEntry[] }>(certsApi)
       .then((doc) => {
         if (!alive) return
         const list = Array.isArray(doc?.certs) ? doc.certs : []
@@ -192,7 +203,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
         setCertError(e instanceof Error ? e.message : String(e))
       })
     return () => { alive = false }
-  }, [])
+  }, [certsApi])
 
   // 选中一张证书 → 路径 + 域名一起填。填不上的部分在下面说明，**不瞎填**
   const pickCert = (certPath: string) => {
@@ -418,7 +429,11 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
       // 已经出来了，不该让「创建」按钮一直灰着。先 await 扫描再广播，顺序仍然对。
       void (async () => {
         try {
-          await api.post('/api/hosts/local/scan')
+          if (hostId === 'local') {
+            await api.post('/api/hosts/local/scan')
+          } else {
+            await api.post(`/api/hosts/${encodeURIComponent(hostId)}/scan`)
+          }
         } catch { /* 清点失败不影响创建结果 */ }
         notifyNodesChanged()
       })()
@@ -439,7 +454,9 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
     return (
       <div className="flex items-start gap-1.5 rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed text-muted">
         <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
-        <span>{schema.reason || '内核没有给出这个协议的字段表，所以这里不能自定义。'}</span>
+        <span>
+          内核 schema 未提供，暂不可建：{schema.reason || '内核没有给出这个协议的字段表。'}
+        </span>
       </div>
     )
   }

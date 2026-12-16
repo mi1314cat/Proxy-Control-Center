@@ -21,6 +21,7 @@ from . import builtins as _bi
 from . import kctldist as _kctldist
 from . import remote, scripts
 from . import proc as _proc
+from . import selfhost
 from . import spec as _spec
 from . import transport, util
 from .exec.base import ExecError, interpolate
@@ -139,6 +140,11 @@ class Runner:
                 return self._fail(task_id, "unknown host")
             if not host["enabled"]:
                 return self._fail(task_id, "host is disabled in the control center")
+            # ★ 单机兜底：即使有人绕过 /api/actions 直接往 tasks 表插记录，
+            #   远程/SSH 主机上的任务也绝不能被 Runner 当成本机任务执行。
+            allowed, why = selfhost.execution_supported(host)
+            if not allowed:
+                return self._fail(task_id, why)
 
             proj = ctx.reg.project(task["project_id"] or "")
             if proj is None:

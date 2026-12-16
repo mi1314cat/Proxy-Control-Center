@@ -350,8 +350,8 @@ class ColdBootstrapSandbox(unittest.TestCase):
         self.assertFalse(os.path.exists(self.install), "远端主机的安装根不能本地创建")
         self.assertEqual(res["created"], [])
 
-    def test_ssh_task_logs_the_hint_and_does_not_seed(self):
-        """runner 接线：ssh 任务日志里能看到提示，本地安装根不被创建。"""
+    def test_ssh_task_is_refused_before_any_execution(self):
+        """runner 接线：远程/SSH 任务在单机版本里必须被拒绝，绝不能真的走 ssh。"""
         self.db.insert("hosts", {
             "id": "far", "name": "far", "address": "192.0.2.10", "kind": "remote",
             "transport": "ssh", "ssh_user": "root", "ssh_port": 22,
@@ -366,14 +366,13 @@ class ColdBootstrapSandbox(unittest.TestCase):
         finally:
             transport.executor_for_host = old
         logs = self.logs(tid)
-        self.assertIn("proxyctl kctl dist --bootstrap", logs)
-        self.assertIn("跳过本地铺树", logs)
-        self.assertIn("transport=ssh", logs)
+        self.assertIn("历史远程/SSH", logs)
+        self.assertIn("不会通过 SSH 执行", logs)
+        self.assertEqual(self.task(tid)["state"], "failed")
+        self.assertEqual(fake.calls, [], "远程/SSH 任务不得被 Runner 执行")
         self.assertFalse(os.path.exists(self.install),
-                         "ssh 主机绝不能本地创建安装根")
+                         "拒绝远程任务时也不能本地创建安装根")
         self.assertEqual(self.install_calls(), [])
-        self.assertEqual(len(fake.calls), 1, fake.calls)
-        self.assertIn("install.sh", " ".join(fake.calls[0]))
 
     # =========================================================================== ⑤
     def test_uninstall_does_not_seed_a_cold_root(self):

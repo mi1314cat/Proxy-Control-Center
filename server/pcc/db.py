@@ -418,16 +418,37 @@ CREATE TABLE IF NOT EXISTS login_failures (
 
 
 class Database:
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, read_only: bool = False):
         self.path = path
+        self.read_only = bool(read_only)
         self._local = threading.local()
         self._write_lock = threading.RLock()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # 只读上下文（`pcc status/verify/list`）不得在调用方机器上制造目录或
+        # 写库；`:memory:` 是「库文件还不存在时的空只读视图」，也不需要建目录。
+        if not self.read_only and path != ":memory:":
+            os.makedirs(os.path.dirname(path), exist_ok=True)
 
     # ------------------------------------------------------------------ conn
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
         if c is None:
+            if self.read_only:
+                if self.path == ":memory:":
+                    c = sqlite3.connect(":memory:", timeout=30,
+                                        isolation_level=None,
+                                        check_same_thread=False)
+                else:
+                    # URI 只读连接：即使代码路径误写，也由 SQLite 拒绝，而不是
+                    # 悄悄改掉正在服务使用的数据库。
+                    uri = "file:" + self.path + "?mode=ro"
+                    c = sqlite3.connect(uri, uri=True, timeout=30,
+                                        isolation_level=None,
+                                        check_same_thread=False)
+                c.row_factory = sqlite3.Row
+                c.execute("PRAGMA busy_timeout=30000")
+                c.execute("PRAGMA query_only=ON")
+                self._local.conn = c
+                return c
             c = sqlite3.connect(self.path, timeout=30, isolation_level=None,
                                 check_same_thread=False)
             c.row_factory = sqlite3.Row
@@ -571,6 +592,8 @@ class Database:
         return row[0]
 
     def execute(self, sql: str, args: Iterable = ()) -> int:
+        if self.read_only:
+            raise RuntimeError("read-only PCC context cannot write the database")
         with self._write_lock:
             cur = self.conn().execute(sql, tuple(args))
             return cur.rowcount

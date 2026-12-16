@@ -69,7 +69,7 @@ PCC 采用同一思路，但保留旧行为作为兜底（见 §1.1）。
 | 6 | 认出了客户端、通道产物此刻不可用 | `GET /sub/{t}` | 同 #5（退回清单，不报错） | `application/json; charset=utf-8` | 同 #5 |
 | 7 | 浏览器 / `curl` / Python `requests` / **空 UA / 无 UA 头** | `GET /sub/{t}` | 清单 manifest JSON（**与改造前一致**） | `application/json; charset=utf-8` | `Cache-Control: no-store`、标准五头、`X-PCC-Ticket-Transport` |
 | 8 | 任意 | `HEAD /sub/{t}` | 空 body，**不扣额度、不签 ticket** | `application/json; charset=utf-8`（沿用框架默认） | `Cache-Control: no-store`、标准五头 |
-| 9 | 任意 | `GET /sub/{t}/{kernel}` + `Authorization: Bearer <ticket>`（或 `?ticket=`） | 该通道内容（语义未变） | 按通道 `format`：`xray-uri-list`→`text/plain`、`mihomo-proxies-yaml`→`text/yaml`、`sing-box-outbounds-json`→`application/json`、`hy2-client-yaml`→`text/yaml`、`mihomo-config-yaml`→`text/yaml` | `Cache-Control: no-store`、标准五头 |
+| 9 | 任意 | `GET /sub/{t}/{kernel}` + `Authorization: Bearer <ticket>`（或 `?ticket=`） | 该通道内容（语义未变） | 按通道 `format`：`xray-uri-list`→`text/plain`、`mihomo-proxies-yaml`→`text/yaml`、`sing-box-outbounds-json`→`application/json`、`hy2-client-json`→`application/json`、`mihomo-config-yaml`→`text/yaml` | `Cache-Control: no-store`、标准五头 |
 | 10 | 任意 | `GET /sub/{t}/{kernel}` **无/错 ticket** | 401 `ticket_missing` / `ticket_invalid`、403 `kernel_not_in_ticket` | JSON 错误信封 | — |
 | 11 | 任意 | `HEAD /sub/{t}/{kernel}` | 空 body（有 ticket 走完整校验，无 ticket 只校验订阅） | 同 #8 | `Cache-Control: no-store`、标准五头 |
 
@@ -121,8 +121,9 @@ PCC 采用同一思路，但保留旧行为作为兜底（见 §1.1）。
    客户端按 `Profile-Update-Interval` 12 小时拉一次，频率可忽略；
    如果哪天要接高并发轮询，先给 `resolve_public_base` 加缓存。
 3. **`Content-Type` 修正顺带影响了旧通道**：`xray-uri-list` / `mihomo-proxies-yaml` /
-   `sing-box-outbounds-json` / `hy2-client-yaml` 以前全部落到兜底的 `text/plain`，
-   现在按真实格式给（`text/plain` / `text/yaml` / `application/json`）。
+   `sing-box-outbounds-json` / `hy2-client-json` 以前全部落到兜底的 `text/plain`，
+   现在按真实格式给（`text/plain` / `text/yaml` / `application/json`）。 HY2 正文一直是
+   JSON（hysteria 原生段 + mihomo 段 + nodes），旧 format 名 `hy2-client-yaml` 已改名并保留别名。
    这是同一个 `_content_type()` 的补全，UA 直连与通道两条路径因此一致；
    既有测试没有锁定过这四种格式的旧类型（`test_sub_mihomo_all` 锁的是聚合通道 `text/yaml`，未变）。
 4. **不做客户端专属 URL 别名**（如 `/sub/{t}?target=clash`、`/clash/{t}`）。

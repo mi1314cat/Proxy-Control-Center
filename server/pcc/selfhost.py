@@ -4,8 +4,9 @@
 客户端管本机客户端内核。因此不再需要多主机纳管，只需要一条稳定的「本机」记录，
 用于给 metrics / cores / nodes 一个确定的 host_id。
 
-- 不再创建/接受远端主机注册。
-- 旧库里的其它 hosts 行保留（历史数据），但不再参与业务。
+- 不再创建/接受远端主机注册，也不在本机执行远程主机上的动作。
+- 旧库里的其它 hosts 行保留（历史数据），只读展示；只有在**明确是本机**
+  且不是远程/SSH 的重复行，才会被合并进 ``local``。
 """
 from __future__ import annotations
 
@@ -16,10 +17,51 @@ from .context import Ctx
 
 LOCAL_HOST_ID = "local"
 
+#: 与 transport.LOOPBACK 保持同一口径：这些地址只可能是本机。
+_LOOPBACK = {"", "127.0.0.1", "::1", "localhost", "localhost.localdomain",
+             "0.0.0.0", "::"}
+
+
+def _hget(host, key: str, default=None):
+    """兼容 dict 与 sqlite3.Row 的取值（Runner 传进来的是 Row）。"""
+    if host is None:
+        return default
+    try:
+        value = host[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
+
+
+def is_loopback(address) -> bool:
+    return str(address or "").strip().lower() in _LOOPBACK
+
+
+def execution_supported(host) -> tuple[bool, str]:
+    """当前版本只允许在本机（kind=local 且 transport=local）执行动作。
+
+    其他主机（历史 remote 行、SSH 行，或执行方式不明确的本机行）一律拒绝。
+    返回值是 ``(是否允许, 拒绝原因)``；调用方应把原因原样给用户。
+    """
+    kind = str(_hget(host, "kind", "") or "").strip().lower()
+    transport = str(_hget(host, "transport", "local") or "local").strip().lower()
+    if kind == "local" and transport == "local":
+        return True, ""
+    name = str(_hget(host, "name", "") or _hget(host, "id", "") or "未命名主机")
+    if kind == "remote" or transport == "ssh":
+        return False, (
+            f"「{name}」是历史远程/SSH 主机记录：当前版本只在 PCC 所在主机执行节点、"
+            "安装和动作，不会把这台远程主机上的操作排入本机执行队列，也不会通过 SSH 执行。"
+            "远程记录仅保留只读查看（资源与客户端状态）；要管理那台机器，"
+            "请在它上面安装独立的 PCC 实例。")
+    return False, (
+        f"「{name}」的执行方式不是本机（kind={kind or '-'}，transport={transport or '-'}）；"
+        "当前版本只允许在本机执行，已拒绝，未排入执行队列。")
+
 
 def ensure(ctx: Ctx) -> str:
     """幂等地建立/刷新本机记录，返回 host_id。"""
-    row = ctx.db.q1("SELECT id FROM hosts WHERE id=?", (LOCAL_HOST_ID,))
+    row = ctx.db.q1("SELECT * FROM hosts WHERE id=?", (LOCAL_HOST_ID,))
     info = readers.system_info()
     now = util.now()
     hostname = info.get("hostname") or socket.gethostname() or "localhost"
@@ -42,15 +84,22 @@ def ensure(ctx: Ctx) -> str:
             "last_scan_at": now,
         })
     else:
-        ctx.db.update("hosts", "id", LOCAL_HOST_ID, {
+        upd = {
             "name": hostname,
             "ipv4": info.get("ipv4") or "",
             "ipv6": info.get("ipv6") or "",
             "os": info.get("os") or "",
             "arch": info.get("arch") or "",
             "enabled": 1,
+            # 本机记录永远只能是本机：历史版本若把它写成 remote/ssh，
+            # 启动时归一化，避免动作被带到别的执行器或远程主机。
+            "kind": "local",
+            "transport": "local",
             "updated_at": now,
-        })
+        }
+        if not is_loopback(_hget(row, "address", "")):
+            upd["address"] = "127.0.0.1"
+        ctx.db.update("hosts", "id", LOCAL_HOST_ID, upd)
     return LOCAL_HOST_ID
 
 
@@ -65,12 +114,22 @@ def merge_legacy_hosts(ctx: Ctx) -> int:
     扫描结果挂在旧 id 上，而仪表盘/内核页只查 ``local`` —— 于是「看不见内核」。
     这里把 cores/nodes/certs/metrics/shares/tasks/backups 全部改挂到 ``local``，
     再删掉多余的 host 行。幂等，可反复执行。
+
+    **只合并明确是本机的重复行**（kind=local、执行方式 local、地址回环/为空）。
+    历史 remote/SSH 行必须保留原样：既不能把它们的 cores/nodes/tasks 改挂到
+    local，也不能删除 host 行，否则「远程主机上的任务」会变成「在本机执行」。
     """
-    others = ctx.db.q("SELECT id FROM hosts WHERE id<>?", (LOCAL_HOST_ID,))
+    others = ctx.db.q("SELECT * FROM hosts WHERE id<>?", (LOCAL_HOST_ID,))
     if not others:
         return 0
     merged = 0
     for r in others:
+        kind = str(_hget(r, "kind", "") or "").strip().lower()
+        transport = str(_hget(r, "transport", "local") or "local").strip().lower()
+        address = str(_hget(r, "address", "") or "").strip().lower()
+        if kind != "local" or transport != "local" or address not in _LOOPBACK:
+            # 远程/SSH/身份不明的历史记录：保留行与所有子数据，绝不静默改挂。
+            continue
         hid = r["id"]
         merged += 1
         # cores: 与 local 已存在的 (project,role) 冲突的先删

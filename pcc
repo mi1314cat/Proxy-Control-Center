@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# pcc - Proxy Control Center 独立终端入口（不依赖 Web UI）
+#
+# 安装位置：/usr/local/bin/pcc（install.sh 与 proxyctl 一起安装）。
+# 本脚本只做「找安装根 + 把环境固定给 Python 入口」，业务实现全在
+# server/pcc/cli.py 与共享 services 层；角色/环境解析复用 proxyctl。
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+ROLE_HINT="${PCC_CTL_ROLE:-}"
+ENV_HINT="${PCC_ENV_FILE:-}"
+
+# 只读扫描参数（不修改 "$@"，Python 入口自己会解析并设置 --role/--env-file）。
+_args=("$@")
+i=0
+while [[ $i -lt ${#_args[@]} ]]; do
+  a="${_args[$i]}"
+  case "$a" in
+    --role)
+      ROLE_HINT="${_args[$((i+1))]:-$ROLE_HINT}"; i=$((i+2)) ;;
+    --role=*) ROLE_HINT="${a#--role=}"; i=$((i+1)) ;;
+    --env-file)
+      ENV_HINT="${_args[$((i+1))]:-$ENV_HINT}"; i=$((i+2)) ;;
+    --env-file=*) ENV_HINT="${a#--env-file=}"; i=$((i+1)) ;;
+    *) i=$((i+1)) ;;
+  esac
+done
+
+role_from_envfile() {
+  [[ -n "${1:-}" && -f "$1" ]] || return 0
+  sed -n 's/^PCC_ROLE=//p' "$1" 2>/dev/null | head -1
+}
+if [[ -z "$ROLE_HINT" && -n "$ENV_HINT" ]]; then
+  ROLE_HINT="$(role_from_envfile "$ENV_HINT")"
+fi
+
+ROOT="${PCC_ROOT:-}"
+FOUND=""
+
+# 1) 显式 PCC_ROOT；2) 从源码树（repo root）运行的 ./pcc；3) 已安装布局（由角色事实推断）。
+if [[ -n "$ROOT" && -f "$ROOT/server/pcc/cli.py" ]]; then
+  FOUND="$ROOT"
+fi
+if [[ -z "$FOUND" && -f "$SELF_DIR/server/pcc/cli.py" ]]; then
+  FOUND="$SELF_DIR"
+fi
+
+resolve_proxyctl() {
+  local cand
+  for cand in "${PCC_PROXYCTL:-}" "$SELF_DIR/proxyctl" "/usr/local/bin/proxyctl"; do
+    [[ -n "$cand" && -f "$cand" ]] && { printf '%s' "$cand"; return 0; }
+  done
+  return 0
+}
+
+if [[ -z "$FOUND" ]]; then
+  PROXYCTL_BIN="$(resolve_proxyctl)"
+  if [[ -n "$PROXYCTL_BIN" ]]; then
+    # proxyctl 有 BASH_SOURCE 守卫：source 只定义函数/变量，不执行主流程。
+    # shellcheck disable=SC1090
+    source "$PROXYCTL_BIN" >/dev/null 2>&1 || true
+    if declare -F role_paths >/dev/null 2>&1; then
+      _probe_role="${ROLE_HINT:-}"
+      if [[ -z "$_probe_role" ]]; then
+        pcc_detect_role 2>/dev/null || true
+        case "${DETECT_STATE:-}" in
+          installed|stale) _probe_role="${DETECT_ROLE:-}" ;;
+        esac
+      fi
+      if [[ -n "$_probe_role" ]]; then
+        role_paths "$_probe_role" 2>/dev/null || true
+        if [[ -n "${ROOT:-}" && -f "$ROOT/server/pcc/cli.py" ]]; then
+          FOUND="$ROOT"
+        fi
+        # 角色检测成功时也固定环境文件，避免 Python 再猜一次。
+        if [[ -z "$ENV_HINT" && -n "${ENVFILE:-}" ]]; then ENV_HINT="$ENVFILE"; fi
+      fi
+    fi
+  fi
+fi
+
+# 4) 已安装的标准布局兜底（按角色提示优先）。
+if [[ -z "$FOUND" ]]; then
+  case "${ROLE_HINT:-}" in
+    client)
+      for cand in /opt/proxy-control-center-client /opt/proxy-control-center; do
+        [[ -f "$cand/server/pcc/cli.py" ]] && { FOUND="$cand"; break; }
+      done ;;
+    server)
+      for cand in /opt/proxy-control-center /opt/proxy-control-center-client; do
+        [[ -f "$cand/server/pcc/cli.py" ]] && { FOUND="$cand"; break; }
+      done ;;
+    *)
+      for cand in /opt/proxy-control-center /opt/proxy-control-center-client; do
+        [[ -f "$cand/server/pcc/cli.py" ]] && { FOUND="$cand"; break; }
+      done ;;
+  esac
+fi
+
+if [[ -z "$FOUND" ]]; then
+  # 仍交给 Python 入口报结构化错误（--json 也不会被这里污染）：若源码树在
+  # SELF_DIR 也没有 cli.py，就只能明确报缺失。
+  printf '[pcc] 找不到 PCC 安装根（server/pcc/cli.py）；请安装后用 /usr/local/bin/pcc，或设 PCC_ROOT\n' >&2
+  exit 7
+fi
+
+export PCC_ROOT="$FOUND"
+if [[ -n "$ENV_HINT" ]]; then
+  export PCC_ENV_FILE="$ENV_HINT"
+fi
+if [[ -n "$ROLE_HINT" ]]; then
+  export PCC_ROLE="$ROLE_HINT"
+fi
+
+exec python3 "$FOUND/server/pcc/cli.py" "$@"

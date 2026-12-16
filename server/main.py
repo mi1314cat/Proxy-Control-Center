@@ -36,48 +36,13 @@ from pcc.web import App, Router  # noqa: E402
 
 
 def build() -> Ctx:
-    # 角色必须在启动时确定且合法：宁可拒绝启动，也不要"悄悄按 server 跑"。
-    try:
-        current_role = role.current()
-    except RuntimeError as e:
-        print(f"[pcc] FATAL: {e}", flush=True)
-        raise SystemExit(4)
-    CONFIG.ensure_dirs()
-    db = Database(CONFIG.db_path)
-    db.init()
-    am = auth.AuthManager(db)
-    hb = hub.Hub(db)
-    reg = actions.init_registry()
-    probes = _load_probes()
-    ctx = Ctx(db=db, auth=am, hub=hb, reg=reg, cfg=CONFIG,
-              pty=PtyManager(db=db,
-                             idle_seconds=CONFIG.pty_idle_seconds,
-                             max_seconds=CONFIG.pty_max_seconds),
-              ws_routes=[], probes=probes,
-              content_provider=sub_content.content_for)
-    # 订阅内容一律来自原项目产物；PCC 不生成任何代理配置
-    ctx.subscriptions = SubscriptionManager(db, content_provider=sub_content.content_for)
-    # 破坏性动作收尾（审计 ❌-6）：删节点 / 内核装·卸成功后自动清幽灵行 + 自动清点 +
-    # 广播失效。回调内部起后台线程，绝不阻塞 runner 的任务完成回报。
-    from pcc import post_action
-    ctx.hub.on_finish = lambda task: post_action.spawn(ctx, task)
-    selfhost.ensure(ctx)
-    # 把历史遗留的 host 行并进本机 'local'，并清掉不属于当前角色的内核行。
-    # 否则扫描结果会挂在旧 host_id 上，仪表盘/内核页只查 'local' 而"看不见内核"。
-    try:
-        merged = selfhost.merge_legacy_hosts(ctx)
-        pruned = selfhost.prune_other_role(ctx)
-        if merged or pruned:
-            print(f"[pcc] host normalize: merged={merged} hosts, pruned={pruned} foreign-role rows",
-                  flush=True)
-    except Exception as e:  # noqa: BLE001
-        print(f"[pcc] host normalize failed: {e}", flush=True)
-    print(f"[pcc] role={current_role} base_path={CONFIG.mount_path or '/'}", flush=True)
+    # 与 CLI 共用同一份上下文构建（只读/静默/公告由 open_ctx 决定）。
+    # 角色必须在启动时确定且合法：非法角色仍以 SystemExit(4) 拒绝启动。
     # 伪装页自动恢复交给 serve 路径的 `_maybe_autostart_landing`（后台线程、
-    # wait_s=60）。这里不再先同步 start()：旧实现用默认 3s 等端口，systemd
-    # 重启时旧进程还没放掉 18080 就会先回退到 18081；等后台线程再启动时
-    # `_srv` 已在跑，autostart 直接 already_running，端口永久错位 → Argo 502。
-    return ctx
+    # wait_s=60）：这里不做任何启动/端口动作。
+    from pcc.services.context import open_ctx
+    return open_ctx(read_only=False, quiet=False, announce=True,
+                    fatal_role=True)
 
 
 def _load_probes() -> dict:

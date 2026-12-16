@@ -31,6 +31,8 @@ export interface NodeShareDialogProps {
   node?: string
   /** 仅用于标题说明（不参与请求） */
   label?: string
+  /** 角色：节点属于该角色的工作区（服务端节点只在 server 创建/分享）。 */
+  role?: 'server' | 'client'
 }
 
 /** 单节点 / 多节点 / 全部节点分享：问「节点（可多选/全选）/ 有效期 / 次数 /
@@ -43,7 +45,7 @@ export interface NodeShareDialogProps {
  *  * 格式可用性来自每个选中节点自己的 `/client-config` 并集；没有产物的格式不出现。
  *  * 有效期/次数只给正整数，不提供「永久 / 不限」（与 HY2 同一安全口径）。
  */
-export function NodeShareDialog({ open, onClose, project, node, label }:
+export function NodeShareDialog({ open, onClose, project, node, label, role = 'server' }:
   NodeShareDialogProps) {
   const { push } = useToast()
   const [nodes, setNodes] = useState<NodeRow[]>([])
@@ -75,7 +77,7 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
     setNodesLoading(true)
     setNodesError('')
     api.get<{ nodes: NodeRow[] }>(
-      `/api/nodes?project_id=${encodeURIComponent(project)}&role=server`)
+      `/api/nodes?project_id=${encodeURIComponent(project)}&role=${encodeURIComponent(role)}`)
       .then((r) => {
         if (!alive) return
         const list = r.nodes ?? []
@@ -98,7 +100,7 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
       })
       .finally(() => { if (alive) setNodesLoading(false) })
     return () => { alive = false }
-  }, [open, project, node])
+  }, [open, project, node, role])
 
   // 选择变了：清掉上一次的结果与错误
   useEffect(() => {

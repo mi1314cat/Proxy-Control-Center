@@ -5,17 +5,18 @@ import {
   Ban, ExternalLink, Link2, QrCode, RefreshCw, RotateCcw, Search, Share2, Trash2,
 } from 'lucide-react'
 import {
-  api, fmtTime, timeAgo, type LiveShareRow, type ShareRow,
+  api, fmtTime, timeAgo, type CoreState, type LiveShareRow, type ShareRow,
 } from '../lib/api'
 import { useStore } from '../lib/store'
 import { absoluteShareUrl } from '../lib/shareUrl'
 import {
-  Badge, Card, CardHeader, CopyButton, EmptyState, IconAction, LoadingState, Modal, ProjectMark,
-  RowActions, Spinner, useToast,
+  Badge, Card, CardHeader, CopyButton, EmptyState, IconAction, LoadingState, Modal, PageHeader,
+  ProjectMark, RowActions, Spinner, useToast,
 } from '../components/ui'
 import { AsyncButton } from '../components/AsyncButton'
 import { TaskDrawer } from '../components/ActionRunner'
 import { NodeShareDialog } from '../components/NodeShareDialog'
+import { SharedServiceBlock } from '../components/SharedServiceBlock'
 import MihomoAllCard from '../components/MihomoAllCard'
 
 const UNKNOWN_PROVIDER = '__unknown__'
@@ -53,8 +54,10 @@ function legacyToLive(r: ShareRow): LiveShareRow {
 }
 
 export default function Sharing() {
-  const { projects } = useStore()
+  const { projects, hosts } = useStore()
   const { push } = useToast()
+  const [cores, setCores] = useState<CoreState[]>([])
+  const hostId = hosts.find((h) => h.kind === 'local')?.id ?? hosts[0]?.id ?? 'local'
   const [rows, setRows] = useState<LiveShareRow[]>([])
   const [sharePort, setSharePort] = useState('')
   const [serviceOk, setServiceOk] = useState<boolean | null>(null)
@@ -73,6 +76,11 @@ export default function Sharing() {
 
   const load = async () => {
     setLoading(true)
+    // 分享服务状态/控制卡需要本机 cores 行（category=service）；读不到不影响分享列表。
+    try {
+      const c = await api.get<{ cores?: CoreState[] }>('/api/cores')
+      setCores(c.cores ?? [])
+    } catch { setCores([]) }
     let liveRows: LiveShareRow[] = []
     let liveOk = false
     try {
@@ -197,11 +205,20 @@ export default function Sharing() {
 
   return (
     <div className="space-y-4">
+      <PageHeader
+        title="分享服务"
+        subtitle="公共分享服务的状态/启停、分享列表与 Mihomo 总配置（唯一控制入口）"
+        badge={<Badge tone="accent">Server</Badge>}
+      />
+
+      {/* 公共服务唯一控制面：状态/启停/日志/更新都在这里，/cores 只留只读摘要。 */}
+      <SharedServiceBlock cores={cores} hostId={hostId} onChanged={() => { void load() }} />
+
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <MiniStat label="分享总数" value={stats.total} />
         <MiniStat label="有效" value={stats.active} tone="ok" />
         <MiniStat label="已停用" value={stats.disabled} tone="warn" />
-        <MiniStat label="覆盖 provider" value={new Set(rows.map((r) => r.provider || '')).size} />
+        <MiniStat label="覆盖来源内核" value={new Set(rows.map((r) => r.provider || '')).size} />
       </div>
 
       {/* 四内核聚合 Mihomo 总配置：与统一订阅的 mihomo-all 同源，分享后在这里可管理 */}
@@ -211,11 +228,11 @@ export default function Sharing() {
         <div className="flex flex-col gap-2 p-3 lg:flex-row lg:items-center">
           <div className="relative flex-1">
             <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
-            <input className="input pl-8" placeholder="搜索节点 / 协议 / 链接 / provider"
+            <input className="input pl-8" placeholder="搜索节点 / 协议 / 链接 / 来源内核"
               value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
           <select className="input w-auto" value={fProj} onChange={(e) => setFProj(e.target.value)}>
-            <option value="">全部 provider</option>
+            <option value="">全部来源内核</option>
             {kernelProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             <option value="hysteria2">Hysteria2</option>
             <option value="mihomo-all">Mihomo 总配置（四内核合集）</option>
@@ -237,8 +254,12 @@ export default function Sharing() {
           </button>
         </div>
         <div className="border-t border-line/70 px-3 py-2 text-[11px] text-muted">
-          数据优先来自 Share-Service（`/api/shares/live`）；provider 为空的历史记录显示为「{UNKNOWN_LABEL}」。
+          数据优先来自 Share-Service（`/api/shares/live`）；无法确认来源内核的历史记录显示为「{UNKNOWN_LABEL}」。
           链接拼在分享服务端口 {sharePort || '（未读到）'} 上，不是 PCC 面板自己的地址。
+          <details className="mt-1">
+            <summary className="cursor-pointer select-none text-faint">高级 / 详情</summary>
+            <span className="font-mono text-[10px] text-faint">数据源：/api/shares/live · 字段：provider / token</span>
+          </details>
           {serviceOk === false && (
             <span className="ml-1 text-warn">分享服务当前不可达：{liveError || '请确认 Share-Service 在运行'}</span>
           )}
@@ -268,8 +289,8 @@ export default function Sharing() {
                   <Badge tone="info">{list.length}</Badge>
                 </div>
               } subtitle={isUnknown
-                ? 'provider 为空的旧记录（无法确认归属内核）：如实显示，不静默隐藏'
-                : `provider = ${pid} · 与其他内核的分享相互隔离`} />
+                ? '来源内核为空的旧记录（无法确认归属）：如实显示，不静默隐藏'
+                : `来源内核：${p?.name ?? pid} · 与其他内核的分享相互隔离`} />
               <div className="table-wrap">
                 <table className="w-full min-w-[900px]">
                   <thead className="bg-elevated/40">
@@ -359,13 +380,13 @@ export default function Sharing() {
               {urlFor(qr.row)}
             </div>
             <CopyButton text={urlFor(qr.row)} label="复制链接" />
-            <div className="text-[10.5px] text-muted">provider: {providerLabel(qr.row.provider)}</div>
+            <div className="text-[10.5px] text-muted">来源内核：{providerLabel(qr.row.provider)}</div>
           </div>
         )}
       </Modal>
 
       <NodeShareDialog open={!!shareProject} onClose={() => setShareProject(null)}
-        project={shareProject || ''} />
+        project={shareProject || ''} role="server" />
 
       <TaskDrawer taskId={taskId} onClose={() => { setTaskId(null); void load() }} />
     </div>

@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
+from . import cert_preflight
+
 
 # ---------------------------------------------------------------------------
 # 数据结构
@@ -44,20 +46,10 @@ class CertInfo:
 
 
 # ---------------------------------------------------------------------------
-# 常量
-CERT_SCAN_DIRS = [
-    "/home/web/certs",
-    "/etc/nginx/certs",
-    "/root/catmi/mihomo/conf/certs",
-    "/root/catmi/certs",
-    "/root/catmi/cloudflare/certs",
-    "/etc/letsencrypt/live/*",
-    "/root/.acme.sh/*",
-    "/etc/hysteria",
-    "/etc/v2ray-agent/tls",
-]
-CERT_SKIP_NAMES = ("ca-certificates.crt", "ca-bundle.crt", "tls-ca-bundle.pem")
-CERT_EXT = (".crt", ".pem", ".cer")
+# 常量（唯一真源在 cert_preflight，焊死两份扫描器目录不一致的历史问题）
+CERT_SCAN_DIRS = list(cert_preflight.CERT_SCAN_DIRS)
+CERT_SKIP_NAMES = cert_preflight.CERT_SKIP_NAMES
+CERT_EXT = cert_preflight.CERT_EXT
 
 KNOWN_CAS = (
     "let's encrypt", "lets encrypt", "zerossl", "digicert", "sectigo",

@@ -8,6 +8,8 @@ import http.client
 import json
 import os
 import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -101,9 +103,13 @@ class _UpgradeHandler(BaseHTTPRequestHandler):
 
 
 class _Upstream:
-    def __init__(self, handler):
+    def __init__(self, handler, cert=None, key=None):
         self.port = _free_port()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), handler)
+        if cert and key:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
@@ -111,6 +117,35 @@ class _Upstream:
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(2)
+
+
+def _openssl(*argv):
+    p = subprocess.run(list(argv), capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr or p.stdout)
+    return p
+
+
+def _make_ca_leaf(tmp: str, domain: str, prefix: str = "x"):
+    ca_key = os.path.join(tmp, prefix + "-ca.key")
+    ca_pem = os.path.join(tmp, prefix + "-ca.pem")
+    leaf_key = os.path.join(tmp, prefix + "-leaf.key")
+    csr = os.path.join(tmp, prefix + "-leaf.csr")
+    leaf_pem = os.path.join(tmp, prefix + "-leaf.pem")
+    ext = os.path.join(tmp, prefix + "-ext.cnf")
+    _openssl("openssl", "req", "-x509", "-newkey", "ec",
+             "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+             "-keyout", ca_key, "-out", ca_pem, "-days", "2",
+             "-subj", "/CN=" + prefix + "-ca")
+    _openssl("openssl", "req", "-new", "-newkey", "ec",
+             "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+             "-keyout", leaf_key, "-out", csr, "-subj", "/CN=" + domain)
+    with open(ext, "w", encoding="utf-8") as fh:
+        fh.write("subjectAltName=DNS:%s\n" % domain)
+    _openssl("openssl", "x509", "-req", "-in", csr, "-CA", ca_pem,
+             "-CAkey", ca_key, "-CAcreateserial", "-out", leaf_pem,
+             "-days", "1", "-extfile", ext)
+    return ca_pem, leaf_pem, leaf_key
 
 
 class _Base(unittest.TestCase):
@@ -309,6 +344,51 @@ class ProxyLogTests(_Base):
         self.assertNotIn("TopSecret-7f3a", blob)
         self.assertIn("/~proxy/", blob)
         self.assertIn('"page": "proxy"', blob.replace("'", '"'))
+
+
+# =========================================================================== 6. 回源 HTTPS 严格校验 / pin
+class ProxyHttpsPinTests(_Base):
+    """CA 签发的叶子证书只作信任锚（PARTIAL_CHAIN）+ SNI 回退 + 缺 pin 明确失败。"""
+
+    def setUp(self):
+        super().setUp()
+        self.certdir = tempfile.mkdtemp(prefix="pcc-landing-tls-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.certdir, True))
+        _ca, self.leaf, self.key = _make_ca_leaf(self.certdir, "node.example.com")
+        self.up = _Upstream(_EchoHandler, cert=self.leaf, key=self.key)
+        self.addCleanup(self.up.close)
+
+    def test_ca_signed_leaf_as_trust_anchor_works(self):
+        # 叶子不是自签（CA 签发）。不设 PARTIAL_CHAIN 时 Python 3.10 会报
+        # unable to get local issuer certificate。
+        self.register("/secret", self.up.port, scheme="https",
+                      sni="node.example.com", tls_cert=self.leaf)
+        port = self.start_landing()
+        status, _headers, body = self.http(port, "/secret/x")
+        self.assertEqual(status, 200, body)
+
+    def test_empty_sni_uses_pinned_cert_name_not_host(self):
+        # 请求 Host=example.com；节点证书是 node.example.com。不能拿 Host 去校验。
+        self.register("/secret", self.up.port, scheme="https", tls_cert=self.leaf)
+        port = self.start_landing()
+        status, _headers, body = self.http(port, "/secret/x")
+        self.assertEqual(status, 200, body)
+
+    def test_missing_pin_is_explicit_502(self):
+        self.register("/secret", self.up.port, scheme="https",
+                      sni="node.example.com")
+        port = self.start_landing()
+        status, _headers, body = self.http(port, "/secret/x")
+        self.assertEqual(status, 502)
+        self.assertIn(b"tls verification refused", body)
+
+    def test_wrong_pinned_cert_is_502(self):
+        _ca2, other, _key2 = _make_ca_leaf(self.certdir, "other.example.com", "y")
+        self.register("/secret", self.up.port, scheme="https",
+                      sni="node.example.com", tls_cert=other)
+        port = self.start_landing()
+        status, _headers, body = self.http(port, "/secret/x")
+        self.assertEqual(status, 502)
 
 
 if __name__ == "__main__":

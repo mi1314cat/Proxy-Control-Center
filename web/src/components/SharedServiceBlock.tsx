@@ -12,8 +12,9 @@
  */
 import React, { useMemo, useState } from 'react'
 import {
-  ArrowUpCircle, Play, RefreshCw, RotateCw, ScrollText, Server, Square,
+  ArrowUpCircle, ChevronRight, Play, RefreshCw, RotateCw, ScrollText, Server, Square,
 } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { fmtTime, type ActionDef, type CoreState, type ProjectDef } from '../lib/api'
 import { useStore } from '../lib/store'
 import { rowsOfCategory } from '../lib/coreCards'
@@ -34,11 +35,15 @@ function runningOf(status: string | null | undefined): boolean {
   return ['active', 'running', 'enabled'].includes(String(status ?? '').toLowerCase())
 }
 
-export function SharedServiceBlock({ cores, hostId, onChanged }: {
+export function SharedServiceBlock({ cores, hostId, onChanged, readOnly = false, onRefresh }: {
   cores: CoreState[]
   hostId?: string | null
   /** 动作跑完后通知父页面重新读快照（不自动做任何事，只是刷新显示）。 */
   onChanged?: () => void
+  /** 只读摘要：用于 /cores（控制面唯一在 /sharing）。 */
+  readOnly?: boolean
+  /** 只刷新状态读数，不执行动作。 */
+  onRefresh?: () => void
 }) {
   const { projects, hosts } = useStore()
   const { push } = useToast()
@@ -77,12 +82,26 @@ export function SharedServiceBlock({ cores, hostId, onChanged }: {
           title={`共享服务（${count}）`}
           icon={<Server size={13} />}
           dense
-          subtitle="独立服务，不是代理内核：不产生节点、不改代理配置"
+          subtitle={readOnly
+            ? '只读摘要：启停/更新/日志在「分享服务」页'
+            : '独立服务，不是代理内核：不产生节点、不改代理配置'}
+          right={onRefresh ? (
+            <button className="btn-ghost btn-sm" onClick={() => onRefresh()}
+              title="重新读取共享服务状态（只读）">
+              <RefreshCw size={12} /> 刷新
+            </button>
+          ) : null}
         />
         {rows.length === 0 ? (
           <div className="px-4 py-3 text-[11.5px] leading-relaxed text-muted">
             {proj
-              ? '本机还没检测到共享服务。它需要按项目自己的 install.sh 安装（面板里没有登记安装入口），装完会出现在这里。'
+              ? <>本机还没检测到共享服务。清单没有登记安装动作，所以这里<b>不提供</b>安装按钮（不伪造）；请按 Share-Service 项目自己的安装说明安装（服务单元 proxy-share-service.service），装完点刷新。
+                {readOnly && (
+                  <Link to="/sharing" className="ml-1 inline-flex items-center gap-1 font-medium text-accent-ink">
+                    查看分享服务 <ChevronRight size={12} />
+                  </Link>
+                )}
+              </>
               : '清单里没有共享服务项目（manifests/projects/share-service.json）。'}
           </div>
         ) : (
@@ -113,31 +132,39 @@ export function SharedServiceBlock({ cores, hostId, onChanged }: {
                     </div>
                   )}
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <button className="btn-outline btn-sm" disabled={!action(SERVICE_ACTIONS.start)}
-                      onClick={() => open(SERVICE_ACTIONS.start)} title="启动共享服务（它自己的服务单元）">
-                      <Play size={11} /> 启动
-                    </button>
-                    <button className="btn-outline btn-sm" disabled={!action(SERVICE_ACTIONS.stop)}
-                      onClick={() => open(SERVICE_ACTIONS.stop)} title="停止共享服务">
-                      <Square size={11} /> 停止
-                    </button>
-                    <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.restart)}
-                      onClick={() => open(SERVICE_ACTIONS.restart)} title="重启共享服务">
-                      <RotateCw size={11} /> 重启
-                    </button>
-                    <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.status)}
-                      onClick={() => open(SERVICE_ACTIONS.status)} title="读取共享服务自己的健康检查">
-                      <RefreshCw size={11} /> 查看状态
-                    </button>
-                    <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.update)}
-                      onClick={() => open(SERVICE_ACTIONS.update)}
-                      title="更新共享服务代码（install.sh upgrade；记录与 token 不动）">
-                      <ArrowUpCircle size={11} /> 更新
-                    </button>
-                    <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.logs)}
-                      onClick={() => open(SERVICE_ACTIONS.logs)} title="查看共享服务日志">
-                      <ScrollText size={11} /> 日志
-                    </button>
+                    {readOnly ? (
+                      <Link to="/sharing" className="btn-outline btn-sm">
+                        打开分享服务（启停 / 更新 / 日志） <ChevronRight size={11} />
+                      </Link>
+                    ) : (
+                      <>
+                        <button className="btn-outline btn-sm" disabled={!action(SERVICE_ACTIONS.start)}
+                          onClick={() => open(SERVICE_ACTIONS.start)} title="启动共享服务（它自己的服务单元）">
+                          <Play size={11} /> 启动
+                        </button>
+                        <button className="btn-outline btn-sm" disabled={!action(SERVICE_ACTIONS.stop)}
+                          onClick={() => open(SERVICE_ACTIONS.stop)} title="停止共享服务">
+                          <Square size={11} /> 停止
+                        </button>
+                        <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.restart)}
+                          onClick={() => open(SERVICE_ACTIONS.restart)} title="重启共享服务">
+                          <RotateCw size={11} /> 重启
+                        </button>
+                        <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.status)}
+                          onClick={() => open(SERVICE_ACTIONS.status)} title="读取共享服务自己的健康检查">
+                          <RefreshCw size={11} /> 查看状态
+                        </button>
+                        <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.update)}
+                          onClick={() => open(SERVICE_ACTIONS.update)}
+                          title="更新共享服务代码（install.sh upgrade；记录与 token 不动）">
+                          <ArrowUpCircle size={11} /> 更新
+                        </button>
+                        <button className="btn-ghost btn-sm" disabled={!action(SERVICE_ACTIONS.logs)}
+                          onClick={() => open(SERVICE_ACTIONS.logs)} title="查看共享服务日志">
+                          <ScrollText size={11} /> 日志
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               )

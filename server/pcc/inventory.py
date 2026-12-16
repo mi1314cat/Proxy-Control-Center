@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-from . import categories, transport, util
+from . import categories, selfhost, transport, util
 from .context import Ctx
 from .db import to_dict
 from .util import ApiError
@@ -55,7 +55,30 @@ def _probe_remote(ex, timeout: int = 180) -> dict:
                                 "readers.py")
     with open(readers_path, "r", encoding="utf-8") as fh:
         src = fh.read()
-    payload = src + _DRIVER
+    # readers.py 现在依赖 cert_preflight（证书目录/SPKI 规则的唯一真源）。
+    # 远端没有 PCC 包，所以把该模块源码也注入 sys.modules，再执行 readers。
+    cp_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "cert_preflight.py")
+    prelude = ""
+    try:
+        with open(cp_path, "r", encoding="utf-8") as fh:
+            cp_src = fh.read()
+        prelude = (
+            "import sys as _pcc_sys, types as _pcc_types\n"
+            "_pcc_cp = _pcc_types.ModuleType('cert_preflight')\n"
+            f"exec({cp_src!r}, _pcc_cp.__dict__)\n"
+            "_pcc_sys.modules['cert_preflight'] = _pcc_cp\n"
+        )
+    except OSError:
+        prelude = ""
+    if prelude:
+        # `from __future__ import annotations` 必须是文件第一条语句；把注入放到
+        # 它后面，否则整个远端脚本 SyntaxError。
+        marker = "from __future__ import annotations\n"
+        if marker in src:
+            src = src.replace(marker, marker + prelude, 1)
+            prelude = ""
+    payload = prelude + src + _DRIVER
     res = ex.run(["python3", "-"], stdin_data=payload, timeout=timeout)
     if not res.ok:
         raise ApiError(502, "probe_failed",
@@ -306,6 +329,12 @@ def register(router, ctx: Ctx) -> None:
             raise ApiError(404, "not_found", f"unknown host {host_id}")
         if not host.get("enabled", 1):
             raise ApiError(403, "host_disabled", "host is disabled")
+        allowed, why = selfhost.execution_supported(host)
+        if not allowed:
+            raise ApiError(409, "remote_execution_unsupported", why,
+                           {"supported": False, "host_id": host_id,
+                            "kind": host.get("kind"),
+                            "transport": host.get("transport")})
         try:
             out = scan_host(ctx, host)
         except ApiError:

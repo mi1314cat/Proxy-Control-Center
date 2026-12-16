@@ -612,7 +612,7 @@ def normalize_content(kernel: str, content: str) -> tuple[str, list[dict]]:
     """把服务端下发的通道内容规范成"可直接应用的原生文本"。
 
     实测问题：HY2 通道下发的是 JSON 信封
-    ``{"format":"hy2-client-yaml","hysteria":"...","mihomo":"...","nodes":[{...}]}``，
+    ``{"format":"hy2-client-json","hysteria":"...","mihomo":"...","nodes":[{...}]}``，
     而应用层期望的是原生 YAML；直接丢进去会被静态校验判成"缺少 server"。
     这里解包成 hysteria 段（多节点时附带每个节点的段落）。
     """

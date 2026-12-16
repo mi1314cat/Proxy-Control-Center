@@ -1,132 +1,149 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import clsx from 'clsx'
-import { KeyRound, RefreshCw, ShieldCheck, Search } from 'lucide-react'
+import {
+  ArrowRight, KeyRound, ListChecks, ShieldCheck, UserRound,
+} from 'lucide-react'
 import { api, fmtTime } from '../lib/api'
 import { useStore } from '../lib/store'
-import { useTheme } from '../lib/store'
-import { Badge, Card, CardHeader, EmptyState, Field, LoadingState, Spinner, useToast } from '../components/ui'
+import {
+  Badge, Card, CardHeader, Field, KV, LoadingState, PageHeader, Spinner, useToast,
+} from '../components/ui'
 
+/** 账号与安全：当前账户、会话与**唯一**修改密码入口。
+ *
+ *  职责收敛：
+ *    * 审计日志只在「运维中心 → 操作日志」查看，这里只给入口，不再重复一张审计表；
+ *    * 修改密码只在这里做（设置页只保留账户资料）；
+ *    * 改密后服务端删除全部会话 → 这里直接清本地登录态回到登录页，与后端行为一致。
+ */
 export default function Security() {
-  const { me } = useStore()
+  const { me, refreshMe, logout } = useStore()
   const { push } = useToast()
-  const [rows, setRows] = useState<AuditRow[]>([])
-  const [q, setQ] = useState('')
-  const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(true)
   const [cur, setCur] = useState('')
   const [next, setNext] = useState('')
+  const [confirm, setConfirm] = useState('')
   const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
 
-  const load = async () => {
-    setLoading(true)
-    try {
-      const qs = new URLSearchParams({ limit: '300' })
-      if (q.trim()) qs.set('action', q.trim())
-      const r = await api.get<{ entries: AuditRow[] }>(`/api/audit?${qs}`)
-      setRows(r.entries ?? [])
-    } finally { setLoading(false) }
-  }
-  useEffect(() => { void load() }, [])
+  useEffect(() => {
+    let alive = true
+    void refreshMe()
+      .catch(() => { /* 读取失败时保留 store 里已有的账号信息 */ })
+      .finally(() => { if (alive) setRefreshing(false) })
+    return () => { alive = false }
+  }, [refreshMe])
 
   const change = async () => {
+    setErr('')
+    if (!cur || !next) { setErr('请填写当前密码与新密码'); return }
+    if (next !== confirm) { setErr('两次输入的新密码不一致'); return }
+    if (next.length < 10) { setErr('新密码至少 10 位'); return }
     setBusy(true)
     try {
-      await api.post('/api/me/password', { current: cur, new: next })
-      push('ok', '密码已更新，其他会话已失效')
-      setCur(''); setNext('')
-    } catch (e) { push('err', e instanceof Error ? e.message : String(e)) }
-    finally { setBusy(false) }
+      const r = await api.post<{ ok?: boolean; relogin_required?: boolean }>(
+        '/api/me/password', { current: cur, new: next })
+      setCur(''); setNext(''); setConfirm('')
+      if (r?.relogin_required) {
+        push('ok', '密码已修改，全部会话已失效，请用新密码重新登录')
+        await logout()
+      } else {
+        push('ok', '密码已修改')
+        await refreshMe()
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (refreshing && !me) {
+    return <Card><LoadingState label="正在读取账号信息…" /></Card>
   }
 
   return (
     <div className="space-y-4">
+      <PageHeader
+        title="账号与安全"
+        subtitle="当前账号、登录会话与密码；操作审计统一在运维中心"
+        badge={me ? <Badge tone={me.role === 'server' ? 'accent' : 'info'}>{me.role === 'server' ? 'Server' : 'Client'}</Badge> : undefined}
+      />
+
+      <div className="rounded-lg border border-line bg-elevated px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+        <ListChecks size={12} className="mr-1 inline" />
+        操作审计日志已统一收口到「运维中心 → 操作日志」，本页不再重复展示；
+        <Link to="/operations" className="ml-1 inline-flex items-center gap-1 font-medium text-accent-ink">
+          去运维中心看审计 <ArrowRight size={12} />
+        </Link>
+      </div>
+
       <div className="grid gap-4 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
-          <CardHeader title="审计日志" subtitle="所有变更类操作都会记录操作者、目标与结果"
-            right={<div className="flex gap-2">
-              <div className="relative">
-                <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-muted" />
-                <input className="input h-7 w-40 pl-7 text-[11px]!" placeholder="过滤动作"
-                  value={q} onChange={(e) => setQ(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') void load() }} />
-              </div>
-              <button className="btn-outline btn-sm" onClick={() => void load()} disabled={loading}>
-                {loading ? <Spinner /> : <RefreshCw size={12} />}
+        <Card>
+          <CardHeader title="当前账号" icon={<UserRound size={13} />}
+            subtitle="当前登录的账户与实例角色" />
+          <div className="space-y-0.5 p-4">
+            <KV k="用户名" v={me?.user?.username || '—'} />
+            <KV k="账户角色" v={me?.user?.role === 'admin' ? '管理员' : (me?.user?.role || '—')} />
+            <KV k="实例角色" v={me?.role === 'server' ? 'Server · 服务端' : 'Client · 客户端'} />
+            <KV k="会话数量" v={me?.session_count != null ? `${me.session_count} 个` : '—'} />
+            {me?.session_expires_at ? (
+              <KV k="当前会话到期" v={fmtTime(me.session_expires_at)} />
+            ) : null}
+            <div className="mt-2 flex gap-2">
+              <button className="btn-outline btn-sm" onClick={() => void refreshMe()}>
+                刷新会话数
               </button>
-            </div>} />
-          {rows.length === 0 && loading ? (
-            <LoadingState label="正在读取审计记录…" />
-          ) : rows.length === 0 ? (
-            <EmptyState icon={<ShieldCheck size={18} />} title="暂无审计记录" />
-          ) : (
-            <div className="max-h-[32rem] overflow-auto scroll-thin">
-              <table className="w-full min-w-[640px]">
-                <thead className="sticky top-0 bg-surface">
-                  <tr>
-                    <th className="th">时间</th>
-                    <th className="th">操作者</th>
-                    <th className="th">动作</th>
-                    <th className="th">目标</th>
-                    <th className="th">结果</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.id} className="row">
-                      <td className="td whitespace-nowrap text-[10.5px] text-muted">{fmtTime(r.ts)}</td>
-                      <td className="td text-[11.5px]">{r.actor ?? '—'}</td>
-                      <td className="td font-mono text-[10.5px]">{r.action}</td>
-                      <td className="td max-w-[14rem] truncate font-mono text-[10.5px] text-muted">
-                        {r.target ?? '—'}
-                      </td>
-                      <td className="td">
-                        <Badge tone={r.result === 'ok' ? 'ok' : r.result === 'failed' ? 'bad' : 'neutral'}>
-                          {r.result ?? '—'}
-                        </Badge>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <Link to="/settings" className="btn-ghost btn-sm">账号资料与头像</Link>
             </div>
-          )}
+          </div>
         </Card>
 
-        <div className="space-y-4">
-          <Card>
-            <CardHeader title="修改密码" icon={<KeyRound size={13} />} />
-            <div className="space-y-3 p-4">
-              <Field label="当前密码">
-                <input className="input" type="password" value={cur} onChange={(e) => setCur(e.target.value)} />
+        <Card className="lg:col-span-2">
+          <CardHeader title="修改密码" icon={<KeyRound size={13} />}
+            subtitle="改密后服务端会让全部会话失效，并回到登录页" />
+          <div className="space-y-3 p-4">
+            <Field label="当前密码">
+              <input className="input" type="password" value={cur}
+                autoComplete="current-password"
+                onChange={(e) => setCur(e.target.value)} />
+            </Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="新密码" hint="至少 10 位，且不能与当前密码相同">
+                <input className="input" type="password" value={next}
+                  autoComplete="new-password"
+                  onChange={(e) => setNext(e.target.value)} />
               </Field>
-              <Field label="新密码" hint="至少 10 位且包含两类字符">
-                <input className="input" type="password" value={next} onChange={(e) => setNext(e.target.value)} />
+              <Field label="确认新密码">
+                <input className="input" type="password" value={confirm}
+                  autoComplete="new-password"
+                  onChange={(e) => setConfirm(e.target.value)} />
               </Field>
-              <button className="btn-primary w-full" onClick={() => void change()}
-                disabled={busy || !cur || !next}>
+            </div>
+            {err && (
+              <div className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[11.5px] leading-relaxed text-danger">
+                {err}
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <button className="btn-primary btn-sm" onClick={() => void change()}
+                disabled={busy || !cur || !next || !confirm}>
                 {busy ? <Spinner /> : null} 更新密码
               </button>
+              <span className="text-[10.5px] text-faint">成功后需要重新登录。</span>
             </div>
-          </Card>
-
-          <Card>
-            <CardHeader title="安全模型" />
-            <div className="space-y-2 p-4 text-[11.5px] leading-relaxed text-muted">
-              <p>· 密码以 scrypt 加盐存储，会话 token 仅存哈希；写操作需要 CSRF 双提交令牌。</p>
-              <p>· Agent 使用 32 字节共享密钥对每个请求做 HMAC-SHA256 签名，带时间戳与 nonce 防重放。</p>
-              <p>· Agent 密钥以服务端主密钥派生的密钥流包装后存库，不落明文。</p>
-              <p>· Agent 只能执行清单中登记的动作，参数按清单 schema 校验，命令以 argv 数组执行，从不拼接 shell 字符串。</p>
-              <p>· 所有敏感字段在日志与 API 输出中脱敏。</p>
-              <p className="tone-warn">· 默认只监听回环地址；请通过反向代理或 VPN 暴露管理入口。</p>
-            </div>
-          </Card>
-        </div>
+          </div>
+        </Card>
       </div>
+
+      <Card>
+        <CardHeader title="安全模型" icon={<ShieldCheck size={13} />} />
+        <div className="space-y-2 p-4 text-[11.5px] leading-relaxed text-muted">
+          <p>· 密码以 scrypt 加盐存储，会话 token 只存哈希；写操作需要 CSRF 双提交令牌。</p>
+          <p>· 修改密码会删除该账户的全部会话（含当前这条），所以成功后必须重新登录。</p>
+          <p>· 管理接口默认只监听回环地址；对外暴露请通过反向代理或 VPN，并只放行管理员来源。</p>
+        </div>
+      </Card>
     </div>
   )
-}
-
-interface AuditRow {
-  id: number; ts: number; actor: string | null; action: string
-  target: string | null; ip: string | null; result: string | null
 }

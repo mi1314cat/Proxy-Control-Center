@@ -37,10 +37,12 @@ function runningOf(status: string | null | undefined): boolean {
   return ['active', 'running', 'enabled'].includes(String(status ?? '').toLowerCase())
 }
 
-export function TunnelBlock({ cores, hostId, onChanged }: {
+export function TunnelBlock({ cores, hostId, onChanged, readOnly = false }: {
   cores: CoreState[]
   hostId?: string | null
   onChanged?: () => void
+  /** 只读摘要：用于 /cores（控制面唯一在 /cores/argo）。 */
+  readOnly?: boolean
 }) {
   const { projects, hosts } = useStore()
   const proj = useMemo(
@@ -84,11 +86,17 @@ export function TunnelBlock({ cores, hostId, onChanged }: {
           <Cloud size={12} className="shrink-0 text-faint" />
           <span className="text-muted">未安装（需要时再装）</span>
           <span className="text-faint">隧道不是代理内核：装它不会生成任何节点</span>
-          <button className="btn-outline btn-sm ml-auto" onClick={onInstall}
-            disabled={!action(TUNNEL_ACTIONS.install)}
-            title="按需安装 Argo 隧道（不会自动安装；装完默认不启动）">
-            安装（按需）
-          </button>
+          {readOnly ? (
+            <Link to="/cores/argo" className="btn-outline btn-sm ml-auto">
+              去隧道工作区 <ChevronRight size={12} />
+            </Link>
+          ) : (
+            <button className="btn-outline btn-sm ml-auto" onClick={onInstall}
+              disabled={!action(TUNNEL_ACTIONS.install)}
+              title="按需安装 Argo 隧道（不会自动安装；装完默认不启动）">
+              安装（按需）
+            </button>
+          )}
         </div>
       ) : (
         <Card>
@@ -129,30 +137,38 @@ export function TunnelBlock({ cores, hostId, onChanged }: {
             </div>
           )}
           <div className="flex flex-wrap items-center gap-1.5 px-4 pb-3">
-            <button className="btn-outline btn-sm" disabled={!action(TUNNEL_ACTIONS.start)}
-              onClick={() => onAction(TUNNEL_ACTIONS.start)} title="启动隧道（会短暂断流）">
-              <Play size={11} /> 启动隧道
-            </button>
-            <button className="btn-outline btn-sm" disabled={!action(TUNNEL_ACTIONS.stop)}
-              onClick={() => onAction(TUNNEL_ACTIONS.stop)} title="停止隧道（幂等）">
-              <Square size={11} /> 停止
-            </button>
-            <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.restart)}
-              onClick={() => onAction(TUNNEL_ACTIONS.restart)} title="重启隧道（quick 隧道会换域名）">
-              <RotateCw size={11} /> 重启
-            </button>
-            <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.sync)}
-              onClick={() => onAction(TUNNEL_ACTIONS.sync)} title="把当前域名同步进订阅">
-              <RefreshCw size={11} /> 同步域名
-            </button>
-            <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.status)}
-              onClick={() => onAction(TUNNEL_ACTIONS.status)} title="读取隧道状态">
-              <RefreshCw size={11} /> 查看状态
-            </button>
-            <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.uninstall)}
-              onClick={() => onAction(TUNNEL_ACTIONS.uninstall)} title="卸载隧道（不删配置与状态，可勾选 purge）">
-              <ArrowUpCircle size={11} /> 卸载
-            </button>
+            {readOnly ? (
+              <Link to="/cores/argo" className="btn-outline btn-sm">
+                在隧道工作区管理（启停 / 域名 / 挂载） <ChevronRight size={12} />
+              </Link>
+            ) : (
+              <>
+                <button className="btn-outline btn-sm" disabled={!action(TUNNEL_ACTIONS.start)}
+                  onClick={() => onAction(TUNNEL_ACTIONS.start)} title="启动隧道（会短暂断流）">
+                  <Play size={11} /> 启动隧道
+                </button>
+                <button className="btn-outline btn-sm" disabled={!action(TUNNEL_ACTIONS.stop)}
+                  onClick={() => onAction(TUNNEL_ACTIONS.stop)} title="停止隧道（幂等）">
+                  <Square size={11} /> 停止
+                </button>
+                <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.restart)}
+                  onClick={() => onAction(TUNNEL_ACTIONS.restart)} title="重启隧道（quick 隧道会换域名）">
+                  <RotateCw size={11} /> 重启
+                </button>
+                <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.sync)}
+                  onClick={() => onAction(TUNNEL_ACTIONS.sync)} title="把当前域名同步进订阅">
+                  <RefreshCw size={11} /> 同步域名
+                </button>
+                <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.status)}
+                  onClick={() => onAction(TUNNEL_ACTIONS.status)} title="读取隧道状态">
+                  <RefreshCw size={11} /> 查看状态
+                </button>
+                <button className="btn-ghost btn-sm" disabled={!action(TUNNEL_ACTIONS.uninstall)}
+                  onClick={() => onAction(TUNNEL_ACTIONS.uninstall)} title="卸载隧道（不删配置与状态，可勾选 purge）">
+                  <ArrowUpCircle size={11} /> 卸载
+                </button>
+              </>
+            )}
           </div>
         </Card>
       )}

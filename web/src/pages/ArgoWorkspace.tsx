@@ -13,6 +13,7 @@ import {
 } from '../lib/api'
 import { autoTunnelName } from '../lib/actionParams'
 import { useStore } from '../lib/store'
+import RouteNotice from './RouteNotice'
 import {
   Badge, BlankState, Card, CardHeader, CopyButton, EmptyState, KV, LoadingState, Modal,
   PageHeader, ProjectMark, Spinner, useToast,
@@ -313,6 +314,18 @@ function actionLabel(a: ActionDef): string {
 
 /* ====================================================================== 页面 */
 export default function ArgoWorkspace() {
+  const { role } = useStore()
+  if (role === 'client') {
+    return (
+      <RouteNotice title="隧道（Argo）仅服务端可用"
+        message="当前是客户端实例，没有公网入口/隧道职责。客户端请到「订阅管理」或「客户端状态」查看本机连接。"
+        links={[{ to: '/cores', label: '回内核管理' }, { to: '/clients', label: '客户端状态' }]} />
+    )
+  }
+  return <ArgoWorkspaceView />
+}
+
+function ArgoWorkspaceView() {
   const { hosts } = useStore()
   const { push } = useToast()
   const [ov, setOv] = useState<ArgoOverview | null>(null)

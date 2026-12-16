@@ -6,7 +6,7 @@
       - xray       : ``xray-uri-list``      —— 原生导入器 ``xbd import-file`` 接受的正是这个
       - mihomo     : ``mihomo-proxies-yaml``—— Clash 订阅的原生形态（proxies 列表）
       - sing-box   : ``sing-box-outbounds-json`` —— 原生节点来源
-      - hysteria2  : ``hy2-client-yaml``    —— **完整**客户端 YAML（含 TLS/ECH/obfs/端口跳跃）
+      - hysteria2  : ``hy2-client-json``    —— JSON 信封（hysteria 原生段 + mihomo 段 + nodes）
       - mihomo-all : ``mihomo-config-yaml`` —— **聚合**通道：把四个内核**各自已经写好的**
         mihomo 兼容产物（xray ``*-client-*.yaml``、mihomo ``*_client-*.yaml``、
         sing-box ``sb_client-*.yaml``、hysteria2 ``nodes/*/client.yaml`` 里的 proxies 段）
@@ -643,14 +643,14 @@ def _collect_hy2() -> dict:
     # 主通道内容：优先返回 hysteria 原生段（current.yaml 用它）
     main = docs[0]["hysteria"]
     payload = {
-        "format": "hy2-client-yaml",
+        "format": "hy2-client-json",
         "hysteria": main,
         "mihomo": mihomo_all,
         "nodes": [{"name": d["name"], "hysteria": d["hysteria"], "mihomo": d["mihomo"]}
                   for d in docs],
     }
     content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    return _ok("hysteria2", "hy2-client-yaml", content, len(docs), used)
+    return _ok("hysteria2", "hy2-client-json", content, len(docs), used)
 
 
 # --------------------------------------------------------------- mihomo-all 聚合
@@ -678,7 +678,28 @@ def _agg_files_for(kernel: str) -> list[str]:
     d = _root_for(kernel)
     if not d:
         return []
-    found: list[str] = _glob_out(d, *_AGG_PATTERNS)
+    patterns = _AGG_PATTERNS
+    if kernel == "xray":
+        # Xray 的 xhttp/变体产物是 out/<proto>-<tag>.yaml，文件名里没有
+        # `_client-`/`-client-`，旧聚合规则会把它们整批漏掉（RN 实测漏 10 个）。
+        # 这些 YAML 本来就是 Xray 内核自己写的 mihomo 兼容产物；Xray URI 通道
+        # 的 *_xray_yaml_proxies 也读同一批文件。这里只多收文件，聚合仍不解协议。
+        patterns = _AGG_PATTERNS + ("*.yaml", "*.yml")
+    found: list[str] = _glob_out(d, *patterns)
+    if kernel == "sing-box":
+        # SB 的聚合产物 sb_client-all.{json,yaml} 与逐节点 sb_client-<tag>.yaml
+        # 内容重叠：两者都收会把同一批节点读两遍（重名后缀 / 数量翻倍）。
+        # 逐节点文件排在前面 (更细粒度)，聚合文件放后面补逐节点缺失的节点；
+        # _build_mihomo_all 对同一内核的重复节点名跳过，不会重复计数。
+        per_node: list[str] = []
+        agg_all: list[str] = []
+        for f in found:
+            base = os.path.basename(f)
+            if re.search(r"client-all\.ya?ml$", base, re.I):
+                agg_all.append(f)
+            else:
+                per_node.append(f)
+        found = per_node + agg_all
     res: list[str] = []
     seen: set[str] = set()
     for f in found:
@@ -751,6 +772,7 @@ def _build_mihomo_all(files_by_kernel: dict[str, list[str]]) -> dict:
     for kernel in AGG_SOURCES:
         files = files_by_kernel.get(kernel) or []
         kernel_used = False
+        kernel_seen: set[str] = set()
         for f in files:
             fname = _agg_label(kernel, f)
             entries, why = _agg_entries_for(kernel, f)
@@ -768,6 +790,13 @@ def _build_mihomo_all(files_by_kernel: dict[str, list[str]]) -> dict:
                     skipped.append({"kernel": kernel, "file": fname, "node": "",
                                     "reason": "节点缺少 name（mihomo 会拒收整份配置）"})
                     continue
+                if raw_name in kernel_seen:
+                    # 同一内核的逐节点产物与聚合产物 (如 SB sb_client-all.yaml)
+                    # 含同一节点时只保留先读到的那一条，不把它改名成第二个节点。
+                    skipped.append({"kernel": kernel, "file": fname, "node": raw_name,
+                                    "reason": "同一内核已在其它产物中出现（重复节点，已跳过）"})
+                    continue
+                kernel_seen.add(raw_name)
                 node = copy.deepcopy(item)
                 name = raw_name
                 if name in seen:

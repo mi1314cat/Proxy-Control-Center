@@ -58,8 +58,12 @@ def register(router, ctx: Ctx) -> None:
 
     @router.get("/api/health", auth="public")
     def health(req: Request):
+        info = version.build_info()
         return {"ok": True, "version": version.VERSION, "server_time": util.now(),
                 "protocol_version": version.PROTOCOL_VERSION,
+                "release": info.get("release") or "",
+                "pin": info.get("pin") or "",
+                "commit": info.get("commit") or "",
                 "role": CONFIG.role, "base_path": _mount_of(req)}
 
     @router.get("/api/bootstrap", auth="public")
@@ -76,6 +80,9 @@ def register(router, ctx: Ctx) -> None:
             "needs_setup": ctx.auth.user_count() == 0,
             "version": info["version"],
             "codename": info["codename"],
+            "release": info.get("release") or "",
+            "pin": info.get("pin") or "",
+            "commit": info.get("commit") or "",
             "server_time": util.now(),
             "base_path": _mount_of(req),
         }

@@ -639,8 +639,16 @@ def create(project: str, proto: str, params: dict, *,
         raise Unsupported(project, proto, str(gate.get("reason") or ""))
 
     payload = json.dumps(clean, ensure_ascii=False)
-    doc_out = kernelcli.call(project, "server", "node", "create",
-                             "--proto", proto, "--params", payload, timeout=180)
+    # 跨进程互斥：与 `node_run.start` 的整组一键建节点共用 `nodes.create` 锁，
+    # 防止 CLI 与 Web 同时改同一台机器上的节点配置。
+    from .services import locks
+    lock_handle = locks.acquire("nodes.create",
+                                what=f"node create ({project}/{proto})")
+    try:
+        doc_out = kernelcli.call(project, "server", "node", "create",
+                                 "--proto", proto, "--params", payload, timeout=180)
+    finally:
+        lock_handle.release()
     data = doc_out.get("data") if isinstance(doc_out.get("data"), dict) else {}
 
     idx = field_index(doc)

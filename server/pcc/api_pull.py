@@ -16,6 +16,7 @@ import time
 
 from . import readers
 from . import role as role_mod
+from . import selfhost
 from . import util
 from .config import CONFIG
 from .context import Ctx
@@ -51,15 +52,25 @@ def register(router, ctx: Ctx) -> None:
 
         host_id = (body.get("host_id") or "").strip()
         if not host_id:
-            # 默认用第一个已安装服务端内核、且在线的真实主机
+            # 默认用本机（已安装服务端内核、且在线的真实主机）。
+            # 历史远程主机行只读保留，绝不作为默认执行目标。
             row = ctx.db.q1(
-                "SELECT host_id FROM cores WHERE installed=1 AND role='server' "
-                "AND project_id IN ('xray','mihomo','sing-box','hysteria2') "
-                "ORDER BY last_check DESC LIMIT 1")
+                "SELECT c.host_id FROM cores c JOIN hosts h ON h.id=c.host_id "
+                "WHERE c.installed=1 AND c.role='server' "
+                "AND c.project_id IN ('xray','mihomo','sing-box','hysteria2') "
+                "AND h.kind='local' AND (h.transport IS NULL OR h.transport='' "
+                "OR h.transport='local') "
+                "ORDER BY c.last_check DESC LIMIT 1")
             host_id = row["host_id"] if row else ""
         if not host_id:
             raise conflict("no host has any proxy core server installed yet")
         host = ctx.host_or_404(host_id)
+        allowed, why = selfhost.execution_supported(host)
+        if not allowed:
+            raise ApiError(409, "remote_execution_unsupported", why,
+                           {"supported": False, "host_id": host_id,
+                            "kind": host.get("kind"),
+                            "transport": host.get("transport")})
         reachable, why = util.host_reachable(host)
         if not reachable:
             raise ApiError(409, "host_unreachable",
