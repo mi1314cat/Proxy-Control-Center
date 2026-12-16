@@ -476,7 +476,7 @@ const currentRole: 'server' | 'client' = role === 'client' ? 'client' : 'server'
       {currentRole === 'server' && (
         <>
           <SharedServiceBlock cores={cores} hostId={localHost?.id} readOnly
-            onRefresh={() => { void load() }}
+            onRefresh={() => { void scan({ auto: true }) }}
             onChanged={() => { void load() }} />
           <TunnelBlock cores={cores} hostId={localHost?.id} readOnly
             onChanged={() => { void load() }} />

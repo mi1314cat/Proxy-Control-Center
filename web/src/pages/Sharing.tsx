@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import QRCode from 'qrcode'
 import {
@@ -9,6 +9,8 @@ import {
 } from '../lib/api'
 import { useStore } from '../lib/store'
 import { absoluteShareUrl } from '../lib/shareUrl'
+import { shouldAutoScan } from '../lib/coreCards'
+import { onCoresChanged } from '../lib/nodesChanged'
 import {
   Badge, Card, CardHeader, CopyButton, EmptyState, IconAction, LoadingState, Modal, PageHeader,
   ProjectMark, RowActions, Spinner, useToast,
@@ -21,6 +23,8 @@ import MihomoAllCard from '../components/MihomoAllCard'
 
 const UNKNOWN_PROVIDER = '__unknown__'
 const UNKNOWN_LABEL = '未知 / 历史'
+/** 与 /cores 共用同一个会话节流标记：两页来回切不会重复清点。 */
+const SNAPSHOT_AUTO_SCAN_KEY = 'pcc.cores.lastAutoScan'
 
 function providerLabel(pid: string | undefined): string {
   return (pid || '').trim() || UNKNOWN_LABEL
@@ -57,7 +61,11 @@ export default function Sharing() {
   const { projects, hosts } = useStore()
   const { push } = useToast()
   const [cores, setCores] = useState<CoreState[]>([])
-  const hostId = hosts.find((h) => h.kind === 'local')?.id ?? hosts[0]?.id ?? 'local'
+  const [coresReady, setCoresReady] = useState(false)
+  const [scanError, setScanError] = useState('')
+  const localHost = useMemo(
+    () => hosts.find((h) => h.kind === 'local') ?? hosts[0] ?? null, [hosts])
+  const hostId = localHost?.id ?? 'local'
   const [rows, setRows] = useState<LiveShareRow[]>([])
   const [sharePort, setSharePort] = useState('')
   const [serviceOk, setServiceOk] = useState<boolean | null>(null)
@@ -74,13 +82,33 @@ export default function Sharing() {
   const kernelProjects = useMemo(
     () => projects.filter((p) => p.kind === 'kernel'), [projects])
 
-  const load = async () => {
+  const load = useCallback(async (opts: { forceScan?: boolean } = {}) => {
     setLoading(true)
+    // 共享服务版本/状态来自本机 cores 快照，而 GET /api/cores 只读数据库。
+    // 进入 /sharing 时按与 /cores 相同的会话节流清点一次（POST /scan），
+    // 避免首屏复述升级前的旧快照；手动刷新一定重新探测。清点失败就如实说明
+    // 下面仍是上次清点结果 —— 不伪造、也不假装版本身份已刷新。
+    let lastAuto = 0
+    try {
+      lastAuto = Number(window.sessionStorage.getItem(SNAPSHOT_AUTO_SCAN_KEY) || 0)
+    } catch { lastAuto = 0 }
+    let scanErr = ''
+    if (opts.forceScan || shouldAutoScan(localHost?.last_scan_at, lastAuto)) {
+      try {
+        await api.post(`/api/hosts/${encodeURIComponent(hostId)}/scan`)
+        try {
+          window.sessionStorage.setItem(SNAPSHOT_AUTO_SCAN_KEY, String(Date.now()))
+        } catch { /* 隐私模式 */ }
+      } catch (e) {
+        scanErr = e instanceof Error ? e.message : String(e)
+      }
+    }
+    setScanError(scanErr)
     // 分享服务状态/控制卡需要本机 cores 行（category=service）；读不到不影响分享列表。
     try {
       const c = await api.get<{ cores?: CoreState[] }>('/api/cores')
       setCores(c.cores ?? [])
-    } catch { setCores([]) }
+    } catch { setCores([]) } finally { setCoresReady(true) }
     let liveRows: LiveShareRow[] = []
     let liveOk = false
     try {
@@ -113,8 +141,9 @@ export default function Sharing() {
     setRows(liveRows)
     setLegacy(false)
     setLoading(false)
-  }
-  useEffect(() => { void load() }, [])
+  }, [hostId, localHost?.last_scan_at])
+  useEffect(() => { void load() }, [load])
+  useEffect(() => onCoresChanged(() => { void load() }), [load])
 
   const filtered = useMemo(() => {
     const n = q.trim().toLowerCase()
@@ -212,7 +241,20 @@ export default function Sharing() {
       />
 
       {/* 公共服务唯一控制面：状态/启停/日志/更新都在这里，/cores 只留只读摘要。 */}
-      <SharedServiceBlock cores={cores} hostId={hostId} onChanged={() => { void load() }} />
+      {coresReady ? (
+        <SharedServiceBlock cores={cores} hostId={hostId}
+          onChanged={() => { void load() }}
+          onRefresh={() => { void load({ forceScan: true }) }} />
+      ) : (
+        <Card><LoadingState compact label="正在读取共享服务状态…" /></Card>
+      )}
+      {scanError && (
+        <div className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed">
+          本机快照没有刷新成功：{scanError}。下面的共享服务版本/状态仍是上次清点结果
+          {localHost?.last_scan_at ? `（${fmtTime(localHost.last_scan_at)}）` : ''}，
+          可能不是服务当前状态。
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <MiniStat label="分享总数" value={stats.total} />
@@ -249,7 +291,8 @@ export default function Sharing() {
             title="选节点、有效期、次数与两种格式，不是 share.manage 的技术表单">
             <Share2 size={13} /> 生成分享
           </button>
-          <button className="btn-outline btn-sm" onClick={() => void load()} disabled={loading}>
+          <button className="btn-outline btn-sm" onClick={() => void load({ forceScan: true })}
+            disabled={loading}>
             {loading ? <Spinner /> : <RefreshCw size={13} />}
           </button>
         </div>

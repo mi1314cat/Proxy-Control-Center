@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-VERSION = "0.2.97"
+VERSION = "0.2.98"
 CODENAME = "atlas-2"
 PROTOCOL_VERSION = 2
 RELEASE_PREFIX = "pcc-v"

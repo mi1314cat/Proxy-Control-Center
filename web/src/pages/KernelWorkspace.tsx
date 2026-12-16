@@ -52,7 +52,8 @@ import {
   type NodeSchemaDoc, type NodeSchemaField,
 } from '../lib/nodeSchema'
 import {
-  buildProtocolChoices, groupProtocolChoices, protocolDisplay, protocolOptionLabel,
+  buildProtocolChoices, groupProtocolChoices, pickDefaultProtocol, protocolDisplay,
+  protocolOptionLabel, protocolsToProbe,
 } from '../lib/protocolChoices'
 import { useProtocolSupport } from '../lib/protocolAvailability'
 
@@ -946,21 +947,39 @@ export default function KernelWorkspace() {
   const nodeActionProtoValues = useMemo(
     () => (nodeQuick?.params?.proto?.values ?? []).map((v) => String(v)),
     [nodeQuick])
+  /** 只探测项目清单里有、动作枚举/字段表还没证明可用的协议：
+   *  内核 schema 没提供时仍列出来，并在下拉里标成不可选（disabled），
+   *  而不是消失，也不是假装能建。同义写法先归一（socks5→socks），
+   *  所以不会再把内核已经支持的 socks 误标成另一个不可用协议。 */
+  const nodeProbeProtos = useMemo(
+    () => protocolsToProbe(
+      project?.roles?.[currentRole]?.protocols ?? [],
+      [...nodeActionProtoValues, ...nodeProtocolsOf(nodeSchema)]),
+    [project, currentRole, nodeActionProtoValues, nodeSchema])
+  const nodeProtoSupport = useProtocolSupport(projectId, nodeProbeProtos, nodeFormOpen)
   const nodeProtoChoices = useMemo(() => buildProtocolChoices({
     projectProtocols: project?.roles?.[currentRole]?.protocols ?? [],
     actionValues: nodeActionProtoValues,
     schemaProtocols: nodeProtocolsOf(nodeSchema),
     explicit: nodeProto,
-  }), [project, currentRole, nodeActionProtoValues, nodeSchema, nodeProto])
+    support: nodeProtoSupport,
+  }), [project, currentRole, nodeActionProtoValues, nodeSchema, nodeProto, nodeProtoSupport])
   const nodeProtoGroups = useMemo(
     () => groupProtocolChoices(nodeProtoChoices), [nodeProtoChoices])
-  /** 只探测项目清单里有、动作枚举里没有的协议（通常 ≤5 个）：
-   *  内核 schema 没提供时仍列出来，并在下拉里标「暂不可建」而不是消失。 */
-  const nodeProbeProtos = useMemo(
-    () => (project?.roles?.[currentRole]?.protocols ?? [])
-      .filter((x) => !nodeActionProtoValues.includes(x)),
-    [project, currentRole, nodeActionProtoValues])
-  const nodeProtoSupport = useProtocolSupport(projectId, nodeProbeProtos, nodeFormOpen)
+
+  /** 内核 schema 明确不可用的协议不能停在当前值上：改选第一个可用协议并说明。
+   *  （例如从协议页点了 Xray 的 reality —— 项目清单列了它，但内核没有字段表。） */
+  useEffect(() => {
+    if (!nodeFormOpen || !nodeProto) return
+    const current = nodeProtoChoices.find((c) => c.value === nodeProto)
+    if (current && current.supported !== false) return
+    const next = pickDefaultProtocol(nodeProtoChoices, nodeProto)
+    if (!next || next === nodeProto) return
+    if (current?.supported === false) {
+      push('warn', `${protocolDisplay(nodeProto)} 内核 schema 未提供，已改选 ${protocolDisplay(next)}`)
+    }
+    setNodeProto(next)
+  }, [nodeFormOpen, nodeProto, nodeProtoChoices, push])
 
   /** 这个协议的字段表里有没有"节点名"字段（xray/sing-box 是 `tag`）。
    *  没有时名字由内核自动生成 —— 表单不替用户编一个（那会变成 PCC 的默认值）。 */
@@ -1026,20 +1045,30 @@ export default function KernelWorkspace() {
     const actionValues = (protoParam?.values ?? []).map((v) => String(v))
     // 动作清单没给协议枚举时，项目清单仍是「这个内核支持什么」的真源。
     const projectValues = project?.roles?.[currentRole]?.protocols ?? []
-    const candidates = [...actionValues, ...projectValues]
     const requested = String(explicitProto ?? '').trim()
-    const first = String(protoParam?.default ?? '').trim() || actionValues[0] || projectValues[0] || ''
-    if (!pick && !candidates.length) {
+    const pickChoices = buildProtocolChoices({
+      projectProtocols: projectValues,
+      actionValues,
+      explicit: requested || undefined,
+      support: nodeProtoSupport,
+    })
+    const actionDefault = String(protoParam?.default ?? '').trim()
+    const keepCurrent = pickChoices.some((c) => c.value === nodeProto && c.supported !== false)
+    const first = pickDefaultProtocol(
+      pickChoices,
+      requested || (keepCurrent ? nodeProto : actionDefault))
+    if (!pick && !pickChoices.length) {
       // 清单里既没有创建动作也没有协议：如实说，不打开一张既没协议也没动作的空表单
       push('err', '该项目没有可用的结构化节点创建动作（清单未登记）')
       return
     }
     setNodeQuick(machine ?? null)
-    setNodeProto(requested || (candidates.includes(nodeProto) ? nodeProto : first))
+    setNodeProto(first)
     setNodeSchema(null)
     setNodeSchemaError('')
     setNodeFormOpen(true)
-  }, [readonly, projectId, project, currentRole, structuredOf, nodeActions, push, ptySet, nodeProto])
+  }, [readonly, projectId, project, currentRole, structuredOf, nodeActions, push, ptySet,
+    nodeProto, nodeProtoSupport])
 
   /** ① / 顶部操作条共用的上下文（内核名、单元名、版本、安装目录）。 */
   const dangerCtx = useMemo<DangerCtx>(() => ({
@@ -1371,10 +1400,9 @@ export default function KernelWorkspace() {
                 {nodeProtoGroups.map((g) => (
                   <optgroup key={g.group} label={g.label}>
                     {g.items.map((c) => {
-                      const support = nodeProtoSupport[c.value]
-                      const missing = support ? !support.supported : false
+                      const missing = c.supported === false
                       return (
-                        <option key={c.value} value={c.value}>
+                        <option key={c.value} value={c.value} disabled={missing}>
                           {protocolOptionLabel(c, missing ? '内核 schema 未提供，暂不可建' : undefined)}
                         </option>
                       )

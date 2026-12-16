@@ -225,7 +225,14 @@ def _session_payload(ctx: Ctx, req: Request, sess: dict, uid: int, username: str
         resp.headers.append(("Set-Cookie", c))
     cookie = (f"{CONFIG.cookie_name}={sess['session']}; Path={_cookie_path(mount)}; HttpOnly; "
               f"SameSite=Lax; Max-Age={int(CONFIG.session_ttl)}")
-    if CONFIG.cookie_secure:
+    # Secure 有两种来源：显式配置（反代终止 TLS 时由 env 指定），或本请求
+    # 本身就是 HTTPS（原生 TLS / 可信反代 X-Forwarded-Proto: https）。
+    try:
+        from .web import request_is_https
+        https_req = request_is_https(req)
+    except Exception:  # noqa: BLE001
+        https_req = False
+    if CONFIG.cookie_secure or https_req:
         cookie += "; Secure"
     resp.headers.append(("Set-Cookie", cookie))
     return resp

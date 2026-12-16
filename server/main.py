@@ -158,20 +158,33 @@ def cmd_serve(args) -> int:
         CONFIG.bind = args.bind
     if args.port:
         CONFIG.port = args.port
-    if args.tls_cert and args.tls_key:
-        CONFIG.tls_cert, CONFIG.tls_key = args.tls_cert, args.tls_key
+    if args.tls_cert:
+        CONFIG.tls_cert = args.tls_cert
+    if args.tls_key:
+        CONFIG.tls_key = args.tls_key
+
+    # TLS 配置在这里一次性解析/预检：缺文件、只配一半、配对失败、过期、
+    # 域名不覆盖、PCC_TLS_MODE=require 但无 TLS/反代，都明确报错退 3，
+    # 绝不静默回退成明文 HTTP（也在启动后台线程/写迁移之前拒绝）。
+    from pcc.tls_policy import resolve_server_tls
+    tls, tls_errors, tls_warnings = resolve_server_tls(CONFIG)
+    for msg in tls_warnings:
+        print(f"[pcc] TLS warning: {msg}", flush=True)
+    if tls_errors:
+        for msg in tls_errors:
+            print(f"[pcc] TLS error: {msg}", file=sys.stderr, flush=True)
+        return 3
 
     app = build_app(ctx)
+    # 升级迁移：把旧版明文保存的订阅设置就地加密（失败不影响启动/读取）。
+    try:
+        from pcc import client_sub
+        client_sub.migrate_settings(ctx.db)
+    except Exception:  # noqa: BLE001
+        pass
     start_reaper(ctx)
     start_runner(ctx)
     _maybe_autostart_landing(ctx)
-
-    tls = None
-    if CONFIG.tls_cert and CONFIG.tls_key:
-        if not (os.path.isfile(CONFIG.tls_cert) and os.path.isfile(CONFIG.tls_key)):
-            print(f"[pcc] TLS cert/key missing ({CONFIG.tls_cert}, {CONFIG.tls_key})")
-            return 3
-        tls = (CONFIG.tls_cert, CONFIG.tls_key)
 
     def _stop(signum, frame):
         print("[pcc] signal received, exiting", flush=True)
@@ -244,6 +257,8 @@ def cmd_diag(args) -> int:
     print(f"metrics rows    : {ctx.db.scalar('SELECT COUNT(*) FROM metrics', (), 0)}")
     print(f"web dist        : {CONFIG.web_dist} "
           f"({'present' if os.path.isdir(CONFIG.web_dist) else 'MISSING'})")
+    print(f"tls             : mode={CONFIG.tls_mode} enabled={CONFIG.tls_enabled} "
+          f"cert={CONFIG.tls_cert or '-'}")
     print(f"initial cred    : {'present' if os.path.isfile(CONFIG.initial_admin_path) else 'none'}")
     return 0
 

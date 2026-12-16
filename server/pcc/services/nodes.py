@@ -21,6 +21,7 @@ from .. import argo_attach, inventory, kernelcli, node_client, node_schema, \
 from ..context import Ctx
 from ..util import ApiError, bad_request
 from . import errors
+from . import cdn as cdn_mod
 from .errors import ServiceError
 
 KERNELS = ("xray", "mihomo", "sing-box", "hysteria2")
@@ -149,7 +150,20 @@ def create_node_with_params(ctx: Ctx, body, *, actor: str = "cli",
     raw_attach = body.get("attach_argo")
     if raw_attach is None and "attach_argo" in params:
         raw_attach = params.get("attach_argo")
-    params = {k: v for k, v in params.items() if str(k) != "attach_argo"}
+    # `cdn` 同样是 PCC 自己的请求字段（Web/CLI 共用），不是内核字段。
+    raw_cdn = body.get("cdn")
+    if raw_cdn is None and "cdn" in params:
+        raw_cdn = params.get("cdn")
+    params = {k: v for k, v in params.items()
+              if str(k) not in ("attach_argo", "cdn")}
+    cdn_req = None
+    if raw_cdn is not None:
+        cdn_req = cdn_mod.parse_request(raw_cdn)
+        cdn_mod.preflight_mode(cdn_req)
+        if raw_attach is not None:
+            raise ApiError(400, "invalid_argument",
+                           "cdn 与 attach_argo 只能二选一（--cdn 已包含挂 Argo 编排）",
+                           {"cdn": cdn_req, "attach_argo": True})
     attach_req = None
     if raw_attach is not None:
         try:
@@ -171,7 +185,7 @@ def create_node_with_params(ctx: Ctx, body, *, actor: str = "cli",
         return value
 
     def _audit(result: str, detail: dict) -> None:
-        secret = str(params.get("path") or "") if attach_req else ""
+        secret = str(params.get("path") or "") if (attach_req or cdn_req) else ""
         ctx.db.audit(actor, "nodes.custom.create", target=target,
                      result=result, ip=ip,
                      detail=_scrub(detail, secret))
@@ -182,7 +196,8 @@ def create_node_with_params(ctx: Ctx, body, *, actor: str = "cli",
     def _audit_params(p: dict) -> dict:
         out = _mask_params(doc, p)
         # path 是客户端入口口令：attach_argo 这条路上审计里也不许留明文
-        if attach_req and isinstance(out, dict) and "path" in out:
+        if ((attach_req or cdn_req) and isinstance(out, dict)
+                and "path" in out):
             out["path"] = "***"
         return out
     # 挂 Argo 的**硬判据**：在真建节点之前判，不合格就整单拒（不留下半成品）。
@@ -204,8 +219,24 @@ def create_node_with_params(ctx: Ctx, body, *, actor: str = "cli",
                  "project": project, "proto": proto,
                  "transport": verdict["transport"],
                  "security": verdict["security"],
-                 "data": {"eligible": False, "reason": verdict["reason"]}}) from None
+                "data": {"eligible": False, "reason": verdict["reason"]}}) from None
         attach_plan = (expect, verdict)
+    # `--cdn`：模式拒绝/auto 探测/回环参数/Argo 资格都在建节点之前判完；
+    # 不合格或未就绪且没有 fallback skip 时整单拒绝（不留“假装挂上”的节点）。
+    cdn_plan = None
+    if cdn_req is not None:
+        try:
+            params, cdn_plan = cdn_mod.prepare(doc, project, proto, params,
+                                               cdn_req)
+        except ApiError as e:
+            _audit("ineligible" if e.code == "argo_ineligible" else "rejected",
+                   {"project": project, "proto": proto,
+                    "params": _audit_params(params),
+                    "cdn": cdn_req, "reason": e.message})
+            raise
+        if cdn_plan.get("mode") == "argo":
+            attach_req = cdn_plan["attach_req"]
+            attach_plan = (cdn_plan["expected"], cdn_plan["verdict"])
     if attach_req and attach_plan:
         # 挂 Argo 的节点必须有非根 path：schema 支持就自动补随机值（进了 params
         # 才会同时落到节点配置、分享链接与订阅里），不支持就留给创建后读回判定。
@@ -252,6 +283,9 @@ def create_node_with_params(ctx: Ctx, body, *, actor: str = "cli",
                 f"登记 landing 反代时出错（{type(e).__name__}）；节点已创建"}
         res["argo"]["ready"] = bool(res["argo"].get("ok")
                                     and res["argo"]["landing"].get("ok"))
+    if cdn_req is not None:
+        res["cdn"] = cdn_mod.receipt(cdn_plan or {}, res,
+                                     project=project, proto=proto)
     # 节点已写进内核，但 DB 台账是快照：立刻重扫本机，否则刚建的节点
     # 在「节点」列表里看不到（用户会以为没建成；RN 2026-12-15 复现）。
     try:
@@ -276,12 +310,29 @@ def create_node_with_params(ctx: Ctx, body, *, actor: str = "cli",
     except Exception as e:  # noqa: BLE001 —— 附加展示不反噬建节点
         res["client"] = {"ok": False,
                          "reason": f"读取客户端配置时出错（{type(e).__name__}）；节点已创建"}
+    # CDN 请求（非 fallback skip）：节点已建但 CDN 未生效 → 明确失败（非 0/409），
+    # 回执里保留 applied=false 与真实原因；不把“节点在”说成“CDN 挂好了”。
+    if (cdn_req is not None and cdn_plan is not None
+            and cdn_plan.get("mode") == "argo"
+            and not res["cdn"]["applied"]
+            and cdn_plan.get("fallback") != "skip"):
+        _audit("cdn_not_applied",
+               {"project": project, "proto": proto,
+                "params": _audit_params(params), "cdn": cdn_req,
+                "node": res.get("node"), "port": res.get("port"),
+                "cdn_receipt": res["cdn"]})
+        raise ApiError(
+            409, "cdn_not_applied",
+            f"节点已创建，但 CDN 未生效：{res['cdn'].get('reason') or '未知原因'}",
+            {"node_created": True, "node": res.get("node"),
+             "port": res.get("port"), "cdn": res["cdn"]})
     _audit("ok", {"project": project, "proto": proto,
                   "params": _audit_params(params),
                   "node": res.get("node"), "port": res.get("port"),
                   "used_defaults": res.get("used_defaults"),
                   "attach_argo": attach_req or {},
-                  "argo": res.get("argo") or {}})
+                  "argo": res.get("argo") or {},
+                  "cdn": res.get("cdn") or {}})
     return res
 
 
@@ -358,13 +409,20 @@ def schema(ctx, project: str, proto: str | None = None, *,
 @errors.trap
 def create(ctx, project: str, proto: str, params: dict | None = None, *,
            actor: str = "cli", ip: str = "", attach_argo=None,
-           dry_run: bool = False) -> dict:
+           cdn=None, dry_run: bool = False) -> dict:
     """自定义建节点：Web 与 CLI 共用 ``create_node_with_params``。"""
     p = _validate_kernel(project)
     proto = str(proto or "").strip()
     if not proto:
         raise ServiceError("INVALID_ARGUMENT", "缺少 --proto", exit_code=2)
     params = dict(params or {})
+    cdn_req = None
+    if cdn is not None:
+        if not role_mod.is_server():
+            raise ServiceError("PERMISSION_DENIED",
+                               "CDN 节点创建只在 Server 角色下执行", exit_code=6)
+        cdn_req = cdn_mod.parse_request(cdn)
+        cdn_mod.preflight_mode(cdn_req)
     if dry_run:
         doc = node_schema.get(p, proto)
         if not doc.get("supported"):
@@ -372,6 +430,19 @@ def create(ctx, project: str, proto: str, params: dict | None = None, *,
                 "UNSUPPORTED",
                 f"{p}/{proto} 不支持按字段表创建：{doc.get('reason') or '内核未提供 schema'}",
                 data={"project": p, "proto": proto, "schema": doc}, exit_code=3)
+        cdn_preview = None
+        if cdn_req is not None:
+            params, cplan = cdn_mod.prepare(doc, p, proto, params, cdn_req)
+            cdn_preview = {
+                "requested": cplan.get("requested"),
+                "mode": cplan.get("mode"),
+                "fallback": cplan.get("fallback"),
+                "applied": False,
+                "degraded": bool(cplan.get("degraded")),
+                "reason": str(cplan.get("reason") or ""),
+                "loopback": cplan.get("loopback"),
+                "would_attach": cplan.get("attach_req"),
+            }
         try:
             clean, errs = node_schema.validate(doc, params)
         except Exception as e:  # noqa: BLE001
@@ -380,14 +451,19 @@ def create(ctx, project: str, proto: str, params: dict | None = None, *,
             raise ServiceError("INVALID_ARGUMENT", "参数校验未通过",
                                data={"project": p, "proto": proto,
                                      "errors": errs, "schema": doc}, exit_code=2)
-        return {"ok": True, "dry_run": True, "project": p, "proto": proto,
-                "params": node_schema.mask_params(doc, clean),
-                "submitted": sorted(clean), "schema_supported": True,
-                "would_call": "kctl server node create --proto <p> --params <json>",
-                "note": "dry-run 未调用内核、未写节点/审计"}
+        out = {"ok": True, "dry_run": True, "project": p, "proto": proto,
+               "params": node_schema.mask_params(doc, clean),
+               "submitted": sorted(clean), "schema_supported": True,
+               "would_call": "kctl server node create --proto <p> --params <json>",
+               "note": "dry-run 未调用内核、未写节点/审计"}
+        if cdn_preview is not None:
+            out["cdn"] = cdn_preview
+        return out
     body = {"project": p, "proto": proto, "params": params}
     if attach_argo is not None:
         body["attach_argo"] = attach_argo
+    if cdn is not None:
+        body["cdn"] = cdn
     return create_node_with_params(ctx, body, actor=actor, ip=ip)
 
 

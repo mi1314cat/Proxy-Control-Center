@@ -77,6 +77,17 @@ class Config:
     # tls (used when PCC_BIND is not loopback and no reverse proxy)
     tls_cert: str = env("PCC_TLS_CERT", "")
     tls_key: str = env("PCC_TLS_KEY", "")
+    # auto    = 有配对证书/私钥就启用 TLS；允许 HTTP + 反代（默认，兼容现有部署）
+    # off     = 显式禁用原生 TLS（即使配了证书也不加载，应急回退用）
+    # require = 非回环监听必须有原生 TLS；回环监听必须由反代终止 TLS
+    tls_mode: str = env("PCC_TLS_MODE", "auto").strip().lower() or "auto"
+    # 可选：校验证书 SAN 覆盖这个域名（不填只校验配对/有效期/可解析性）
+    tls_domain: str = env("PCC_TLS_DOMAIN", "").strip()
+    # HSTS 只在 HTTPS 响应上发出；0 = 关闭。默认一年。
+    hsts_max_age: int = env_int("PCC_HSTS_MAX_AGE", 15552000)
+    hsts_include_subdomains: bool = env_bool("PCC_HSTS_INCLUDE_SUBDOMAINS", False)
+    # CC 订阅设置（settings 表 JSON）是否带本机密钥加密：auto|off|required
+    settings_encryption: str = env("PCC_SETTINGS_ENCRYPTION", "auto").strip().lower() or "auto"
 
     # auth
     session_ttl: int = env_int("PCC_SESSION_TTL", 12 * 3600)
@@ -176,8 +187,13 @@ class Config:
 
     @property
     def is_https(self) -> bool:
-        return bool(self.tls_cert and self.tls_key) or (
+        return self.tls_enabled or (
             self.behind_proxy and self.cookie_secure)
+
+    @property
+    def tls_enabled(self) -> bool:
+        """原生 TLS 是否生效（auto/require 且证书+私钥都配置）。"""
+        return self.tls_mode != "off" and bool(self.tls_cert and self.tls_key)
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.etc_dir, self.state_dir):

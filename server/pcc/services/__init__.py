@@ -14,5 +14,5 @@
 """
 from __future__ import annotations
 
-__all__ = ["errors", "locks", "context", "kernels", "nodes", "shares",
+__all__ = ["errors", "locks", "context", "kernels", "nodes", "cdn", "shares",
            "subscriptions", "verify"]

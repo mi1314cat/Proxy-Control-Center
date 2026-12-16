@@ -8,7 +8,8 @@ import { notifyNodesChanged } from '../lib/nodesChanged'
 import { protocolsOf, type NodeSchemaDoc } from '../lib/nodeSchema'
 import { useStore } from '../lib/store'
 import {
-  buildProtocolChoices, groupProtocolChoices, protocolOptionLabel,
+  buildProtocolChoices, groupProtocolChoices, pickDefaultProtocol, protocolOptionLabel,
+  protocolsToProbe,
 } from '../lib/protocolChoices'
 import { useProtocolSupport } from '../lib/protocolAvailability'
 import { Badge, Card, CardHeader, Field, Help, Spinner, useToast } from './ui'
@@ -263,27 +264,33 @@ export function NodeRunPanel() {
       : (def?.kernels_meta[activeProject]?.node_protocols ?? [])
     return base.filter((p) => p !== 'default')
   }, [def, activeProject, customFromKernel])
+  const probeProtos = useMemo(
+    () => protocolsToProbe(
+      projects.find((p) => p.id === activeProject)?.roles?.[currentRole]?.protocols ?? [],
+      [...customBase, ...customFromKernel]),
+    [projects, activeProject, currentRole, customBase, customFromKernel])
+  const customProtoSupport = useProtocolSupport(activeProject, probeProtos, Boolean(def))
   // 协议下拉 = 项目清单 + 内核字段表 + 动作枚举（项目清单补齐 Sing-box 的 11 个协议）。
   const customProtoChoices = useMemo(() => buildProtocolChoices({
     projectProtocols: projects.find((p) => p.id === activeProject)?.roles?.[currentRole]?.protocols ?? [],
     actionValues: customBase,
     schemaProtocols: customFromKernel,
     explicit: customProto,
-  }), [projects, activeProject, currentRole, customBase, customFromKernel, customProto])
+    support: customProtoSupport,
+  }), [projects, activeProject, currentRole, customBase, customFromKernel, customProto,
+    customProtoSupport])
   const customProtoGroups = useMemo(
     () => groupProtocolChoices(customProtoChoices), [customProtoChoices])
   const customProtoOptions = useMemo(
     () => customProtoChoices.map((c) => c.value), [customProtoChoices])
-  const probeProtos = useMemo(
-    () => (projects.find((p) => p.id === activeProject)?.roles?.[currentRole]?.protocols ?? [])
-      .filter((p) => !customBase.includes(p)),
-    [projects, activeProject, currentRole, customBase])
-  const customProtoSupport = useProtocolSupport(activeProject, probeProtos, Boolean(def))
 
   useEffect(() => {
-    setCustomProto((prev) => (customProtoOptions.includes(prev) ? prev
-      : (customProtoOptions[0] ?? '')))
-  }, [customProtoOptions])
+    setCustomProto((prev) => {
+      const current = customProtoChoices.find((c) => c.value === prev)
+      if (current && current.supported !== false) return prev
+      return pickDefaultProtocol(customProtoChoices, prev) || prev
+    })
+  }, [customProtoChoices])
 
   // 换内核/换协议：上一份字段表立刻作废（不能拿 A 协议的字段去建 B 协议的节点）
   useEffect(() => {
@@ -704,10 +711,9 @@ export function NodeRunPanel() {
                     {customProtoGroups.map((g) => (
                       <optgroup key={g.group} label={g.label}>
                         {g.items.map((c) => {
-                          const support = customProtoSupport[c.value]
-                          const missing = support ? !support.supported : false
+                          const missing = c.supported === false
                           return (
-                            <option key={c.value} value={c.value}>
+                            <option key={c.value} value={c.value} disabled={missing}>
                               {protocolOptionLabel(c, missing ? '内核 schema 未提供，暂不可建' : undefined)}
                             </option>
                           )

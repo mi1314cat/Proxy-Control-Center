@@ -89,7 +89,7 @@ def resolve_public_base(ctx: Ctx, mount: str | None = None) -> str:
     except Exception:  # noqa: BLE001
         ip4 = ""
     if ip4:
-        scheme = "https" if CONFIG.tls_cert else "http"
+        scheme = "https" if CONFIG.is_https else "http"
         return _with_mount(f"{scheme}://{ip4}:{CONFIG.port}")
     return f"{effective}"
 
@@ -176,17 +176,39 @@ def register(router, ctx: Ctx) -> None:
         kernels = [k for k in (body.get("kernels") or list(KERNELS)) if k in CHANNELS]
         if not kernels:
             raise bad_request("至少选择一个通道")
+        # 与 CLI / 服务层同一口径：默认 30 天 / 20 次；0/负数一律拒绝。
+        # 永久/不限次必须显式 permanent=True 且带 confirm=subscribe.permanent，
+        # 不再让缺省/0 静默变成永久（旧永久订阅照常读取与同步）。
+        from .services.subscriptions import DEFAULT_MAX_SYNCS, DEFAULT_TTL_DAYS
+
+        permanent = bool(body.get("permanent"))
         ttl_days = body.get("ttl_days")
-        try:
-            ttl_seconds = float(ttl_days) * 86400 if ttl_days not in (None, "", 0) else None
-        except (TypeError, ValueError):
-            raise bad_request("ttl_days 必须是数字")
-        try:
-            max_syncs = int(body.get("max_syncs") or 0)
-        except (TypeError, ValueError):
-            raise bad_request("max_syncs 必须是整数")
-        if max_syncs < 0:
-            raise bad_request("max_syncs 不能为负")
+        max_syncs = body.get("max_syncs")
+        if permanent:
+            if body.get("confirm") != "subscribe.permanent":
+                raise bad_request(
+                    "永久/不限次订阅需要显式确认：permanent=true 且 confirm=subscribe.permanent")
+            if ttl_days not in (None, "", 0) or max_syncs not in (None, "", 0):
+                raise bad_request("永久订阅不要再指定 ttl_days / max_syncs；有限期请去掉 permanent")
+            ttl_seconds = None
+            max_syncs = 0
+        else:
+            if ttl_days in (None, ""):
+                ttl_days = DEFAULT_TTL_DAYS
+            if max_syncs in (None, ""):
+                max_syncs = DEFAULT_MAX_SYNCS
+            try:
+                ttl_days = float(ttl_days)
+            except (TypeError, ValueError):
+                raise bad_request("ttl_days 必须是数字")
+            try:
+                max_syncs = int(max_syncs)
+            except (TypeError, ValueError):
+                raise bad_request("max_syncs 必须是整数")
+            if ttl_days <= 0 or max_syncs <= 0:
+                raise bad_request(
+                    "订阅 TTL 与最大同步次数都必须 > 0；永久/不限次请显式勾选并确认")
+            ttl_seconds = ttl_days * 86400.0
 
         mgr = _manager(ctx)
         res = mgr.create(label=label, kernels=kernels, ttl_seconds=ttl_seconds,
@@ -200,7 +222,8 @@ def register(router, ctx: Ctx) -> None:
                      "subscription.create", target=str(sub_id),
                      ip=req.client_ip, detail={"kernels": kernels,
                                                "ttl_seconds": ttl_seconds,
-                                               "max_syncs": max_syncs})
+                                               "max_syncs": max_syncs,
+                                               "permanent": permanent})
         # 明文 token 只在创建时返回一次
         mount = req.ctx.get("mount", CONFIG.mount_path)
         base = resolve_public_base(ctx, mount)

@@ -386,8 +386,19 @@ def _build_parser() -> _Parser:
     p.add_argument("--params-json", default="", help="JSON 对象或 @文件")
     p.add_argument("--preset", default="", help="字段表里的单节点预置 id")
     p.add_argument("--attach-argo", action="store_true", help="建完顺带挂隧道")
-    p.add_argument("--argo-host", default="", help="挂隧道用的域名（host）")
-    p.add_argument("--argo-tunnel", default="", help="隧道名（默认 default）")
+    p.add_argument("--argo-host", "--host", dest="argo_host", default="",
+                   help="挂隧道/选已有 Argo 隧道用的域名（host）")
+    p.add_argument("--argo-tunnel", "--tunnel", dest="argo_tunnel",
+                   default="", help="已有隧道名（默认 default）")
+    p.add_argument("--cdn", default="",
+                   choices=["none", "auto", "nginx", "argo"],
+                   help="节点入口 CDN 模式：none 直连 / argo 挂已有 Argo 隧道 / "
+                        "auto 只读探测（优先已有运行中 Argo）/ nginx 明确不支持")
+    p.add_argument("--cdn-fallback", default="",
+                   choices=["fail", "skip"],
+                   help="CDN 未就绪时：fail 拒绝（默认）/ skip 节点照建但 degraded=true")
+    p.add_argument("--create-tunnel", action="store_true",
+                   help="显式允许自动建 Argo 隧道（本版本未实现，会明确拒绝）")
     p.add_argument("--show-client", action="store_true",
                    help="输出节点客户端配置（含凭据；默认省略）")
     p.set_defaults(_cmd="node create", _handler=_cmd_node_create)
@@ -738,10 +749,37 @@ def _cmd_node_create(ns, g):
         attach = {"host": ns.argo_host}
         if ns.argo_tunnel:
             attach["tunnel"] = ns.argo_tunnel
+    cdn = None
+    if ns.cdn:
+        if ns.attach_argo:
+            raise ServiceError("INVALID_ARGUMENT",
+                               "--cdn 与 --attach-argo 只能二选一（--cdn 已包含挂 Argo 编排）",
+                               exit_code=2)
+        if ns.cdn == "none" and (ns.argo_host or ns.argo_tunnel
+                                 or ns.create_tunnel):
+            raise ServiceError("INVALID_ARGUMENT",
+                               "--cdn none 是直连，不接受 --host/--tunnel/--create-tunnel",
+                               exit_code=2)
+        cdn = {"mode": ns.cdn}
+        if ns.cdn_fallback:
+            cdn["fallback"] = ns.cdn_fallback
+        if ns.argo_tunnel:
+            cdn["tunnel"] = ns.argo_tunnel
+        if ns.argo_host:
+            cdn["host"] = ns.argo_host
+        if ns.create_tunnel:
+            cdn["create_tunnel"] = True
+    elif ns.cdn_fallback or ns.create_tunnel or (
+            not ns.attach_argo and (ns.argo_host or ns.argo_tunnel)):
+        raise ServiceError("INVALID_ARGUMENT",
+                           "--cdn-fallback/--tunnel/--host/--create-tunnel "
+                           "需要配合 --cdn <none|auto|nginx|argo>（挂 Argo 请用 --cdn argo）",
+                           exit_code=2)
     ctx = _ctx(g, read_only=False)
     with _redirect(g):
         data = nd.create(ctx, ns.kernel, ns.proto, params, actor="cli", ip="",
-                         attach_argo=attach, dry_run=bool(g.get("dry_run")))
+                         attach_argo=attach, cdn=cdn,
+                         dry_run=bool(g.get("dry_run")))
     if not ns.show_client and isinstance(data, dict):
         if data.get("client"):
             data["client"] = {"omitted": True,

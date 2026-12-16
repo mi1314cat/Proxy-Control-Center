@@ -66,7 +66,8 @@ def parse_cookies_into(req: "Request", header: str) -> None:
 
 class Request:
     __slots__ = ("method", "path", "raw_path", "query", "headers", "body", "client_ip",
-                 "params", "ctx", "cookies", "cookie_values", "handler", "route", "peer")
+                 "params", "ctx", "cookies", "cookie_values", "handler", "route", "peer",
+                 "is_tls")
 
     def __init__(self):
         self.method = "GET"
@@ -77,6 +78,7 @@ class Request:
         self.body = b""
         self.client_ip = ""
         self.peer = ""
+        self.is_tls = False
         self.params: dict[str, str] = {}
         self.ctx: dict[str, Any] = {}
         self.cookies: dict[str, str] = {}
@@ -476,6 +478,7 @@ class _Handler(BaseHTTPRequestHandler):
         req.method = self.command.upper()
         req.headers = {k.lower(): v for k, v in self.headers.items()}
         req.peer = self.client_address[0] if self.client_address else ""
+        req.is_tls = isinstance(self.connection, ssl.SSLSocket)
         req.client_ip = self._client_ip()
         req.body = self._read_body()
         parse_cookies_into(req, self.headers.get("cookie") or "")
@@ -508,6 +511,8 @@ class _Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             resp = error_response(500, "internal_error", "internal server error",
                                   {"exception": type(e).__name__})
+        if req is not None:
+            apply_security_headers(resp, req)
         resp.send(self)
         dur = (time.time() - t0) * 1000
         if dur > 1500 or resp.status >= 500:
@@ -537,6 +542,7 @@ class _Handler(BaseHTTPRequestHandler):
         req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         req.headers = headers
         req.peer = self.client_address[0] if self.client_address else ""
+        req.is_tls = isinstance(self.connection, ssl.SSLSocket)
         req.client_ip = self._client_ip()
         req.body = b""
         # ws 路由同样要剥掉挂载前缀：反代不剥前缀（方式 A）时，升级请求到达
@@ -827,6 +833,64 @@ def _MUST_CHANGE_ALLOWED(path: str) -> bool:
     return any(path == p or path.startswith(p + "/") for p in _MUST_CHANGE_ALLOW)
 
 
+# --------------------------------------------------------------------------- TLS / headers
+def request_is_https(req: "Request | None") -> bool:
+    """Whether the *browser-visible* request is HTTPS.
+
+    Trust boundary: ``is_tls`` comes from the actual accepted connection (not
+    a header).  ``X-Forwarded-Proto`` is honored only when
+    ``PCC_TRUST_PROXY_HEADER=1`` and the TCP peer is in
+    ``PCC_TRUSTED_PROXIES``.  An arbitrary public client cannot set this.
+    """
+    if req is None:
+        return False
+    if bool(getattr(req, "is_tls", False)):
+        return True
+    try:
+        from .config import CONFIG
+        trusted = bool(CONFIG.trust_proxy_header)
+        peers = {p.strip() for p in (CONFIG.trusted_proxies or "").split(",")
+                 if p.strip()}
+    except Exception:  # noqa: BLE001
+        return False
+    if not trusted:
+        return False
+    peer = str(getattr(req, "peer", "") or "").strip()
+    if not peer or peer not in peers:
+        return False
+    proto = (req.header("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def security_headers_for(req: "Request | None") -> list[tuple[str, str]]:
+    """Extra security headers applied to every HTTP response."""
+    headers: list[tuple[str, str]] = [
+        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    ]
+    if request_is_https(req):
+        try:
+            from .config import CONFIG
+            max_age = int(CONFIG.hsts_max_age or 0)
+            include = bool(CONFIG.hsts_include_subdomains)
+        except Exception:  # noqa: BLE001
+            max_age, include = 0, False
+        if max_age > 0:
+            value = f"max-age={max_age}"
+            if include:
+                value += "; includeSubDomains"
+            headers.append(("Strict-Transport-Security", value))
+    return headers
+
+
+def apply_security_headers(resp: "Response", req: "Request | None") -> "Response":
+    """Append security headers without overwriting handler-set ones."""
+    existing = {str(k).lower() for k, _v in (resp.headers or [])}
+    for name, value in security_headers_for(req):
+        if name.lower() not in existing:
+            resp.headers.append((name, value))
+    return resp
+
+
 def _mount_path() -> str:
     """配置里的子路径挂载前缀（'' 或 '/pcc'）。读取失败时按未挂载处理。"""
     try:
@@ -923,9 +987,10 @@ class App:
         route, params = self.router.match(method, req.path)
         if route is None:
             if self.router.static_dir and not req.path.startswith("/api/"):
-                return serve_static(self.router.static_dir, req.path, req.method,
-                                    inject=getattr(self.router, "html_inject", None),
-                                    mount=mount)
+                return apply_security_headers(
+                    serve_static(self.router.static_dir, req.path, req.method,
+                                 inject=getattr(self.router, "html_inject", None),
+                                 mount=mount), req)
             raise ApiError(404, "not_found", f"no route for {req.path}")
         req.params = params or {}
         req.route = route
@@ -951,10 +1016,10 @@ class App:
 
         result = route.handler(req, **(params or {}))
         if isinstance(result, Response):
-            return result
+            return apply_security_headers(result, req)
         if result is None:
-            return Response(status=204, body=b"")
-        return json_response(result)
+            return apply_security_headers(Response(status=204, body=b""), req)
+        return apply_security_headers(json_response(result), req)
 
 
 def serve(app: App, host: str, port: int, tls: tuple[str, str] | None = None,

@@ -418,6 +418,15 @@ def expected(schema, params) -> dict:
 
 
 # --------------------------------------------------------------------------- 请求
+def validate_tunnel_name(value) -> str:
+    """隧道名规范化/校验（与 argo 的 ``tunnel_name_valid()`` 同一口径）。"""
+    tunnel_name = _text(value) or "default"
+    if not _TUNNEL_RE.match(tunnel_name):
+        raise AttachError(f"隧道名不合法：{tunnel_name!r}"
+                          f"（字母数字与 _ -，最多 32 个字符）", field="tunnel")
+    return tunnel_name
+
+
 def parse_request(raw) -> dict:
     """校验 `attach_argo`（`{tunnel?: str, host: str}`），返回规范化的一份。
 
@@ -426,16 +435,13 @@ def parse_request(raw) -> dict:
     """
     if not isinstance(raw, dict):
         raise AttachError("attach_argo 必须是 JSON 对象：{tunnel?, host}", field="attach_argo")
-    tunnel_name = _text(raw.get("tunnel")) or "default"
+    tunnel_name = validate_tunnel_name(raw.get("tunnel"))
     host = _text(raw.get("host"))
     if not host:
         raise AttachError("勾了「创建后挂到 Argo 隧道」就要填域名（host）", field="host")
     if not _HOST_RE.match(host):
         raise AttachError(f"域名不合法：{host!r}（只填主机名，例如 tunnel.example.com，"
                           f"不要带 http:// 或端口）", field="host")
-    if not _TUNNEL_RE.match(tunnel_name):
-        raise AttachError(f"隧道名不合法：{tunnel_name!r}"
-                          f"（字母数字与 _ -，最多 32 个字符）", field="tunnel")
     return {"tunnel": tunnel_name, "host": host}
 
 

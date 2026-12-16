@@ -146,6 +146,11 @@ def load_or_create_master_key(path: str) -> bytes:
     return key
 
 
+def read_master_key(path: str) -> bytes | None:
+    """Read an existing per-install master key without creating one."""
+    return _read_raw_key(path)
+
+
 def _keystream(master: bytes, context: bytes, length: int) -> bytes:
     out = b""
     counter = 0

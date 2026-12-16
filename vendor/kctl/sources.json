@@ -1,7 +1,7 @@
 {
   "_comment": "发布产物清单：vendor/kctl/<project>/kctl.sh（及 artifacts 里的附件，如 hy2 面板）的来历。由人工/脚本从四个内核仓库原样复制，PCC 只负责分发，不改内容。改动请回内核仓库，然后重跑 scripts/sync_vendor_kctl.sh 更新本文件。",
   "schema": 1,
-  "generated_at": "2026-12-16T08:37:00Z",
+  "generated_at": "2026-12-16T10:26:27Z",
   "projects": {
     "xray": {
       "repo": "https://github.com/mi1314cat/xray--core",
@@ -74,10 +74,10 @@
     "argo": {
       "repo": "https://github.com/mi1314cat/argo",
       "worktree": "../argo-project",
-      "commit": "fec22a4e6256ef131cd3a9c954b44053e296d2e5",
-      "commit_short": "fec22a4",
-      "commit_date": "2026-12-16T00:14:01+08:00",
-      "commit_subject": "fix(health): 探测恢复后清掉旧的 last_error",
+      "commit": "f555b049337401d436000f9e5bb0064f1fdffc0f",
+      "commit_short": "f555b04",
+      "commit_date": "2026-12-16T18:15:54+08:00",
+      "commit_subject": "fix(health): --all 作用域/布尔聚合修正；stale 按同步事实判定",
       "path": "vendor/argo/（整目录：kctl.sh + install.sh + lib/ + panel/）",
       "files": [
         {
@@ -87,8 +87,8 @@
         },
         {
           "path": "kctl.sh",
-          "bytes": 42386,
-          "sha256": "814d9aad660d658ef18a2306ac892229fc652c000b7d14d077e68ef51e385463"
+          "bytes": 42940,
+          "sha256": "51656253f46c01c2f905f30ca608f0cf059872f83cd9910463aa78eddf087628"
         },
         {
           "path": "lib/common.sh",
@@ -127,8 +127,8 @@
         },
         {
           "path": "lib/state.sh",
-          "bytes": 5525,
-          "sha256": "ce028754fac37320b17d6435e3666ddc91e5e91685277d42a501ed0f1b3716d1"
+          "bytes": 5500,
+          "sha256": "574feb8ddd0e8f254c060db572ca50c4182078d880c64f4d9c1ea08ee3b2ec69"
         },
         {
           "path": "lib/supervise.sh",
@@ -137,13 +137,13 @@
         },
         {
           "path": "lib/tunnel.sh",
-          "bytes": 39645,
-          "sha256": "a6f392817d59e4ec486df4259617e3ba8555bfa94f70a1a33730b2f4fb325c26"
+          "bytes": 39639,
+          "sha256": "6b976aaee5356467838a302c4d94bff39a0350b987a8fc66c7e1517e93f18b18"
         },
         {
           "path": "lib/tunnels.sh",
-          "bytes": 21303,
-          "sha256": "7799bd05686622782cf11b0f184d597b0867accf932eb51465605d9f195277af"
+          "bytes": 21860,
+          "sha256": "cb4e889d757235c9217c9993e30c0d3ea1b00b7db4838d3f71270583e29318fd"
         },
         {
           "path": "panel/menu.sh",

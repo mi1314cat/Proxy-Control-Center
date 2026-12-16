@@ -13,7 +13,7 @@
 # 用户用数字选一次；菜单按本机状态动态生成（装过 → 第一项就是"进入我的面板"）。
 set -uo pipefail
 
-PCC_VERSION="0.2.97"
+PCC_VERSION="0.2.98"
 PCC_CODENAME="atlas-2"
 REPO_SLUG="mi1314cat/Proxy-Control-Center"
 REPO_URL="https://github.com/${REPO_SLUG}"
@@ -42,6 +42,9 @@ ADMIN_PASS_STDIN=0
 WANT_TLS="off"                # off | existing | self-signed
 TLS_CERT=""
 TLS_KEY=""
+TLS_MODE="${PCC_TLS_MODE:-auto}"   # auto | off | require
+TLS_DOMAIN="${PCC_TLS_DOMAIN:-}"
+HSTS_MAX_AGE="${PCC_HSTS_MAX_AGE:-15552000}"
 DEPLOY_TAG="${PCC_DEPLOY_TAG:-}"
 NO_COLOR="${NO_COLOR:-}"
 ASSUME_YES=0
@@ -61,7 +64,7 @@ PCC_SRC="${PCC_SRC:-}"
 # ⚠️ 发布纪律：**每次打新 tag 就同步改这一行**，让它指向最新发布版。
 #    否则 `bash <(curl …/main/install.sh)` 这种"裸装"会装到上一个版本，
 #    而 BUILD_INFO 里的 pin= 也会记成旧 tag（本轮 v0.2.2 就踩到过一次）。
-PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.97}"
+PCC_PIN_REF="${PCC_PIN_REF:-pcc-v0.2.98}"
 PCC_PIN_SHA="${PCC_PIN_SHA:-}"
 # 本次实际安装的提交（resolve_src 解析后填入，写进 BUILD_INFO）
 SRC_COMMIT=""
@@ -1429,12 +1432,33 @@ write_env() {
     echo "PCC_COOKIE_SECURE=$([[ "$proto" == "https" ]] && echo 1 || echo 0)"
     echo "PCC_TLS_CERT=${TLS_CERT}"
     echo "PCC_TLS_KEY=${TLS_KEY}"
+    echo "PCC_TLS_MODE=${TLS_MODE:-auto}"
+    echo "PCC_TLS_DOMAIN=${TLS_DOMAIN:-}"
+    echo "PCC_HSTS_MAX_AGE=${HSTS_MAX_AGE:-15552000}"
     echo "PCC_BEHIND_PROXY=$([[ "$BIND" == "127.0.0.1" || "$BIND" == "::1" ]] && echo 1 || echo 0)"
     echo "PCC_TRUST_PROXY_HEADER=$([[ "$BIND" == "127.0.0.1" || "$BIND" == "::1" ]] && echo 1 || echo 0)"
     echo "PCC_METRICS_RETENTION_DAYS=${PCC_METRICS_RETENTION_DAYS:-30}"
   } > "$ENVFILE"
   chmod 600 "$ENVFILE"
   chown root:root "$ENVFILE" 2>/dev/null || true
+}
+
+# 证书/私钥预检：缺文件、不配对、过期、不可解析都直接失败，不静默落到 HTTP。
+validate_tls_pair() {
+  local cert="${1:-}" key="${2:-}" out detail
+  [[ -n "$cert" && -n "$key" ]] || die "需要 --cert 与 --key"
+  [[ -f "$cert" && -f "$key" ]] || die "证书或私钥不存在：$cert / $key"
+  out="$(python3 "$SRC_DIR/server/pcc/cert_preflight.py" \
+        --cert "$cert" --key "$key" --domain "${TLS_DOMAIN:-}" \
+        --profile direct --json 2>/dev/null)" || {
+    detail="$(printf '%s' "${out:-}" | python3 -c 'import sys,json
+try:
+    d=json.load(sys.stdin); print("%s: %s" % (d.get("code","?"), d.get("reason","")))
+except Exception:
+    print("预检未通过")' 2>/dev/null)"
+    die "TLS 证书预检失败：${detail:-预检未通过}"
+  }
+  return 0
 }
 
 # ---------------------------------------------------------------- web 静态产物
@@ -1664,10 +1688,13 @@ install_role() {
 
   # TLS：默认不生成自签。只有显式 --self-signed 才生成。
   install_log_phase_begin "tls"
+  case "${TLS_MODE:-auto}" in
+    auto|off|require) ;;
+    *) die "PCC_TLS_MODE 只接受 auto|off|require（收到: ${TLS_MODE:-}）" ;;
+  esac
   case "$WANT_TLS" in
     existing)
-      [[ -n "$TLS_CERT" && -n "$TLS_KEY" ]] || die "--tls-existing 需要 --cert 与 --key"
-      [[ -f "$TLS_CERT" && -f "$TLS_KEY" ]] || die "证书或私钥不存在：$TLS_CERT / $TLS_KEY"
+      validate_tls_pair "$TLS_CERT" "$TLS_KEY"
       ;;
     self-signed)
       warn "按显式要求生成自签证书（不推荐；仅限内网自测）"
@@ -1678,6 +1705,7 @@ install_role() {
         -subj "/CN=$cn" -addext "subjectAltName=DNS:$cn,IP:127.0.0.1" >/dev/null 2>&1 \
         || die "生成自签证书失败"
       TLS_CERT="$tlsdir/server.crt"; TLS_KEY="$tlsdir/server.key"
+      validate_tls_pair "$TLS_CERT" "$TLS_KEY"
       ;;
     off|"")
       WANT_TLS="off"; TLS_CERT=""; TLS_KEY=""
@@ -2691,6 +2719,8 @@ Proxy Control Center 安装管理器 v$PCC_VERSION（双角色）
 TLS（默认不生成任何证书）:
   --tls-existing --cert F --key F    复用已有证书
   --self-signed                      显式生成自签（仅内网自测）
+  --tls-mode auto|off|require        auto=有证书就启用（默认）；require=无TLS/反代拒启动；off=禁用
+  --tls-domain D                     校验证书 SAN 是否覆盖域名 D
 
 其它:
   --no-interactive       强制非交互（不问访问方式，默认回环）
@@ -2729,6 +2759,8 @@ parse_args() {   # 用 "$@" 解析，便于 tests/ 单独调用
       --tls-existing) WANT_TLS="existing"; shift ;;
       --cert) TLS_CERT="$2"; shift 2 ;;
       --key) TLS_KEY="$2"; shift 2 ;;
+      --tls-mode) TLS_MODE="$2"; shift 2 ;;
+      --tls-domain) TLS_DOMAIN="$2"; shift 2 ;;
       --self-signed) WANT_TLS="self-signed"; shift ;;
       --no-tls|--tls-off) WANT_TLS="off"; shift ;;
       --tag) DEPLOY_TAG="$2"; shift 2 ;;

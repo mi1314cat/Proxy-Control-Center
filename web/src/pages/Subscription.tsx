@@ -11,6 +11,10 @@ import { AsyncButton } from '../components/AsyncButton'
 import { SubscriptionSkeleton } from '../components/Skeleton'
 import ClientSubPanel from './ClientSubPanel'
 import MihomoAllCard from '../components/MihomoAllCard'
+import {
+  DEFAULT_SUBSCRIPTION_MAX_SYNCS, DEFAULT_SUBSCRIPTION_TTL_DAYS,
+  buildSubscriptionLimits,
+} from '../lib/subscriptionLimits'
 
 /** 通道显示名：四内核沿用 KERNEL_LABEL，聚合通道单独给一个名字。
  *  聚合**不是内核**（没有安装目录/服务单元），所以不写进 coreCards 的 KERNEL_NAMES。 */
@@ -274,8 +278,9 @@ function CreateModal({ open, onClose, channels, onCreated }: {
   const { push } = useToast()
   const [label, setLabel] = useState('')
   const [kernels, setKernels] = useState<string[]>([...SUB_CHANNELS])
-  const [ttlDays, setTtlDays] = useState('30')
-  const [maxSyncs, setMaxSyncs] = useState('0')
+  const [ttlDays, setTtlDays] = useState(String(DEFAULT_SUBSCRIPTION_TTL_DAYS))
+  const [maxSyncs, setMaxSyncs] = useState(String(DEFAULT_SUBSCRIPTION_MAX_SYNCS))
+  const [permanent, setPermanent] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const toggle = (k: string) =>
@@ -286,12 +291,23 @@ function CreateModal({ open, onClose, channels, onCreated }: {
       push('warn', '至少选择一个通道：否则客户端拿到的订阅里没有任何内容')
       return false
     }
+    const limits = buildSubscriptionLimits({ ttlDays, maxSyncs, permanent })
+    if (!limits.ok) {
+      push('warn', limits.error)
+      return false
+    }
+    if (limits.permanent && !window.confirm(
+      '确认创建永久 / 不限次订阅？\n这条链接会长期有效、可反复拉取节点配置，请只在确实需要时使用。')) {
+      return false
+    }
     setBusy(true)
     try {
       const r = await api.post<{ url: string }>('/api/subscriptions', {
         label, kernels,
-        ttl_days: Number(ttlDays) || 0,
-        max_syncs: Number(maxSyncs) || 0,
+        ttl_days: limits.ttl_days,
+        max_syncs: limits.max_syncs,
+        permanent: limits.permanent,
+        ...(limits.confirm ? { confirm: limits.confirm } : {}),
       })
       onCreated({ url: r.url, label })
       push('ok', '订阅已创建')
@@ -340,13 +356,29 @@ function CreateModal({ open, onClose, channels, onCreated }: {
           </div>
         </Field>
         <div className="grid grid-cols-2 gap-3">
-          <Field label="有效期（天）" hint="0 = 永久">
-            <input className="input" value={ttlDays} onChange={(e) => setTtlDays(e.target.value)} />
+          <Field label="有效期（天）" hint={permanent ? '永久' : '正整数；默认 30 天'}>
+            <input className="input" value={ttlDays} disabled={permanent}
+              onChange={(e) => setTtlDays(e.target.value)} />
           </Field>
-          <Field label="最大成功同步次数" hint="0 = 不限；一次同步算 1 次">
-            <input className="input" value={maxSyncs} onChange={(e) => setMaxSyncs(e.target.value)} />
+          <Field label="最大成功同步次数"
+            hint={permanent ? '不限' : '正整数；默认 20 次；一次同步算 1 次'}>
+            <input className="input" value={maxSyncs} disabled={permanent}
+              onChange={(e) => setMaxSyncs(e.target.value)} />
           </Field>
         </div>
+        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line px-3 py-2 text-[11.5px] leading-relaxed">
+          <input type="checkbox" className="mt-0.5" checked={permanent}
+            onChange={(e) => setPermanent(e.target.checked)} />
+          <span>
+            <b className="text-ink">永久 / 不限次</b>
+            <span className="text-muted">：勾选后提交时还要再确认一次；不勾选就必须填正数有效期与次数。</span>
+          </span>
+        </label>
+        {permanent && (
+          <div className="tone-warn tone-panel rounded-lg border px-3 py-2 text-[11px] leading-relaxed">
+            永久订阅会长期暴露节点凭据。需要长期保存但不想永久时，请取消勾选后填一个较长的正数天数与次数。
+          </div>
+        )}
         <div className="rounded-lg border border-line px-3 py-2 text-[11px] leading-relaxed text-muted">
           计数规则：一次「同步全部」记 1 次；只同步某个内核也记 1 次；
           同一次同步内部的多次下载只算 1 次；失败的请求不计次数。

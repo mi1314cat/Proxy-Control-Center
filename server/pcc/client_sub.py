@@ -11,6 +11,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 import uuid
 import urllib.error
@@ -18,7 +19,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-from . import egress, kernelcli, role
+from . import atrest, egress, kernelcli, role
 from .config import CONFIG
 
 SETTINGS_KEY = "client.subscription"
@@ -142,13 +143,58 @@ def _new_source_id() -> str:
     return "src_" + uuid.uuid4().hex[:8]
 
 
+def _read_settings_json(db, key: str):
+    """Read a settings JSON value, decrypting and migrating legacy plaintext."""
+    row = db.q1("SELECT value FROM settings WHERE key=?", (key,))
+    if not row or not row["value"]:
+        return None
+    raw = row["value"]
+    try:
+        obj, encrypted = atrest.decode_setting(key, raw)
+    except Exception as e:  # noqa: BLE001
+        # 不输出密文/密钥；损坏的数据按不可用处理，不覆盖原值。
+        sys.stderr.write(
+            f"[pcc] settings decode failed key={key}: {type(e).__name__}\n")
+        return None
+    if not encrypted:
+        # 旧明文：读取成功后立刻迁成密文；加密不可用（auto 降级）时留在原地。
+        try:
+            migrated = atrest.encode_setting(key, obj)
+            if atrest.is_encrypted(migrated):
+                db.execute("UPDATE settings SET value=? WHERE key=?",
+                           (migrated, key))
+        except Exception:  # noqa: BLE001 - 迁移失败不破坏读取
+            pass
+    return obj
+
+
+def _write_settings_json(db, key: str, obj) -> None:
+    payload = atrest.encode_setting(key, obj)
+    if db.q1("SELECT 1 FROM settings WHERE key=?", (key,)):
+        db.execute("UPDATE settings SET value=? WHERE key=?", (payload, key))
+    else:
+        db.insert("settings", {"key": key, "value": payload})
+
+
+def migrate_settings(db) -> None:
+    """Eagerly encrypt legacy plaintext subscription settings at startup.
+
+    Safe to call repeatedly; only touches the two subscription keys and never
+    clears a value it cannot decrypt.
+    """
+    for key in (SETTINGS_KEY, SOURCES_KEY):
+        try:
+            _read_settings_json(db, key)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def load_sources(db) -> list[Source]:
     """读多订阅；老版本的单条配置会自动迁移成第一个来源。"""
-    row = db.q1("SELECT value FROM settings WHERE key=?", (SOURCES_KEY,))
+    doc = _read_settings_json(db, SOURCES_KEY)
     out: list[Source] = []
-    if row and row["value"]:
+    if isinstance(doc, dict):
         try:
-            doc = json.loads(row["value"])
             for d in (doc.get("sources") or []):
                 out.append(Source(
                     id=d.get("id") or _new_source_id(),
@@ -167,7 +213,7 @@ def load_sources(db) -> list[Source]:
                     kernel_source_id=_id_map(d.get("kernel_source_id")),
                     kernel_baseline=_num_map(d.get("kernel_baseline")),
                 ))
-        except ValueError:
+        except Exception:  # noqa: BLE001
             pass
 
     if not out:
@@ -185,12 +231,8 @@ def load_sources(db) -> list[Source]:
 
 
 def save_sources(db, sources: list[Source]) -> None:
-    payload = json.dumps({"sources": [s.__dict__ for s in sources]},
-                         ensure_ascii=False)
-    if db.q1("SELECT 1 FROM settings WHERE key=?", (SOURCES_KEY,)):
-        db.execute("UPDATE settings SET value=? WHERE key=?", (payload, SOURCES_KEY))
-    else:
-        db.insert("settings", {"key": SOURCES_KEY, "value": payload})
+    _write_settings_json(db, SOURCES_KEY,
+                         {"sources": [s.__dict__ for s in sources]})
 
 
 def get_source(db, source_id: str) -> Source | None:
@@ -223,11 +265,10 @@ def remove_source(db, source_id: str) -> bool:
 
 # --------------------------------------------------------------------------- 持久化
 def load(db) -> SubConfig:
-    row = db.q1("SELECT value FROM settings WHERE key=?", (SETTINGS_KEY,))
     cfg = SubConfig()
-    if row and row["value"]:
+    d = _read_settings_json(db, SETTINGS_KEY)
+    if isinstance(d, dict):
         try:
-            d = json.loads(row["value"])
             cfg.url = d.get("url", "")
             cfg.token = d.get("token", "")
             cfg.label = d.get("label", "")
@@ -238,17 +279,13 @@ def load(db) -> SubConfig:
             cfg.pin_sha256 = d.get("pin_sha256", "") or ""
             cfg.insecure = bool(d.get("insecure") or False)
             cfg.via_proxy = d.get("via_proxy", "auto") or "auto"
-        except ValueError:
+        except Exception:  # noqa: BLE001
             pass
     return cfg
 
 
 def save(db, cfg: SubConfig) -> None:
-    payload = json.dumps(cfg.__dict__, ensure_ascii=False)
-    if db.q1("SELECT 1 FROM settings WHERE key=?", (SETTINGS_KEY,)):
-        db.execute("UPDATE settings SET value=? WHERE key=?", (payload, SETTINGS_KEY))
-    else:
-        db.insert("settings", {"key": SETTINGS_KEY, "value": payload})
+    _write_settings_json(db, SETTINGS_KEY, cfg.__dict__)
 
 
 def parse_url(url: str) -> tuple[str, str]:

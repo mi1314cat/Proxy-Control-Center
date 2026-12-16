@@ -592,7 +592,13 @@ def _endpoint_urls(ctx, req) -> tuple[str, str, str]:
         url = base + "/api/mcp" if mount and base.endswith(mount) else base + path
     else:
         host = (req.headers.get("host") or "").strip()
-        proto = (req.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+        proto = ""
+        try:
+            from .web import request_is_https
+            if request_is_https(req):
+                proto = "https"
+        except Exception:  # noqa: BLE001
+            proto = ""
         if host and not proto:
             try:
                 from .config import CONFIG
