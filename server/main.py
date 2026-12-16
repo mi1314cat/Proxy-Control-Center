@@ -176,12 +176,16 @@ def cmd_serve(args) -> int:
         return 3
 
     app = build_app(ctx)
-    # 升级迁移：把旧版明文保存的订阅设置就地加密（失败不影响启动/读取）。
+    # 升级迁移：把旧版明文保存的订阅设置就地加密。
+    # auto：失败只记录，不阻塞启动；required：必须 fail-closed（不带着明文启动）。
     try:
-        from pcc import client_sub
+        from pcc import atrest, client_sub
         client_sub.migrate_settings(ctx.db)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        if atrest._mode() == "required":
+            print(f"[pcc] settings-at-rest required migration failed: "
+                  f"{type(e).__name__}", file=sys.stderr, flush=True)
+            return 3
     start_reaper(ctx)
     start_runner(ctx)
     _maybe_autostart_landing(ctx)

@@ -543,7 +543,7 @@ class _Handler(BaseHTTPRequestHandler):
         req.query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         req.headers = headers
         req.peer = self.client_address[0] if self.client_address else ""
-        req.is_tls = isinstance(self.connection, ssl.SSLSocket)
+        req.is_tls = isinstance(getattr(self, "connection", None), ssl.SSLSocket)
         req.client_ip = self._client_ip()
         req.body = b""
         # ws 路由同样要剥掉挂载前缀：反代不剥前缀（方式 A）时，升级请求到达

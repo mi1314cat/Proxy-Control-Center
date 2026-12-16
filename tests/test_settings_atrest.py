@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -160,6 +161,24 @@ class AtRestTests(unittest.TestCase):
         from pcc import client_sub
         self.assertEqual(client_sub.load_sources(self.db), [])
         self.assertEqual(client_sub.load(self.db).url, "")
+
+    def test_required_settings_migration_blocks_server_start(self):
+        """required 下启动迁移失败必须返回 3，不能带着旧明文进入服务态。"""
+        import main as srv_main
+        from pcc import atrest, client_sub
+        args = types.SimpleNamespace(allow_no_admin=True, bind=None, port=None,
+                                     tls_cert=None, tls_key=None)
+        fake_ctx = types.SimpleNamespace(
+            auth=types.SimpleNamespace(user_count=lambda: 0), db=self.db)
+        self.CONFIG.settings_encryption = "required"
+        with mock.patch.object(srv_main, "build", return_value=fake_ctx), \
+                mock.patch.object(srv_main, "build_app", return_value=object()), \
+                mock.patch("pcc.tls_policy.resolve_server_tls",
+                           return_value=({}, [], [])), \
+                mock.patch.object(client_sub, "migrate_settings",
+                                  side_effect=atrest.AtRestError("no key")):
+            rc = srv_main.cmd_serve(args)
+        self.assertEqual(rc, 3)
 
 
 if __name__ == "__main__":
