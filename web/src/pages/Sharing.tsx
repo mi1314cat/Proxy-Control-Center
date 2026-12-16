@@ -16,6 +16,7 @@ import {
 import { AsyncButton } from '../components/AsyncButton'
 import { TaskDrawer } from '../components/ActionRunner'
 import { NodeShareDialog } from '../components/NodeShareDialog'
+import MihomoAllCard from '../components/MihomoAllCard'
 
 const UNKNOWN_PROVIDER = '__unknown__'
 const UNKNOWN_LABEL = '未知 / 历史'
@@ -203,6 +204,9 @@ export default function Sharing() {
         <MiniStat label="覆盖 provider" value={new Set(rows.map((r) => r.provider || '')).size} />
       </div>
 
+      {/* 四内核聚合 Mihomo 总配置：与统一订阅的 mihomo-all 同源，分享后在这里可管理 */}
+      <MihomoAllCard />
+
       <Card>
         <div className="flex flex-col gap-2 p-3 lg:flex-row lg:items-center">
           <div className="relative flex-1">
@@ -214,6 +218,7 @@ export default function Sharing() {
             <option value="">全部 provider</option>
             {kernelProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             <option value="hysteria2">Hysteria2</option>
+            <option value="mihomo-all">Mihomo 总配置（四内核合集）</option>
             <option value={UNKNOWN_PROVIDER}>{UNKNOWN_LABEL}</option>
           </select>
           <select className="input w-auto" value={fState} onChange={(e) => setFState(e.target.value)}>

@@ -14,6 +14,51 @@ from .util import ApiError, bad_request, conflict, forbidden, not_found
 from .web import Response, Request, json_response, sse_event
 
 
+def _gate_tunnel_attach_node(ctx: Ctx, host_id: str, project_id: str,
+                            params: dict) -> None:
+    """`tunnel.attach.node` 的 CDN 资格闸门。
+
+    这条动作用户可以绕过「创建后挂 Argo」直接从动作队列调用；如果节点是
+    Reality / 裸 TCP / UDP 之类过不了 CDN 的形态，必须在这里就拒掉，不能交给
+    argo 之后再报一个含糊错误。判据与创建节点表单、`POST /api/nodes/create`
+    完全同一份：`argo_attach.judge()`，只读 PCC 台账里的真实配置。
+    """
+    from . import argo_attach, nodename
+    node_name = str((params or {}).get("node") or "").strip()
+    attach_project = str((params or {}).get("project") or project_id).strip()
+    if not node_name:
+        return
+    rows = ctx.db.q(
+        "SELECT * FROM nodes WHERE host_id=? AND project_id=? AND role='server'",
+        (host_id, attach_project))
+    row = None
+    for raw in rows:
+        d = to_dict(raw)
+        names = {str(d.get(k) or "").strip() for k in ("name", "node_key")}
+        names.add(str(nodename.dispatch_name(d)[0] or "").strip())
+        names.add(str(nodename.strip_known_extension(str(d.get("node_key") or "")) or "").strip())
+        names.discard("")
+        if node_name in names:
+            row = d
+            break
+    if row is None:
+        # 台账里没有（刚建还没清点 / 手工 node）：没有真实 transport/security 可判，
+        # 不拿"未知"冒充"合格"；让 argo/kernel 自己再判一次。
+        return
+    verdict = argo_attach.judge(
+        attach_project, str(row.get("protocol") or ""),
+        transport=str(row.get("transport") or ""),
+        security=str(row.get("security") or ""))
+    if not verdict["eligible"]:
+        raise ApiError(
+            409, "argo_ineligible",
+            f"节点「{node_name}」不能挂到 Argo：{verdict['reason']}",
+            {"eligible": False, "reason": verdict["reason"],
+             "project": attach_project, "protocol": verdict.get("protocol"),
+             "transport": verdict.get("transport"),
+             "security": verdict.get("security")})
+
+
 def register(router, ctx: Ctx) -> None:
 
     # ------------------------------------------------------------------ dispatch
@@ -118,6 +163,10 @@ def register(router, ctx: Ctx) -> None:
 
 
         clean = action.validate_params(params)
+        # `tunnel.attach.node` 是另一个挂载写入口（不经过 /api/nodes/create）：
+        # 在入队前按 PCC 台账里的真实配置判一次 CDN 资格，不合格直接 409，0 任务。
+        if action_id == "tunnel.attach.node":
+            _gate_tunnel_attach_node(ctx, host_id, project_id, clean)
         # bool 参数校验后是字符串 "0"/"1"，bool("0") 为真 —— 必须显式判断
         is_dry = str(clean.get("dry_run", "0")).strip().lower() in ("1", "true", "yes", "on")
 

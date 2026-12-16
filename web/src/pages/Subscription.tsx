@@ -10,12 +10,13 @@ import { Badge, Card, CardHeader, CopyButton, EmptyState, Field, Help, IconActio
 import { AsyncButton } from '../components/AsyncButton'
 import { SubscriptionSkeleton } from '../components/Skeleton'
 import ClientSubPanel from './ClientSubPanel'
+import MihomoAllCard from '../components/MihomoAllCard'
 
 /** 通道显示名：四内核沿用 KERNEL_LABEL，聚合通道单独给一个名字。
  *  聚合**不是内核**（没有安装目录/服务单元），所以不写进 coreCards 的 KERNEL_NAMES。 */
 const CHANNEL_LABEL: Record<string, string> = {
   ...KERNEL_LABEL,
-  [MIHOMO_ALL]: 'Mihomo 聚合（四核合一）',
+  [MIHOMO_ALL]: 'Mihomo 总配置（四内核合集）',
 }
 
 const STATE_LABEL: Record<string, string> = {
@@ -122,6 +123,9 @@ export default function Subscription() {
       {err && (
         <div className="tone-danger tone-panel rounded-lg border px-3 py-2 text-[12px]">{err}</div>
       )}
+
+      {/* 四内核 Mihomo 总配置：显眼卡片 + 带 TTL/次数的分享，不用再猜 mihomo-all */}
+      <MihomoAllCard channels={channels} />
 
       {/* 通道状态 */}
       <Card>

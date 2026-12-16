@@ -524,6 +524,94 @@ class ApiBase(unittest.TestCase):
         return getattr(resp, "status", 200), resp.body
 
 
+class ArgoEligibilityEndpointTests(ApiBase):
+    """`POST /api/node-schema/argo-eligibility`：只读资格检查，复用同一份 judge/expected。"""
+
+    def test_cdn_preset_is_eligible_even_when_argo_is_not_installed(self):
+        # 单纯资格与 Argo 是否安装无关：没装 Argo 也应返回 eligible=true，
+        # 由表单再决定是否显示/灰掉开关。
+        status, body = self.call(
+            {"project": "xray", "proto": "vless", "params": {"preset": "4"}},
+            path="/api/node-schema/argo-eligibility")
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["eligible"], body)
+        self.assertEqual(body["reason"], "")
+        self.assertEqual(body["transport"], "xhttp")
+        self.assertEqual(body["security"], "tls")
+        self.assertFalse(self.kernel_created(), "只读检查不能建节点")
+
+    def test_reality_preset_is_ineligible_with_human_reason(self):
+        status, body = self.call(
+            {"project": "xray", "proto": "vless", "params": {"preset": "6"}},
+            path="/api/node-schema/argo-eligibility")
+        self.assertEqual(status, 200, body)
+        self.assertFalse(body["eligible"])
+        self.assertIn("Reality", body["reason"])
+        self.assertFalse(self.kernel_created())
+
+    def test_bare_tcp_preset_is_ineligible(self):
+        status, body = self.call(
+            {"project": "xray", "proto": "vless", "params": {"preset": "1"}},
+            path="/api/node-schema/argo-eligibility")
+        self.assertEqual(status, 200, body)
+        self.assertFalse(body["eligible"])
+        self.assertIn("裸 TCP", body["reason"])
+        self.assertFalse(self.kernel_created())
+
+    def test_unsupported_schema_is_not_eligible(self):
+        self.schema = {"kernel": "xray", "proto": "vless",
+                       "protocols": ["vless"], "fields": [], "presets": []}
+        node_schema.invalidate()
+        status, body = self.call(
+            {"project": "xray", "proto": "vless", "params": {}},
+            path="/api/node-schema/argo-eligibility")
+        self.assertEqual(status, 200, body)
+        self.assertFalse(body["eligible"])
+        self.assertTrue(body["reason"])
+        self.assertFalse(body["schema_supported"])
+
+
+class TunnelAttachActionGateTests(unittest.TestCase):
+    """`tunnel.attach.node` 的写入口也必须按真实节点判 CDN 资格。"""
+
+    class _DB:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def q(self, sql, args=()):
+            if "FROM nodes" not in sql:
+                return []
+            return [r for r in self.rows
+                    if r.get("project_id") == args[1] and r.get("role") == "server"]
+
+    def _gate(self, rows, node="n1", project="xray"):
+        from pcc import api_tasks
+        ctx = type("Ctx", (), {"db": self._DB(rows)})()
+        api_tasks._gate_tunnel_attach_node(
+            ctx, "h1", "argo",
+            {"node": node, "project": project, "name": "default"})
+
+    def test_reality_node_is_rejected_with_clear_error(self):
+        from pcc.util import ApiError
+        rows = [{"project_id": "xray", "role": "server", "node_key": "n1.json",
+                 "name": "n1", "protocol": "vless", "transport": "xhttp",
+                 "security": "reality"}]
+        with self.assertRaises(ApiError) as cm:
+            self._gate(rows)
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(cm.exception.code, "argo_ineligible")
+        self.assertIn("Reality", str(cm.exception))
+
+    def test_cdn_node_is_allowed(self):
+        rows = [{"project_id": "xray", "role": "server", "node_key": "n1.json",
+                 "name": "n1", "protocol": "vless", "transport": "xhttp",
+                 "security": "tls"}]
+        self._gate(rows)  # 不抛就是合格
+
+    def test_node_missing_from_ledger_is_left_to_argo(self):
+        self._gate([], node="not-in-db")
+
+
 class CreateWithArgoTests(ApiBase):
     # ---- 合格 + 真调用：argv 与回执都要对 ---------------------------------
     def test_attach_is_called_with_documented_argv(self):

@@ -836,6 +836,22 @@ def _collect_mihomo_all() -> dict:
         if hit is not None and hit[0] == fp:
             return copy.deepcopy(hit[1])
     res = _build_mihomo_all(files_by_kernel)
+    # 最近一次真正用到的产物文件时间：给 Web 显示「来源内核 / 最近更新」。
+    # 不用 time.time()（那是本次读取时间，看不出产物是否真的更新过）。
+    if res.get("available"):
+        used_labels = set(res.get("files") or [])
+        mtimes: list[float] = []
+        for kernel in AGG_SOURCES:
+            for path in files_by_kernel.get(kernel) or []:
+                if _agg_label(kernel, path) not in used_labels:
+                    continue
+                try:
+                    mtimes.append(os.stat(path).st_mtime)
+                except OSError:
+                    continue
+        res["updated_at"] = max(mtimes) if mtimes else 0
+    else:
+        res["updated_at"] = 0
     with _cache_lock:
         _cache[key] = (fp, copy.deepcopy(res))
     return res
@@ -922,5 +938,12 @@ def dump_status() -> dict:
                   "reason": c.get("reason", ""),
                   "skipped_count": int(c.get("skipped_count", 0) or 0),
                   "skipped": c.get("skipped") or [],
+                  "total": c.get("total"),
+                  "sources": list(c.get("sources") or []),
+                  "generated_at": c.get("generated_at"),
+                  "updated_at": c.get("updated_at"),
                   "client_import": c.get("client_import") or client_import_info(k)}
+        if k == AGG_KERNEL:
+            used = [str(x) for x in (c.get("sources") or [])]
+            out[k]["missing_kernels"] = [x for x in AGG_SOURCES if x not in used]
     return out

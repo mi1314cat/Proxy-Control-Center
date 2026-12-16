@@ -232,6 +232,45 @@ def register(router, ctx: Ctx) -> None:
         refresh = (req.q("refresh") or "").lower() in ("1", "true", "yes")
         return node_schema.get(project, proto, refresh=refresh)
 
+    @router.post("/api/node-schema/argo-eligibility")
+    def node_schema_argo_eligibility(req: Request):
+        """只读：当前协议 + 表单参数能不能挂到 Argo（不建节点、不调 Argo）。
+
+        `NodeSchemaForm` 在协议 / 预置 / 传输 / 安全层 / ENC / 回落变化时调用，
+        只按 eligible 决定是否显示「创建后挂到 Argo 隧道」。判据完全复用
+        `argo_attach.expected()`（内核字段表 + 预置）与 `argo_attach.judge()`
+        （唯一的 CDN 白名单），PCC 前端不复制任何白名单/默认值。
+        """
+        body = req.json({}) or {}
+        if not isinstance(body, dict):
+            raise bad_request("请求体必须是 JSON 对象")
+        project = str(body.get("project") or "").strip()
+        proto = str(body.get("proto") or "").strip()
+        params = body.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise bad_request("params 必须是 JSON 对象")
+        doc = node_schema.get(project, proto)
+        if not doc.get("supported"):
+            reason = str(doc.get("reason") or "").strip() or (
+                "内核没有给出这个协议的字段表，判断不了能不能挂 Argo")
+            return {"eligible": False, "reason": reason,
+                    "project": project, "protocol": proto,
+                    "transport": "", "security": "", "enc": False,
+                    "fallbacks": False, "schema_supported": False}
+        try:
+            expected = argo_attach.expected(doc, params)
+            verdict = argo_attach.judge(project, proto, **expected)
+        except Exception as e:  # noqa: BLE001 —— 只读检查失败也不让表单崩
+            return {"eligible": False,
+                    "reason": f"判断 Argo 资格时出错（{type(e).__name__}）：{e}",
+                    "project": project, "protocol": proto,
+                    "transport": "", "security": "", "enc": False,
+                    "fallbacks": False, "schema_supported": True}
+        verdict["schema_supported"] = True
+        return verdict
+
     @router.post("/api/nodes/create", auth="admin")
     def node_create_with_params(req: Request):
         """按内核字段表建一个节点（admin；写审计；同主机同时只允许 1 个任务）。

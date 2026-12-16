@@ -1,0 +1,1 @@
+function s(e,i){const t=String(e||"").trim();if(!t)return"";if(/^https?:\/\//.test(t))return t;const o=typeof window<"u"?window.location:null;if(!o)return t;const n=String(i??"").trim(),r=t.startsWith("/")?t:`/${t}`;return n?`${o.protocol}//${o.hostname}:${n}${r}`:`${o.protocol}//${o.hostname}${r}`}export{s as a};

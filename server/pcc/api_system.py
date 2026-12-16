@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from . import actions as actions_mod, builtins as bi, categories, activity, lan, node_client, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, util
+from . import actions as actions_mod, builtins as bi, categories, activity, lan, node_client, node_shares, nodename, oplog, prefs as prefs_mod, readers, role as role_mod, sub_content, util
 from .config import CONFIG
 from .context import Ctx
 from .db import to_dict
@@ -487,6 +487,207 @@ def register(router, ctx: Ctx) -> None:
         return {"ok": True, "node": node_name, "project": project,
                 "ttl_hours": ttl_hours, "max_uses": max_uses, "shares": shares,
                 "share_port": share_port}
+
+    @router.post("/api/node-shares", auth="admin")
+    def create_node_shares(req: Request):
+        """多节点 / 全部节点分享：一条**聚合**链接（不是每个节点一条）。
+
+        请求（`all:true` 或 `node_ids` 二选一）::
+
+            {"project": "xray", "all": true,
+             "formats": ["native", "mihomo"], "ttl_hours": 24, "max_uses": 1}
+
+            {"project": "xray", "node_ids": ["n1", "n2"], ...}
+
+        内容来自 `sub_content` 已经读到的内核产物（xray URI 列表 / mihomo YAML /
+        sing-box outbounds JSON），本接口只按选择过滤后调既有 `share.create`。
+        已发布的 `/api/nodes/{id}/shares` 单节点语义保持不变；这里只是新增聚合入口。
+        TTL / 次数同样必须 > 0；审计不写 token / URL / 内容。
+        """
+        _require_capability("share.manage")
+        body = req.json({}) or {}
+        if not isinstance(body, dict):
+            raise bad_request("请求体必须是 JSON 对象")
+        project = str(body.get("project") or "").strip()
+        if project not in node_shares.KERNELS:
+            raise bad_request("project 只能是 " + " / ".join(node_shares.KERNELS))
+        ttl_hours = _share_positive_int(body, "ttl_hours", 24, "有效期（ttl_hours）")
+        max_uses = _share_positive_int(body, "max_uses", 1, "最大使用次数（max_uses）")
+        raw_formats = body.get("formats")
+        if raw_formats is None:
+            formats = list(_NODE_SHARE_FORMATS)
+        else:
+            if not isinstance(raw_formats, list) or not raw_formats:
+                raise bad_request("formats 至少选择一个格式（native / mihomo）")
+            formats = []
+            for raw in raw_formats:
+                fmt = str(raw or "").strip()
+                if fmt not in _NODE_SHARE_FORMATS:
+                    raise bad_request("formats 只支持 native / mihomo")
+                if fmt not in formats:
+                    formats.append(fmt)
+
+        all_scope = bool(body.get("all"))
+        ids: list[str] = []
+        if all_scope:
+            rows = ctx.db.q(
+                "SELECT * FROM nodes WHERE project_id=? AND role='server' "
+                "ORDER BY created_at, id", (project,))
+            if not rows:
+                raise bad_request("当前内核没有节点，不能用「全部节点」分享")
+            scope = "all"
+        else:
+            raw_ids = body.get("node_ids")
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise bad_request("请求必须带 all:true 或 node_ids（至少一个节点）")
+            for raw in raw_ids:
+                node_id = str(raw or "").strip()
+                if node_id and node_id not in ids:
+                    ids.append(node_id)
+            if not ids:
+                raise bad_request("node_ids 至少选一个节点")
+            placeholders = ",".join("?" for _ in ids)
+            rows = ctx.db.q(
+                "SELECT * FROM nodes WHERE project_id=? AND role='server' "
+                f"AND id IN ({placeholders})", (project, *ids))
+            found = {str(to_dict(row).get("id")): to_dict(row) for row in rows}
+            missing = [node_id for node_id in ids if node_id not in found]
+            if missing:
+                raise bad_request(
+                    "节点不存在或不属于当前内核：" + "、".join(missing))
+            rows = [found[node_id] for node_id in ids]
+            scope = "node"
+
+        nodes = [to_dict(row) for row in rows]
+        try:
+            artifacts = node_shares.build_aggregate(
+                project, nodes, all_scope, formats)
+        except node_shares.ContentUnavailable as e:
+            raise ApiError(409, "share_content_unavailable", str(e)) from None
+
+        label = (f"全部 {len(nodes)} 个节点" if scope == "all"
+                 else f"已选 {len(nodes)} 个节点")
+        shares: list[dict] = []
+        for artifact in artifacts:
+            fmt = str(artifact.get("format") or "")
+            fmt_label = str(artifact.get("label") or fmt)
+            meta = {"node": label, "project": project, "format": fmt,
+                    "kernel": project,
+                    "scope": "all-nodes" if scope == "all" else "selected-nodes"}
+            try:
+                res = bi.BUILTINS["share.create"]({
+                    "provider": project,
+                    "type": "node",
+                    "content": str(artifact.get("content") or ""),
+                    "content_type": str(artifact.get("content_type") or ""),
+                    "ttl": ttl_hours,
+                    "max_uses": max_uses,
+                    "meta": meta,
+                }, _noop, _noop)
+            except Exception as e:  # noqa: BLE001 —— 如实报错，不假装成功
+                raise ApiError(502, "share_create_failed",
+                               f"分享服务创建「{fmt_label}」失败：{e}") from None
+            token = str((res or {}).get("token") or "")
+            url = str((res or {}).get("url") or "")
+            if not token or not url:
+                raise ApiError(502, "share_create_failed",
+                               f"分享服务创建「{fmt_label}」后没有返回 token/链接")
+            payload = (res or {}).get("response")
+            payload = payload if isinstance(payload, dict) else {}
+            item = {"format": fmt, "label": fmt_label, "url": url}
+            if payload.get("expires_at") is not None:
+                item["expires_at"] = payload.get("expires_at")
+            if payload.get("max_uses") is not None:
+                item["max_uses"] = payload.get("max_uses")
+            shares.append(item)
+
+        share_port = ""
+        try:
+            share_port = str(bi._share_env().get("port") or "")
+        except Exception:  # noqa: BLE001
+            share_port = ""
+        ctx.db.audit(req.ctx["user"]["username"], "node.share_create",
+                     target=f"{project}/{'all' if all_scope else 'selected'}",
+                     ip=req.client_ip,
+                     detail={"project": project, "scope": scope,
+                             "node_count": len(nodes), "ttl_hours": ttl_hours,
+                             "max_uses": max_uses,
+                             "formats": [s["format"] for s in shares], "ok": True})
+        return {"ok": True, "project": project, "scope": scope, "node": label,
+                "node_count": len(nodes), "ttl_hours": ttl_hours,
+                "max_uses": max_uses, "shares": shares,
+                "share_port": share_port}
+
+    @router.post("/api/sub-content/shares", auth="admin")
+    def create_content_share(req: Request):
+        """把一个订阅通道（界面用 `mihomo-all`）的完整内容生成带 TTL/次数的分享。
+
+        内容直接来自 `sub_content.content_for(channel)`；
+        「Mihomo 总配置（四内核合集）」这条就是订阅里同一个 `mihomo-all` 通道。
+        不可用 / 解析失败原样 409；审计不写 token / URL / 内容。
+        """
+        _require_capability("share.manage")
+        body = req.json({}) or {}
+        if not isinstance(body, dict):
+            raise bad_request("请求体必须是 JSON 对象")
+        channel = str(body.get("channel") or "").strip()
+        if channel not in sub_content.CHANNELS:
+            raise bad_request(
+                "channel 只能是 " + " / ".join(sub_content.CHANNELS))
+        ttl_hours = _share_positive_int(body, "ttl_hours", 24, "有效期（ttl_hours）")
+        max_uses = _share_positive_int(body, "max_uses", 1, "最大使用次数（max_uses）")
+        try:
+            artifact = node_shares.build_channel(channel)
+        except node_shares.ContentUnavailable as e:
+            raise ApiError(409, "share_content_unavailable", str(e)) from None
+
+        label = str(artifact.get("label") or channel)
+        meta = {"node": label, "project": channel, "format": channel,
+                "kernel": channel, "scope": "channel"}
+        try:
+            res = bi.BUILTINS["share.create"]({
+                "provider": channel,
+                "type": "node",
+                "content": str(artifact.get("content") or ""),
+                "content_type": str(artifact.get("content_type") or ""),
+                "ttl": ttl_hours,
+                "max_uses": max_uses,
+                "meta": meta,
+            }, _noop, _noop)
+        except Exception as e:  # noqa: BLE001
+            raise ApiError(502, "share_create_failed",
+                           f"分享服务创建「{label}」失败：{e}") from None
+        token = str((res or {}).get("token") or "")
+        url = str((res or {}).get("url") or "")
+        if not token or not url:
+            raise ApiError(502, "share_create_failed",
+                           f"分享服务创建「{label}」后没有返回 token/链接")
+        payload = (res or {}).get("response")
+        payload = payload if isinstance(payload, dict) else {}
+        item = {"format": channel, "label": label, "url": url}
+        if payload.get("expires_at") is not None:
+            item["expires_at"] = payload.get("expires_at")
+        if payload.get("max_uses") is not None:
+            item["max_uses"] = payload.get("max_uses")
+        share_port = ""
+        try:
+            share_port = str(bi._share_env().get("port") or "")
+        except Exception:  # noqa: BLE001
+            share_port = ""
+        ctx.db.audit(req.ctx["user"]["username"], "content.share_create",
+                     target=channel, ip=req.client_ip,
+                     detail={"channel": channel,
+                             "content_format": artifact.get("content_format"),
+                             "count": artifact.get("count"),
+                             "ttl_hours": ttl_hours, "max_uses": max_uses,
+                             "formats": [channel], "ok": True})
+        return {"ok": True, "channel": channel, "label": label, "format": channel,
+                "content_format": artifact.get("content_format"),
+                "count": artifact.get("count"),
+                "sources": artifact.get("sources") or [],
+                "updated_at": artifact.get("updated_at"),
+                "ttl_hours": ttl_hours, "max_uses": max_uses,
+                "shares": [item], "share_port": share_port}
 
     @router.patch("/api/nodes/{node_id}")
     def patch_node(req: Request, node_id: str):

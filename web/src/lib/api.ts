@@ -206,11 +206,16 @@ export interface NodeShareLink {
 /** `POST /api/nodes/{id}/shares` 的回执（时间/次数 > 0，不提供永久/不限）。 */
 export interface NodeShareResult {
   ok: boolean
+  /** 单节点分享 = 节点名；聚合分享 = 面向用户的范围说明（全部/已选 N 个节点） */
   node: string
   project: string
   ttl_hours: number
   max_uses: number
   shares: NodeShareLink[]
+  /** 聚合分享才有：`all` = 当前内核全部节点；`node` = 选中的节点。
+   *  旧单节点接口不返回这两个字段（界面按 `result.node` 兼容显示）。 */
+  scope?: 'all' | 'node'
+  node_count?: number
   /** Share-Service 的实际端口（链接要拼在它上面） */
   share_port?: string
 }
@@ -471,6 +476,14 @@ export interface ChannelStatus {
   skipped_count?: number
   /** 节点总数（导出的 + skipped） */
   total?: number
+  /** 来源：普通通道是产物文件名；`mihomo-all` 是实际参与聚合的内核 id */
+  sources?: string[]
+  /** 聚合通道缺哪些内核（UI 必须如实展示，不假成功） */
+  missing_kernels?: string[]
+  /** 本次读取/聚合时间（unix 秒） */
+  generated_at?: number | null
+  /** 产物文件最近一次修改时间（聚合通道用；没有就退回 generated_at） */
+  updated_at?: number | null
   client_import?: ChannelClientImport
 }
 

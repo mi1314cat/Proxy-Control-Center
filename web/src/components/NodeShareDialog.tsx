@@ -33,11 +33,15 @@ export interface NodeShareDialogProps {
   label?: string
 }
 
-/** 单节点分享：只问「节点 / 有效期 / 次数 / 本内核格式 + Mihomo 格式」。
+/** 单节点 / 多节点 / 全部节点分享：问「节点（可多选/全选）/ 有效期 / 次数 /
+ *  本内核格式 + Mihomo 格式」。
  *
- *  内容与格式都来自 `node_client.build()`（经 `/api/nodes/{id}/client-config`），
- *  PCC 不手拼、不拿别的格式顶替；没有产物的格式不会出现在这里。
- *  有效期/次数只给正整数，不提供「永久 / 不限」（与 HY2 同一安全口径）。
+ *  * 单节点仍走已发布的 `POST /api/nodes/{id}/shares`（语义不变）；
+ *  * 多节点 / 全部节点走 `POST /api/node-shares`，生成**一条聚合分享**
+ *    （xray=URI 列表、mihomo=YAML、sing-box=outbounds JSON），内容由后端从
+ *    `sub_content` 的真实聚合产物里过滤，不在前端手拼；
+ *  * 格式可用性来自每个选中节点自己的 `/client-config` 并集；没有产物的格式不出现。
+ *  * 有效期/次数只给正整数，不提供「永久 / 不限」（与 HY2 同一安全口径）。
  */
 export function NodeShareDialog({ open, onClose, project, node, label }:
   NodeShareDialogProps) {
@@ -45,8 +49,13 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
   const [nodes, setNodes] = useState<NodeRow[]>([])
   const [nodesLoading, setNodesLoading] = useState(false)
   const [nodesError, setNodesError] = useState('')
-  const [nodeId, setNodeId] = useState('')
-  const [clientCfg, setClientCfg] = useState<NodeClientConfig | null>(null)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [avail, setAvail] = useState<{
+    hasNative: boolean
+    hasMihomo: boolean
+    nativeLabel: string
+    reason: string
+  }>({ hasNative: false, hasMihomo: false, nativeLabel: '本内核格式', reason: '' })
   const [formatsLoading, setFormatsLoading] = useState(false)
   const [ttl, setTtl] = useState(24)
   const [maxUses, setMaxUses] = useState(1)
@@ -55,10 +64,11 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState<NodeShareResult | null>(null)
-  const nodeReq = useRef(0)
   const fmtReq = useRef(0)
 
-  // 打开 / 换项目：重读当前内核的服务端节点，并按传入的 node 预选
+  // 打开 / 换项目：重读当前内核的服务端节点，并按传入的 node 预选。
+  // 没传 node（从「分享」页通用入口进来）默认**全选当前内核**——用户要的
+  // 就是「全选 / 全部节点」，不再默认只给第一个。
   useEffect(() => {
     if (!open || !project) return
     let alive = true
@@ -71,90 +81,122 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
         const list = r.nodes ?? []
         setNodes(list)
         const want = String(node || '').trim()
-        const hit = want
-          ? (list.find((n) => n.id === want)
+        if (want) {
+          const hit = list.find((n) => n.id === want)
             ?? list.find((n) => (n.name || '') === want)
-            ?? list.find((n) => (n.node_key || '') === want))
-          : null
-        setNodeId((prev) => hit?.id
-          ?? (want ? '' : (list.some((n) => n.id === prev) ? prev : (list[0]?.id || ''))))
+            ?? list.find((n) => (n.node_key || '') === want)
+          setSelectedIds(hit ? [hit.id] : [])
+        } else {
+          setSelectedIds(list.map((n) => n.id))
+        }
       })
       .catch((e) => {
         if (!alive) return
         setNodes([])
-        setNodeId('')
+        setSelectedIds([])
         setNodesError(e instanceof Error ? e.message : String(e))
       })
       .finally(() => { if (alive) setNodesLoading(false) })
     return () => { alive = false }
   }, [open, project, node])
 
-  // 打开 / 换节点：清掉上一次的结果与错误
+  // 选择变了：清掉上一次的结果与错误
   useEffect(() => {
     if (!open) return
     setResult(null)
     setError('')
-  }, [open, nodeId])
+  }, [open, selectedIds])
 
-  // 节点变了：读这个节点自己的产物 → 决定哪两种格式真的存在
+  // 选中的节点变了：逐个读它们自己的产物，取并集决定哪两种格式真的存在。
+  // 单节点走 `/api/nodes/{id}/client-config`；多节点/全部节点只是把这些产物
+  // 的「有没有 native / mihomo」并起来（内容仍由后端聚合接口从 sub_content 读取）。
   useEffect(() => {
     const seq = fmtReq.current + 1
     fmtReq.current = seq
-    setClientCfg(null)
     setResult(null)
     setError('')
-    if (!open || !nodeId) {
+    if (!open || !selectedIds.length) {
       setFormatsLoading(false)
+      setAvail({ hasNative: false, hasMihomo: false,
+        nativeLabel: '本内核格式', reason: '' })
       return
     }
     setFormatsLoading(true)
-    api.get<NodeClientConfig>(`/api/nodes/${encodeURIComponent(nodeId)}/client-config`)
-      .then((cfg) => {
+    Promise.all(selectedIds.map((id) =>
+      api.get<NodeClientConfig>(`/api/nodes/${encodeURIComponent(id)}/client-config`)
+        .then((cfg) => cfg)
+        .catch((e) => ({
+          ok: false, reason: e instanceof Error ? e.message : String(e),
+        } as NodeClientConfig))))
+      .then((cfgs) => {
         if (seq !== fmtReq.current) return
-        setClientCfg(cfg)
-      })
-      .catch((e) => {
-        if (seq !== fmtReq.current) return
-        setClientCfg({ ok: false, reason: e instanceof Error ? e.message : String(e) })
+        let hasNative = false
+        let hasMihomo = false
+        let nativeLabel = '本内核格式'
+        const reasons: string[] = []
+        for (const cfg of cfgs) {
+          if (cfg.ok) {
+            const list = visibleFormats(project, cfg.formats)
+            const native = list.find((f) => formatRole(project, f) === 'native')
+            if (native) {
+              hasNative = true
+              nativeLabel = formatDisplayLabel(project, native)
+            }
+            if (list.some((f) => formatRole(project, f) === 'mihomo')) {
+              hasMihomo = true
+            }
+          } else if (cfg.reason) {
+            reasons.push(cfg.reason)
+          }
+        }
+        setAvail({
+          hasNative, hasMihomo, nativeLabel,
+          reason: hasNative || hasMihomo
+            ? '' : (reasons[0] || '所选节点暂时没有可分享的产物'),
+        })
       })
       .finally(() => { if (seq === fmtReq.current) setFormatsLoading(false) })
-  }, [open, nodeId])
-
-  const available = useMemo(() => {
-    const list = visibleFormats(project, clientCfg?.formats)
-    const hasNative = list.some((f) => formatRole(project, f) === 'native')
-    const hasMihomo = list.some((f) => formatRole(project, f) === 'mihomo')
-    return { hasNative, hasMihomo, list }
-  }, [project, clientCfg])
+  }, [open, project, selectedIds])
 
   // 格式可用性变化后，默认勾上存在的两种；不存在的强制取消
   useEffect(() => {
     if (!open) return
-    setWantNative(available.hasNative)
-    setWantMihomo(available.hasMihomo)
-  }, [open, available.hasNative, available.hasMihomo])
+    setWantNative(avail.hasNative)
+    setWantMihomo(avail.hasMihomo)
+  }, [open, avail.hasNative, avail.hasMihomo])
 
-  const nativeLabel = useMemo(() => {
-    const f = available.list.find((x) => formatRole(project, x) === 'native')
-    return f ? formatDisplayLabel(project, f) : '本内核格式'
-  }, [available, project])
+  const nativeLabel = avail.nativeLabel || '本内核格式'
 
   const chosenFormats = useMemo(() => {
     const out: ('native' | 'mihomo')[] = []
-    if (wantNative && available.hasNative) out.push('native')
-    if (wantMihomo && available.hasMihomo) out.push('mihomo')
+    if (wantNative && avail.hasNative) out.push('native')
+    if (wantMihomo && avail.hasMihomo) out.push('mihomo')
     return out
-  }, [wantNative, wantMihomo, available])
+  }, [wantNative, wantMihomo, avail])
+
+  const nodeId = selectedIds.length === 1 ? selectedIds[0] : ''
+  const allSelected = nodes.length > 0 && selectedIds.length === nodes.length
 
   const submit = async () => {
-    if (!nodeId || !chosenFormats.length || busy) return
+    if (!selectedIds.length || !chosenFormats.length || busy) return
     setBusy(true)
     setError('')
     setResult(null)
     try {
-      const res = await api.post<NodeShareResult>(
-        `/api/nodes/${encodeURIComponent(nodeId)}/shares`,
-        { ttl_hours: ttl, max_uses: maxUses, formats: chosenFormats })
+      let res: NodeShareResult
+      if (allSelected || selectedIds.length > 1) {
+        // 多节点 / 全部节点：一条聚合分享，内容由后端从 sub_content 过滤/聚合，
+        // 不是每个节点发一条链接。全选走 all:true，子集走 node_ids。
+        res = await api.post<NodeShareResult>('/api/node-shares', {
+          project,
+          ...(allSelected ? { all: true } : { node_ids: selectedIds }),
+          ttl_hours: ttl, max_uses: maxUses, formats: chosenFormats,
+        })
+      } else {
+        res = await api.post<NodeShareResult>(
+          `/api/nodes/${encodeURIComponent(nodeId)}/shares`,
+          { ttl_hours: ttl, max_uses: maxUses, formats: chosenFormats })
+      }
       setResult(res)
       push('ok', `已生成 ${res.shares?.length ?? 0} 条分享链接`)
     } catch (e) {
@@ -164,12 +206,16 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
     }
   }
 
-  const selected = nodes.find((n) => n.id === nodeId)
+  const selected = nodes.filter((n) => selectedIds.includes(n.id))
+  const titleSuffix = label
+    || (selected.length === 1 ? selected[0].name : undefined)
+    || (selected.length > 1 ? (allSelected
+      ? `全部 ${nodes.length} 个节点` : `已选 ${selected.length} 个节点`) : '')
   const title = (
     <span className="flex items-center gap-2">
       <Share2 size={14} /> 分享节点
-      {label || selected?.name
-        ? <span className="text-[11.5px] font-normal text-muted">· {label || selected?.name}</span>
+      {titleSuffix
+        ? <span className="text-[11.5px] font-normal text-muted">· {titleSuffix}</span>
         : null}
     </span>
   )
@@ -179,24 +225,53 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
       footer={<>
         <button className="btn-outline btn-sm" onClick={onClose}>关闭</button>
         <button className="btn-primary btn-sm" onClick={() => void submit()}
-          disabled={busy || !nodeId || !chosenFormats.length}>
+          disabled={busy || !selectedIds.length || !chosenFormats.length}>
           {busy ? <Spinner /> : <Link2 size={13} />} 生成分享
         </button>
       </>}>
       <div className="space-y-3" data-node-share-dialog>
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="节点" hint="当前所选内核里的服务端节点；默认预选你点进来的那一个">
-            <select className="input" value={nodeId} data-share-node
-              onChange={(e) => setNodeId(e.target.value)} disabled={nodesLoading}>
-              {nodes.length === 0 && (
-                <option value="">{nodesLoading ? '正在读节点…' : '当前内核没有节点'}</option>
-              )}
-              {nodes.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {(n.name || n.node_key)} · {n.protocol || '—'} · {n.port ?? '—'}
-                </option>
-              ))}
-            </select>
+          <Field label="节点" hint="勾选要一起分享的节点；全选生成一条聚合链接，不是每个节点一条">
+            <div className="space-y-1.5">
+              <label className="flex cursor-pointer items-center gap-2 text-[12px]">
+                <input type="checkbox" checked={allSelected}
+                  data-share-all
+                  disabled={nodesLoading || nodes.length === 0}
+                  onChange={(e) => setSelectedIds(e.target.checked
+                    ? nodes.map((n) => n.id) : [])} />
+                <span>
+                  全选当前内核（{nodes.length} 个节点）
+                  {selectedIds.length > 0 && (
+                    <span className="ml-1 text-[10.5px] text-faint">
+                      已选 {selectedIds.length} 个
+                    </span>
+                  )}
+                </span>
+              </label>
+              <div className="max-h-40 space-y-1 overflow-y-auto rounded-md border border-line px-2 py-1.5 scroll-thin"
+                data-share-node>
+                {nodesLoading && (
+                  <div className="flex items-center gap-1.5 text-[11.5px] text-muted">
+                    <Spinner /> 正在读节点…
+                  </div>
+                )}
+                {!nodesLoading && nodes.length === 0 && (
+                  <div className="text-[11.5px] text-muted">当前内核没有节点</div>
+                )}
+                {nodes.map((n) => (
+                  <label key={n.id} className="flex cursor-pointer items-center gap-2 text-[11.5px]">
+                    <input type="checkbox" data-share-node-id={n.id}
+                      checked={selectedIds.includes(n.id)}
+                      onChange={(e) => setSelectedIds((prev) => e.target.checked
+                        ? (prev.includes(n.id) ? prev : [...prev, n.id])
+                        : prev.filter((id) => id !== n.id))} />
+                    <span className="truncate">
+                      {(n.name || n.node_key)} · {n.protocol || '—'} · {n.port ?? '—'}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
           </Field>
           <div className="grid grid-cols-2 gap-2">
             <Field label="有效期">
@@ -217,34 +292,37 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
         <div className="rounded-lg border border-line px-3 py-2.5">
           <div className="text-[11.5px] font-medium text-muted">格式（只显示有产物的）</div>
           {formatsLoading ? (
-            <div className="mt-2 flex items-center gap-2 text-[11.5px] text-muted"><Spinner /> 正在读这个节点的产物…</div>
+            <div className="mt-2 flex items-center gap-2 text-[11.5px] text-muted"><Spinner /> 正在读所选节点的产物…</div>
           ) : nodesError ? (
             <div className="mt-2 text-[11.5px] leading-relaxed tone-danger tone-panel rounded-md border px-2.5 py-2">
               读节点失败：{nodesError}
             </div>
-          ) : clientCfg && !clientCfg.ok ? (
+          ) : avail.reason && !avail.hasNative && !avail.hasMihomo ? (
             <div className="mt-2 text-[11.5px] leading-relaxed tone-warn tone-panel rounded-md border px-2.5 py-2">
-              这个节点暂时没有可分享的产物：{clientCfg.reason || '内核没有给出原因'}
+              所选节点暂时没有可分享的产物：{avail.reason}
             </div>
           ) : (
             <div className="mt-2 flex flex-wrap items-center gap-4 text-[12px]">
-              {available.hasNative ? (
+              {avail.hasNative ? (
                 <label className="flex cursor-pointer items-center gap-2">
                   <input type="checkbox" checked={wantNative} data-share-format-native
                     onChange={(e) => { setWantNative(e.target.checked); setResult(null) }} />
                   <span>{nativeLabel}</span>
                 </label>
               ) : null}
-              {available.hasMihomo ? (
+              {avail.hasMihomo ? (
                 <label className="flex cursor-pointer items-center gap-2">
                   <input type="checkbox" checked={wantMihomo} data-share-format-mihomo
                     onChange={(e) => { setWantMihomo(e.target.checked); setResult(null) }} />
                   <span>Mihomo YAML</span>
                 </label>
               ) : null}
-              {!available.hasNative && !available.hasMihomo && (
+              {!selectedIds.length && (
+                <span className="text-[11.5px] text-muted">先选择节点，再决定分享格式。</span>
+              )}
+              {selectedIds.length > 0 && !avail.hasNative && !avail.hasMihomo && (
                 <span className="text-[11.5px] text-muted">
-                  这个节点没有「本内核格式」或「Mihomo YAML」的产物。
+                  所选节点没有「本内核格式」或「Mihomo YAML」的产物。
                 </span>
               )}
             </div>
@@ -271,7 +349,14 @@ export function NodeShareDialog({ open, onClose, project, node, label }:
         {result && (
           <div className="space-y-2 rounded-lg border border-line bg-ok-soft/20 px-3 py-2.5" data-share-result>
             <div className="text-[12px] font-medium">
-              已生成 · {result.node} · {result.ttl_hours >= 24 ? `${Math.round(result.ttl_hours / 24)} 天` : `${result.ttl_hours} 小时`}
+              已生成 ·
+              {' '}
+              {result.scope === 'all'
+                ? `全部 ${result.node_count ?? selectedIds.length} 个节点`
+                : result.scope === 'node'
+                  ? `已选 ${result.node_count ?? selectedIds.length} 个`
+                  : result.node}
+              {' '}· {result.ttl_hours >= 24 ? `${Math.round(result.ttl_hours / 24)} 天` : `${result.ttl_hours} 小时`}
               {' '}· 最多 {result.max_uses} 次
             </div>
             {(result.shares ?? []).map((s, i) => {

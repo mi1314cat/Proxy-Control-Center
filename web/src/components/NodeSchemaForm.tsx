@@ -139,6 +139,16 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
   const [attachArgo, setAttachArgo] = useState(false)
   const [argoTunnelName, setArgoTunnelName] = useState('default')
   const [argoHost, setArgoHost] = useState('')
+  /** 当前协议/预置/传输/安全层/ENC/回落是否**合格**挂 Argo（后端只读检查）。 */
+  const [argoEligibility, setArgoEligibility] = useState<{
+    eligible: boolean
+    reason: string
+    transport?: string
+    security?: string
+    enc?: boolean
+    fallbacks?: boolean
+  } | null>(null)
+  const [argoEligibilityLoading, setArgoEligibilityLoading] = useState(false)
   // ---- 证书选择器（R4-B）：清单来自 `GET /api/hosts/local/certs`
   const [certList, setCertList] = useState<CertEntry[]>([])
   const [certError, setCertError] = useState('')
@@ -162,6 +172,8 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
     setPickedCertPath('')
     setCertNote('')
     setCertNoteBad(false)
+    setAttachArgo(false)
+    setArgoEligibility(null)
   }, [schema, autoFirstPreset])
 
   // 证书清单：读不到就降级成"手输路径 + 一句原因"，**绝不挡建节点**（不弹错、不崩）
@@ -229,6 +241,59 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
       : argoAttachCap?.supported === false
         ? (argoAttachCap.reason || '这台机器的 Argo 没有声明挂载能力，装好后这里就能勾选')
         : ''
+  const argoEligible = argoEligibility?.eligible === true
+  const argoEligibilityReason = (argoEligibility?.reason || '').trim()
+
+  // 当前组合能不能挂 Argo：完全由后端 `argo_attach.expected()/judge()` 判，
+  // 前端不复制白名单。参数用 `toParams()`（与创建提交同一份），所以预置/传输/
+  // 安全层/ENC/回落变化都会重新判；读不到就按"不合格"处理，不显示可勾的开关。
+  useEffect(() => {
+    if (!schema.supported) {
+      setArgoEligibility(null)
+      setArgoEligibilityLoading(false)
+      return
+    }
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    setArgoEligibilityLoading(true)
+    const params = toParams(schema, values)
+    timer = setTimeout(() => {
+      void api.post<{ eligible: boolean; reason: string }>(
+        '/api/node-schema/argo-eligibility',
+        { project, proto, params })
+        .then((doc) => {
+          if (!alive) return
+          setArgoEligibility({
+            eligible: !!doc?.eligible,
+            reason: String(doc?.reason || ''),
+            transport: String((doc as { transport?: unknown })?.transport || ''),
+            security: String((doc as { security?: unknown })?.security || ''),
+            enc: !!(doc as { enc?: unknown })?.enc,
+            fallbacks: !!(doc as { fallbacks?: unknown })?.fallbacks,
+          })
+        })
+        .catch((e) => {
+          if (!alive) return
+          setArgoEligibility({
+            eligible: false,
+            reason: '读不到 Argo 资格判断（' + (e instanceof Error ? e.message : String(e))
+              + '）；先不显示挂载选项，节点照常建。',
+          })
+        })
+        .finally(() => { if (alive) setArgoEligibilityLoading(false) })
+    }, 180)
+    return () => {
+      alive = false
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [project, proto, schema, values])
+
+  // 资格变了就不许继续带着旧的 Argo 勾选提交（否则用户看到的是"不能挂"却还带着）。
+  useEffect(() => {
+    if (argoEligibility && !argoEligibility.eligible && attachArgo) {
+      setAttachArgo(false)
+    }
+  }, [argoEligibility, attachArgo])
 
   // 伪装页状态：进页面读一次就够（它由用户在「伪装页」页启停；读不到只禁用按钮）
   useEffect(() => {
@@ -319,7 +384,7 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
       push('err', found[0].message)
       return
     }
-    const wantArgo = attachArgo && argoUsable
+    const wantArgo = attachArgo && argoUsable && argoEligibility?.eligible === true
     if (wantArgo && !argoHost.trim()) {
       setServerError('勾了「创建后挂到 Argo 隧道」，就要填隧道域名（例如 tunnel.example.com）。'
         + '不想挂就把勾去掉，节点照常建。')
@@ -424,6 +489,13 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
           <span>{certNote}</span>
         </div>
       )}
+      {presets.length === 0 && (
+        <div className="rounded-lg border border-line px-3 py-2 text-[11px] leading-relaxed text-muted"
+          data-preset-none>
+          内核的字段表没有提供预置档（0 个）：这里不伪造预置按钮，
+          默认值仍按字段表填写、留空由内核补。协议/预置体验以内核自报为准。
+        </div>
+      )}
       {normal.map((g) => (
         <div key={g.group} className="rounded-lg border border-line">
           <div className="border-b border-line px-3 py-1.5 text-[11.5px] font-medium text-muted">
@@ -454,44 +526,68 @@ export function NodeSchemaForm({ project, proto, schema, onCreated, autoFirstPre
         </details>
       )}
 
-      {/* 可选：建完顺手挂 Argo。默认关；Argo 没装时灰掉并写清原因（不报错） */}
-      <div className="rounded-lg border border-line px-3 py-2">
-        <label className={clsx('flex items-start gap-2 text-[12px]',
-          argoUsable ? 'cursor-pointer' : 'cursor-not-allowed')}>
-          <input type="checkbox" className="mt-0.5" checked={attachArgo && argoUsable}
-            disabled={!argoUsable}
-            onChange={(e) => {
-              setAttachArgo(e.target.checked)
-              setServerError('')
-            }} />
-          <span className={clsx(argoUsable ? 'text-ink' : 'text-muted')}>
-            创建后挂到 Argo 隧道（可选）
-            <span className="mt-0.5 block text-[10.5px] leading-relaxed text-faint">
-              勾上就多挂一个公网入口；不勾就只建节点。
-              能挂的是 Xray 的 ws / xhttp / httpupgrade、Mihomo 与 Sing-box 的 ws
-              （Reality、裸 TCP、Hysteria2 这类直连形态走不了 CDN）。
+      {/* 可选：建完顺手挂 Argo。**只有后端判定当前组合合格才显示勾选**；
+          不合格时隐藏勾选并写明原因；Argo 没装/没声明能力时才显示原来的原因。 */}
+      <div className="rounded-lg border border-line px-3 py-2" data-argo-option>
+        {argoEligibility === null ? (
+          <div className="text-[11.5px] leading-relaxed text-muted">
+            {argoEligibilityLoading
+              ? '正在判断这个组合能不能挂到 Argo…'
+              : '正在等待 Argo 资格判断…'}
+          </div>
+        ) : !argoEligible ? (
+          <div className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-muted"
+            data-argo-ineligible>
+            <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warn" />
+            <span>
+              当前组合不能挂到 Argo：{argoEligibilityReason || '后端没有给出原因'}
+              {!argoUsable && argoWhy && (
+                <span className="mt-0.5 block text-[10.5px] text-faint">
+                  本机 Argo：{argoWhy}
+                </span>
+              )}
             </span>
-          </span>
-        </label>
-        {!argoUsable && argoWhy && (
-          <div className="mt-1 pl-6 text-[10.5px] leading-relaxed text-faint">{argoWhy}</div>
-        )}
-        {argoUsable && !tunnel_?.running && (
-          <div className="mt-1 pl-6 text-[10.5px] leading-relaxed text-faint">
-            隧道现在没在运行：挂载时如果 Argo 拿不到域名，回执里会写清原因，节点本身不受影响。
           </div>
-        )}
-        {attachArgo && argoUsable && (
-          <div className="mt-2 grid gap-2 pl-6 sm:grid-cols-2">
-            <Field label="隧道名" hint="默认 default；有多条隧道时填对应的名字">
-              <input className="input" value={argoTunnelName} placeholder="default"
-                onChange={(e) => setArgoTunnelName(e.target.value)} />
-            </Field>
-            <Field label="域名" hint="隧道对外域名，例如 tunnel.example.com">
-              <input className="input" value={argoHost} placeholder="tunnel.example.com"
-                onChange={(e) => setArgoHost(e.target.value)} />
-            </Field>
-          </div>
+        ) : (
+          <>
+            <label className={clsx('flex items-start gap-2 text-[12px]',
+              argoUsable ? 'cursor-pointer' : 'cursor-not-allowed')}>
+              <input type="checkbox" className="mt-0.5" checked={attachArgo && argoUsable && argoEligible}
+                disabled={!argoUsable}
+                onChange={(e) => {
+                  setAttachArgo(e.target.checked)
+                  setServerError('')
+                }} />
+              <span className={clsx(argoUsable ? 'text-ink' : 'text-muted')}>
+                创建后挂到 Argo 隧道（可选）
+                <span className="mt-0.5 block text-[10.5px] leading-relaxed text-faint">
+                  勾上就多挂一个公网入口；不勾就只建节点。
+                  这里只显示当前内核/协议/档位确实能过 CDN 的情况
+                  （Reality、裸 TCP、UDP 这类直连形态不显示这个选项）。
+                </span>
+              </span>
+            </label>
+            {!argoUsable && argoWhy && (
+              <div className="mt-1 pl-6 text-[10.5px] leading-relaxed text-faint">{argoWhy}</div>
+            )}
+            {argoUsable && !tunnel_?.running && (
+              <div className="mt-1 pl-6 text-[10.5px] leading-relaxed text-faint">
+                隧道现在没在运行：挂载时如果 Argo 拿不到域名，回执里会写清原因，节点本身不受影响。
+              </div>
+            )}
+            {attachArgo && argoUsable && argoEligible && (
+              <div className="mt-2 grid gap-2 pl-6 sm:grid-cols-2">
+                <Field label="隧道名" hint="默认 default；有多条隧道时填对应的名字">
+                  <input className="input" value={argoTunnelName} placeholder="default"
+                    onChange={(e) => setArgoTunnelName(e.target.value)} />
+                </Field>
+                <Field label="域名" hint="隧道对外域名，例如 tunnel.example.com">
+                  <input className="input" value={argoHost} placeholder="tunnel.example.com"
+                    onChange={(e) => setArgoHost(e.target.value)} />
+                </Field>
+              </div>
+            )}
+          </>
         )}
       </div>
 

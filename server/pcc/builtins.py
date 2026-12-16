@@ -444,7 +444,7 @@ def _share_call(method: str, path: str, body: dict | None = None, timeout: int =
         raise RuntimeError(f"share service unreachable on 127.0.0.1:{env['port']}: {e.reason}")
 
 
-SHARE_PROVIDERS = ["xray", "mihomo", "sing-box", "hysteria2", "catmi"]
+SHARE_PROVIDERS = ["xray", "mihomo", "sing-box", "hysteria2", "mihomo-all", "catmi"]
 
 
 def _read_shares(log_cb) -> list[dict]:

@@ -448,5 +448,27 @@ class HttpRouteTests(Base):
         self.assertEqual(resp.status, 401)
 
 
+class StatusMetadataTests(Base):
+    """`GET /api/subscriptions` 的 channels 状态要能支撑「显示来源内核 / 节点数 / 最近更新」。"""
+
+    def test_status_reports_sources_missing_and_updated_at(self):
+        self.four_kernels()
+        st = sub_content.dump_status()["mihomo-all"]
+        self.assertTrue(st["available"])
+        self.assertEqual(st["sources"], ["xray", "mihomo", "sing-box", "hysteria2"])
+        self.assertEqual(st["missing_kernels"], [])
+        self.assertEqual(st["count"], 6)
+        self.assertGreater(st["updated_at"] or 0, 0,
+                           "updated_at 应是产物文件 mtime，不是 0")
+
+    def test_partial_status_lists_missing_kernels(self):
+        self.roots()
+        self.write("xray/out/xray-client-01.yaml", XRAY_YAML)
+        st = sub_content.dump_status()["mihomo-all"]
+        self.assertTrue(st["available"])
+        self.assertEqual(st["sources"], ["xray"])
+        self.assertEqual(st["missing_kernels"], ["mihomo", "sing-box", "hysteria2"])
+
+
 if __name__ == "__main__":
     unittest.main()
