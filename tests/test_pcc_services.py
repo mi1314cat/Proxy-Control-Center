@@ -457,7 +457,9 @@ class SubscriptionServiceTests(_Base):
         from pcc.services.errors import ServiceError
         with mock.patch("pcc.api_sub_admin._manager", return_value=self.mgr):
             for kw in ({"ttl_days": 0}, {"max_syncs": 0},
-                       {"ttl_days": -1}, {"max_syncs": -2}):
+                       {"ttl_days": -1}, {"max_syncs": -2},
+                       {"max_syncs": 1.5}, {"max_syncs": True},
+                       {"ttl_days": False}):
                 with self.subTest(kw=kw):
                     with self.assertRaises(ServiceError) as cm:
                         sb.create(self.ctx, base_url="http://example.com", **kw)

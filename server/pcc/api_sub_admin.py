@@ -197,14 +197,19 @@ def register(router, ctx: Ctx) -> None:
                 ttl_days = DEFAULT_TTL_DAYS
             if max_syncs in (None, ""):
                 max_syncs = DEFAULT_MAX_SYNCS
+            if isinstance(ttl_days, bool) or isinstance(max_syncs, bool):
+                raise bad_request("ttl_days / max_syncs 必须是数字")
             try:
                 ttl_days = float(ttl_days)
             except (TypeError, ValueError):
                 raise bad_request("ttl_days 必须是数字")
             try:
-                max_syncs = int(max_syncs)
+                max_syncs_n = float(max_syncs)
             except (TypeError, ValueError):
                 raise bad_request("max_syncs 必须是整数")
+            if not max_syncs_n.is_integer():
+                raise bad_request("max_syncs 必须是正整数")
+            max_syncs = int(max_syncs_n)
             if ttl_days <= 0 or max_syncs <= 0:
                 raise bad_request(
                     "订阅 TTL 与最大同步次数都必须 > 0；永久/不限次请显式勾选并确认")

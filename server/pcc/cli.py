@@ -352,7 +352,8 @@ def _build_parser() -> _Parser:
     p.add_argument("--kernel", default="", help="xray / mihomo / sing-box / hysteria2")
     p.set_defaults(_cmd="kernel status", _handler=_cmd_kernel_status)
     p = ksub.add_parser("install", help="非交互安装内核（默认禁 PTY）")
-    p.add_argument("--kernel", required=True, help="xray / mihomo / sing-box / hysteria2 / all")
+    p.add_argument("--kernel", required=True,
+                   help="xray / mihomo / sing-box / hysteria2 / all（四内核顺序安装）")
     p.set_defaults(_cmd="kernel install", _handler=_cmd_kernel_install)
     p = ksub.add_parser("update", help="更新内核（kctl server upgrade）")
     p.add_argument("--kernel", required=True, help="内核名或 all")
@@ -392,13 +393,13 @@ def _build_parser() -> _Parser:
                    default="", help="已有隧道名（默认 default）")
     p.add_argument("--cdn", default="",
                    choices=["none", "auto", "nginx", "argo"],
-                   help="节点入口 CDN 模式：none 直连 / argo 挂已有 Argo 隧道 / "
+                   help="节点入口 CDN 模式：none 直连 / argo 挂已有 Argo 隧道（需 --host）/ "
                         "auto 只读探测（优先已有运行中 Argo）/ nginx 明确不支持")
     p.add_argument("--cdn-fallback", default="",
                    choices=["fail", "skip"],
-                   help="CDN 未就绪时：fail 拒绝（默认）/ skip 节点照建但 degraded=true")
+                   help="CDN 未就绪时：fail 拒绝（默认）/ skip 节点照建但标记 degraded=true")
     p.add_argument("--create-tunnel", action="store_true",
-                   help="显式允许自动建 Argo 隧道（本版本未实现，会明确拒绝）")
+                   help="显式允许自动建 Argo 隧道（本版本未实现，会明确拒绝；请先在面板/Argo 侧建好隧道）")
     p.add_argument("--show-client", action="store_true",
                    help="输出节点客户端配置（含凭据；默认省略）")
     p.set_defaults(_cmd="node create", _handler=_cmd_node_create)
@@ -444,8 +445,8 @@ def _build_parser() -> _Parser:
     p = bsub.add_parser("create", help="创建四合一订阅（默认 30 天 / 20 次）")
     p.add_argument("--label", default="")
     p.add_argument("--channels", default="", help="逗号分隔通道；默认四内核")
-    p.add_argument("--ttl-days", default=None)
-    p.add_argument("--max-syncs", default=None)
+    p.add_argument("--ttl-days", default=None, help="正数天数；默认 30；0/负数会被拒绝")
+    p.add_argument("--max-syncs", default=None, help="正整数次数；默认 20；0/负数会被拒绝")
     p.add_argument("--permanent", action="store_true",
                    help="永久/不限次（必须同时 --yes，显式风险确认）")
     p.add_argument("--base-url", default="", help="对外基础地址覆盖")

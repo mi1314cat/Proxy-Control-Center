@@ -42,7 +42,8 @@ class SubscriptionCreateApiTests(AuditBase):
                                30 * 86400, delta=2)
 
     def test_zero_and_negative_limits_are_rejected(self):
-        for ttl_days, max_syncs in ((0, 20), (30, 0), (-1, 20), (30, -2)):
+        for ttl_days, max_syncs in ((0, 20), (30, 0), (-1, 20), (30, -2),
+                                    (30, 1.5), (30, True), (False, 20)):
             with self.subTest(ttl_days=ttl_days, max_syncs=max_syncs):
                 body = {"label": "bad", "kernels": ["xray"]}
                 if ttl_days is not None:
@@ -56,6 +57,13 @@ class SubscriptionCreateApiTests(AuditBase):
     def test_permanent_requires_explicit_confirmation(self):
         st, out = self._post({"label": "forever", "kernels": ["xray"],
                               "permanent": True})
+        self.assertEqual(st, 400, out)
+        self.assertEqual(self._rows(), [])
+        # permanent 不能混带有限期参数（避免"以为有限期其实永久"的歧义）
+        st, out = self._post({"label": "forever", "kernels": ["xray"],
+                              "permanent": True,
+                              "confirm": "subscribe.permanent",
+                              "ttl_days": 30})
         self.assertEqual(st, 400, out)
         self.assertEqual(self._rows(), [])
         st, out = self._post({"label": "forever", "kernels": ["xray"],

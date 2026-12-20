@@ -58,7 +58,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 
 - Web 入口：按**实际选择的访问方式**显示 —— 仅本机 `http://127.0.0.1:8788`、
   局域网 `http://192.168.x.x:8788`、公网 `http://0.0.0.0:8788`（后者会打红色警告）
-- 命令行入口：`proxyctl` / `pcc-pull`
+- 命令行入口：`proxyctl` / `pcc` / `pcc-pull`
 - 服务端单元：`pcc-server.service`
 - 被管理机器上：**没有任何常驻组件**
 
@@ -98,6 +98,33 @@ proxyctl --role client admin status
 ```
 
 ---
+
+## 命令行（`pcc`）
+
+`pcc` 是不依赖 Web UI 的终端入口（与 Web 共用同一套服务层实现）。`--json` 时 stdout 只输出一行 JSON；破坏性操作需要 `--yes` / `--confirm`。
+
+```bash
+# 只读状态/验收
+pcc status
+pcc verify --scope pcc
+
+# 内核（all = xray/mihomo/sing-box/hysteria2）
+pcc kernel status
+pcc kernel install --kernel all
+pcc kernel update --kernel xray --check
+
+# 节点（字段表来自内核 kctl schema）
+pcc node schema --kernel xray
+pcc node create --kernel xray --proto vless --param port=443
+pcc node create --kernel xray --proto vless --param port=443 --cdn argo --host <your-domain> --tunnel default
+pcc node delete --kernel xray --name <node-name> --yes
+
+# 订阅 / 分享（默认不打印完整 token/链接）
+pcc subscribe create --label demo --channels xray,mihomo --ttl-days 30 --max-syncs 20
+pcc share create --kernel xray --node <node-name> --show-link
+```
+
+> `--cdn argo` 复用已有 Argo 隧道（需 `--host`，可选 `--tunnel`）；`--create-tunnel` 本版本会明确拒绝。敏感链接/凭据默认不回显，需显式 `--show-link` / `--show-client`。
 
 ## 执行架构（不再有常驻 Agent）
 

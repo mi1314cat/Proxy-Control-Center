@@ -6,12 +6,12 @@
 * ``api_sub_admin.resolve_public_base`` / ``_public`` / ``_kernels`` / ``_manager``
 * ``sub_content.dump_status``（通道内容是否可用）
 
-安全默认（仅 CLI/服务层强制；Web ``POST /api/subscriptions`` 仍沿用旧行为，
-见报告"与 Web 的差异 / 未复用边缘"）：
+安全默认（CLI/服务层与 Web ``POST /api/subscriptions`` 对齐）：
 
-* 新建默认 ``ttl_days=30``、``max_syncs=20``，显式 0/负数一律 2；
+* 新建默认 ``ttl_days=30``、``max_syncs=20``，显式 0/负数/空值一律拒绝；
 * 永久/不限次必须显式 ``permanent=True`` **且** 调用方已确认
-  （CLI ``--permanent`` + ``--yes`` 或 ``--confirm subscribe.permanent``）；
+  （CLI ``--permanent`` + ``--yes`` 或 ``--confirm subscribe.permanent``；
+  Web 需 ``permanent=true`` + ``confirm=subscribe.permanent``）；
 * token/URL 只在创建回执里由调用方按需展示；列表只给 ``token_hint``。
 """
 from __future__ import annotations
@@ -125,13 +125,21 @@ def create(ctx, *, label: str = "", channels=None, ttl_days=None,
             ttl_days = DEFAULT_TTL_DAYS
         if max_syncs in (None, ""):
             max_syncs = DEFAULT_MAX_SYNCS
+        if isinstance(ttl_days, bool) or isinstance(max_syncs, bool):
+            raise ServiceError("INVALID_ARGUMENT",
+                               "--ttl-days 必须是数字，--max-syncs 必须是整数",
+                               exit_code=2)
         try:
             ttl_days_f = float(ttl_days)
-            max_n = int(max_syncs)
+            max_syncs_f = float(max_syncs)
         except (TypeError, ValueError):
             raise ServiceError("INVALID_ARGUMENT",
                                "--ttl-days 必须是数字，--max-syncs 必须是整数",
                                exit_code=2) from None
+        if not max_syncs_f.is_integer():
+            raise ServiceError("INVALID_ARGUMENT",
+                               "--max-syncs 必须是正整数", exit_code=2)
+        max_n = int(max_syncs_f)
         if ttl_days_f <= 0 or max_n <= 0:
             raise ServiceError(
                 "INVALID_ARGUMENT",
