@@ -18,10 +18,14 @@ class ProjectAdapter:
     repository: str
     cli: tuple[str, ...]          # 入口命令 argv 前缀
     actions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # 完整 argv 覆盖：安装走各仓 install.sh、SB 导入走 sb-client 等非 cli 前缀命令
+    full_actions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     exit_codes: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
     notes: str = ""
 
     def command(self, action: str, *extra: str) -> list[str]:
+        if action in self.full_actions:
+            return [*self.full_actions[action], *extra]
         if action not in self.actions:
             raise KeyError(f"{self.project} 不支持动作 {action}")
         return [*self.cli, *self.actions[action], *extra]
@@ -31,7 +35,8 @@ class ProjectAdapter:
             "project": self.project,
             "repository": self.repository,
             "cli": " ".join(self.cli),
-            "actions": {k: " ".join(self.command(k)) for k in sorted(self.actions)},
+            "actions": {k: " ".join(self.command(k))
+                        for k in sorted(set(self.actions) | set(self.full_actions))},
             "exit_codes": list(self.exit_codes),
             "notes": self.notes,
         }
@@ -43,51 +48,58 @@ ADAPTERS: dict[str, ProjectAdapter] = {
         project="xray", repository="mi1314cat/xray-panel", cli=("xcore","--json"),
         actions={
             "status": ("status",),
-            "capabilities": ("server", "preset", "list"),
+            "capabilities": ("capabilities",),
             "install_server": ("install", "--role", "server", "--non-interactive"),
             "install_client": ("install", "--role", "client", "--non-interactive"),
             "recommended": ("server", "batch", "add", "--all-public"),
             "share_create": ("server", "share", "create"),
             "share_list": ("server", "share", "list"),
+            "set_endpoint": ("server", "node", "set-endpoint"),
             "import": ("client", "subscription", "add"),
-        }, notes="X Core 统一入口 xcore，菜单/CLI/Web 同核心"),
+        }, notes="X Core 统一入口 xcore，菜单/CLI/Web 同核心；set-endpoint 包 node mod 等价能力"),
     "sing-box": ProjectAdapter(
         project="sing-box", repository="mi1314cat/sb-panel", cli=("python3","/root/catmi/sing-box/conf/sbcli.py","--json"),
         actions={
-            "status": ("status", "--json"),
-            "capabilities": ("batch", "list"),
-            "install_server": ("install", "server", "--noninteractive"),
-            "install_client": ("install", "client", "--noninteractive"),
+            "status": ("status",),
+            "capabilities": ("capabilities",),
             "recommended": ("batch", "add", "--recommended"),
             "share_create": ("share", "create-all"),
             "share_list": ("share", "list"),
-            "import": ("client", "add"),
-        }, notes="SB 无全局命令按安装目录拼 sbcli.py；分享实际走 conf/share.sh 非 JSON，适配需包层"),
+            "set_endpoint": ("node", "set-endpoint"),
+        }, full_actions={
+            "install_server": ("bash", "/root/catmi/sing-box/install.sh", "server", "--noninteractive"),
+            "install_client": ("bash", "/root/catmi/sing-box/install.sh", "client", "--noninteractive"),
+            "import": ("sb-client", "add"),
+        }, notes="SB 无全局命令按安装目录拼 sbcli.py；share 已在 sbcli 内包 conf/share.sh 并输出 JSON 信封"),
     "mihomo": ProjectAdapter(
         project="mihomo", repository="mi1314cat/mihomo-panel", cli=("python3","/root/catmi/mihomo/src/mihomo_cli.py","--json"),
         actions={
             "status": ("status",),
-            "capabilities": ("catalog",),
-            "install_server": ("install", "server", "--noninteractive"),
-            "install_client": ("install", "client", "--noninteractive"),
+            "capabilities": ("capabilities",),
             "recommended": ("batch", "--recommended"),
             "share_create": ("share", "create"),
             "share_list": ("share", "list"),
+            "set_endpoint": ("node", "set-endpoint"),
             "import": ("client", "import"),
+        }, full_actions={
+            "install_server": ("bash", "/root/catmi/mihomo/install.sh", "server", "--noninteractive"),
+            "install_client": ("bash", "/root/catmi/mihomo/install.sh", "client", "--noninteractive"),
         }, notes="Mihomo 无全局命令按目录拼 mihomo_cli.py，38 档默认 18，status 恒 0 看字段"),
     "hysteria2": ProjectAdapter(
         project="hysteria2", repository="mi1314cat/hysteria2-core", cli=("kctl.sh",),
         actions={
             "status": ("status", "--json"),
             "capabilities": ("capabilities", "--json"),
-            "install_server": ("install", "--role", "server", "--yes"),
-            "install_client": ("install", "--role", "client", "--yes"),
             "recommended": ("server", "doctor", "--json"),
             "share_create": ("share", "create", "--json"),
             "share_list": ("share", "list", "--json"),
+            "set_endpoint": ("server", "node", "set-endpoint", "--json"),
             "import": ("client", "lan", "show", "--json"),
+        }, full_actions={
+            "install_server": ("bash", "/opt/hy2-panel/install.sh", "server"),
+            "install_client": ("bash", "/opt/hy2-panel/install.sh", "client"),
         }, exit_codes=(0, 1, 2, 3, 4, 5, 6, 7, 8),
-        notes="HY2 单协议；退出码 0-8；客户端导入无机器接口（lan show 占位如实标注）；分享不走 kctl 信封"),
+        notes="HY2 单协议；退出码 0-8；客户端导入无机器接口（lan show 占位如实标注）；分享不走 kctl 信封，ttl 为秒且字段名 ttl；set-endpoint 明确 UNSUPPORTED（UDP 不能进 Argo 隧道）"),
     "share-service": ProjectAdapter(
         project="share-service", repository="mi1314cat/Share-Service",
         cli=("bash","/opt/proxy-share-service/panel.sh"),
