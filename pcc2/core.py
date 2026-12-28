@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 
 # Unified action -> argv of the owning project's real CLI (verified live).

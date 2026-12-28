@@ -218,6 +218,14 @@ class TestVerifyFixes(unittest.TestCase):
         for path in proxy_switch._paths("/tmp/x").values():
             self.assertTrue(path.startswith("/tmp/x/etc/"), path)
 
+    def test_home_env_fallback(self):
+        old = os.environ.pop("HOME", None)
+        try:
+            self.assertTrue(proxy_switch._home_env()["HOME"])
+        finally:
+            if old is not None:
+                os.environ["HOME"] = old
+
     def test_proxy_speedtest_action_registered(self):
         self.assertIn("speedtest",
                       core.PROJECTS["proxy-panel"]["actions"])

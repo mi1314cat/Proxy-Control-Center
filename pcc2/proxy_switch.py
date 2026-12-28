@@ -24,6 +24,7 @@ All file locations are injectable (root=...) for tests and containers.
 from __future__ import annotations
 
 import os
+import pwd
 import re
 import socket
 import subprocess
@@ -189,6 +190,19 @@ def _strip_bashrc(path):
     _write(path, "\n".join(lines) + ("\n" if lines else ""))
 
 
+def _home_env():
+    # systemd services often run without HOME; git --global then dies
+    # with "$HOME not set" and a Web switch half-applies. Fall back
+    # to the passwd home of the current uid.
+    env = dict(os.environ)
+    if not env.get("HOME"):
+        try:
+            env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+        except (KeyError, OSError):
+            env["HOME"] = "/root"
+    return env
+
+
 def _git(url, root=""):
     """git ignores env in some builds; set/unset its own config too.
     Returns (name, error|None) -- failures are reported, not hidden."""
@@ -200,7 +214,7 @@ def _git(url, root=""):
                 else ["git", "config", "--global", "--unset", key])
         try:
             proc = subprocess.run(argv, capture_output=True, text=True,
-                                  timeout=10)
+                                  timeout=10, env=_home_env())
             # --unset of a missing key exits 5: that is already "off".
             if proc.returncode not in (0, 5):
                 errors.append(f"git {key}: {proc.stderr.strip()}")
@@ -349,7 +363,8 @@ def _read_sources(root=""):
             try:
                 proc = subprocess.run(
                     ["git", "config", "--global", "--get", key],
-                    capture_output=True, text=True, timeout=5)
+                    capture_output=True, text=True, timeout=5,
+                    env=_home_env())
                 if proc.returncode == 0 and proc.stdout.strip():
                     git_vals[key] = _redact_url(proc.stdout.strip())
             except (OSError, subprocess.TimeoutExpired):
