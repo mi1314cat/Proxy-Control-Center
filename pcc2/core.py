@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 
 # Unified action -> argv of the owning project's real CLI (verified live).
@@ -22,7 +22,9 @@ PROJECTS = {
         "install_args": ["--role", "{role}", "--non-interactive"],
         "actions": {
             "status": ["xcore", "--json", "status"],
-            "capabilities": ["xcore", "--json", "capabilities"],
+            # xcore has no capabilities command; version is its
+            # machine-readable identity/capability probe.
+            "capabilities": ["xcore", "--json", "version"],
             "recommended": ["xcore", "--json", "server", "batch", "add", "--all-public"],
             "share_create": ["xcore", "--json", "server", "share", "create"],
             "share_list": ["xcore", "--json", "server", "share", "list"],
@@ -112,6 +114,7 @@ PROJECTS = {
             "env": ["pcc", "proxy", "env", "{node}"],
             "switch_status": ["pcc", "proxy", "status"],
             "switch_doctor": ["pcc", "proxy", "doctor"],
+            "speedtest": ["pcc", "proxy", "speedtest", "{node}"],
         },
         "notes": "客户端本机工具：发现/实测走 proxy-panel；切换走 PCC 独立模块 "
                  "pcc2.proxy_switch（大小写变量/profile/systemd/apt/git 全覆盖，"
@@ -159,10 +162,24 @@ def installed(project: str) -> bool:
     return os.path.exists(head) if head.startswith("/") else bool(shutil.which(head))
 
 
+def missing_files(project: str) -> list:
+    """Action entry files that do not exist (partial installs): status
+    may work while share/import entries are gone -- say so, don't
+    present a half-installed project as fully ready."""
+    out = []
+    for argv in PROJECTS[project]["actions"].values():
+        head = argv[1] if argv[0] in ("bash", "python3") else argv[0]
+        if head.startswith("/") and not os.path.exists(head) \
+                and head not in out:
+            out.append(head)
+    return out
+
+
 def describe() -> dict:
     return {"ok": True, "version": VERSION, "projects": [
         {"id": pid, "name": p["name"], "repo": p["repo"], "kind": p["kind"],
-         "installed": installed(pid), "actions": sorted(p["actions"]) + ["install"],
+         "installed": installed(pid), "missing_files": missing_files(pid),
+         "actions": sorted(p["actions"]) + ["install"],
          "notes": p.get("notes", "")}
         for pid, p in PROJECTS.items()]}
 
@@ -171,16 +188,32 @@ def _fill(argv, params):
     out = []
     for a in argv:
         for k, v in params.items():
-            a = a.replace("{" + k + "}", str(v))
+            if str(v).strip():
+                a = a.replace("{" + k + "}", str(v))
         if "{" in a:
-            raise ValueError(f"缺少参数: {a}")
+            raise ValueError(f"缺少参数: {a.strip('{}')}（不能为空）")
         out.append(a)
     return out
 
 
+_SECRET_TEXT = re.compile(
+    r"((?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*)\S+"
+    r"|(Bearer\s+)\S+", re.I)
+
+
+def _redact_text(text: str) -> str:
+    return _SECRET_TEXT.sub(lambda m: (m.group(1) or m.group(2)) + "***",
+                            text or "")
+
+
+def _redact_argv(argv):
+    # Import/share URLs carry tokens in the path; never echo them back.
+    return [re.sub(r"https?://\S+", "***", a) for a in argv]
+
+
 def run_argv(argv, timeout=180):
     if len(argv) > 1 and argv[1].startswith("/") and not os.path.exists(argv[1]):
-        return {"ok": False, "installed": False, "argv": argv,
+        return {"ok": False, "installed": False, "argv": _redact_argv(argv),
                 "reason": f"{argv[1]} 不存在，该项目未安装"}
     try:
         env = dict(os.environ)
@@ -190,10 +223,11 @@ def run_argv(argv, timeout=180):
         proc = subprocess.run(argv, capture_output=True, text=True,
                               timeout=timeout, env=env)
     except FileNotFoundError:
-        return {"ok": False, "installed": False, "argv": argv,
+        return {"ok": False, "installed": False, "argv": _redact_argv(argv),
                 "reason": f"{argv[0]} 不存在，该项目未安装"}
     except subprocess.TimeoutExpired:
-        return {"ok": False, "argv": argv, "reason": f"超时 {timeout}s"}
+        return {"ok": False, "argv": _redact_argv(argv),
+                "reason": f"超时 {timeout}s"}
     out = (proc.stdout or "").strip()
     data = None
     if out:
@@ -201,10 +235,11 @@ def run_argv(argv, timeout=180):
             data = json.loads(out)
         except json.JSONDecodeError:
             pass
-    return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "argv": argv,
+    return {"ok": proc.returncode == 0, "exit_code": proc.returncode,
+            "argv": _redact_argv(argv),
             "data": redact(data) if data is not None else None,
-            "stdout": "" if data is not None else out[-4000:],
-            "stderr": (proc.stderr or "").strip()[-2000:]}
+            "stdout": "" if data is not None else _redact_text(out[-4000:]),
+            "stderr": _redact_text((proc.stderr or "").strip()[-2000:])}
 
 
 def run_action(project, action, params=None, dry_run=False):
@@ -216,7 +251,8 @@ def run_action(project, action, params=None, dry_run=False):
     if action not in PROJECTS[project]["actions"]:
         return {"ok": False, "reason": f"{project} 不支持动作 {action}"}
     if project == "proxy-panel" and action in (
-            "use", "off", "env", "switch_status", "switch_doctor"):
+            "use", "off", "env", "switch_status", "switch_doctor",
+            "speedtest"):
         return _proxy_switch_action(action, params, dry_run)
     try:
         argv = _fill(PROJECTS[project]["actions"][action], params)
@@ -232,6 +268,7 @@ def install(project, role="server", dry_run=False):
     p = PROJECTS[project]
     if not p.get("repo"):
         return {"ok": False, "installed": installed(project),
+                "dry_run": bool(dry_run),
                 "reason": f"{p['name']} 无独立仓库，PCC 不代装；"
                           "请用该工具自己的方式安装后在此管理"}
     url = f"https://raw.githubusercontent.com/{p['repo']}/main/install.sh"
@@ -280,6 +317,8 @@ def four_in_one(kind, role="server", url="", dry_run=False):
         elif kind == "import":
             if "import" not in PROJECTS[k]["actions"]:
                 results[k] = {"ok": False, "reason": "该内核无机器导入接口，如实标注"}
+            elif not str(url).strip():
+                results[k] = {"ok": False, "reason": "缺少导入链接 url（不能为空）"}
             else:
                 results[k] = run_action(k, "import", {"url": url}, dry_run=dry_run)
         else:
@@ -298,7 +337,15 @@ def _proxy_switch_action(action, params, dry_run=False):
             if dry_run:
                 return {"ok": True, "dry_run": True, "proxy": url,
                         "argv": ["pcc", "proxy", "use", url]}
-            return proxy_switch.switch(url)
+            force = str(params.get("force", "")).lower() in (
+                "1", "true", "yes")
+            return proxy_switch.switch(url, force=force)
+        if action == "speedtest":
+            if dry_run:
+                return {"ok": True, "dry_run": True,
+                        "proxy": proxy_switch.normalize(
+                            params.get("node", ""))}
+            return proxy_switch.speedtest(params.get("node", ""))
         if action == "off":
             return {"ok": True, "dry_run": True} if dry_run \
                 else proxy_switch.off()

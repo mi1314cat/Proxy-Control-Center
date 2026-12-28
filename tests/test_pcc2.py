@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from pcc2 import core, proxy_switch, server  # noqa: E402
+from pcc2 import cli, core, proxy_switch, server  # noqa: E402
 
 
 class TestCore(unittest.TestCase):
@@ -132,6 +132,90 @@ class TestProxySwitch(unittest.TestCase):
         self.assertIn("unset", proxy_switch.shell_snippet(None))
         with self.assertRaises(ValueError):
             proxy_switch.normalize("not a proxy")
+
+
+class TestVerifyFixes(unittest.TestCase):
+    def test_version_file_matches_core(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "VERSION")) as fh:
+            self.assertEqual(fh.read().strip(), core.VERSION)
+
+    def test_switch_dead_port_refused_without_writes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            r = proxy_switch.switch(18099, root=td)  # nothing listening
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["written"], [])
+            self.assertFalse(os.path.exists(
+                os.path.join(td, "etc/profile.d/pcc-proxy.sh")))
+            r = proxy_switch.switch(18099, root=td, force=True)
+            self.assertTrue(r["ok"])
+            self.assertIn("warning", r)
+            self.assertFalse(proxy_switch.doctor(root=td)["ok"])
+
+    def test_status_consistency_ignores_process_env(self):
+        import tempfile
+        old = os.environ.get("http_proxy")
+        try:
+            os.environ["http_proxy"] = "http://127.0.0.1:2080"
+            with tempfile.TemporaryDirectory() as td:
+                proxy_switch.switch(7890, root=td, verify=False)
+                st = proxy_switch.status(root=td)
+                self.assertTrue(st["consistent"], st)
+                self.assertEqual(st["proxy"], "http://127.0.0.1:7890")
+                # bash.bashrc managed block present, removed on off,
+                # pre-existing content preserved
+                bashrc = os.path.join(td, "etc/bash.bashrc")
+                self.assertIn("HTTPS_PROXY", open(bashrc).read())
+                proxy_switch.off(root=td)
+                self.assertNotIn("PCC proxy", open(bashrc).read())
+        finally:
+            if old is None:
+                os.environ.pop("http_proxy", None)
+            else:
+                os.environ["http_proxy"] = old
+
+    def test_normalize_ipv6_and_speedtest_dead(self):
+        self.assertEqual(proxy_switch.normalize("[::1]:7890"),
+                         "http://[::1]:7890")
+        self.assertEqual(proxy_switch.normalize("socks5h://127.0.0.1:1080"),
+                         "socks5h://127.0.0.1:1080")
+        r = proxy_switch.speedtest(18099)
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["port_alive"])
+
+    def test_empty_params_and_redaction(self):
+        self.assertFalse(core.run_action(
+            "xray", "import", {"url": ""}, dry_run=True)["ok"])
+        r = core.four_in_one("import", url="", dry_run=True)
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["results"]["xray"]["ok"])
+        argv = core._redact_argv(["sb-client", "add",
+                                  "https://example.com/share/SECRET"])
+        self.assertNotIn("SECRET", " ".join(argv))
+        self.assertNotIn("SECRET", core._redact_text("token=SECRET ok"))
+
+    def test_menu_submenu_eof_clean(self):
+        import builtins
+        answers = iter(["1"])
+        orig = builtins.input
+        def fake_input(prompt=""):
+            try:
+                return next(answers)
+            except StopIteration:
+                raise EOFError
+        builtins.input = fake_input
+        try:
+            self.assertEqual(cli.menu(), 0)
+        finally:
+            builtins.input = orig
+
+    def test_proxy_speedtest_action_registered(self):
+        self.assertIn("speedtest",
+                      core.PROJECTS["proxy-panel"]["actions"])
+        r = core.run_action("proxy-panel", "speedtest",
+                            {"node": "7890"}, dry_run=True)
+        self.assertTrue(r["ok"], r)
 
 
 if __name__ == "__main__":

@@ -218,8 +218,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         try:
-            return json.loads(self.rfile.read(
-                int(self.headers.get("Content-Length", 0))) or b"{}")
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return {}
+        if length < 0 or length > 1_000_000:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, json.JSONDecodeError):
             return {}
 
@@ -236,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"ok": False, "reason": "未登录"})
         if path == "/api/me":
             st = load_state()
+            if not st.get("admin"):
+                return self._send(401, {"ok": False, "reason": "未登录"})
             return self._send(200, {"ok": True, "role": ROLE, "version": core.VERSION,
                                     "username": st["admin"]["username"],
                                     "must_change": st["admin"].get("must_change", False)})
@@ -259,7 +266,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"ok": False, "reason": "未登录"})
         if self.headers.get("X-PCC-CSRF") != sess.get("csrf"):
             return self._send(403, {"ok": False, "reason": "CSRF 校验失败"})
+        # First-login initial password must be changed before any
+        # write action; reads stay available so the UI can load.
+        admin = load_state().get("admin") or {}
+        if admin.get("must_change") and path not in (
+                "/api/logout", "/api/password"):
+            return self._send(403, {"ok": False,
+                                    "reason": "首次登录请先改密码"})
         if path == "/api/logout":
+            # Invalidate server-side too: clearing the cookie alone
+            # leaves a copied session token valid until expiry.
+            with _lock:
+                state = load_state()
+                cookie = self.headers.get("Cookie", "")
+                for part in cookie.split(";"):
+                    if part.strip().startswith("pcc_session="):
+                        tok = part.strip().split("=", 1)[1]
+                        state.get("sessions", {}).pop(
+                            hashlib.sha256(tok.encode()).hexdigest(), None)
+                save_state(state)
             return self._send(200, {"ok": True},
                               extra={"Set-Cookie": "pcc_session=; Max-Age=0; Path=/"})
         if path == "/api/password":
@@ -311,6 +336,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _password(self, body):
         state = load_state()
+        if not state.get("admin"):
+            return self._send(401, {"ok": False, "reason": "未登录"})
         if not verify_password(body.get("old", ""), state["admin"]["password"]):
             return self._send(401, {"ok": False, "reason": "旧密码错误"})
         if len(body.get("new", "")) < 10:
@@ -329,7 +356,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"jsonrpc": "2.0", "id": body.get("id"),
                                     "error": {"code": -32000, "message": "MCP 未启用"}})
         auth = self.headers.get("Authorization", "")
-        if not hmac.compare_digest(auth, "Bearer " + state.get("mcp_token", "")):
+        if not state.get("mcp_token") or not hmac.compare_digest(
+                auth, "Bearer " + state["mcp_token"]):
             return self._send(401, {"jsonrpc": "2.0", "id": body.get("id"),
                                     "error": {"code": -32001, "message": "unauthorized"}})
         method, params = body.get("method"), body.get("params") or {}

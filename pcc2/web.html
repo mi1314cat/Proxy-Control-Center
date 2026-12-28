@@ -75,9 +75,22 @@ async function login(){
 }
 function showLogin(){$('app').classList.add('hide');$('logout').classList.add('hide');$('login').classList.remove('hide')}
 $('logout').onclick=async()=>{await api('/api/logout',{});sessionStorage.clear();csrf='';showLogin()};
-async function act(project,action,write){
-  if(write&&!confirm(`确认对 ${project} 执行 ${action}？`))return;
-  show('执行中…');show(await api('/api/action',{project,action,confirm:!!write}));
+const WRITE=new Set(['recommended','share_create','import','set_endpoint','attach','ssh_unlock','install','scan','use','off']);
+const LABEL={status:'状态',capabilities:'能力',recommended:'推荐配置',share_create:'建分享',share_list:'分享列表',
+import:'导入',set_endpoint:'改端点',login_status:'登录状态',tunnels:'隧道列表',attach:'挂 Argo',
+ssh_status:'SSH 状态',ssh_unlock:'SSH 解封',test:'全量测速',doctor:'体检',scan:'重新扫描',use:'切换代理',
+off:'关闭代理',env:'当前终端片段',switch_status:'切换状态',switch_doctor:'切换体检',speedtest:'代理测速',install:'安装/更新'};
+const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function act(project,action){
+  const write=WRITE.has(action);const params={};
+  if(['use','env','speedtest','set_endpoint','attach'].includes(action)){
+    const node=prompt(action==='attach'||action==='set_endpoint'?'节点名/端点':'代理端口或 host:port（如 7890）');
+    if(!node)return;params.node=node;
+  }
+  if(action==='import'){const url=prompt('导入链接');if(!url)return;params.url=url;}
+  if(action==='attach'){const pr=prompt('目标项目（xray/sing-box/mihomo）','xray');if(!pr)return;params.project=pr;}
+  if(write&&!confirm(`确认对 ${project} 执行 ${LABEL[action]||action}？`))return;
+  show('执行中…');show(await api('/api/action',{project,action,confirm:write,params}));
 }
 async function four(kind,dry){
   if(!dry&&!confirm(`确认四合一${kind}？`))return;
@@ -86,11 +99,6 @@ async function four(kind,dry){
 }
 async function changePw(){
   show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}));
-}
-async function useProxy(project){
-  const node=prompt('代理端口或名字（如 7890 / 2080）');if(!node)return;
-  if(!confirm('确认切换出网代理到 '+node+'？'))return;
-  show('执行中…');show(await api('/api/action',{project,action:'use',confirm:true,params:{node}}));
 }
 async function mcpToggle(on){
   const d=await api('/api/mcp-toggle',{enabled:on});show(d);init();
@@ -101,20 +109,12 @@ async function init(){
   $('logout').classList.remove('hide');
   $('meta').textContent=`v${me.version} · ${me.role==='server'?'服务端':'客户端'} · ${me.username}`;
   const d=await api('/api/projects');
-  $('projects').innerHTML=d.projects.map(p=>`<div class="card"><h3>${p.name}
-    <span class="badge ${p.installed?'on':'off'}">${p.installed?'已安装':'未安装'}</span></h3>
-    <div class="repo">${p.repo}</div><p class="note">${p.notes||''}</p>
-    <button onclick="act('${p.id}','status')">状态</button>
-    ${p.actions.includes('share_list')?`<button onclick="act('${p.id}','share_list')">分享列表</button>`:''}
-    ${p.actions.includes('login_status')?`<button onclick="act('${p.id}','login_status')">登录状态</button>`:''}
-    ${p.actions.includes('recommended')?`<button onclick="act('${p.id}','recommended',1)">推荐配置</button>`:''}
-    ${p.actions.includes('share_create')?`<button onclick="act('${p.id}','share_create',1)">建分享</button>`:''}
-    ${p.actions.includes('test')?`<button onclick="act('${p.id}','test')">全量测速</button>`:''}
-    ${p.actions.includes('doctor')?`<button onclick="act('${p.id}','doctor')">体检</button>`:''}
-    ${p.actions.includes('scan')?`<button onclick="act('${p.id}','scan',1)">重新扫描</button>`:''}
-    ${p.actions.includes('use')?`<button onclick="useProxy('${p.id}')">切换代理</button>`:''}
-    ${p.actions.includes('off')?`<button onclick="act('${p.id}','off',1)">关闭代理</button>`:''}
-    ${p.repo?`<button class="primary" onclick="act('${p.id}','install',1)">安装/更新</button>`:''}</div>`).join('');
+  $('projects').innerHTML=d.projects.map(p=>`<div class="card"><h3>${esc(p.name)}
+    <span class="badge ${p.installed?(p.missing_files&&p.missing_files.length?'off':'on'):'off'}">${p.installed?(p.missing_files&&p.missing_files.length?'部分缺失':'已安装'):'未安装'}</span></h3>
+    <div class="repo">${esc(p.repo)}</div><p class="note">${esc(p.notes||'')}</p>
+    ${p.missing_files&&p.missing_files.length?`<p class="note">缺失: ${esc(p.missing_files.join(', '))}</p>`:''}
+    ${p.actions.map(a=>`<button class="${a==='install'?'primary':''}" onclick="act('${esc(p.id)}','${esc(a)}')">${esc(LABEL[a]||a)}</button>`).join('')}
+    </div>`).join('');
   const m=await api('/api/matrix');
   $('matrix').innerHTML='<tr><th>内核</th><th>协议</th><th>进 Argo</th><th>说明</th></tr>'+
     m.matrix.map(r=>`<tr><td>${r.kernel}</td><td>${r.protocol}</td>

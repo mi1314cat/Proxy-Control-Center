@@ -32,7 +32,10 @@ def main(argv=None) -> int:
                     None if node == "off" else proxy_switch.normalize(node)))
                 return 0
             if sub == "use" and len(rest) > 1:
-                r = proxy_switch.switch(rest[1])
+                r = proxy_switch.switch(rest[1],
+                                        force="--force" in rest)
+            elif sub == "speedtest" and len(rest) > 1:
+                r = proxy_switch.speedtest(rest[1])
             elif sub == "off":
                 r = proxy_switch.off()
             elif sub == "status":
@@ -40,7 +43,8 @@ def main(argv=None) -> int:
             elif sub == "doctor":
                 r = proxy_switch.doctor()
             else:
-                print("用法: pcc proxy use <端口>|off|status|doctor|env <端口|off>")
+                print("用法: pcc proxy use <端口> [--force]|off|status|"
+                      "doctor|speedtest <端口>|env <端口|off>")
                 return 2
         except ValueError as e:
             print(e)
@@ -74,7 +78,8 @@ def main(argv=None) -> int:
         return 0 if r.get("ok") else 1
     print("用法: pcc [projects|matrix|integrations|status <项目>|"
           "action <项目> <动作> [k=v] [--dry-run]|four install|share|import [--dry-run]|"
-          "proxy use|off|status|doctor|env|serve|init]  无参数进终端面板")
+          "proxy use|off|status|doctor|speedtest|env|serve|init]  "
+          "无参数进终端面板")
     return 2
 
 
@@ -104,15 +109,34 @@ def menu() -> int:
             actions = sorted(core.PROJECTS[pid]["actions"]) + ["install"]
             for i, a in enumerate(actions, 1):
                 print(f"  {i}. {a}")
-            sub = input("动作（回车返回）: ").strip()
+            try:
+                sub = input("动作（回车返回）: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return 0
             if sub.isdigit() and 1 <= int(sub) <= len(actions):
                 action = actions[int(sub) - 1]
-                if action in core.WRITE_ACTIONS:
-                    if input(f"确认执行 {pid} {action}？[y/N] ").strip().lower() != "y":
-                        continue
-                params = {"role": server.ROLE}
-                if action == "use":
-                    params["node"] = input("代理端口/名字: ").strip()
+                try:
+                    if action in core.WRITE_ACTIONS:
+                        if input(f"确认执行 {pid} {action}？[y/N] "
+                                 ).strip().lower() != "y":
+                            continue
+                    params = {"role": server.ROLE}
+                    # Prompt for every placeholder the action needs,
+                    # not just proxy use: import/set_endpoint/attach/
+                    # env/speedtest used to fail with 缺少参数.
+                    argv = core.PROJECTS[pid]["actions"].get(action, [])
+                    joined = " ".join(argv)
+                    if "{node}" in joined or action in (
+                            "use", "env", "speedtest"):
+                        params["node"] = input(
+                            "代理端口或 host:port: ").strip()
+                    if "{url}" in joined:
+                        params["url"] = input("导入链接: ").strip()
+                    if "{project}" in joined:
+                        params["project"] = input(
+                            "目标项目（xray/sing-box/mihomo）: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return 0
                 _print(core.run_action(pid, action, params))
             continue
         print("无效选择")
