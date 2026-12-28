@@ -253,7 +253,7 @@ class TestVerifyFixes(unittest.TestCase):
 
 class TestAllProtocols(unittest.TestCase):
     def test_version_241(self):
-        self.assertEqual(core.VERSION, "2.5.1")
+        self.assertEqual(core.VERSION, "2.5.2")
 
     def test_each_kernel_all_protocols_write(self):
         for k in core.KERNELS:
@@ -559,7 +559,7 @@ if __name__ == "__main__":
 class ArgoFlowTest(unittest.TestCase):
     def test_deploy_dry(self):
         r = core.argo_flow("deploy", {"kernel": "xray", "node": "n1",
-                           "origin_port": "30001", "landing_port": "18080", "hostname": "a.example.com", "mode": "named", "name": "tun1"},
+                           "origin_port": "30001", "landing_port": "18080", "hostname": "a.example.com", "mode": "named", "name": "tun1", "node_path": "/ws1"},
                            dry_run=True)
         self.assertTrue(r["ok"], r)
         self.assertIn("ENC", r["enc_note"])

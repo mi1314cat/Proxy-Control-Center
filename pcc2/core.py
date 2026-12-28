@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
@@ -860,6 +860,8 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
         steps.append(start)
         if p.get("landing_port") and not p.get("hostname"):
             return {"ok": False, "reason": "landing挡页需named隧道+hostname做ingress分流；quick临时域名无ingress，请用named或去掉landing_port"}
+        if p.get("landing_port") and not p.get("node_path"):
+            return {"ok": False, "reason": "landing挡页需node_path=节点WS路径做path分流（/→landing，node_path→节点），否则同hostname路由互相覆盖"}
         if p.get("landing_port"):
             # 前面挡页：X landing 网页挂根路径，与 Nginx 无关；
             # 节点 WS 路径由 attach/origin 承载。
@@ -879,6 +881,7 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
         for nd in nodes:  # 一隧道多节点：同域名逐个 attach
             steps.append(["bash", argo, "tunnel", "attach", "--node",
                           nd, "--project", kernel]
+                         + (["--path", p["node_path"]] if p.get("node_path") else [])
                          + (["--name", name] if name else [])
                          + ["--json"])
     if kind in ("deploy", "sync", "share") and p.get("share", "1") != "0":
