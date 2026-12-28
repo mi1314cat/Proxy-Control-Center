@@ -802,3 +802,26 @@ def subscription_add(ctx, args, token_row) -> dict:
     client_sub.save_sources(ctx.db, existing)
     return {"ok": True, "source_id": src.id, "label": src.label,
             "host": host, "hint": "用 pcc.subscription.sync 拉取；首次会做证书校验"}
+
+
+# ---- 统一管理（只读，ro scope）：适配层/矩阵/四合一预览 ----
+def unified_projects(ctx, args, token_row) -> dict:
+    from . import adapter
+    return adapter.describe_all()
+
+
+def unified_argo_matrix(ctx, args, token_row) -> dict:
+    from . import argo_matrix
+    return argo_matrix.matrix()
+
+
+def unified_four_in_one(ctx, args, token_row) -> dict:
+    from . import four_in_one
+    flow = (args.get("flow") or "full").strip()
+    kernels = args.get("kernels") or None
+    return four_in_one.plan(flow, kernels)
+
+
+def integration_status(ctx, args, token_row) -> dict:
+    from . import integrations
+    return integrations.status((args.get("service") or "telegram").strip())

@@ -243,6 +243,18 @@ def _register_read_only_tools() -> None:
             register_tool(name, fn=fn, scope=mcp.SCOPE_RO, risk=risk,
                           desc=desc, schema=schema)
 
+    add("pcc.unified.projects", T.unified_projects,
+        "七个项目统一适配层清单（仓库/CLI 入口/统一动作），只读")
+    add("pcc.unified.argo_matrix", T.unified_argo_matrix,
+        "ARGO x 内核协议矩阵：哪些协议能进隧道、哪些走直连，只读")
+    add("pcc.unified.four_in_one", T.unified_four_in_one,
+        "四合一安装/分享/导入编排预览（dry-run 命令清单，不执行）",
+        schema={"type": "object", "properties": {
+            "flow": {"type": "string"}, "kernels": {"type": "array",
+            "items": {"type": "string"}}}})
+    add("pcc.integration.status", T.integration_status,
+        "外部服务接入状态（电报等预留接口，未配置如实返回），只读",
+        schema={"type": "object", "properties": {"service": {"type": "string"}}})
     add("pcc.host.status", T.host_status,
         "本机与已纳管主机的概况（负载/内存/磁盘/角色/在线）；不含路径与环境变量")
     add("pcc.core.status", T.core_status,

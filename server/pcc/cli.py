@@ -303,6 +303,20 @@ def _build_parser() -> _Parser:
     p = sub.add_parser("version", help="显示 pcc 版本/发布 pin/commit")
     p.set_defaults(_cmd="version", _handler=_cmd_version)
 
+    up = sub.add_parser("unified", help="统一管理（与 Web「统一管理」页同一核心）：projects/matrix/four/integration")
+    usub = up.add_subparsers(dest="unified_command", required=True)
+    p = usub.add_parser("projects", help="七个项目适配层清单")
+    p.set_defaults(_cmd="unified projects", _handler=_cmd_unified)
+    p = usub.add_parser("matrix", help="ARGO x 内核协议矩阵")
+    p.set_defaults(_cmd="unified matrix", _handler=_cmd_unified)
+    p = usub.add_parser("four", help="四合一编排预览（dry-run）")
+    p.add_argument("--flow", default="full", choices=("install", "share", "import", "full"))
+    p.add_argument("--kernels", default="", help="逗号分隔，默认四内核")
+    p.set_defaults(_cmd="unified four", _handler=_cmd_unified)
+    p = usub.add_parser("integration", help="外部服务接入状态（电报等预留）")
+    p.add_argument("--service", default="telegram")
+    p.set_defaults(_cmd="unified integration", _handler=_cmd_unified)
+
     p = sub.add_parser("status", help="只读状态（角色/内核/节点/订阅/headless）")
     p.set_defaults(_cmd="status", _handler=_cmd_status)
 
@@ -481,6 +495,24 @@ def _cmd_version(ns, g):
     except Exception:  # noqa: BLE001
         data["role"] = _role_env() or "unset"
     return data, 0
+
+
+def _cmd_unified(ns, g):
+    """终端面板与 Web「统一管理」页同一核心：adapter/argo_matrix/four_in_one。"""
+    from pcc import adapter, argo_matrix, four_in_one, integrations
+    cmd = getattr(ns, "unified_command", "")
+    if cmd == "projects":
+        return adapter.describe_all(), 0
+    if cmd == "matrix":
+        return argo_matrix.matrix(), 0
+    if cmd == "four":
+        kernels = [k for k in (ns.kernels or "").split(",") if k] or None
+        data = four_in_one.plan(ns.flow, kernels)
+        return data, 0 if data.get("ok") else 2
+    if cmd == "integration":
+        data = integrations.status(ns.service)
+        return data, 0 if data.get("ok") else 2
+    return {"ok": False, "reason": f"未知 unified 子命令 {cmd}"}, 2
 
 
 def _cmd_status(ns, g):

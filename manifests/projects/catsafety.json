@@ -1,0 +1,68 @@
+{
+  "manifest_version": 1,
+  "project": {
+    "id": "catsafety",
+    "kind": "service",
+    "category": "service",
+    "name": "catSafety 防火墙",
+    "accent": "#f97316",
+    "repository": "https://github.com/mi1314cat/catSafety",
+    "summary": "安全门防火墙（UFW/nftables 双后端统一接口、SSH 保护、端口备注、fail2ban）",
+    "script_roots": [
+      "{_install_dir}",
+      "{_scripts}",
+      "{_scripts_base}"
+    ],
+    "roles": {
+      "server": {
+        "supported": true,
+        "install_dir": "/opt/catsafety",
+        "config_path": "/etc/catsafety",
+        "service_name": "catsafety-guard.service",
+        "protocols": [],
+        "notes": "只服务端；SSH 端口自动识别绝不封，误封 guard 每分钟自动救回"
+      },
+      "client": {
+        "supported": false,
+        "protocols": [],
+        "notes": "防火墙没有客户端角色"
+      }
+    },
+    "protocols": {
+      "server": [],
+      "client": []
+    },
+    "capabilities": {
+      "install_server": {
+        "status": "supported",
+        "invoke": "bash install.sh --yes"
+      },
+      "install_client": {
+        "status": "absent"
+      },
+      "service_management": {
+        "status": "supported",
+        "invoke": "catSafety.sh status --json"
+      },
+      "port_open": {
+        "status": "supported",
+        "invoke": "catSafety.sh port open --json（带 owner/tag 备注）"
+      },
+      "port_close": {
+        "status": "supported",
+        "invoke": "catSafety.sh port close --json（拒关 SSH 端口）"
+      },
+      "ssh_unlock": {
+        "status": "supported",
+        "invoke": "catSafety.sh ssh unlock --json"
+      }
+    },
+    "version_detection": {
+      "project_version": "VERSION constant in share_service.py",
+      "engine_version": "n/a (Python service)",
+      "side_effects": "none"
+    },
+    "notes": "绝不能改动既有 token / 订阅地址 / 数据结构。provider 参数是强制的，这是内核之间分享隔离的基础。"
+  },
+  "actions": []
+}

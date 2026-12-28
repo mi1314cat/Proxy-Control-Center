@@ -6,7 +6,7 @@
     "category": "kernel",
     "name": "Xray",
     "accent": "#8b5cf6",
-    "repository": "https://github.com/mi1314cat/xray--core",
+    "repository": "https://github.com/mi1314cat/xray-panel",
     "summary": "Xray 服务端/客户端管理（XHTTP、Reality、Browser Dialer）",
     "script_roots": [
       "{_install_dir}",
@@ -16,9 +16,9 @@
     "roles": {
       "server": {
         "supported": true,
-        "install_dir": "/root/catmi/xray",
-        "config_path": "/root/catmi/xray/conf",
-        "service_name": "xrayls.service",
+        "install_dir": "/opt/x-core",
+        "config_path": "/opt/x-core/conf",
+        "service_name": "xcore-server.service",
         "protocols": [
           "vless",
           "vmess",
@@ -29,13 +29,13 @@
           "socks5",
           "http"
         ],
-        "notes": "配置是 JSON 片段目录，由 -confdir 合并；服务单元是 xrayls.service"
+        "notes": "xcore 统一入口（xray-panel），一节点一 JSON，菜单/CLI/Web 同核心"
       },
       "client": {
         "supported": true,
-        "install_dir": "/opt/xray-browser-dialer",
-        "config_path": "/opt/xray-browser-dialer/nodes",
-        "service_name": "xray-client.service",
+        "install_dir": "/opt/x-core",
+        "config_path": "/opt/x-core/conf",
+        "service_name": "xcore-client.service",
         "protocols": [
           "vless",
           "vmess",
@@ -45,7 +45,7 @@
           "socks5",
           "http"
         ],
-        "notes": "xbd 提供 27 个 argv 子命令，是四个项目里最适合自动化的客户端"
+        "notes": "xcore client，私有 Web UI 回环 18090"
       }
     },
     "protocols": {

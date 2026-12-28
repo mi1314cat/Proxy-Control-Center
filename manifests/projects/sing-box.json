@@ -6,7 +6,7 @@
     "category": "kernel",
     "name": "Sing-box",
     "accent": "#10b981",
-    "repository": "https://github.com/mi1314cat/sing-box-core",
+    "repository": "https://github.com/mi1314cat/sb-panel",
     "summary": "Sing-box 服务端/客户端（JSON、-C 配置目录、批量生成）",
     "script_roots": [
       "{_install_dir}",

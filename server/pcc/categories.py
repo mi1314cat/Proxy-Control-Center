@@ -53,6 +53,7 @@ FALLBACK_BY_PROJECT = {
     "hysteria2": CATEGORY_KERNEL,
     "share-service": CATEGORY_SERVICE,
     "argo": CATEGORY_TUNNEL,
+    "catsafety": CATEGORY_SERVICE,
 }
 
 #: 视为"服务在跑"的 systemd 读数（与 readers / 前端同一口径）

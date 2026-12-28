@@ -6,7 +6,7 @@
     "category": "kernel",
     "name": "Mihomo",
     "accent": "#06b6d4",
-    "repository": "https://github.com/mi1314cat/mihomo--core",
+    "repository": "https://github.com/mi1314cat/mihomo-panel",
     "summary": "Mihomo 服务端/客户端（YAML、节点分文件、合并与回滚）",
     "script_roots": [
       "{_install_dir}",

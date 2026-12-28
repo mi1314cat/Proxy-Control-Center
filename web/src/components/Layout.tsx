@@ -33,6 +33,7 @@ const SERVER_NAV: NavGroup[] = [
     { to: '/services/landing', icon: Globe, text: '伪装页', end: true },
     /* Argo 有自己的工作区（/cores/argo）。 */
     { to: '/cores/argo', icon: Cloud, text: '隧道（Argo）', end: true },
+    { to: '/unified', icon: Boxes, text: '统一管理', end: true },
   ] },
   { label: '运维', items: [
     { to: '/operations', icon: ListChecks, text: '运维中心' },
@@ -216,6 +217,7 @@ function pageTitle(path: string): string {
     '/': '总览',
     '/cores': '内核管理',
     '/cores/argo': '隧道（Argo）',
+    '/unified': '统一管理',
     '/services/landing': '伪装页',
     '/deploy': '部署与安装',
     '/subscription': '订阅',
