@@ -49,6 +49,16 @@ h2{font-size:17px;margin:30px 0 12px}.note{color:var(--muted);font-size:13px}
 <button onclick="four('all',true)">全协议预览</button>
 <button class="primary" onclick="four('all')">四合一全协议（一键全协议）</button></div>
 
+<h2>ARGO 隧道联动</h2><div class="card">
+<p class="note">一隧道多节点同域名：nodes 填 a,b,c；多隧道多域名：name 填隧道名、hostname 填各自域名。部署=起隧道→挂节点→建分享；同步=域名变更回写+刷新分享；保活=健康检查。</p>
+<input id="argoParams" placeholder="参数 k=v,k=v（如 kernel=xray,nodes=n1,n2,origin_port=30001,mode=quick,landing_port=18080 或 name=t2,mode=named,hostname=a.example.com,nodes=n3）">
+<button onclick="argo('deploy',true)">部署预览</button>
+<button class="primary" onclick="argo('deploy')">一键部署+分享</button>
+<button onclick="argo('tunnels',true)">隧道/挂载列表</button>
+<button onclick="argo('sync')">域名同步+刷新分享</button>
+<button onclick="argo('keepalive')">保活检查</button>
+<button onclick="argo('share')">重新分享</button></div>
+
 <h2>ARGO × 内核协议矩阵</h2><div class="card"><table id="matrix"></table></div>
 
 <h2>接入</h2><div class="card" id="integrations"></div>
@@ -107,6 +117,12 @@ async function four(kind,dry){
     const i=a.indexOf('=');if(i>0)params[a.slice(0,i).trim()]=a.slice(i+1).trim();});
   show('执行中…');
   show(await api('/api/four',{kind,dry_run:!!dry,confirm:!dry,url:$('importUrl').value,params}));
+}
+async function argo(kind,dry){
+  const params={};$('argoParams').value.split(',').forEach(a=>{
+    const i=a.indexOf('=');if(i>0)params[a.slice(0,i).trim()]=a.slice(i+1).trim();});
+  if(!dry&&kind!=='tunnels'&&!confirm(`确认 ARGO ${kind}？`))return;
+  show('执行中…');show(await api('/api/argo',{kind,dry_run:!!dry,confirm:!dry,params}));
 }
 async function changePw(){
   show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}));

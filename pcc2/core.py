@@ -825,7 +825,7 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
     HY2/UDP 与 Reality 直连明确拒绝进隧道。"""
     p = _norm_params(params)
     kernel = p.get("kernel", "xray")
-    if kind not in ("deploy", "sync", "keepalive", "share"):
+    if kind not in ("deploy", "sync", "keepalive", "share", "tunnels"):
         return {"ok": False, "reason": f"未知 argo 流程 {kind}"}
     if kernel not in ARGO_KERNELS:
         return {"ok": False, "enc_note": ARGO_ENC_NOTE,
@@ -833,14 +833,18 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
                           "只支持 xray/sing-box/mihomo 的 WS/XHTTP 节点"}
     argo = _resolve_path(CATMI_ROOT + "/argo/kctl.sh")
     steps = []
-    if kind == "keepalive":
+    name = p.get("name", "")
+    if kind == "tunnels":
+        steps = [["bash", argo, "tunnels", "list", "--json"],
+                 ["bash", argo, "links", "list", "--json"]]
+    elif kind == "keepalive":
         steps = [["bash", argo, "health", "--json"],
                  ["bash", argo, "tunnel", "sync", "--json"]]
     elif kind == "sync":
-        steps = [["bash", argo, "tunnel", "sync", "--json"]]
+        steps = [["bash", argo, "tunnel", "sync"] + (["--name", name] if name else []) + ["--json"]]
     elif kind == "deploy":
         mode = p.get("mode", "quick")
-        start = ["bash", argo, "tunnel", "start", "--tunnel", mode]
+        start = ["bash", argo, "tunnel", "start", "--tunnel", mode] + (["--name", name] if name else [])
         if p.get("origin_port"):
             start += ["--origin-port", p["origin_port"],
                       "--origin-proto", p.get("origin_proto", "http")]
@@ -857,10 +861,16 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
                           f"http://127.0.0.1:{p['landing_port']}",
                           "--host", p.get("hostname", "{domain}"),
                           "--path", "/", "--json"])
-        if not p.get("node"):
-            return {"ok": False, "reason": "deploy 需要 node=节点名"}
-        steps.append(["bash", argo, "tunnel", "attach", "--node",
-                      p["node"], "--project", kernel, "--json"])
+        nodes = [n.strip() for n in
+                 (p.get("nodes") or p.get("node", "")).split(",")
+                 if n.strip()]
+        if not nodes:
+            return {"ok": False, "reason": "deploy 需要 node=节点名 或 nodes=a,b,c（一隧道多节点同域名）"}
+        for nd in nodes:  # 一隧道多节点：同域名逐个 attach
+            steps.append(["bash", argo, "tunnel", "attach", "--node",
+                          nd, "--project", kernel]
+                         + (["--name", name] if name else [])
+                         + ["--json"])
     if kind in ("deploy", "sync", "share") and p.get("share", "1") != "0":
         share_step = ("share_create", kernel)
         steps.append(share_step)
