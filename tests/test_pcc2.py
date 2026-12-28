@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from pcc2 import core, server  # noqa: E402
+from pcc2 import core, proxy_switch, server  # noqa: E402
 
 
 class TestCore(unittest.TestCase):
@@ -34,7 +34,7 @@ class TestCore(unittest.TestCase):
         for a in ("scan", "use", "off"):
             self.assertIn(a, core.WRITE_ACTIONS)
         r = core.run_action("proxy-panel", "use", {"node": "7890"}, dry_run=True)
-        self.assertEqual(r["argv"], ["proxy-panel", "use", "7890"])
+        self.assertEqual(r["proxy"], "http://127.0.0.1:7890")
         # 无独立仓库：install 如实拒绝，不假装下载
         self.assertFalse(core.install("proxy-panel")["ok"])
 
@@ -96,6 +96,42 @@ class TestCore(unittest.TestCase):
                 self.assertTrue(os.path.exists(path + ".bak-corrupt"))
         finally:
             server.STATE_DIR = old_dir
+
+
+class TestProxySwitch(unittest.TestCase):
+    def test_switch_covers_all_sources(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            # stale uppercase pointing at dead 2080: the original bug
+            os.makedirs(os.path.join(td, "etc"), exist_ok=True)
+            with open(os.path.join(td, "etc/environment"), "w") as fh:
+                fh.write('HTTPS_PROXY="http://127.0.0.1:2080"\nKEEP=1\n')
+            r = proxy_switch.switch(7890, root=td, verify=False)
+            self.assertTrue(r["ok"])
+            st = proxy_switch.status(root=td)
+            file_sources = {k: v for k, v in st["sources"].items()
+                            if k != "process_env"}
+            seen = {x for vals in file_sources.values()
+                    for x in vals.values() if x}
+            self.assertEqual(seen, {"http://127.0.0.1:7890"})
+            env_text = open(os.path.join(td, "etc/environment")).read()
+            self.assertIn("KEEP=1", env_text)
+            for v in proxy_switch.PROXY_VARS:
+                self.assertIn(v, env_text)
+            proxy_switch.off(root=td)
+            self.assertIn("KEEP=1",
+                          open(os.path.join(td, "etc/environment")).read())
+            self.assertFalse(os.path.exists(
+                os.path.join(td, "etc/profile.d/pcc-proxy.sh")))
+
+    def test_normalize_and_snippet(self):
+        self.assertEqual(proxy_switch.normalize("7890"),
+                         "http://127.0.0.1:7890")
+        self.assertIn("HTTPS_PROXY", proxy_switch.shell_snippet(
+            "http://127.0.0.1:7890"))
+        self.assertIn("unset", proxy_switch.shell_snippet(None))
+        with self.assertRaises(ValueError):
+            proxy_switch.normalize("not a proxy")
 
 
 if __name__ == "__main__":

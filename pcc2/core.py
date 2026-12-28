@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 
 # Unified action -> argv of the owning project's real CLI (verified live).
@@ -109,9 +109,13 @@ PROJECTS = {
             "scan": ["proxy-panel", "scan"],
             "use": ["proxy-panel", "use", "{node}"],
             "off": ["proxy-panel", "off"],
+            "env": ["pcc", "proxy", "env", "{node}"],
+            "switch_status": ["pcc", "proxy", "status"],
+            "switch_doctor": ["pcc", "proxy", "doctor"],
         },
-        "notes": "客户端本机工具：发现/实测/切换出网代理端口（如 7890/2080）；"
-                 "无独立仓库，PCC 只调用本机 proxy-panel，不改其配置",
+        "notes": "客户端本机工具：发现/实测走 proxy-panel；切换走 PCC 独立模块 "
+                 "pcc2.proxy_switch（大小写变量/profile/systemd/apt/git 全覆盖，"
+                 "其他项目可直接 import 调用）",
     },
 }
 
@@ -211,6 +215,9 @@ def run_action(project, action, params=None, dry_run=False):
         return install(project, params.get("role", "server"), dry_run)
     if action not in PROJECTS[project]["actions"]:
         return {"ok": False, "reason": f"{project} 不支持动作 {action}"}
+    if project == "proxy-panel" and action in (
+            "use", "off", "env", "switch_status", "switch_doctor"):
+        return _proxy_switch_action(action, params, dry_run)
     try:
         argv = _fill(PROJECTS[project]["actions"][action], params)
     except ValueError as e:
@@ -279,3 +286,28 @@ def four_in_one(kind, role="server", url="", dry_run=False):
             return {"ok": False, "reason": f"未知四合一类型 {kind}"}
     ok = all(r.get("ok") for r in results.values())
     return {"ok": ok, "kind": kind, "role": role, "results": results}
+
+
+def _proxy_switch_action(action, params, dry_run=False):
+    """Switching is PCC's own module, not the external tool: only it can
+    cover uppercase vars/systemd/apt/git so a switch fully takes."""
+    from . import proxy_switch
+    try:
+        if action == "use":
+            url = proxy_switch.normalize(params.get("node", ""))
+            if dry_run:
+                return {"ok": True, "dry_run": True, "proxy": url,
+                        "argv": ["pcc", "proxy", "use", url]}
+            return proxy_switch.switch(url)
+        if action == "off":
+            return {"ok": True, "dry_run": True} if dry_run \
+                else proxy_switch.off()
+        if action == "env":
+            node = params.get("node", "off")
+            url = None if node == "off" else proxy_switch.normalize(node)
+            return {"ok": True, "snippet": proxy_switch.shell_snippet(url)}
+        if action == "switch_status":
+            return proxy_switch.status()
+        return proxy_switch.doctor()
+    except ValueError as e:
+        return {"ok": False, "reason": str(e)}

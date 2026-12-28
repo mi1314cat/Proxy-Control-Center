@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sys
 
-from . import core, server
+from . import core, proxy_switch, server
 
 
 def _print(obj):
@@ -23,6 +23,30 @@ def main(argv=None) -> int:
         pw = server.ensure_admin()
         print(f"初始密码: {pw}" if pw else "管理员已存在（沿用原登录）")
         return 0
+    if cmd == "proxy" and rest:
+        sub = rest[0]
+        try:
+            if sub == "env":
+                node = rest[1] if len(rest) > 1 else "off"
+                print(proxy_switch.shell_snippet(
+                    None if node == "off" else proxy_switch.normalize(node)))
+                return 0
+            if sub == "use" and len(rest) > 1:
+                r = proxy_switch.switch(rest[1])
+            elif sub == "off":
+                r = proxy_switch.off()
+            elif sub == "status":
+                r = proxy_switch.status()
+            elif sub == "doctor":
+                r = proxy_switch.doctor()
+            else:
+                print("用法: pcc proxy use <端口>|off|status|doctor|env <端口|off>")
+                return 2
+        except ValueError as e:
+            print(e)
+            return 2
+        _print(r)
+        return 0 if r.get("ok") else 1
     if cmd == "projects":
         _print(core.describe())
         return 0
@@ -50,7 +74,7 @@ def main(argv=None) -> int:
         return 0 if r.get("ok") else 1
     print("用法: pcc [projects|matrix|integrations|status <项目>|"
           "action <项目> <动作> [k=v] [--dry-run]|four install|share|import [--dry-run]|"
-          "serve|init]  无参数进终端面板")
+          "proxy use|off|status|doctor|env|serve|init]  无参数进终端面板")
     return 2
 
 
