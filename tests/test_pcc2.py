@@ -253,7 +253,7 @@ class TestVerifyFixes(unittest.TestCase):
 
 class TestAllProtocols(unittest.TestCase):
     def test_version_241(self):
-        self.assertEqual(core.VERSION, "2.5.3")
+        self.assertEqual(core.VERSION, "2.5.4")
 
     def test_each_kernel_all_protocols_write(self):
         for k in core.KERNELS:

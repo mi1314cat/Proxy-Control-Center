@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.5.3"
+VERSION = "2.5.4"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
@@ -873,6 +873,10 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
                           "--path", "/"]
                          + (["--name", name] if name else [])
                          + ["--json"])
+        if mode == "named":
+            # ingress 路由在 attach 时改写，cloudflared 需重启才加载新分流
+            steps.append(["bash", argo, "tunnel", "restart"]
+                         + (["--name", name] if name else []) + ["--json"])
         nodes = [n.strip() for n in
                  (p.get("nodes") or p.get("node", "")).split(",")
                  if n.strip()]
