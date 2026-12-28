@@ -35,7 +35,7 @@ h2{font-size:17px;margin:30px 0 12px}.note{color:var(--muted);font-size:13px}
 <button class="primary" onclick="login()">登录</button><p class="note" id="loginErr"></p></section>
 
 <section id="app" class="hide">
-<h2>七项目</h2><div class="grid" id="projects"></div>
+<h2>项目</h2><div class="grid" id="projects"></div>
 
 <h2>四合一</h2><div class="card">
 <p class="note">逐个调用四内核自己的接口，汇总结果，失败如实报。</p>
@@ -87,6 +87,11 @@ async function four(kind,dry){
 async function changePw(){
   show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}));
 }
+async function useProxy(project){
+  const node=prompt('代理端口或名字（如 7890 / 2080）');if(!node)return;
+  if(!confirm('确认切换出网代理到 '+node+'？'))return;
+  show('执行中…');show(await api('/api/action',{project,action:'use',confirm:true,params:{node}}));
+}
 async function mcpToggle(on){
   const d=await api('/api/mcp-toggle',{enabled:on});show(d);init();
 }
@@ -104,7 +109,12 @@ async function init(){
     ${p.actions.includes('login_status')?`<button onclick="act('${p.id}','login_status')">登录状态</button>`:''}
     ${p.actions.includes('recommended')?`<button onclick="act('${p.id}','recommended',1)">推荐配置</button>`:''}
     ${p.actions.includes('share_create')?`<button onclick="act('${p.id}','share_create',1)">建分享</button>`:''}
-    <button class="primary" onclick="act('${p.id}','install',1)">安装/更新</button></div>`).join('');
+    ${p.actions.includes('test')?`<button onclick="act('${p.id}','test')">全量测速</button>`:''}
+    ${p.actions.includes('doctor')?`<button onclick="act('${p.id}','doctor')">体检</button>`:''}
+    ${p.actions.includes('scan')?`<button onclick="act('${p.id}','scan',1)">重新扫描</button>`:''}
+    ${p.actions.includes('use')?`<button onclick="useProxy('${p.id}')">切换代理</button>`:''}
+    ${p.actions.includes('off')?`<button onclick="act('${p.id}','off',1)">关闭代理</button>`:''}
+    ${p.repo?`<button class="primary" onclick="act('${p.id}','install',1)">安装/更新</button>`:''}</div>`).join('');
   const m=await api('/api/matrix');
   $('matrix').innerHTML='<tr><th>内核</th><th>协议</th><th>进 Argo</th><th>说明</th></tr>'+
     m.matrix.map(r=>`<tr><td>${r.kernel}</td><td>${r.protocol}</td>

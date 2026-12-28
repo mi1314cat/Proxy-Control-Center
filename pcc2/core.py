@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 
 # Unified action -> argv of the owning project's real CLI (verified live).
@@ -99,10 +99,24 @@ PROJECTS = {
         },
         "notes": "仅服务端；SSH 自动识别、误封自动解封",
     },
+    "proxy-panel": {
+        "name": "proxy-panel 出网代理切换", "repo": "", "kind": "client",
+        "install_args": [],
+        "actions": {
+            "status": ["proxy-panel", "list"],
+            "test": ["proxy-panel", "test"],
+            "doctor": ["proxy-panel", "doctor"],
+            "scan": ["proxy-panel", "scan"],
+            "use": ["proxy-panel", "use", "{node}"],
+            "off": ["proxy-panel", "off"],
+        },
+        "notes": "客户端本机工具：发现/实测/切换出网代理端口（如 7890/2080）；"
+                 "无独立仓库，PCC 只调用本机 proxy-panel，不改其配置",
+    },
 }
 
 WRITE_ACTIONS = {"recommended", "share_create", "import", "set_endpoint",
-                 "attach", "ssh_unlock", "install"}
+                 "attach", "ssh_unlock", "install", "scan", "use", "off"}
 
 # Argo carries local HTTP/WS inbounds only; Reality/UDP cannot ride the tunnel.
 ARGO_MATRIX = [
@@ -209,6 +223,10 @@ def run_action(project, action, params=None, dry_run=False):
 def install(project, role="server", dry_run=False):
     """Run the owning repo's own one-click installer, non-interactively."""
     p = PROJECTS[project]
+    if not p.get("repo"):
+        return {"ok": False, "installed": installed(project),
+                "reason": f"{p['name']} 无独立仓库，PCC 不代装；"
+                          "请用该工具自己的方式安装后在此管理"}
     url = f"https://raw.githubusercontent.com/{p['repo']}/main/install.sh"
     args = [a.replace("{role}", role) for a in p["install_args"]]
     if dry_run:

@@ -60,17 +60,18 @@ def menu() -> int:
         for i, (pid, p) in enumerate(core.PROJECTS.items(), 1):
             mark = "已安装" if core.installed(pid) else "未安装"
             print(f" {i}. {p['name']} [{mark}]")
-        print(" 8. ARGO×内核矩阵   9. 四合一安装预览   0. 退出")
+        n = len(core.PROJECTS)
+        print(f" {n + 1}. ARGO×内核矩阵   {n + 2}. 四合一安装预览   0. 退出")
         try:
             choice = input("选择: ").strip()
         except (EOFError, KeyboardInterrupt):
             return 0
         if choice == "0":
             return 0
-        if choice == "8":
+        if choice == str(len(core.PROJECTS) + 1):
             _print(core.ARGO_MATRIX)
             continue
-        if choice == "9":
+        if choice == str(len(core.PROJECTS) + 2):
             _print(core.four_in_one("install", server.ROLE, dry_run=True))
             continue
         ids = list(core.PROJECTS)
@@ -85,6 +86,9 @@ def menu() -> int:
                 if action in core.WRITE_ACTIONS:
                     if input(f"确认执行 {pid} {action}？[y/N] ").strip().lower() != "y":
                         continue
-                _print(core.run_action(pid, action, {"role": server.ROLE}))
+                params = {"role": server.ROLE}
+                if action == "use":
+                    params["node"] = input("代理端口/名字: ").strip()
+                _print(core.run_action(pid, action, params))
             continue
         print("无效选择")

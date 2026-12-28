@@ -7,9 +7,9 @@ from pcc2 import core, server  # noqa: E402
 
 
 class TestCore(unittest.TestCase):
-    def test_seven_projects_latest_repos(self):
+    def test_projects_latest_repos(self):
         repos = {p["repo"] for p in core.PROJECTS.values()}
-        self.assertEqual(len(core.PROJECTS), 7)
+        self.assertEqual(len(core.PROJECTS), 8)
         for old in ("xray--core", "mihomo--core", "sing-box-core"):
             self.assertFalse(any(old in r for r in repos))
 
@@ -25,6 +25,18 @@ class TestCore(unittest.TestCase):
             r = core.four_in_one(kind, dry_run=True)
             self.assertTrue(r["ok"], r)
             self.assertEqual(set(r["results"]), set(core.KERNELS))
+
+    def test_proxy_panel_client_actions(self):
+        p = core.PROJECTS["proxy-panel"]
+        self.assertEqual(p["kind"], "client")
+        for a in ("status", "test", "doctor", "scan", "use", "off"):
+            self.assertIn(a, p["actions"])
+        for a in ("scan", "use", "off"):
+            self.assertIn(a, core.WRITE_ACTIONS)
+        r = core.run_action("proxy-panel", "use", {"node": "7890"}, dry_run=True)
+        self.assertEqual(r["argv"], ["proxy-panel", "use", "7890"])
+        # 无独立仓库：install 如实拒绝，不假装下载
+        self.assertFalse(core.install("proxy-panel")["ok"])
 
     def test_unknown_action_honest(self):
         self.assertFalse(core.run_action("hysteria2", "import")["ok"])

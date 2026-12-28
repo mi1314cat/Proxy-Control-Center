@@ -169,7 +169,7 @@ def _session_user(handler):
 
 
 MCP_TOOLS = [
-    {"name": "pcc.projects", "description": "列出七项目与安装状态（只读）",
+    {"name": "pcc.projects", "description": "列出全部项目与安装状态（只读）",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "pcc.status", "description": "查某项目状态（只读）",
      "inputSchema": {"type": "object", "properties": {

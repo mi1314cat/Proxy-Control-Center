@@ -27,13 +27,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
   pcc.integration.status`，Bearer token，默认关闭，面板内启用。
 - 电报：预留对接 MTProxy-bot，token 只走环境变量 `PCC_TELEGRAM_TOKEN`。
 
-## 七项目指向（最新仓）
+## 项目指向（最新仓）
 
 xray→mi1314cat/xray-panel（xcore）、sing-box→mi1314cat/sb-panel（kctl/sbcli）、
 mihomo→mi1314cat/mihomo-panel（kctl/mihomo_cli）、
 hysteria2→mi1314cat/hysteria2-core（kctl）、
 share-service→mi1314cat/Share-Service（panel.sh）、argo→mi1314cat/argo（kctl）、
-catsafety→mi1314cat/catSafety（catSafety CLI，仅服务端）。
+catsafety→mi1314cat/catSafety（catSafety CLI，仅服务端）、
+proxy-panel→本机客户端工具（proxy-panel list/test/doctor/scan/use/off，
+无独立仓库，PCC 不代装；切换写操作需确认）。
 
 四合一安装/分享/导入逐个调四内核接口汇总，失败如实报；HY2 无机器导入
 接口、UDP 不进 Argo 隧道，均如实标注。ARGO 矩阵：只承载 WS/XHTTP 类
