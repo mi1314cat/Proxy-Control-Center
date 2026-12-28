@@ -58,3 +58,14 @@ HTTP 入站，Reality/UDP 直连不进隧道。
 
 响应脱敏（token/url/密码不回显，argv 中链接亦脱敏）；密码 scrypt 存储、
 会话哈希；仓库不含真实 IP/域名/凭据（示例 example.com）。改网络前保 SSH。
+
+## 安装布局（统一 /root/catmi）
+
+默认根 `CATMI_ROOT=/root/catmi`：服务端 `/root/catmi/pcc/server`（8788）、
+客户端 `/root/catmi/pcc/client`（8789），各含 `{pcc2,server,etc,state,bin/pcc}`，
+角色状态互不串；systemd 单元仍在 `/etc/systemd/system/pcc-{server,client}.service`，
+命令软链 `/usr/local/bin/pcc`（指向最后安装角色）与 `pcc-{server,client}`。
+旧路径 `/opt/proxy-control-center(-client)`、`/etc/proxy-control-center`、
+`/var/lib/proxy-control-center` 更新时自动迁移（管理员登录原样保留）并留软链兼容；
+权限：catmi/pcc/角色根 0750，etc/state 0700，env/状态文件 0600。
+Argo 接口路径 `/root/catmi/argo/kctl.sh`（未迁移机器自动回退旧 `/opt/argo`）。

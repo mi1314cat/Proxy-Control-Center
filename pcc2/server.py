@@ -15,8 +15,23 @@ from urllib.parse import urlparse
 
 from . import core
 
-STATE_DIR = os.environ.get("PCC_STATE_DIR", "/var/lib/proxy-control-center")
 ROLE = os.environ.get("PCC_ROLE", "server")
+CATMI_ROOT = os.environ.get("CATMI_ROOT", "/root/catmi")
+
+
+def _default_state_dir() -> str:
+    # 统一布局：$CATMI_ROOT/pcc/{server,client}/state（角色分工）。
+    # 还没迁移的机器上若新状态不存在、旧 /var/lib 状态在位，先沿用旧的，
+    # 保证新代码直跑不丢管理员登录；install.sh 迁移后 env 显式指向新根。
+    new = os.path.join(CATMI_ROOT, "pcc", ROLE, "state")
+    legacy = "/var/lib/proxy-control-center"
+    if not os.path.exists(os.path.join(new, "pcc2.json")) \
+            and os.path.exists(os.path.join(legacy, "pcc2.json")):
+        return legacy
+    return new
+
+
+STATE_DIR = os.environ.get("PCC_STATE_DIR") or _default_state_dir()
 
 
 def _env_port() -> int:

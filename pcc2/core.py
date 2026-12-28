@@ -11,8 +11,11 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.2.3"
+VERSION = "2.3.0"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
+# 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
+# PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
+CATMI_ROOT = os.environ.get("CATMI_ROOT", "/root/catmi")
 
 # Unified action -> argv of the owning project's real CLI (verified live).
 # "{url}" / "{node}" placeholders are filled from panel input, argv only.
@@ -36,26 +39,26 @@ PROJECTS = {
         "name": "SB (sing-box)", "repo": "mi1314cat/sb-panel", "kind": "kernel",
         "install_args": ["{role}", "--noninteractive"],
         "actions": {
-            "status": ["bash", "/root/catmi/sing-box/kctl.sh", "status", "--json"],
-            "capabilities": ["bash", "/root/catmi/sing-box/kctl.sh", "capabilities", "--json"],
-            "recommended": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "batch", "add", "--recommended"],
-            "share_create": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "share", "create-all"],
-            "share_list": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "share", "list"],
+            "status": ["bash", CATMI_ROOT + "/sing-box/kctl.sh", "status", "--json"],
+            "capabilities": ["bash", CATMI_ROOT + "/sing-box/kctl.sh", "capabilities", "--json"],
+            "recommended": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "batch", "add", "--recommended"],
+            "share_create": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "share", "create-all"],
+            "share_list": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "share", "list"],
             "import": ["sb-client", "add", "{url}"],
-            "set_endpoint": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "node", "set-endpoint", "{node}"],
+            "set_endpoint": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "node", "set-endpoint", "{node}"],
         },
     },
     "mihomo": {
         "name": "Mihomo", "repo": "mi1314cat/mihomo-panel", "kind": "kernel",
         "install_args": ["{role}", "--noninteractive"],
         "actions": {
-            "status": ["bash", "/root/catmi/mihomo/kctl.sh", "status", "--json"],
-            "capabilities": ["bash", "/root/catmi/mihomo/kctl.sh", "capabilities", "--json"],
-            "recommended": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "batch", "--recommended"],
-            "share_create": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "share", "create"],
-            "share_list": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "share", "list"],
-            "import": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "client", "import", "{url}"],
-            "set_endpoint": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "node", "set-endpoint", "{node}"],
+            "status": ["bash", CATMI_ROOT + "/mihomo/kctl.sh", "status", "--json"],
+            "capabilities": ["bash", CATMI_ROOT + "/mihomo/kctl.sh", "capabilities", "--json"],
+            "recommended": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "batch", "--recommended"],
+            "share_create": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "share", "create"],
+            "share_list": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "share", "list"],
+            "import": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "client", "import", "{url}"],
+            "set_endpoint": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "node", "set-endpoint", "{node}"],
         },
     },
     "hysteria2": {
@@ -83,11 +86,11 @@ PROJECTS = {
         "name": "Argo 隧道", "repo": "mi1314cat/argo", "kind": "service",
         "install_args": ["--yes"],
         "actions": {
-            "status": ["bash", "/opt/argo/kctl.sh", "status", "--json"],
-            "capabilities": ["bash", "/opt/argo/kctl.sh", "capabilities", "--json"],
-            "login_status": ["bash", "/opt/argo/kctl.sh", "tunnel", "login", "--status", "--json"],
-            "tunnels": ["bash", "/opt/argo/kctl.sh", "tunnels", "list", "--json"],
-            "attach": ["bash", "/opt/argo/kctl.sh", "tunnel", "attach", "--node", "{node}", "--project", "{project}", "--json"],
+            "status": ["bash", CATMI_ROOT + "/argo/kctl.sh", "status", "--json"],
+            "capabilities": ["bash", CATMI_ROOT + "/argo/kctl.sh", "capabilities", "--json"],
+            "login_status": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnel", "login", "--status", "--json"],
+            "tunnels": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnels", "list", "--json"],
+            "attach": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnel", "attach", "--node", "{node}", "--project", "{project}", "--json"],
         },
     },
     "catsafety": {
@@ -156,10 +159,22 @@ def redact(obj):
     return obj
 
 
+# 旧布局回退：项目还没迁移到 catmi 时，旧路径在位也算已安装、照常调用；
+# 迁移后旧路径是软链，catmi 路径直接命中。
+LEGACY_PATHS = {CATMI_ROOT + "/argo/kctl.sh": "/opt/argo/kctl.sh"}
+
+
+def _resolve_path(path: str) -> str:
+    if os.path.exists(path):
+        return path
+    legacy = LEGACY_PATHS.get(path)
+    return legacy if legacy and os.path.exists(legacy) else path
+
+
 def installed(project: str) -> bool:
     argv = PROJECTS[project]["actions"]["status"]
     head = argv[1] if argv[0] in ("bash", "python3") else argv[0]
-    return os.path.exists(head) if head.startswith("/") else bool(shutil.which(head))
+    return os.path.exists(_resolve_path(head)) if head.startswith("/") else bool(shutil.which(head))
 
 
 def missing_files(project: str) -> list:
@@ -169,7 +184,7 @@ def missing_files(project: str) -> list:
     out = []
     for argv in PROJECTS[project]["actions"].values():
         head = argv[1] if argv[0] in ("bash", "python3") else argv[0]
-        if head.startswith("/") and not os.path.exists(head) \
+        if head.startswith("/") and not os.path.exists(_resolve_path(head)) \
                 and head not in out:
             out.append(head)
     return out
@@ -212,6 +227,8 @@ def _redact_argv(argv):
 
 
 def run_argv(argv, timeout=180):
+    if len(argv) > 1 and argv[1].startswith("/"):
+        argv = [argv[0], _resolve_path(argv[1])] + list(argv[2:])
     if len(argv) > 1 and argv[1].startswith("/") and not os.path.exists(argv[1]):
         return {"ok": False, "installed": False, "argv": _redact_argv(argv),
                 "reason": f"{argv[1]} 不存在，该项目未安装"}

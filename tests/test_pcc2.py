@@ -38,6 +38,23 @@ class TestCore(unittest.TestCase):
         # 无独立仓库：install 如实拒绝，不假装下载
         self.assertFalse(core.install("proxy-panel")["ok"])
 
+
+    def test_catmi_layout_paths(self):
+        # 统一布局：argo 在 $CATMI_ROOT/argo，未迁移回退旧 /opt/argo
+        for argv in core.PROJECTS["argo"]["actions"].values():
+            self.assertEqual(argv[1], core.CATMI_ROOT + "/argo/kctl.sh")
+        self.assertEqual(core.LEGACY_PATHS[core.CATMI_ROOT + "/argo/kctl.sh"],
+                         "/opt/argo/kctl.sh")
+        # VERSION 文件与 core.VERSION 三处一致（健康接口用 core.VERSION）
+        vf = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "VERSION")
+        with open(vf) as fh:
+            self.assertEqual(fh.read().strip(), core.VERSION)
+        # 状态默认按角色分目录（server/client 不串登录态）
+        self.assertTrue(server._default_state_dir().endswith(
+            os.path.join("pcc", server.ROLE, "state"))
+            or server._default_state_dir() == "/var/lib/proxy-control-center")
+
     def test_unknown_action_honest(self):
         self.assertFalse(core.run_action("hysteria2", "import")["ok"])
         self.assertFalse(core.run_action("nope", "status")["ok"])
