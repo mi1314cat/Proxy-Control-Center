@@ -251,5 +251,145 @@ class TestVerifyFixes(unittest.TestCase):
         self.assertTrue(r["ok"], r)
 
 
+class TestAllProtocols(unittest.TestCase):
+    def test_version_240(self):
+        self.assertEqual(core.VERSION, "2.4.0")
+
+    def test_each_kernel_all_protocols_write(self):
+        for k in core.KERNELS:
+            self.assertIn("all_protocols", core.PROJECTS[k]["actions"], k)
+        self.assertIn("all_protocols", core.WRITE_ACTIONS)
+        self.assertIn("recommended", core.WRITE_ACTIONS)
+
+    def test_xray_exposure_fallback_mutual_exclusion(self):
+        declared = core.PROJECTS["xray"]["actions"]["all_protocols"]
+        self.assertIn("--exposure", declared)
+        self.assertIn("public,cdn", declared)
+        r = core.run_action("xray", "all_protocols",
+                            {"domain": "example.com"}, dry_run=True)
+        self.assertTrue(r["ok"], r)
+        presets = r["argv"][r["argv"].index("--presets") + 1].split(",")
+        self.assertEqual(presets, core.XRAY_ALL_PRESETS)
+        # 回落两档互斥：只保留 vless，trojan 明确剔除并标注
+        self.assertIn("vless-tls-fallback-8443", presets)
+        self.assertNotIn("trojan-tls-fallback-8443", presets)
+        self.assertEqual(r["dropped_fallback"], "trojan-tls-fallback-8443")
+        self.assertEqual(r["exposure"], "public,cdn")
+        self.assertIn("--domain", r["argv"])
+        self.assertIn("example.com", r["argv"])
+
+    def test_sb_mihomo_batch_all_yes(self):
+        sb = core.run_action("sing-box", "all_protocols", dry_run=True)
+        self.assertEqual(sb["argv"][-4:], ["batch", "add", "--all", "--yes"])
+        mi = core.run_action("mihomo", "all_protocols", dry_run=True)
+        self.assertEqual(mi["argv"][-3:], ["batch", "--all", "--yes"])
+
+    def test_hy2_recommended_and_all_real_node_create(self):
+        for action, name in (("recommended", "pcc-recommended"),
+                             ("all_protocols", "pcc-all")):
+            r = core.run_action("hysteria2", action, dry_run=True)
+            self.assertTrue(r["ok"], r)
+            joined = " ".join(r["argv"])
+            self.assertNotIn("doctor", joined)
+            self.assertIn("server node create", joined)
+            self.assertIn(core.CATMI_ROOT + "/hy2/kctl.sh", r["argv"])
+            for token in ("--masq-type", "proxy", "--obfs-type",
+                          "salamander", "--congestion", "bbr",
+                          "--bbr-profile", "standard", "--domain",
+                          "bing.com", name):
+                self.assertIn(token, r["argv"], (action, token))
+            # obfs 随机密码脱敏：argv 里只有 ***
+            self.assertEqual(r["argv"][r["argv"].index("--obfs") + 1], "***")
+            self.assertEqual(r["steps"][1][2:5], ["server", "node", "start"])
+        # 全部 HY2 动作走 catmi 新路径，旧路径只作回退
+        for argv in core.PROJECTS["hysteria2"]["actions"].values():
+            self.assertEqual(argv[1], core.CATMI_ROOT + "/hy2/kctl.sh")
+        self.assertEqual(
+            core.LEGACY_PATHS[core.CATMI_ROOT + "/hy2/kctl.sh"],
+            "/opt/hy2-panel/kctl.sh")
+
+    def test_hy2_legacy_path_fallback(self):
+        from unittest import mock
+        new = core.CATMI_ROOT + "/hy2/kctl.sh"
+        with mock.patch("pcc2.core.os.path.exists",
+                        side_effect=lambda p: p == "/opt/hy2-panel/kctl.sh"):
+            self.assertEqual(core._resolve_path(new),
+                             "/opt/hy2-panel/kctl.sh")
+        with mock.patch("pcc2.core.os.path.exists", return_value=True):
+            self.assertEqual(core._resolve_path(new), new)
+
+    def test_hy2_create_then_start_and_secret_not_echoed(self):
+        from unittest import mock
+        calls = []
+        def fake_run(argv, timeout=180):
+            calls.append(list(argv))
+            return {"ok": True, "exit_code": 0, "argv": core._redact_argv(argv)}
+        with mock.patch.object(core, "run_argv", fake_run):
+            r = core.run_action("hysteria2", "all_protocols",
+                                {"port": "24443"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2:5], ["server", "node", "create"])
+        self.assertEqual(calls[1][2:5], ["server", "node", "start"])
+        obfs = calls[0][calls[0].index("--obfs") + 1]
+        self.assertEqual(len(obfs), 32)  # token_hex(16) 随机密码
+        self.assertNotIn(obfs, str(r))
+        # 启动失败不假成功
+        def fake_fail(argv, timeout=180):
+            ok = "create" in argv
+            return {"ok": ok, "exit_code": 0 if ok else 1,
+                    "argv": core._redact_argv(argv)}
+        with mock.patch.object(core, "run_argv", fake_fail):
+            r = core.run_action("hysteria2", "all_protocols",
+                                {"port": "24443"})
+        self.assertFalse(r["ok"])
+        self.assertIn("启动失败", r["reason"])
+
+    def test_hy2_bad_params_honest(self):
+        self.assertFalse(core.run_action(
+            "hysteria2", "all_protocols", {"name": "Bad Name"},
+            dry_run=True)["ok"])
+        self.assertFalse(core.run_action(
+            "hysteria2", "all_protocols", {"port": "80"},
+            dry_run=True)["ok"])
+
+    def test_four_all_dry_run_and_unknown_kind(self):
+        r = core.four_in_one("all", dry_run=True)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(set(r["results"]), set(core.KERNELS))
+        for k in core.KERNELS:
+            self.assertTrue(r["results"][k]["ok"], (k, r["results"][k]))
+        self.assertFalse(core.four_in_one("nope", dry_run=True)["ok"])
+
+    def test_cli_and_menu_and_web_parity(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(["four", "all", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn('"kind": "all"', out.getvalue())
+        # 终端菜单：四合一全协议预览（8 项目 +3）后退出
+        import builtins
+        answers = iter([str(len(core.PROJECTS) + 3), "0"])
+        orig = builtins.input
+        builtins.input = lambda prompt="": next(answers)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.menu(), 0)
+        finally:
+            builtins.input = orig
+        self.assertIn("四合一全协议", out.getvalue())
+        self.assertIn('"kind": "all"', out.getvalue())
+        # Web：按钮 + WRITE 确认集合 + 标签
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        html = open(os.path.join(root, "pcc2/web.html")).read()
+        self.assertIn("four('all')", html)
+        self.assertIn("four('all',true)", html)
+        self.assertIn("'all_protocols'", html)  # WRITE 集合
+        self.assertIn("all_protocols:'一键全协议'", html)
+
+
 if __name__ == "__main__":
     unittest.main()

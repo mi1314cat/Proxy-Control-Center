@@ -27,7 +27,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 ## Web 面板
 
 登录后每个项目一张卡片，全部动作都有按钮（状态/能力/推荐配置/分享/导入/
-安装更新等），写操作需确认。另有四合一（安装/分享/导入）、ARGO×内核矩阵、
+安装更新等），写操作需确认。另有四合一（安装/分享/导入/一键全协议）、ARGO×内核矩阵、
 MCP/电报接入状态、改密码。未安装的项目如实标注，缺文件的部分安装会显示
 「部分缺失」及缺失路径，不假装可用。
 
@@ -40,7 +40,7 @@ pcc status <项目>                     # 如 pcc status xray
 pcc action <项目> <动作> [k=v] [--dry-run]
 pcc matrix                            # ARGO×内核协议矩阵
 pcc integrations                      # MCP/电报状态
-pcc four install|share|import [--dry-run] [url=<导入链接>]
+pcc four install|share|import|all [--dry-run] [url=<导入链接>] [k=v]
 ```
 
 退出码：0 成功、1 失败、2 用法错误。
@@ -81,7 +81,11 @@ PCC 模块，不依赖该工具。
 | catSafety | mi1314cat/catSafety | catSafety CLI（仅服务端） |
 | proxy-panel | 本机客户端工具 | proxy-panel + pcc2.proxy_switch |
 
-四合一逐个调四内核接口汇总，失败如实报；HY2 无机器导入接口、UDP 不进
+四合一逐个调四内核接口汇总，失败如实报；`four all` 一键全协议：xray
+exposure public,cdn 全档（回落两档同占 8443 互斥，只保留 vless 回落档）、
+SB `batch add --all --yes`、mihomo `batch --all --yes`、HY2 单协议推荐
+建节点（salamander 随机密码/BBR/masquerade 自签，建后启动）；每内核卡片
+也有「一键全协议」按钮，均为写操作需确认。HY2 无机器导入接口、UDP 不进
 Argo 隧道，均如实标注。ARGO 矩阵：只承载 WS/XHTTP 类 HTTP 入站，
 Reality/UDP 直连不进隧道。
 

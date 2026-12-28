@@ -317,7 +317,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"ok": False, "reason": "写操作需 confirm=true"})
             result = core.four_in_one(body.get("kind", ""), body.get("role", ROLE),
                                       body.get("url", ""),
-                                      dry_run=bool(body.get("dry_run")))
+                                      dry_run=bool(body.get("dry_run")),
+                                      params=body.get("params") or {})
             return self._send(200 if result.get("ok") else 502, result)
         if path == "/api/mcp-toggle":
             with _lock:

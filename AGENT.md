@@ -22,7 +22,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 
 - 终端：`pcc` 进面板；`pcc projects|matrix|integrations`、
   `pcc status <项目>`、`pcc action <项目> <动作> [k=v] [--dry-run]`、
-  `pcc four install|share|import [--dry-run] [url=...]`。
+  `pcc four install|share|import|all [--dry-run] [url=...] [k=v]`（all=一键全协议，k=v 公共参数透传）。
   退出码 0 成功、1 失败、2 用法。
 - 出网代理：`pcc proxy use <端口> [--force]|off|status|doctor|
   speedtest <端口>|env <端口|off>`。切换模块 `pcc2.proxy_switch`
@@ -50,7 +50,16 @@ proxy-panel→本机客户端工具（发现/全量测速/扫描走 proxy-panel 
 doctor/scan，无独立仓库 PCC 不代装；切换/单端口测速走 PCC 独立模块
 proxy_switch，动作 use/off/env/switch_status/switch_doctor/speedtest）。
 
-四合一安装/分享/导入逐个调四内核接口汇总，失败如实报；HY2 无机器导入
+四合一安装/分享/导入/一键全协议（kind=all）逐个调四内核接口汇总，失败
+如实报；每内核 all_protocols 动作：xray exposure public,cdn 全档展开为
+等价 --presets 清单（vless/trojan 回落两档同占 8443 互斥，只保留 vless
+回落档并标注剔除 trojan 回落档；domain/cert_file/key_file/reality_target/
+server_names 等 k=v 透传）、SB sbcli batch add --all --yes、mihomo
+batch --all --yes、HY2 单协议 node create 推荐参数（salamander 随机
+密码/BBR standard/masquerade proxy+自签，默认名 pcc-all/pcc-recommended、
+端口自动挑空闲 UDP 口，建后启动；recommended 同为真建节点，不再是
+doctor）。all_protocols/recommended 均为 WRITE：Web/终端菜单需确认，
+Web /api/four 与 /api/action 需 confirm=true。HY2 无机器导入
 接口、UDP 不进 Argo 隧道，均如实标注。ARGO 矩阵：只承载 WS/XHTTP 类
 HTTP 入站，Reality/UDP 直连不进隧道。
 
@@ -68,4 +77,5 @@ HTTP 入站，Reality/UDP 直连不进隧道。
 旧路径 `/opt/proxy-control-center(-client)`、`/etc/proxy-control-center`、
 `/var/lib/proxy-control-center` 更新时自动迁移（管理员登录原样保留）并留软链兼容；
 权限：catmi/pcc/角色根 0750，etc/state 0700，env/状态文件 0600。
-Argo 接口路径 `/root/catmi/argo/kctl.sh`（未迁移机器自动回退旧 `/opt/argo`）。
+Argo 接口路径 `/root/catmi/argo/kctl.sh`（未迁移机器自动回退旧 `/opt/argo`）；
+HY2 接口路径 `/root/catmi/hy2/kctl.sh`（未迁移自动回退旧 `/opt/hy2-panel/kctl.sh`）。

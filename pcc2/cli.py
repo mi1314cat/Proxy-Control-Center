@@ -72,12 +72,13 @@ def main(argv=None) -> int:
         return 0 if r.get("ok") else 1
     if cmd == "four" and rest:
         url = next((a[4:] for a in rest if a.startswith("url=")), "")
+        params = dict(a.split("=", 1) for a in rest[1:] if "=" in a)
         r = core.four_in_one(rest[0], server.ROLE, url,
-                             dry_run="--dry-run" in rest)
+                             dry_run="--dry-run" in rest, params=params)
         _print(r)
         return 0 if r.get("ok") else 1
     print("用法: pcc [projects|matrix|integrations|status <项目>|"
-          "action <项目> <动作> [k=v] [--dry-run]|four install|share|import [--dry-run]|"
+          "action <项目> <动作> [k=v] [--dry-run]|four install|share|import|all [--dry-run] [k=v]|"
           "proxy use|off|status|doctor|speedtest|env|serve|init]  "
           "无参数进终端面板")
     return 2
@@ -90,7 +91,8 @@ def menu() -> int:
             mark = "已安装" if core.installed(pid) else "未安装"
             print(f" {i}. {p['name']} [{mark}]")
         n = len(core.PROJECTS)
-        print(f" {n + 1}. ARGO×内核矩阵   {n + 2}. 四合一安装预览   0. 退出")
+        print(f" {n + 1}. ARGO×内核矩阵   {n + 2}. 四合一安装预览")
+        print(f" {n + 3}. 四合一全协议预览   {n + 4}. 四合一全协议（一键全协议）   0. 退出")
         try:
             choice = input("选择: ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -102,6 +104,22 @@ def menu() -> int:
             continue
         if choice == str(len(core.PROJECTS) + 2):
             _print(core.four_in_one("install", server.ROLE, dry_run=True))
+            continue
+        if choice == str(len(core.PROJECTS) + 3):
+            _print(core.four_in_one("all", server.ROLE, dry_run=True))
+            continue
+        if choice == str(len(core.PROJECTS) + 4):
+            try:
+                if input("确认四内核一键全协议（写操作）？[y/N] "
+                         ).strip().lower() != "y":
+                    continue
+                raw = input("可选参数 k=v,k=v（回车默认，如 "
+                            "domain=example.com）: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            params = dict(a.split("=", 1) for a in raw.split(",")
+                          if "=" in a)
+            _print(core.four_in_one("all", server.ROLE, params=params))
             continue
         ids = list(core.PROJECTS)
         if choice.isdigit() and 1 <= int(choice) <= len(ids):
@@ -135,6 +153,11 @@ def menu() -> int:
                     if "{project}" in joined:
                         params["project"] = input(
                             "目标项目（xray/sing-box/mihomo）: ").strip()
+                    if action in ("recommended", "all_protocols"):
+                        raw = input("可选参数 k=v,k=v（回车默认）: ").strip()
+                        params.update(dict(
+                            a.split("=", 1) for a in raw.split(",")
+                            if "=" in a))
                 except (EOFError, KeyboardInterrupt):
                     return 0
                 _print(core.run_action(pid, action, params))

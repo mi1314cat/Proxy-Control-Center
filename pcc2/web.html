@@ -44,7 +44,10 @@ h2{font-size:17px;margin:30px 0 12px}.note{color:var(--muted);font-size:13px}
 <button onclick="four('share',true)">分享预览</button>
 <button class="primary" onclick="four('share')">四合一分享</button>
 <input id="importUrl" placeholder="导入链接（客户端）">
-<button onclick="four('import')">四合一导入</button></div>
+<button onclick="four('import')">四合一导入</button>
+<input id="allParams" placeholder="全协议可选参数 k=v,k=v（如 domain=example.com,cert_file=/path/cert.pem）">
+<button onclick="four('all',true)">全协议预览</button>
+<button class="primary" onclick="four('all')">四合一全协议（一键全协议）</button></div>
 
 <h2>ARGO × 内核协议矩阵</h2><div class="card"><table id="matrix"></table></div>
 
@@ -75,9 +78,9 @@ async function login(){
 }
 function showLogin(){$('app').classList.add('hide');$('logout').classList.add('hide');$('login').classList.remove('hide')}
 $('logout').onclick=async()=>{await api('/api/logout',{});sessionStorage.clear();csrf='';showLogin()};
-const WRITE=new Set(['recommended','share_create','import','set_endpoint','attach','ssh_unlock','install','scan','use','off']);
+const WRITE=new Set(['recommended','all_protocols','share_create','import','set_endpoint','attach','ssh_unlock','install','scan','use','off']);
 const LABEL={status:'状态',capabilities:'能力',recommended:'推荐配置',share_create:'建分享',share_list:'分享列表',
-import:'导入',set_endpoint:'改端点',login_status:'登录状态',tunnels:'隧道列表',attach:'挂 Argo',
+all_protocols:'一键全协议',import:'导入',set_endpoint:'改端点',login_status:'登录状态',tunnels:'隧道列表',attach:'挂 Argo',
 ssh_status:'SSH 状态',ssh_unlock:'SSH 解封',test:'全量测速',doctor:'体检',scan:'重新扫描',use:'切换代理',
 off:'关闭代理',env:'当前终端片段',switch_status:'切换状态',switch_doctor:'切换体检',speedtest:'代理测速',install:'安装/更新'};
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -88,14 +91,22 @@ async function act(project,action){
     if(!node)return;params.node=node;
   }
   if(action==='import'){const url=prompt('导入链接');if(!url)return;params.url=url;}
+  if(['recommended','all_protocols'].includes(action)){
+    const raw=prompt('可选参数 k=v,k=v（留空用默认）','');if(raw===null)return;
+    raw.split(',').forEach(a=>{const i=a.indexOf('=');if(i>0)params[a.slice(0,i).trim()]=a.slice(i+1).trim();});
+  }
   if(action==='attach'){const pr=prompt('目标项目（xray/sing-box/mihomo）','xray');if(!pr)return;params.project=pr;}
   if(write&&!confirm(`确认对 ${project} 执行 ${LABEL[action]||action}？`))return;
   show('执行中…');show(await api('/api/action',{project,action,confirm:write,params}));
 }
 async function four(kind,dry){
-  if(!dry&&!confirm(`确认四合一${kind}？`))return;
+  const label={install:'安装',share:'分享',import:'导入',all:'全协议（一键全协议）'}[kind]||kind;
+  if(!dry&&!confirm(`确认四合一${label}？`))return;
+  const params={};
+  if(kind==='all')$('allParams').value.split(',').forEach(a=>{
+    const i=a.indexOf('=');if(i>0)params[a.slice(0,i).trim()]=a.slice(i+1).trim();});
   show('执行中…');
-  show(await api('/api/four',{kind,dry_run:!!dry,confirm:!dry,url:$('importUrl').value}));
+  show(await api('/api/four',{kind,dry_run:!!dry,confirm:!dry,url:$('importUrl').value,params}));
 }
 async function changePw(){
   show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}));
