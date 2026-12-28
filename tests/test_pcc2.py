@@ -559,7 +559,7 @@ if __name__ == "__main__":
 class ArgoFlowTest(unittest.TestCase):
     def test_deploy_dry(self):
         r = core.argo_flow("deploy", {"kernel": "xray", "node": "n1",
-                           "origin_port": "30001", "landing_port": "18080"},
+                           "origin_port": "30001", "landing_port": "18080", "hostname": "a.example.com", "mode": "named"},
                            dry_run=True)
         self.assertTrue(r["ok"], r)
         self.assertIn("ENC", r["enc_note"])

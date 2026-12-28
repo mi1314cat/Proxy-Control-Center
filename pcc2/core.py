@@ -711,6 +711,12 @@ def run_action(project, action, params=None, dry_run=False):
         # four all 公共参数透传：cdn-domain/domain/cert 等按各内核
         # batch 真实 flag 翻译后追加（无参数时 argv 不变）。
         argv += _batch_params(project, params)
+    if action == "share_create" and _norm_params(params).get("nodes"):
+        sel = _norm_params(params)["nodes"]
+        if project == "xray":
+            argv += ["--nodes", sel]
+        elif project == "mihomo":
+            argv += ["--tag", sel]
     if project == "mihomo" and action == "import" and \
             _norm_params(params).get("name"):
         argv += ["--name", _norm_params(params)["name"]]
@@ -852,6 +858,8 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
             start += ["--domain", p["hostname"]]
         start.append("--json")
         steps.append(start)
+        if p.get("landing_port") and not p.get("hostname"):
+            return {"ok": False, "reason": "landing挡页需named隧道+hostname做ingress分流；quick临时域名无ingress，请用named或去掉landing_port"}
         if p.get("landing_port"):
             # 前面挡页：X landing 网页挂根路径，与 Nginx 无关；
             # 节点 WS 路径由 attach/origin 承载。
@@ -859,7 +867,7 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
                           "--kind", "local-service",
                           "--service",
                           f"http://127.0.0.1:{p['landing_port']}",
-                          "--host", p.get("hostname", "{domain}"),
+                          "--host", p["hostname"],
                           "--path", "/", "--json"])
         nodes = [n.strip() for n in
                  (p.get("nodes") or p.get("node", "")).split(",")
