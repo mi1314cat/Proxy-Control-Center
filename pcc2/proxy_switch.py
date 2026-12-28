@@ -42,13 +42,18 @@ _BASHRC_END = "# <<< PCC proxy switch <<<"
 
 
 def _paths(root=""):
+    # root="" means the real system: paths MUST be absolute. Joining
+    # "" with "etc/..." yields a relative path, so a switch run from
+    # a home directory wrote ./etc/... and never touched /etc --
+    # the original "switch does not take" bug.
+    base = root or "/"
     return {
-        "profile": os.path.join(root, "etc/profile.d/pcc-proxy.sh"),
-        "environment": os.path.join(root, "etc/environment"),
+        "profile": os.path.join(base, "etc/profile.d/pcc-proxy.sh"),
+        "environment": os.path.join(base, "etc/environment"),
         "systemd": os.path.join(
-            root, "etc/systemd/system.conf.d/pcc-proxy.conf"),
-        "apt": os.path.join(root, "etc/apt/apt.conf.d/99pcc-proxy"),
-        "bashrc": os.path.join(root, "etc/bash.bashrc"),
+            base, "etc/systemd/system.conf.d/pcc-proxy.conf"),
+        "apt": os.path.join(base, "etc/apt/apt.conf.d/99pcc-proxy"),
+        "bashrc": os.path.join(base, "etc/bash.bashrc"),
     }
 
 

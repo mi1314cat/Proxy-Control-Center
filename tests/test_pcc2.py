@@ -210,6 +210,14 @@ class TestVerifyFixes(unittest.TestCase):
         finally:
             builtins.input = orig
 
+    def test_real_system_paths_are_absolute(self):
+        # Regression: root="" joined to "etc/..." wrote ./etc under
+        # the caller's cwd instead of /etc, so switches never took.
+        for path in proxy_switch._paths("").values():
+            self.assertTrue(path.startswith("/etc/"), path)
+        for path in proxy_switch._paths("/tmp/x").values():
+            self.assertTrue(path.startswith("/tmp/x/etc/"), path)
+
     def test_proxy_speedtest_action_registered(self):
         self.assertIn("speedtest",
                       core.PROJECTS["proxy-panel"]["actions"])
