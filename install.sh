@@ -163,10 +163,11 @@ do_migrate_legacy() {
 do_migrate_legacy
 
 mkdir -p "$ROOT" "$STATE_DIR" "$ETC_DIR" "$UNIT_DIR" "$(dirname "$BIN_PATH")"
-# 统一根权限：catmi/pcc/角色根 0750，etc/state 0700（管理员哈希与会话）
+# 统一根权限：catmi 0751（o+x 穿透，其它项目服务用户需穿过；0750 掐死 xray landing），pcc/角色根 0750，etc/state 0700
 if [ "$ROOT" = "$CATMI_ROOT/pcc/$ROLE" ]; then
   mkdir -p "$CATMI_ROOT/pcc" 2>/dev/null || true
-  chmod 0750 "$CATMI_ROOT" "$CATMI_ROOT/pcc" 2>/dev/null || true
+  chmod 0751 "$CATMI_ROOT" 2>/dev/null || true
+  chmod 0750 "$CATMI_ROOT/pcc" 2>/dev/null || true
 fi
 chmod 0750 "$ROOT" 2>/dev/null || true
 chmod 0700 "$ETC_DIR" "$STATE_DIR" 2>/dev/null || true

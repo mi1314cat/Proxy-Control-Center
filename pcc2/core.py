@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.5.2"
+VERSION = "2.5.3"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
