@@ -64,7 +64,7 @@ const show=o=>{$('out').textContent=typeof o==='string'?o:JSON.stringify(o,null,
 async function api(path,body){
   const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-PCC-CSRF':csrf},body:JSON.stringify(body)}:{});
   const d=await r.json().catch(()=>({ok:false,reason:'响应非 JSON'}));
-  if(r.status===401&&path!=='/api/login'){location.reload()}
+  if(r.status===401&&path!=='/api/login'){showLogin()}
   return d;
 }
 async function login(){
@@ -73,7 +73,8 @@ async function login(){
   csrf=d.csrf;sessionStorage.setItem('csrf',csrf);init();
   if(d.must_change)show('首次登录，请在下方改密码');
 }
-$('logout').onclick=async()=>{await api('/api/logout',{});sessionStorage.clear();location.reload()};
+function showLogin(){$('app').classList.add('hide');$('logout').classList.add('hide');$('login').classList.remove('hide')}
+$('logout').onclick=async()=>{await api('/api/logout',{});sessionStorage.clear();csrf='';showLogin()};
 async function act(project,action,write){
   if(write&&!confirm(`确认对 ${project} 执行 ${action}？`))return;
   show('执行中…');show(await api('/api/action',{project,action,confirm:!!write}));
