@@ -252,8 +252,8 @@ class TestVerifyFixes(unittest.TestCase):
 
 
 class TestAllProtocols(unittest.TestCase):
-    def test_version_240(self):
-        self.assertEqual(core.VERSION, "2.4.0")
+    def test_version_241(self):
+        self.assertEqual(core.VERSION, "2.4.1")
 
     def test_each_kernel_all_protocols_write(self):
         for k in core.KERNELS:
@@ -389,6 +389,167 @@ class TestAllProtocols(unittest.TestCase):
         self.assertIn("four('all',true)", html)
         self.assertIn("'all_protocols'", html)  # WRITE 集合
         self.assertIn("all_protocols:'一键全协议'", html)
+
+
+class TestAcceptanceFixes241(unittest.TestCase):
+    """2.4.0 双机验收失败项回归：新布局探测/import/share/透传/HY2 安装。"""
+
+    def test_sb_mihomo_status_new_layout_no_kctl(self):
+        for pid, frag in (("sing-box", "/sing-box/conf/sbcli.py"),
+                          ("mihomo", "/mihomo/src/mihomo_cli.py")):
+            for action in ("status", "capabilities"):
+                argv = core.PROJECTS[pid]["actions"][action]
+                self.assertNotIn("kctl.sh", " ".join(argv), (pid, action))
+                self.assertTrue(argv[1].endswith(frag), argv)
+                self.assertEqual(argv[2:], ["--json", action])
+        # mihomo import 指客户端目录 + --url 非位置参数
+        argv = core.PROJECTS["mihomo"]["actions"]["import"]
+        self.assertIn("/mihomo-client/src/mihomo_cli.py", argv[1])
+        self.assertEqual(argv[-2:], ["--url", "{url}"])
+        r = core.run_action("mihomo", "import",
+                            {"url": "https://example.com/share/SECRET"},
+                            dry_run=True)
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn("SECRET", " ".join(r["argv"]))  # --url 值脱敏
+
+    def test_installed_and_status_client_only_layout(self):
+        from unittest import mock
+        sb_client = core.CATMI_ROOT + "/sing-box-client/client.sh"
+        mi_client = core.CATMI_ROOT + "/mihomo-client/src/mihomo_cli.py"
+        with mock.patch("pcc2.core.os.path.exists",
+                        side_effect=lambda p: p in (sb_client, mi_client)):
+            self.assertTrue(core.installed("sing-box"))
+            self.assertTrue(core.installed("mihomo"))
+            # SB status 回退 client.sh --json status
+            self.assertEqual(core._action_argv("sing-box", "status"),
+                             ["bash", sb_client, "--json", "status"])
+            # mihomo status 主入口缺失时解析到客户端份 CLI
+            self.assertEqual(
+                core._resolve_path(
+                    core.CATMI_ROOT + "/mihomo/src/mihomo_cli.py"),
+                mi_client)
+            # import 入口不算缺失（客户端份在位）
+            self.assertNotIn(mi_client, core.missing_files("mihomo"))
+        with mock.patch("pcc2.core.os.path.exists", return_value=False):
+            self.assertFalse(core.installed("sing-box"))
+            self.assertFalse(core.installed("mihomo"))
+
+    def test_xray_import_url_file_not_argv(self):
+        r = core.run_action("xray", "import",
+                            {"url": "https://example.com/share/SECRET"},
+                            dry_run=True)
+        self.assertTrue(r["ok"], r)
+        self.assertIn("--url-file", r["argv"])
+        self.assertNotIn("SECRET", " ".join(r["argv"]))
+        from unittest import mock
+        seen = {}
+        def fake_run(argv, timeout=180):
+            path = argv[argv.index("--url-file") + 1]
+            seen["path"] = path
+            seen["mode"] = oct(os.stat(path).st_mode & 0o777)
+            seen["content"] = open(path).read()
+            seen["argv"] = list(argv)
+            return {"ok": True, "argv": core._redact_argv(argv)}
+        with mock.patch.object(core, "run_argv", fake_run):
+            r = core.run_action(
+                "xray", "import",
+                {"url": "https://example.com/share/SECRET", "name": "sub1"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(seen["content"],
+                         "https://example.com/share/SECRET\n")
+        self.assertEqual(seen["mode"], "0o600")
+        self.assertNotIn("SECRET", " ".join(seen["argv"]))
+        self.assertIn("sub1", seen["argv"])
+        self.assertFalse(os.path.exists(seen["path"]))  # 用后即删
+
+    def test_hy2_share_create_export_then_content_file(self):
+        r = core.run_action("hysteria2", "share_create",
+                            {"name": "pcc-all"}, dry_run=True)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["steps"][0][2:5], ["server", "node", "export"])
+        self.assertIn("--reveal", r["steps"][0])
+        self.assertIn("--content-file", r["steps"][1])
+        from unittest import mock
+        seen = {}
+        def fake_raw(argv, timeout=180):
+            seen["export_argv"] = list(argv)
+            return {"ok": True, "exit_code": 0,
+                    "argv": core._redact_argv(argv),
+                    "data": {"ok": True, "data": {
+                        "share_url": "hysteria2://SECRET@example.com:443"}}}
+        def fake_run(argv, timeout=180):
+            path = argv[argv.index("--content-file") + 1]
+            seen["path"] = path
+            seen["mode"] = oct(os.stat(path).st_mode & 0o777)
+            seen["content"] = open(path).read()
+            return {"ok": True, "argv": core._redact_argv(argv),
+                    "data": {"ok": True, "url": "***"}}
+        with mock.patch.object(core, "_run_argv_raw", fake_raw), \
+                mock.patch.object(core, "run_argv", fake_run):
+            r = core.run_action("hysteria2", "share_create",
+                                {"name": "pcc-all", "ttl": "3600"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(seen["content"],
+                         "hysteria2://SECRET@example.com:443\n")
+        self.assertEqual(seen["mode"], "0o600")
+        self.assertFalse(os.path.exists(seen["path"]))
+        self.assertNotIn("SECRET", str(r))  # export 内容不回显
+        # export 失败不假成功、不建分享
+        def fake_raw_fail(argv, timeout=180):
+            return {"ok": False, "exit_code": 4,
+                    "argv": core._redact_argv(argv), "data": None}
+        with mock.patch.object(core, "_run_argv_raw", fake_raw_fail):
+            r = core.run_action("hysteria2", "share_create",
+                                {"name": "pcc-all"})
+        self.assertFalse(r["ok"])
+
+    def test_four_all_params_forwarded_sb_mihomo(self):
+        params = {"domain": "example.com", "cdn-domain": "cdn.example.com",
+                  "cert_file": "/tmp/example.crt",
+                  "key_file": "/tmp/example.key",
+                  "public_host": "198.51.100.10",
+                  "reality_target": "www.microsoft.com:443",
+                  "server_names": "www.microsoft.com"}
+        r = core.four_in_one("all", dry_run=True, params=params)
+        self.assertTrue(r["ok"], r)
+        sb = r["results"]["sing-box"]["argv"]
+        for flag, val in (("--domain", "example.com"),
+                          ("--cert", "/tmp/example.crt"),
+                          ("--key", "/tmp/example.key"),
+                          ("--server", "198.51.100.10")):
+            self.assertEqual(sb[sb.index(flag) + 1], val, sb)
+        mi = r["results"]["mihomo"]["argv"]
+        for flag, val in (("--cdn-domain", "cdn.example.com"),
+                          ("--domain", "example.com"),
+                          ("--cert", "/tmp/example.crt"),
+                          ("--key", "/tmp/example.key"),
+                          ("--host", "198.51.100.10"),
+                          ("--dest", "www.microsoft.com")):
+            self.assertEqual(mi[mi.index(flag) + 1], val, mi)
+        # 只给 domain 时 mihomo cdn-domain 回退同域名（CDN 档不再缺参）
+        mi = core.run_action("mihomo", "all_protocols",
+                             {"domain": "example.com"}, dry_run=True)["argv"]
+        self.assertEqual(mi[mi.index("--cdn-domain") + 1], "example.com")
+        # 无参数时 argv 不变（既有口径）
+        sb = core.run_action("sing-box", "all_protocols",
+                             dry_run=True)["argv"]
+        self.assertEqual(sb[-4:], ["batch", "add", "--all", "--yes"])
+
+    def test_hy2_install_args_noninteractive(self):
+        # install.sh 无 --noninteractive：传 role 进菜单，不传+无 tty
+        # 装完退出 0。PCC 不传 role，run_argv stdin=DEVNULL。
+        self.assertEqual(core.PROJECTS["hysteria2"]["install_args"], [])
+        r = core.install("hysteria2", "server", dry_run=True)
+        self.assertEqual(r["argv"], ["bash", "<install.sh>"])
+        self.assertIn("DEVNULL", r["note"])
+        from unittest import mock
+        import subprocess as sp
+        done = mock.Mock(returncode=0, stdout="{}", stderr="")
+        with mock.patch("pcc2.core.subprocess.run",
+                        return_value=done) as run:
+            core.run_argv(["bash", os.path.abspath(__file__)])
+        self.assertEqual(run.call_args.kwargs["stdin"], sp.DEVNULL)
+
 
 
 if __name__ == "__main__":

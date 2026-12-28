@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
@@ -38,7 +38,10 @@ PROJECTS = {
                               "--exposure", "public,cdn"],
             "share_create": ["xcore", "--json", "server", "share", "create"],
             "share_list": ["xcore", "--json", "server", "share", "list"],
-            "import": ["xcore", "--json", "client", "subscription", "add", "{url}"],
+            # xcore subscription add 不收位置参数、URL 含令牌不走 argv：
+            # run_action 把 url 写 0600 临时文件后传 --url-file。
+            "import": ["xcore", "--json", "client", "subscription", "add",
+                       "--url-file", "{url_file}"],
             "set_endpoint": ["xcore", "--json", "server", "node", "set-endpoint", "{node}"],
         },
     },
@@ -46,8 +49,11 @@ PROJECTS = {
         "name": "SB (sing-box)", "repo": "mi1314cat/sb-panel", "kind": "kernel",
         "install_args": ["{role}", "--noninteractive"],
         "actions": {
-            "status": ["bash", CATMI_ROOT + "/sing-box/kctl.sh", "status", "--json"],
-            "capabilities": ["bash", CATMI_ROOT + "/sing-box/kctl.sh", "capabilities", "--json"],
+            # 新布局无根目录 kctl.sh：服务端机器接口是 conf/sbcli.py；
+            # 客户端-only 时 status/capabilities 回退 client.sh（见
+            # ACTION_ALTERNATIVES），installed 探测两边目录。
+            "status": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "status"],
+            "capabilities": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "capabilities"],
             "recommended": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "batch", "add", "--recommended"],
             "all_protocols": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "batch", "add", "--all", "--yes"],
             "share_create": ["python3", CATMI_ROOT + "/sing-box/conf/sbcli.py", "--json", "share", "create-all"],
@@ -60,19 +66,28 @@ PROJECTS = {
         "name": "Mihomo", "repo": "mi1314cat/mihomo-panel", "kind": "kernel",
         "install_args": ["{role}", "--noninteractive"],
         "actions": {
-            "status": ["bash", CATMI_ROOT + "/mihomo/kctl.sh", "status", "--json"],
-            "capabilities": ["bash", CATMI_ROOT + "/mihomo/kctl.sh", "capabilities", "--json"],
+            # 新布局无根目录 kctl.sh：机器接口是 src/mihomo_cli.py，
+            # 服务端/客户端各一份（mihomo 与 mihomo-client），互为回退。
+            "status": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "status"],
+            "capabilities": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "capabilities"],
             "recommended": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "batch", "--recommended"],
             "all_protocols": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "batch", "--all", "--yes"],
             "share_create": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "share", "create"],
             "share_list": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "share", "list"],
-            "import": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "client", "import", "{url}"],
+            # import 是客户端动作：指 mihomo-client 那份 CLI，url 走 --url
+            # 非位置参数（服务端那份仅作客户端目录缺失时回退）。
+            "import": ["python3", CATMI_ROOT + "/mihomo-client/src/mihomo_cli.py",
+                       "--json", "client", "import", "--url", "{url}"],
             "set_endpoint": ["python3", CATMI_ROOT + "/mihomo/src/mihomo_cli.py", "--json", "node", "set-endpoint", "{node}"],
         },
     },
     "hysteria2": {
         "name": "HY2 (Hysteria2)", "repo": "mi1314cat/hysteria2-core", "kind": "kernel",
-        "install_args": ["{role}"],
+        # HY2 install.sh 真实参数只有 [server|client] [--skip-kernel]，
+        # 无 --noninteractive：传 role 装完 exec 进交互菜单（EOF 退出
+        # 130）；不传 role 且无 tty 时装完打印 usage 退出 0。故 PCC
+        # 不传 role，run_argv stdin=DEVNULL 保证非交互。
+        "install_args": [],
         "actions": {
             "status": ["bash", CATMI_ROOT + "/hy2/kctl.sh", "status", "--json"],
             "capabilities": ["bash", CATMI_ROOT + "/hy2/kctl.sh", "capabilities", "--json"],
@@ -81,7 +96,10 @@ PROJECTS = {
             # _hy2_node_create 动态组装；此处 argv 只是入口声明。
             "recommended": ["bash", CATMI_ROOT + "/hy2/kctl.sh", "server", "node", "create"],
             "all_protocols": ["bash", CATMI_ROOT + "/hy2/kctl.sh", "server", "node", "create"],
-            "share_create": ["bash", CATMI_ROOT + "/hy2/kctl.sh", "share", "create", "--json"],
+            # share create 必须 --content-file：run_action 先 server node
+            # export --reveal 生成内容文件再传（见 _hy2_share_create）。
+            "share_create": ["bash", CATMI_ROOT + "/hy2/kctl.sh", "share", "create",
+                             "--content-file", "{content_file}", "--json"],
             "share_list": ["bash", CATMI_ROOT + "/hy2/kctl.sh", "share", "list", "--json"],
         },
         "notes": "单协议；推荐/全协议=真建节点(salamander/BBR/masquerade自签)；"
@@ -169,6 +187,63 @@ XRAY_BATCH_PARAMS = {
     "listen": "--listen", "sni": "--sni", "host": "--host",
 }
 
+# SB/mihomo batch 公共参数透传（four all / recommended 同口径）：
+# k=v 键名统一（连字符/下划线等价，cert_file 与 cert 都认），各内核
+# 只取自己 batch 真实支持的 flag。domain 与 cdn_domain 只给一个时
+# 互为回退（CDN 档与 TLS 档同域名是常态，显式给的优先）；SB 无
+# --cdn-domain，CDN 域名落到它的 --domain。reality_target 喂
+# mihomo --dest（剥端口，dest 只收主机名）。
+SB_BATCH_PARAMS = {
+    "domain": "--domain", "cert": "--cert", "key": "--key",
+    "server": "--server", "listen": "--listen",
+    "port_start": "--port-start",
+}
+MIHOMO_BATCH_PARAMS = {
+    "domain": "--domain", "cdn_domain": "--cdn-domain",
+    "cert": "--cert", "key": "--key", "host": "--host",
+    "dest": "--dest", "fp": "--fp", "ech": "--ech",
+    "ech_query": "--ech-query", "cdn_port": "--cdn-port",
+    "port_base": "--port-base",
+}
+_BATCH_BOOL = {"sing-box": {"self_signed": "--self-signed"},
+               "mihomo": {"allow_blocked": "--allow-blocked"}}
+
+
+def _norm_params(params):
+    """k=v 键名归一：cdn-domain 与 cdn_domain 等价，值去空白。"""
+    return {str(k).replace("-", "_"): str(v).strip()
+            for k, v in (params or {}).items() if str(v).strip()}
+
+
+def _batch_params(project, params):
+    """把 four 公共参数翻译成该内核 batch 的 flag 列表。"""
+    p = _norm_params(params)
+    # 别名归一到各内核认的键
+    p.setdefault("cert", p.get("cert_file", ""))
+    p.setdefault("key", p.get("key_file", ""))
+    p.setdefault("port_start", p.get("port_base", ""))
+    p.setdefault("port_base", p.get("port_start", ""))
+    if project == "sing-box":
+        p.setdefault("domain", p.get("cdn_domain", ""))
+        p.setdefault("server", p.get("public_host", ""))
+        mapping = SB_BATCH_PARAMS
+    else:  # mihomo
+        p.setdefault("domain", p.get("cdn_domain", ""))
+        p.setdefault("cdn_domain", p.get("domain", ""))
+        p.setdefault("host", p.get("public_host") or p.get("server", ""))
+        if not p.get("dest") and p.get("reality_target"):
+            p["dest"] = p["reality_target"].split(":")[0]
+        mapping = MIHOMO_BATCH_PARAMS
+    argv = []
+    for key, flag in mapping.items():
+        if p.get(key):
+            argv += [flag, p[key]]
+    for key, flag in _BATCH_BOOL.get(project, {}).items():
+        if p.get(key, "").lower() in ("1", "true", "yes", "on"):
+            argv.append(flag)
+    return argv
+
+
 # Argo carries local HTTP/WS inbounds only; Reality/UDP cannot ride the tunnel.
 ARGO_MATRIX = [
     {"kernel": "xray", "protocol": "VLESS + WS/XHTTP + ECH", "argo": True,
@@ -205,29 +280,89 @@ def redact(obj):
 LEGACY_PATHS = {CATMI_ROOT + "/argo/kctl.sh": "/opt/argo/kctl.sh",
                 CATMI_ROOT + "/hy2/kctl.sh": "/opt/hy2-panel/kctl.sh"}
 
+# 新布局同项目双目录互为回退：mihomo 服务端/客户端各一份
+# mihomo_cli.py，status/capabilities 谁在用谁，import 优先客户端份。
+ALT_PATHS = {
+    CATMI_ROOT + "/mihomo/src/mihomo_cli.py":
+        [CATMI_ROOT + "/mihomo-client/src/mihomo_cli.py"],
+    CATMI_ROOT + "/mihomo-client/src/mihomo_cli.py":
+        [CATMI_ROOT + "/mihomo/src/mihomo_cli.py"],
+}
+
+# 主入口缺失时的整条替代 argv（解释器/参数形态不同，不能只换路径）：
+# SB 客户端-only 机器没有 conf/sbcli.py，状态走 client.sh --json
+# status；client.sh 无 capabilities，--version 作身份探针（如 xray）。
+ACTION_ALTERNATIVES = {
+    ("sing-box", "status"):
+        ["bash", CATMI_ROOT + "/sing-box-client/client.sh", "--json", "status"],
+    ("sing-box", "capabilities"):
+        ["bash", CATMI_ROOT + "/sing-box-client/client.sh", "--version"],
+    ("sing-box", "import"):
+        ["bash", CATMI_ROOT + "/sing-box-client/client.sh", "add", "{url}"],
+}
+
+# installed 探测路径：服务端或客户端任一目录在位即已安装（新布局
+# SB=sing-box/sing-box-client、mihomo=mihomo/mihomo-client）。
+PROBE_PATHS = {
+    "sing-box": [CATMI_ROOT + "/sing-box/conf/sbcli.py",
+                 CATMI_ROOT + "/sing-box-client/client.sh"],
+    "mihomo": [CATMI_ROOT + "/mihomo/src/mihomo_cli.py",
+               CATMI_ROOT + "/mihomo-client/src/mihomo_cli.py"],
+}
+
 
 def _resolve_path(path: str) -> str:
     if os.path.exists(path):
         return path
-    legacy = LEGACY_PATHS.get(path)
-    return legacy if legacy and os.path.exists(legacy) else path
+    for alt in ALT_PATHS.get(path, []) + \
+            ([LEGACY_PATHS[path]] if path in LEGACY_PATHS else []):
+        if os.path.exists(alt):
+            return alt
+    return path
+
+
+def _argv_head(argv):
+    return argv[1] if len(argv) > 1 and argv[0] in ("bash", "python3") \
+        else argv[0]
+
+
+def _head_exists(argv) -> bool:
+    head = _argv_head(argv)
+    return os.path.exists(_resolve_path(head)) if head.startswith("/") \
+        else bool(shutil.which(head))
+
+
+def _action_argv(project: str, action: str):
+    """动作的实际 argv：主入口不在、替代入口在时用替代（如 SB
+    客户端-only 的 status 走 client.sh）。"""
+    argv = PROJECTS[project]["actions"][action]
+    if _head_exists(argv):
+        return argv
+    alt = ACTION_ALTERNATIVES.get((project, action))
+    return alt if alt and _head_exists(alt) else argv
 
 
 def installed(project: str) -> bool:
-    argv = PROJECTS[project]["actions"]["status"]
-    head = argv[1] if argv[0] in ("bash", "python3") else argv[0]
-    return os.path.exists(_resolve_path(head)) if head.startswith("/") else bool(shutil.which(head))
+    probes = PROBE_PATHS.get(project)
+    if probes:
+        return any(os.path.exists(_resolve_path(p)) for p in probes)
+    return _head_exists(PROJECTS[project]["actions"]["status"])
 
 
 def missing_files(project: str) -> list:
     """Action entry files that do not exist (partial installs): status
     may work while share/import entries are gone -- say so, don't
-    present a half-installed project as fully ready."""
+    present a half-installed project as fully ready. 主入口或其
+    替代/回退路径任一在位即不算缺失。"""
     out = []
-    for argv in PROJECTS[project]["actions"].values():
-        head = argv[1] if argv[0] in ("bash", "python3") else argv[0]
-        if head.startswith("/") and not os.path.exists(_resolve_path(head)) \
-                and head not in out:
+    for action, argv in PROJECTS[project]["actions"].items():
+        head = _argv_head(argv)
+        if not head.startswith("/") or _head_exists(argv):
+            continue
+        alt = ACTION_ALTERNATIVES.get((project, action))
+        if alt and _head_exists(alt):
+            continue
+        if head not in out:
             out.append(head)
     return out
 
@@ -264,7 +399,7 @@ def _redact_text(text: str) -> str:
 
 
 _SECRET_ARGV_FLAGS = {"--obfs", "--password", "--passwd", "--token",
-                      "--secret", "--api-key"}
+                      "--secret", "--api-key", "--url"}
 
 
 def _redact_argv(argv):
@@ -281,7 +416,9 @@ def _redact_argv(argv):
     return out
 
 
-def run_argv(argv, timeout=180):
+def _run_argv_raw(argv, timeout=180):
+    """内部执行：data 不脱敏（HY2 export 要拿 share_url 生成内容
+    文件）。调用方绝不能把返回值原样回显，出口一律走 run_argv。"""
     if len(argv) > 1 and argv[1].startswith("/"):
         argv = [argv[0], _resolve_path(argv[1])] + list(argv[2:])
     if len(argv) > 1 and argv[1].startswith("/") and not os.path.exists(argv[1]):
@@ -292,8 +429,19 @@ def run_argv(argv, timeout=180):
         for k in ("NO_PROXY", "no_proxy"):
             cur = env.get(k, "")
             env[k] = (cur + ",127.0.0.1,localhost").strip(",")
+        # mihomo 客户端份 CLI 做 status/capabilities 时，根/服务名
+        # 指客户端目录，否则它默认查服务端根、报假状态。
+        if len(argv) > 1 and "/mihomo-client/" in argv[1] and \
+                any(a in argv for a in ("status", "capabilities")):
+            env.setdefault("CLI_ROOT", CATMI_ROOT + "/mihomo-client")
+            if "SRV_ROOT" not in env:
+                env["SRV_ROOT"] = CATMI_ROOT + "/mihomo-client"
+                env.setdefault("SRV_SERVICE", "mihomo-client")
+        # stdin=DEVNULL：所有被调接口都是非交互的；继承 tty 会让
+        # HY2 install.sh 之类在装完后进菜单/等选择，聚合假失败。
         proc = subprocess.run(argv, capture_output=True, text=True,
-                              timeout=timeout, env=env)
+                              timeout=timeout, env=env,
+                              stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         return {"ok": False, "installed": False, "argv": _redact_argv(argv),
                 "reason": f"{argv[0]} 不存在，该项目未安装"}
@@ -308,10 +456,18 @@ def run_argv(argv, timeout=180):
         except json.JSONDecodeError:
             pass
     return {"ok": proc.returncode == 0, "exit_code": proc.returncode,
-            "argv": _redact_argv(argv),
-            "data": redact(data) if data is not None else None,
-            "stdout": "" if data is not None else _redact_text(out[-4000:]),
-            "stderr": _redact_text((proc.stderr or "").strip()[-2000:])}
+            "argv": _redact_argv(argv), "data": data,
+            "stdout": "" if data is not None else out[-4000:],
+            "stderr": (proc.stderr or "").strip()[-2000:]}
+
+
+def run_argv(argv, timeout=180):
+    result = _run_argv_raw(argv, timeout)
+    if result.get("data") is not None:
+        result["data"] = redact(result["data"])
+    result["stdout"] = _redact_text(result.get("stdout", ""))
+    result["stderr"] = _redact_text(result.get("stderr", ""))
+    return result
 
 
 def _xray_all_protocols(params, dry_run=False):
@@ -392,6 +548,137 @@ def _hy2_node_create(params, action, dry_run=False):
                {"reason": "HY2 节点已建但启动失败"})}
 
 
+def _temp_secret_file(content: str, suffix=".txt") -> str:
+    fd, path = tempfile.mkstemp(prefix="pcc-", suffix=suffix)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(content)
+    except BaseException:
+        os.unlink(path)
+        raise
+    return path
+
+
+def _xray_import(params, dry_run=False):
+    """xcore client subscription add 只收 --url-file/--file（URL 含
+    令牌不走 argv）：把导入链接写 0600 临时文件、用后即删。"""
+    p = _norm_params(params)
+    url = p.get("url", "")
+    if not url:
+        return {"ok": False, "reason": "缺少参数: url（不能为空）"}
+    argv = ["xcore", "--json", "client", "subscription", "add",
+            "--url-file", "<url-file>"]
+    if p.get("name"):
+        argv += ["--name", p["name"]]
+    if dry_run:
+        return {"ok": True, "dry_run": True, "argv": argv,
+                "note": "url 写 0600 临时文件经 --url-file 传入，不走 argv"}
+    path = _temp_secret_file(url + "\n")
+    try:
+        argv[argv.index("<url-file>")] = path
+        return run_argv(argv)
+    finally:
+        os.unlink(path)
+
+
+def _hy2_export_content(data):
+    """从 kctl server node export 的 JSON 信封里取分享内容：
+    优先 share_url（hysteria2:// URI），没有则 hysteria 原生配置。"""
+    doc = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(doc, dict):
+        doc = data if isinstance(data, dict) else {}
+    if doc.get("share_url"):
+        return doc["share_url"]
+    formats = doc.get("formats") or {}
+    for key in ("share_url", "hysteria"):
+        fmt = formats.get(key) or {}
+        if fmt.get("share_url"):
+            return fmt["share_url"]
+        if fmt.get("config"):
+            return fmt["config"]
+    return ""
+
+
+def _hy2_share_create(params, dry_run=False):
+    """HY2 share create 必须 --content-file：先 kctl server node
+    export --format share-url --reveal 生成内容（0600 临时文件，
+    用后即删）再传。name= 指定单节点；不给则 server nodes 列出
+    全部节点逐个建分享、聚合不假成功。content_file= 可直传
+    现成文件跳过 export。"""
+    p = _norm_params(params)
+    kctl = CATMI_ROOT + "/hy2/kctl.sh"
+    share_tail = ["share", "create", "--content-file", "<content-file>",
+                  "--json"]
+    for key, flag in (("ttl", "--ttl"), ("max_uses", "--max-uses")):
+        if p.get(key):
+            share_tail += [flag, p[key]]
+    name = p.get("name", "")
+    if name and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}", name):
+        return {"ok": False, "reason": f"节点名非法: {name}（a-z0-9_-，1-24 位）"}
+    if dry_run:
+        steps = []
+        if not p.get("content_file"):
+            steps.append(["bash", kctl, "server", "node", "export",
+                          "--name", name or "<全部节点逐个>",
+                          "--format", "share-url", "--reveal", "--json"])
+        steps.append(["bash", kctl] + share_tail)
+        return {"ok": True, "dry_run": True, "argv": steps[-1],
+                "steps": steps,
+                "note": "先 export 生成内容文件再 share create "
+                        "--content-file（0600 临时文件，用后即删）"}
+    if p.get("content_file"):
+        argv = ["bash", kctl, "share", "create", "--content-file",
+                p["content_file"], "--json"] + share_tail[5:]
+        return run_argv(argv)
+    names = [name] if name else None
+    if names is None:
+        listed = _run_argv_raw(["bash", kctl, "server", "nodes", "--json"])
+        doc = listed.get("data") or {}
+        rows = (doc.get("data") or {}).get("nodes") \
+            if isinstance(doc, dict) else None
+        if rows is None and isinstance(doc, dict):
+            rows = doc.get("nodes")
+        names = [r["name"] for r in (rows or [])
+                 if isinstance(r, dict) and r.get("name")]
+        if not listed.get("ok") or not names:
+            return {"ok": False, "argv": listed.get("argv"),
+                    "reason": "HY2 无可分享节点（server nodes 为空或失败），"
+                              "先建节点或用 name= 指定"}
+    results = {}
+    for node in names:
+        export_argv = ["bash", kctl, "server", "node", "export",
+                       "--name", node, "--format", "share-url",
+                       "--reveal", "--json"]
+        exported = _run_argv_raw(export_argv)
+        content = _hy2_export_content(exported.get("data")) \
+            if exported.get("ok") else ""
+        if not content:
+            results[node] = {
+                "ok": False, "name": node,
+                "export": {"ok": bool(exported.get("ok")),
+                           "exit_code": exported.get("exit_code"),
+                           "argv": exported.get("argv")},
+                "reason": "HY2 export 未给出 share_url/配置，未建分享"}
+            continue
+        path = _temp_secret_file(content.rstrip("\n") + "\n")
+        try:
+            argv = ["bash", kctl, "share", "create", "--content-file",
+                    path, "--json"] + share_tail[5:]
+            shared = run_argv(argv)
+        finally:
+            os.unlink(path)
+        results[node] = {"ok": bool(shared.get("ok")), "name": node,
+                         "export": {"ok": True, "argv": _redact_argv(export_argv)},
+                         "share": shared}
+    ok = all(r["ok"] for r in results.values())
+    last = results[names[-1]]
+    return {"ok": ok, "argv": (last.get("share") or {}).get("argv")
+            or ["bash", kctl] + share_tail,
+            "results": results,
+            **({} if ok else {"reason": "HY2 部分节点分享失败，见 results"})}
+
+
 def run_action(project, action, params=None, dry_run=False):
     if project not in PROJECTS:
         return {"ok": False, "reason": f"未知项目 {project}"}
@@ -408,10 +695,22 @@ def run_action(project, action, params=None, dry_run=False):
         return _xray_all_protocols(params, dry_run)
     if project == "hysteria2" and action in ("recommended", "all_protocols"):
         return _hy2_node_create(params, action, dry_run)
+    if project == "xray" and action == "import":
+        return _xray_import(params, dry_run)
+    if project == "hysteria2" and action == "share_create":
+        return _hy2_share_create(params, dry_run)
     try:
-        argv = _fill(PROJECTS[project]["actions"][action], params)
+        argv = _fill(_action_argv(project, action), params)
     except ValueError as e:
         return {"ok": False, "reason": str(e)}
+    if project in ("sing-box", "mihomo") and action in (
+            "recommended", "all_protocols"):
+        # four all 公共参数透传：cdn-domain/domain/cert 等按各内核
+        # batch 真实 flag 翻译后追加（无参数时 argv 不变）。
+        argv += _batch_params(project, params)
+    if project == "mihomo" and action == "import" and \
+            _norm_params(params).get("name"):
+        argv += ["--name", _norm_params(params)["name"]]
     if dry_run:
         return {"ok": True, "dry_run": True, "argv": _redact_argv(argv)}
     return run_argv(argv)
@@ -428,8 +727,13 @@ def install(project, role="server", dry_run=False):
     url = f"https://raw.githubusercontent.com/{p['repo']}/main/install.sh"
     args = [a.replace("{role}", role) for a in p["install_args"]]
     if dry_run:
-        return {"ok": True, "dry_run": True, "argv": ["bash", "<install.sh>", *args],
-                "source": url}
+        result = {"ok": True, "dry_run": True,
+                  "argv": ["bash", "<install.sh>", *args], "source": url}
+        if project == "hysteria2":
+            result["note"] = ("HY2 install.sh 无非交互 flag：不传 role 且 "
+                              "stdin 非 tty 时装完退出 0，传 role 反进菜单；"
+                              "PCC 以无 role + stdin=DEVNULL 调用")
+        return result
     with tempfile.TemporaryDirectory() as td:
         path = os.path.join(td, "install.sh")
         # 先尊重代理、失败直连重试：失效的 http_proxy 不能让面板装不上。
@@ -466,7 +770,8 @@ def four_in_one(kind, role="server", url="", dry_run=False, params=None):
     public,cdn 等价档位、SB/mihomo batch --all --yes、HY2 单协议
     推荐建节点）；params 为 k=v 公共参数透传（如 xray 的
     domain/cert_file/key_file/reality_target/server_names、
-    HY2 的 name/port/domain），各内核只取自己认识的。"""
+    HY2 的 name/port/domain、mihomo 的 cdn_domain、SB 的
+    server/cert），各内核只取自己认识的。"""
     if kind not in ("install", "share", "import", "all"):
         return {"ok": False, "reason": f"未知四合一类型 {kind}"}
     results = {}
@@ -474,7 +779,8 @@ def four_in_one(kind, role="server", url="", dry_run=False, params=None):
         if kind == "install":
             results[k] = install(k, role, dry_run)
         elif kind == "share":
-            results[k] = run_action(k, "share_create", dry_run=dry_run)
+            results[k] = run_action(k, "share_create", params or {},
+                                    dry_run=dry_run)
         elif kind == "all":
             results[k] = run_action(k, "all_protocols", params or {},
                                     dry_run=dry_run)
@@ -483,7 +789,9 @@ def four_in_one(kind, role="server", url="", dry_run=False, params=None):
         elif not str(url).strip():
             results[k] = {"ok": False, "reason": "缺少导入链接 url（不能为空）"}
         else:
-            results[k] = run_action(k, "import", {"url": url}, dry_run=dry_run)
+            results[k] = run_action(k, "import",
+                                    {**(params or {}), "url": url},
+                                    dry_run=dry_run)
     ok = all(r.get("ok") for r in results.values())
     return {"ok": ok, "kind": kind, "role": role, "results": results}
 
