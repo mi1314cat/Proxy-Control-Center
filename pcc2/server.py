@@ -320,6 +320,13 @@ class Handler(BaseHTTPRequestHandler):
                                       dry_run=bool(body.get("dry_run")),
                                       params=body.get("params") or {})
             return self._send(200 if result.get("ok") else 502, result)
+        if path == "/api/argo":
+            if not body.get("dry_run") and not body.get("confirm"):
+                return self._send(400, {"ok": False, "reason": "写操作需 confirm=true"})
+            result = core.argo_flow(body.get("kind", "deploy"),
+                                    body.get("params") or {},
+                                    dry_run=bool(body.get("dry_run")))
+            return self._send(200 if result.get("ok") else 502, result)
         if path == "/api/mcp-toggle":
             with _lock:
                 state = load_state()

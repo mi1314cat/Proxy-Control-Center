@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.4.1"
+VERSION = "2.5.0"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
@@ -123,6 +123,9 @@ PROJECTS = {
             "login_status": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnel", "login", "--status", "--json"],
             "tunnels": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnels", "list", "--json"],
             "attach": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnel", "attach", "--node", "{node}", "--project", "{project}", "--json"],
+            "start": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnel", "start", "--json"],
+            "sync": ["bash", CATMI_ROOT + "/argo/kctl.sh", "tunnel", "sync", "--json"],
+            "health": ["bash", CATMI_ROOT + "/argo/kctl.sh", "health", "--json"],
         },
     },
     "catsafety": {
@@ -158,7 +161,7 @@ PROJECTS = {
 }
 
 WRITE_ACTIONS = {"recommended", "all_protocols", "share_create", "import", "set_endpoint",
-                 "attach", "ssh_unlock", "install", "scan", "use", "off"}
+                 "attach", "ssh_unlock", "install", "scan", "use", "off", "start", "sync"}
 
 # Xray 一键全协议：exposure=public,cdn 的全部档位（与 xcore preset list
 # 对齐，2026-12-28 共 20 档）。vless/trojan 两回落档同占 8443 互斥，
@@ -794,6 +797,103 @@ def four_in_one(kind, role="server", url="", dry_run=False, params=None):
                                     dry_run=dry_run)
     ok = all(r.get("ok") for r in results.values())
     return {"ok": ok, "kind": kind, "role": role, "results": results}
+
+
+ARGO_KERNELS = ("xray", "sing-box", "mihomo")
+# ENC 判定：VLESS Encryption(ML-KEM) 与传输无关，WS/XHTTP 档可开且
+# 分享产物携带 encryption 参数；但与 Xray fallbacks 互斥（回落档
+# 必须关 ENC），且经 Cloudflare 隧道时外层已有 CF TLS+ECH，ENC 是
+# 内层再加密（防 CF 侧可见明文 VLESS 头），推荐开、非必需。
+ARGO_ENC_NOTE = ("ENC(VLESS Encryption/ML-KEM)可用于 ARGO 的 WS/XHTTP 节点，"
+                 "分享自动携带；与 fallbacks 回落互斥，回落档不开 ENC；"
+                 "隧道外层已有 CF TLS+ECH，ENC 为内层加密推荐开")
+
+
+def argo_flow(kind="deploy", params=None, dry_run=False):
+    """ARGO 全链路编排（只调各仓接口）：
+    deploy: 起隧道(quick临时/named固定,origin=节点回环端口) -> attach
+      改节点端点到隧道域名 -> 内核 share_create 生成客户端分享链接。
+      landing=1 时另把 X 回落 landing 网页挂隧道根路径作前面挡页
+      （独立于 Nginx，cloudflared ingress 路径分流）。
+    sync: 域名变更同步——argo tunnel sync 回写已 attach 节点，再逐
+      内核 share_create 刷新分享内容，客户端订阅链接不变、内容更新。
+    keepalive: health 检查，隧道不健康则 restart（临时域名保活，
+      域名变化后自动走 sync 链）。
+    share: 只对已 attach 内核重新生成分享。
+    params: kernel=xray|sing-box|mihomo,node,origin_port,mode=quick|named,
+      hostname(named),landing_port,share=0/1,enc=说明透传。
+    HY2/UDP 与 Reality 直连明确拒绝进隧道。"""
+    p = _norm_params(params)
+    kernel = p.get("kernel", "xray")
+    if kind not in ("deploy", "sync", "keepalive", "share"):
+        return {"ok": False, "reason": f"未知 argo 流程 {kind}"}
+    if kernel not in ARGO_KERNELS:
+        return {"ok": False, "enc_note": ARGO_ENC_NOTE,
+                "reason": f"{kernel} 不能进 ARGO 隧道（UDP/Reality 直连），"
+                          "只支持 xray/sing-box/mihomo 的 WS/XHTTP 节点"}
+    argo = _resolve_path(CATMI_ROOT + "/argo/kctl.sh")
+    steps = []
+    if kind == "keepalive":
+        steps = [["bash", argo, "health", "--json"],
+                 ["bash", argo, "tunnel", "sync", "--json"]]
+    elif kind == "sync":
+        steps = [["bash", argo, "tunnel", "sync", "--json"]]
+    elif kind == "deploy":
+        mode = p.get("mode", "quick")
+        start = ["bash", argo, "tunnel", "start", "--tunnel", mode]
+        if p.get("origin_port"):
+            start += ["--origin-port", p["origin_port"],
+                      "--origin-proto", p.get("origin_proto", "http")]
+        if mode == "named" and p.get("hostname"):
+            start += ["--domain", p["hostname"]]
+        start.append("--json")
+        steps.append(start)
+        if p.get("landing_port"):
+            # 前面挡页：X landing 网页挂根路径，与 Nginx 无关；
+            # 节点 WS 路径由 attach/origin 承载。
+            steps.append(["bash", argo, "tunnel", "attach",
+                          "--kind", "local-service",
+                          "--service",
+                          f"http://127.0.0.1:{p['landing_port']}",
+                          "--host", p.get("hostname", "{domain}"),
+                          "--path", "/", "--json"])
+        if not p.get("node"):
+            return {"ok": False, "reason": "deploy 需要 node=节点名"}
+        steps.append(["bash", argo, "tunnel", "attach", "--node",
+                      p["node"], "--project", kernel, "--json"])
+    if kind in ("deploy", "sync", "share") and p.get("share", "1") != "0":
+        share_step = ("share_create", kernel)
+        steps.append(share_step)
+    if dry_run:
+        out = []
+        for st in steps:
+            if isinstance(st, tuple):
+                out.append(run_action(st[1], st[0], p, dry_run=True))
+            else:
+                out.append({"argv": _redact_argv(st)})
+        return {"ok": True, "dry_run": True, "kind": kind,
+                "kernel": kernel, "steps": out,
+                "enc_note": ARGO_ENC_NOTE,
+                "share_note": "分享链接经 Share-Service 域名分发，"
+                              "客户端导入订阅后域名变更靠 sync 刷新内容"}
+    results = []
+    for st in steps:
+        if isinstance(st, tuple):
+            r = run_action(st[1], st[0], p)
+        else:
+            r = run_argv(st, timeout=300)
+            # keepalive: health 不健康才 restart，不无故重启换域名
+            if kind == "keepalive" and st[2] == "health" and not r.get("ok"):
+                results.append(r)
+                r = run_argv(["bash", argo, "tunnel", "restart",
+                              "--json"], timeout=300)
+        results.append(r)
+        if not r.get("ok"):
+            return {"ok": False, "kind": kind, "kernel": kernel,
+                    "steps": results, "enc_note": ARGO_ENC_NOTE,
+                    "reason": "某步失败已停，后续未执行（不假成功）"}
+    return {"ok": True, "kind": kind, "kernel": kernel,
+            "steps": results, "enc_note": ARGO_ENC_NOTE}
 
 
 def _proxy_switch_action(action, params, dry_run=False):

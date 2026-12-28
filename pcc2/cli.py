@@ -70,6 +70,11 @@ def main(argv=None) -> int:
                             dry_run="--dry-run" in rest)
         _print(r)
         return 0 if r.get("ok") else 1
+    if cmd == "argo" and rest:
+        params = dict(a.split("=", 1) for a in rest[1:] if "=" in a)
+        r = core.argo_flow(rest[0], params, dry_run="--dry-run" in rest)
+        _print(r)
+        return 0 if r.get("ok") else 1
     if cmd == "four" and rest:
         url = next((a[4:] for a in rest if a.startswith("url=")), "")
         params = dict(a.split("=", 1) for a in rest[1:] if "=" in a)
@@ -79,7 +84,7 @@ def main(argv=None) -> int:
         return 0 if r.get("ok") else 1
     print("用法: pcc [projects|matrix|integrations|status <项目>|"
           "action <项目> <动作> [k=v] [--dry-run]|four install|share|import|all [--dry-run] [k=v]|"
-          "proxy use|off|status|doctor|speedtest|env|serve|init]  "
+          "argo deploy|sync|keepalive|share [k=v] [--dry-run]|proxy use|off|status|doctor|speedtest|env|serve|init]  "
           "无参数进终端面板")
     return 2
 
