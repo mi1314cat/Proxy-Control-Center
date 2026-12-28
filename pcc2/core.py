@@ -806,7 +806,7 @@ ARGO_KERNELS = ("xray", "sing-box", "mihomo")
 # 内层再加密（防 CF 侧可见明文 VLESS 头），推荐开、非必需。
 ARGO_ENC_NOTE = ("ENC(VLESS Encryption/ML-KEM)可用于 ARGO 的 WS/XHTTP 节点，"
                  "分享自动携带；与 fallbacks 回落互斥，回落档不开 ENC；"
-                 "隧道外层已有 CF TLS+ECH，ENC 为内层加密推荐开")
+                 "隧道外层已有 CF TLS+ECH，ENC 为内层加密推荐开；三内核：xray/mihomo 支持 ML-KEM ENC，sing-box 只认 encryption=none 不开 ENC")
 
 
 def argo_flow(kind="deploy", params=None, dry_run=False):
