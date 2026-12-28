@@ -45,7 +45,10 @@ def save_state(state: dict) -> None:
 
 def hash_password(pw: str) -> str:
     salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(pw.encode(), salt=salt, n=16384, r=8, p=1)
+    # dklen=32 to match the v1 format (server/pcc/security.py) so migrated
+    # and newly-created hashes are interchangeable.
+    dk = hashlib.scrypt(pw.encode(), salt=salt, n=16384, r=8, p=1,
+                        dklen=32, maxmem=64 * 1024 * 1024)
     b64 = lambda b: base64.urlsafe_b64encode(b).decode().rstrip("=")  # noqa: E731
     return f"scrypt$16384$8$1${b64(salt)}${b64(dk)}"
 
@@ -56,8 +59,14 @@ def verify_password(pw: str, stored: str) -> bool:
         if scheme != "scrypt":
             return False
         pad = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))  # noqa: E731
-        got = hashlib.scrypt(pw.encode(), salt=pad(salt), n=int(n), r=int(r), p=int(p))
-        return hmac.compare_digest(got, pad(dk))
+        want = pad(dk)
+        # dklen must follow the stored hash: v1 hashes are 32 bytes, while
+        # hashlib.scrypt defaults to 64 -- omitting dklen made every
+        # migrated v1 admin fail login with "wrong password".
+        got = hashlib.scrypt(pw.encode(), salt=pad(salt), n=int(n), r=int(r),
+                             p=int(p), dklen=len(want),
+                             maxmem=64 * 1024 * 1024)
+        return hmac.compare_digest(got, want)
     except Exception:  # noqa: BLE001
         return False
 

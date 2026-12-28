@@ -44,6 +44,20 @@ class TestCore(unittest.TestCase):
         self.assertTrue(server.verify_password("correct horse battery", h))
         self.assertFalse(server.verify_password("wrong", h))
 
+    def test_verify_v1_migrated_hash(self):
+        # v1 (server/pcc/security.py) stores scrypt dklen=32; a migrated
+        # admin must still log in. Regression: verify once omitted dklen
+        # (hashlib default 64) so migrated logins always failed.
+        import base64
+        import hashlib
+        salt = b"0123456789abcdef"
+        dk = hashlib.scrypt(b"user-changed-pw", salt=salt, n=16384, r=8,
+                            p=1, dklen=32, maxmem=64 * 1024 * 1024)
+        b64 = lambda b: base64.urlsafe_b64encode(b).decode().rstrip("=")  # noqa: E731
+        stored = f"scrypt$16384$8$1${b64(salt)}${b64(dk)}"
+        self.assertTrue(server.verify_password("user-changed-pw", stored))
+        self.assertFalse(server.verify_password("wrong", stored))
+
 
 if __name__ == "__main__":
     unittest.main()
