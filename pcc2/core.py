@@ -1,0 +1,237 @@
+"""PCC v2 core: only management. Every capability calls the owning repo's
+own non-interactive interface; PCC never edits kernel configs, never drives
+menus over a PTY, and ships no vendored copies of other projects."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+
+VERSION = "2.0.0"
+KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
+
+# Unified action -> argv of the owning project's real CLI (verified live).
+# "{url}" / "{node}" placeholders are filled from panel input, argv only.
+PROJECTS = {
+    "xray": {
+        "name": "X Core (Xray)", "repo": "mi1314cat/xray-panel", "kind": "kernel",
+        "install_args": ["--role", "{role}", "--non-interactive"],
+        "actions": {
+            "status": ["xcore", "--json", "status"],
+            "capabilities": ["xcore", "--json", "capabilities"],
+            "recommended": ["xcore", "--json", "server", "batch", "add", "--all-public"],
+            "share_create": ["xcore", "--json", "server", "share", "create"],
+            "share_list": ["xcore", "--json", "server", "share", "list"],
+            "import": ["xcore", "--json", "client", "subscription", "add", "{url}"],
+            "set_endpoint": ["xcore", "--json", "server", "node", "set-endpoint", "{node}"],
+        },
+    },
+    "sing-box": {
+        "name": "SB (sing-box)", "repo": "mi1314cat/sb-panel", "kind": "kernel",
+        "install_args": ["{role}", "--noninteractive"],
+        "actions": {
+            "status": ["bash", "/root/catmi/sing-box/kctl.sh", "status", "--json"],
+            "capabilities": ["bash", "/root/catmi/sing-box/kctl.sh", "capabilities", "--json"],
+            "recommended": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "batch", "add", "--recommended"],
+            "share_create": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "share", "create-all"],
+            "share_list": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "share", "list"],
+            "import": ["sb-client", "add", "{url}"],
+            "set_endpoint": ["python3", "/root/catmi/sing-box/conf/sbcli.py", "--json", "node", "set-endpoint", "{node}"],
+        },
+    },
+    "mihomo": {
+        "name": "Mihomo", "repo": "mi1314cat/mihomo-panel", "kind": "kernel",
+        "install_args": ["{role}", "--noninteractive"],
+        "actions": {
+            "status": ["bash", "/root/catmi/mihomo/kctl.sh", "status", "--json"],
+            "capabilities": ["bash", "/root/catmi/mihomo/kctl.sh", "capabilities", "--json"],
+            "recommended": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "batch", "--recommended"],
+            "share_create": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "share", "create"],
+            "share_list": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "share", "list"],
+            "import": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "client", "import", "{url}"],
+            "set_endpoint": ["python3", "/root/catmi/mihomo/src/mihomo_cli.py", "--json", "node", "set-endpoint", "{node}"],
+        },
+    },
+    "hysteria2": {
+        "name": "HY2 (Hysteria2)", "repo": "mi1314cat/hysteria2-core", "kind": "kernel",
+        "install_args": ["{role}"],
+        "actions": {
+            "status": ["bash", "/opt/hy2-panel/kctl.sh", "status", "--json"],
+            "capabilities": ["bash", "/opt/hy2-panel/kctl.sh", "capabilities", "--json"],
+            "recommended": ["bash", "/opt/hy2-panel/kctl.sh", "server", "doctor", "--json"],
+            "share_create": ["bash", "/opt/hy2-panel/kctl.sh", "share", "create", "--json"],
+            "share_list": ["bash", "/opt/hy2-panel/kctl.sh", "share", "list", "--json"],
+        },
+        "notes": "单协议；UDP 不能进 Argo 隧道，set-endpoint 明确不支持",
+    },
+    "share-service": {
+        "name": "Share-Service 公共分享", "repo": "mi1314cat/Share-Service", "kind": "service",
+        "install_args": [],
+        "actions": {
+            "status": ["bash", "/opt/proxy-share-service/panel.sh", "status", "--json"],
+            "capabilities": ["bash", "/opt/proxy-share-service/panel.sh", "providers", "--json"],
+            "share_list": ["bash", "/opt/proxy-share-service/panel.sh", "list", "--json"],
+        },
+    },
+    "argo": {
+        "name": "Argo 隧道", "repo": "mi1314cat/argo", "kind": "service",
+        "install_args": ["--yes"],
+        "actions": {
+            "status": ["bash", "/opt/argo/kctl.sh", "status", "--json"],
+            "capabilities": ["bash", "/opt/argo/kctl.sh", "capabilities", "--json"],
+            "login_status": ["bash", "/opt/argo/kctl.sh", "tunnel", "login", "--status", "--json"],
+            "tunnels": ["bash", "/opt/argo/kctl.sh", "tunnels", "list", "--json"],
+            "attach": ["bash", "/opt/argo/kctl.sh", "tunnel", "attach", "--node", "{node}", "--project", "{project}", "--json"],
+        },
+    },
+    "catsafety": {
+        "name": "catSafety 安全门", "repo": "mi1314cat/catSafety", "kind": "service",
+        "install_args": [],
+        "actions": {
+            "status": ["catSafety", "json", "--v2"],
+            "capabilities": ["catSafety", "backend", "status"],
+            "ssh_status": ["catSafety", "ssh", "status"],
+            "ssh_unlock": ["catSafety", "ssh", "unlock"],
+        },
+        "notes": "仅服务端；SSH 自动识别、误封自动解封",
+    },
+}
+
+WRITE_ACTIONS = {"recommended", "share_create", "import", "set_endpoint",
+                 "attach", "ssh_unlock", "install"}
+
+# Argo carries local HTTP/WS inbounds only; Reality/UDP cannot ride the tunnel.
+ARGO_MATRIX = [
+    {"kernel": "xray", "protocol": "VLESS + WS/XHTTP + ECH", "argo": True,
+     "note": "推荐档；attach 自动改端点到隧道域名"},
+    {"kernel": "xray", "protocol": "Reality / RAW 直连", "argo": False,
+     "note": "直连协议，不进隧道"},
+    {"kernel": "sing-box", "protocol": "VLESS/VMess/Trojan + WS", "argo": True,
+     "note": "WS 入站可承载"},
+    {"kernel": "sing-box", "protocol": "Hysteria2/TUIC (UDP)", "argo": False,
+     "note": "UDP 不能进隧道"},
+    {"kernel": "mihomo", "protocol": "VLESS/VMess + WS", "argo": True,
+     "note": "WS 入站可承载"},
+    {"kernel": "mihomo", "protocol": "Snell/Mieru/Sudoku 直连", "argo": False,
+     "note": "直连协议，不进隧道"},
+    {"kernel": "hysteria2", "protocol": "Hysteria2 (UDP/QUIC)", "argo": False,
+     "note": "明确不支持，set-endpoint 返回 UNSUPPORTED"},
+]
+
+_SECRET_KEY = re.compile(r"(token|secret|password|passwd|account|zone|cert|"
+                         r"credential|private|url|callback)", re.I)
+
+
+def redact(obj):
+    if isinstance(obj, dict):
+        return {k: ("***" if _SECRET_KEY.search(k) and v else redact(v))
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact(v) for v in obj]
+    return obj
+
+
+def installed(project: str) -> bool:
+    argv = PROJECTS[project]["actions"]["status"]
+    head = argv[1] if argv[0] in ("bash", "python3") else argv[0]
+    return os.path.exists(head) if head.startswith("/") else bool(shutil.which(head))
+
+
+def describe() -> dict:
+    return {"ok": True, "version": VERSION, "projects": [
+        {"id": pid, "name": p["name"], "repo": p["repo"], "kind": p["kind"],
+         "installed": installed(pid), "actions": sorted(p["actions"]) + ["install"],
+         "notes": p.get("notes", "")}
+        for pid, p in PROJECTS.items()]}
+
+
+def _fill(argv, params):
+    out = []
+    for a in argv:
+        for k, v in params.items():
+            a = a.replace("{" + k + "}", str(v))
+        if "{" in a:
+            raise ValueError(f"缺少参数: {a}")
+        out.append(a)
+    return out
+
+
+def run_argv(argv, timeout=180):
+    if len(argv) > 1 and argv[1].startswith("/") and not os.path.exists(argv[1]):
+        return {"ok": False, "installed": False, "argv": argv,
+                "reason": f"{argv[1]} 不存在，该项目未安装"}
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return {"ok": False, "installed": False, "argv": argv,
+                "reason": f"{argv[0]} 不存在，该项目未安装"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "argv": argv, "reason": f"超时 {timeout}s"}
+    out = (proc.stdout or "").strip()
+    data = None
+    if out:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            pass
+    return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "argv": argv,
+            "data": redact(data) if data is not None else None,
+            "stdout": "" if data is not None else out[-4000:],
+            "stderr": (proc.stderr or "").strip()[-2000:]}
+
+
+def run_action(project, action, params=None, dry_run=False):
+    if project not in PROJECTS:
+        return {"ok": False, "reason": f"未知项目 {project}"}
+    params = params or {}
+    if action == "install":
+        return install(project, params.get("role", "server"), dry_run)
+    if action not in PROJECTS[project]["actions"]:
+        return {"ok": False, "reason": f"{project} 不支持动作 {action}"}
+    try:
+        argv = _fill(PROJECTS[project]["actions"][action], params)
+    except ValueError as e:
+        return {"ok": False, "reason": str(e)}
+    if dry_run:
+        return {"ok": True, "dry_run": True, "argv": argv}
+    return run_argv(argv)
+
+
+def install(project, role="server", dry_run=False):
+    """Run the owning repo's own one-click installer, non-interactively."""
+    p = PROJECTS[project]
+    url = f"https://raw.githubusercontent.com/{p['repo']}/main/install.sh"
+    args = [a.replace("{role}", role) for a in p["install_args"]]
+    if dry_run:
+        return {"ok": True, "dry_run": True, "argv": ["bash", "<install.sh>", *args],
+                "source": url}
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "install.sh")
+        try:
+            urllib.request.urlretrieve(url, path)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "reason": f"下载 {p['repo']} install.sh 失败: {e}"}
+        return run_argv(["bash", path, *args], timeout=900)
+
+
+def four_in_one(kind, role="server", url="", dry_run=False):
+    """四合一安装/分享/导入：逐个调四内核自己的接口，汇总不假成功。"""
+    results = {}
+    for k in KERNELS:
+        if kind == "install":
+            results[k] = install(k, role, dry_run)
+        elif kind == "share":
+            results[k] = run_action(k, "share_create", dry_run=dry_run)
+        elif kind == "import":
+            if "import" not in PROJECTS[k]["actions"]:
+                results[k] = {"ok": False, "reason": "该内核无机器导入接口，如实标注"}
+            else:
+                results[k] = run_action(k, "import", {"url": url}, dry_run=dry_run)
+        else:
+            return {"ok": False, "reason": f"未知四合一类型 {kind}"}
+    ok = all(r.get("ok") for r in results.values())
+    return {"ok": ok, "kind": kind, "role": role, "results": results}

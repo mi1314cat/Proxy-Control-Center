@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PCC 统一管理</title>
+<style>
+:root{--bg:#0b1020;--card:#151b31;--line:#26304f;--text:#e8ecf8;--muted:#93a0c2;
+--accent:#6d7cff;--ok:#2ecc71;--bad:#ff6b6b;--warn:#ffb84d}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(1000px 500px at 80% -10%,#22306b,var(--bg));
+color:var(--text);font:15px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;gap:14px;padding:18px 26px;border-bottom:1px solid var(--line)}
+header h1{font-size:20px;margin:0}header .sub{color:var(--muted);font-size:13px}
+header .sp{flex:1}main{max-width:1180px;margin:0 auto;padding:22px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+.card h3{margin:0 0 4px;font-size:16px}.repo{color:var(--muted);font-size:12px}
+.badge{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;margin-left:8px}
+.on{background:#123d26;color:var(--ok)}.off{background:#3d1a1a;color:var(--bad)}
+button{background:#1d2747;color:var(--text);border:1px solid var(--line);border-radius:9px;
+padding:7px 13px;cursor:pointer;margin:6px 6px 0 0}button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+input{background:#0d1327;color:var(--text);border:1px solid var(--line);border-radius:9px;
+padding:9px 12px;width:100%;margin:6px 0}
+pre{background:#0d1327;border:1px solid var(--line);border-radius:10px;padding:12px;
+overflow:auto;max-height:340px;font-size:12.5px;white-space:pre-wrap;word-break:break-all}
+table{width:100%;border-collapse:collapse}td,th{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left}
+h2{font-size:17px;margin:30px 0 12px}.note{color:var(--muted);font-size:13px}
+#login{max-width:380px;margin:12vh auto}.hide{display:none}
+</style></head><body>
+<header><h1>PCC 统一管理</h1><span class="sub" id="meta">Proxy Control Center v2</span>
+<span class="sp"></span><button id="logout" class="hide">退出</button></header>
+<main>
+<section id="login" class="card"><h3>登录</h3>
+<input id="u" placeholder="用户名" value="admin" autocomplete="username">
+<input id="p" type="password" placeholder="密码" autocomplete="current-password">
+<button class="primary" onclick="login()">登录</button><p class="note" id="loginErr"></p></section>
+
+<section id="app" class="hide">
+<h2>七项目</h2><div class="grid" id="projects"></div>
+
+<h2>四合一</h2><div class="card">
+<p class="note">逐个调用四内核自己的接口，汇总结果，失败如实报。</p>
+<button onclick="four('install',true)">安装预览</button>
+<button class="primary" onclick="four('install')">四合一安装</button>
+<button onclick="four('share',true)">分享预览</button>
+<button class="primary" onclick="four('share')">四合一分享</button>
+<input id="importUrl" placeholder="导入链接（客户端）">
+<button onclick="four('import')">四合一导入</button></div>
+
+<h2>ARGO × 内核协议矩阵</h2><div class="card"><table id="matrix"></table></div>
+
+<h2>接入</h2><div class="card" id="integrations"></div>
+
+<h2>改密码</h2><div class="card">
+<input id="oldPw" type="password" placeholder="旧密码">
+<input id="newPw" type="password" placeholder="新密码（至少 10 位）">
+<button onclick="changePw()">修改</button></div>
+
+<h2>结果</h2><pre id="out">就绪</pre>
+</section></main>
+<script>
+let csrf=sessionStorage.getItem('csrf')||'';
+const $=id=>document.getElementById(id);
+const show=o=>{$('out').textContent=typeof o==='string'?o:JSON.stringify(o,null,2)};
+async function api(path,body){
+  const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-PCC-CSRF':csrf},body:JSON.stringify(body)}:{});
+  const d=await r.json().catch(()=>({ok:false,reason:'响应非 JSON'}));
+  if(r.status===401&&path!=='/api/login'){location.reload()}
+  return d;
+}
+async function login(){
+  const d=await api('/api/login',{username:$('u').value,password:$('p').value});
+  if(!d.ok){$('loginErr').textContent=d.reason;return}
+  csrf=d.csrf;sessionStorage.setItem('csrf',csrf);init();
+  if(d.must_change)show('首次登录，请在下方改密码');
+}
+$('logout').onclick=async()=>{await api('/api/logout',{});sessionStorage.clear();location.reload()};
+async function act(project,action,write){
+  if(write&&!confirm(`确认对 ${project} 执行 ${action}？`))return;
+  show('执行中…');show(await api('/api/action',{project,action,confirm:!!write}));
+}
+async function four(kind,dry){
+  if(!dry&&!confirm(`确认四合一${kind}？`))return;
+  show('执行中…');
+  show(await api('/api/four',{kind,dry_run:!!dry,confirm:!dry,url:$('importUrl').value}));
+}
+async function changePw(){
+  show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}));
+}
+async function mcpToggle(on){
+  const d=await api('/api/mcp-toggle',{enabled:on});show(d);init();
+}
+async function init(){
+  const me=await api('/api/me');if(!me.ok)return;
+  $('login').classList.add('hide');$('app').classList.remove('hide');
+  $('logout').classList.remove('hide');
+  $('meta').textContent=`v${me.version} · ${me.role==='server'?'服务端':'客户端'} · ${me.username}`;
+  const d=await api('/api/projects');
+  $('projects').innerHTML=d.projects.map(p=>`<div class="card"><h3>${p.name}
+    <span class="badge ${p.installed?'on':'off'}">${p.installed?'已安装':'未安装'}</span></h3>
+    <div class="repo">${p.repo}</div><p class="note">${p.notes||''}</p>
+    <button onclick="act('${p.id}','status')">状态</button>
+    ${p.actions.includes('share_list')?`<button onclick="act('${p.id}','share_list')">分享列表</button>`:''}
+    ${p.actions.includes('login_status')?`<button onclick="act('${p.id}','login_status')">登录状态</button>`:''}
+    ${p.actions.includes('recommended')?`<button onclick="act('${p.id}','recommended',1)">推荐配置</button>`:''}
+    ${p.actions.includes('share_create')?`<button onclick="act('${p.id}','share_create',1)">建分享</button>`:''}
+    <button class="primary" onclick="act('${p.id}','install',1)">安装/更新</button></div>`).join('');
+  const m=await api('/api/matrix');
+  $('matrix').innerHTML='<tr><th>内核</th><th>协议</th><th>进 Argo</th><th>说明</th></tr>'+
+    m.matrix.map(r=>`<tr><td>${r.kernel}</td><td>${r.protocol}</td>
+    <td>${r.argo?'<span class="badge on">可以</span>':'<span class="badge off">不行</span>'}</td>
+    <td class="note">${r.note}</td></tr>`).join('');
+  const i=await api('/api/integrations');
+  $('integrations').innerHTML=`<p>MCP：${i.mcp.enabled?'已启用（只读工具）':'未启用'}
+    <button onclick="mcpToggle(${!i.mcp.enabled})">${i.mcp.enabled?'关闭':'启用'}</button></p>
+    <p class="note">${i.mcp.note}；工具 ${i.mcp.tools.join(', ')}</p>
+    <p>电报：${i.telegram.configured?'已配置':'未配置'}<span class="note">（${i.telegram.note}）</span></p>`;
+}
+init();
+</script></body></html>

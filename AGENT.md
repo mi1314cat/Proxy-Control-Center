@@ -1,44 +1,45 @@
-# AGENT.md — Proxy Control Center（PCC）统一管理
+# AGENT.md — PCC 统一管理 v2 接入指南
 
-PCC 只做管理：所有功能调用各仓自己的非交互接口，不绕过、不直接改内核配置。
+全新重做：只做管理，所有功能调用七仓自己的非交互接口，不绕过、不改内核
+配置、不模拟点菜单（无 PTY）、不带 vendor 副本。终端面板与 Web 面板同核心、
+功能对等。
 
-## 七个项目与入口
+## 安装
 
-| 项目 | 仓库 | CLI |
-|---|---|---|
-| Xray | mi1314cat/xray-panel | xcore |
-| Sing-box | mi1314cat/sb-panel | sbcli |
-| Mihomo | mi1314cat/mihomo-panel | kctl.sh |
-| Hysteria2 | mi1314cat/hysteria2-core | kctl.sh |
-| Share-Service | mi1314cat/Share-Service | proxy-share-service |
-| Argo | mi1314cat/argo | kctl.sh |
-| catSafety 防火墙 | mi1314cat/catSafety | catSafety.sh |
+一条命令进去选服务端/客户端：
 
-适配层：`server/pcc/adapter.py`（统一动作 status/install/recommended/share/import，
-argv 执行不拼 shell）；清单：`manifests/projects/*.json`。
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Center/main/install.sh)
+```
+
+非交互：`install.sh server|client`。服务端 Web 8788，客户端 8789；
+旧版管理员登录自动迁移，首次全新安装打印初始密码并要求改密。
 
 ## 接口
 
-- HTTP 只读：`GET /api/unified/projects`、`/api/unified/argo-matrix`、
-  `/api/unified/four-in-one?flow=install|share|import|full`
-- MCP 只读工具（ro scope）：`pcc.unified.projects`、`pcc.unified.argo_matrix`、
-  `pcc.unified.four_in_one`、`pcc.integration.status`
-- MCP 安全：独立 token 分档 scope（ro/rw/admin）、写工具无 scope 不注册、
-  逐次审计、默认关闭无 token 时 404、密钥不进 argv/日志
-- 外部服务预留：`server/pcc/integrations.py`（电报 MTProxy-bot，token 不进 PCC）
+- 终端：`pcc` 进面板；`pcc projects|matrix|integrations`、
+  `pcc status <项目>`、`pcc action <项目> <动作> [k=v] [--dry-run]`、
+  `pcc four install|share|import [--dry-run]`。退出码 0 成功、1 失败、2 用法。
+- Web API：`GET /api/health|me|projects|matrix|integrations`，
+  `POST /api/login|logout|password|action|four|mcp-toggle`；
+  写操作需 `confirm=true` + CSRF 头，未登录 401。
+- MCP：`POST /mcp` JSON-RPC，只读工具 `pcc.projects|pcc.status|pcc.matrix|
+  pcc.integration.status`，Bearer token，默认关闭，面板内启用。
+- 电报：预留对接 MTProxy-bot，token 只走环境变量 `PCC_TELEGRAM_TOKEN`。
 
-## ARGO 矩阵
+## 七项目指向（最新仓）
 
-隧道只转发 WS/XHTTP/gRPC/HTTPUpgrade；Reality/HY2/TUIC/裸 TCP 走直连。
-见 `server/pcc/argo_matrix.py` 与面板「统一管理」页。
+xray→mi1314cat/xray-panel（xcore）、sing-box→mi1314cat/sb-panel（kctl/sbcli）、
+mihomo→mi1314cat/mihomo-panel（kctl/mihomo_cli）、
+hysteria2→mi1314cat/hysteria2-core（kctl）、
+share-service→mi1314cat/Share-Service（panel.sh）、argo→mi1314cat/argo（kctl）、
+catsafety→mi1314cat/catSafety（catSafety CLI，仅服务端）。
 
-## 四合一
+四合一安装/分享/导入逐个调四内核接口汇总，失败如实报；HY2 无机器导入
+接口、UDP 不进 Argo 隧道，均如实标注。ARGO 矩阵：只承载 WS/XHTTP 类
+HTTP 入站，Reality/UDP 直连不进隧道。
 
-安装/分享/导入/全流程编排见 `server/pcc/four_in_one.py`，默认 dry-run 预览，
-真执行走任务体系（确认+审计）。
+## 安全边界
 
-## 开发与验证
-
-后端 Python stdlib，`python3 server/main.py serve --bind 127.0.0.1 --port 8788`；
-前端 `cd web && npm run build`（dist 必须提交）；门禁
-`scripts/check_no_env_leak.py`、`check_ui_copy.py`、`check_panel_parity.py`。
+响应脱敏（token/url/account 等不回显）；密码 scrypt 存储、会话哈希；
+仓库不含真实 IP/域名/凭据（示例 example.com）。改网络前保 SSH。

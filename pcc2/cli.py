@@ -1,0 +1,90 @@
+"""Terminal panel: same core and same actions as the Web panel."""
+from __future__ import annotations
+
+import json
+import sys
+
+from . import core, server
+
+
+def _print(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        return menu()
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "serve":
+        server.serve()
+        return 0
+    if cmd == "init":
+        pw = server.ensure_admin()
+        print(f"初始密码: {pw}" if pw else "管理员已存在（沿用原登录）")
+        return 0
+    if cmd == "projects":
+        _print(core.describe())
+        return 0
+    if cmd == "matrix":
+        _print({"ok": True, "matrix": core.ARGO_MATRIX})
+        return 0
+    if cmd == "integrations":
+        _print(server.integrations_status())
+        return 0
+    if cmd == "status" and rest:
+        r = core.run_action(rest[0], "status")
+        _print(r)
+        return 0 if r.get("ok") else 1
+    if cmd == "action" and len(rest) >= 2:
+        params = dict(a.split("=", 1) for a in rest[2:] if "=" in a)
+        r = core.run_action(rest[0], rest[1], params,
+                            dry_run="--dry-run" in rest)
+        _print(r)
+        return 0 if r.get("ok") else 1
+    if cmd == "four" and rest:
+        url = next((a[4:] for a in rest if a.startswith("url=")), "")
+        r = core.four_in_one(rest[0], server.ROLE, url,
+                             dry_run="--dry-run" in rest)
+        _print(r)
+        return 0 if r.get("ok") else 1
+    print("用法: pcc [projects|matrix|integrations|status <项目>|"
+          "action <项目> <动作> [k=v] [--dry-run]|four install|share|import [--dry-run]|"
+          "serve|init]  无参数进终端面板")
+    return 2
+
+
+def menu() -> int:
+    while True:
+        print(f"\n=== PCC 统一管理 v{core.VERSION}（{server.ROLE}）===")
+        for i, (pid, p) in enumerate(core.PROJECTS.items(), 1):
+            mark = "已安装" if core.installed(pid) else "未安装"
+            print(f" {i}. {p['name']} [{mark}]")
+        print(" 8. ARGO×内核矩阵   9. 四合一安装预览   0. 退出")
+        try:
+            choice = input("选择: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 0
+        if choice == "0":
+            return 0
+        if choice == "8":
+            _print(core.ARGO_MATRIX)
+            continue
+        if choice == "9":
+            _print(core.four_in_one("install", server.ROLE, dry_run=True))
+            continue
+        ids = list(core.PROJECTS)
+        if choice.isdigit() and 1 <= int(choice) <= len(ids):
+            pid = ids[int(choice) - 1]
+            actions = sorted(core.PROJECTS[pid]["actions"]) + ["install"]
+            for i, a in enumerate(actions, 1):
+                print(f"  {i}. {a}")
+            sub = input("动作（回车返回）: ").strip()
+            if sub.isdigit() and 1 <= int(sub) <= len(actions):
+                action = actions[int(sub) - 1]
+                if action in core.WRITE_ACTIONS:
+                    if input(f"确认执行 {pid} {action}？[y/N] ").strip().lower() != "y":
+                        continue
+                _print(core.run_action(pid, action, {"role": server.ROLE}))
+            continue
+        print("无效选择")
