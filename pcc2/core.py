@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
@@ -868,7 +868,9 @@ def argo_flow(kind="deploy", params=None, dry_run=False):
                           "--service",
                           f"http://127.0.0.1:{p['landing_port']}",
                           "--host", p["hostname"],
-                          "--path", "/", "--json"])
+                          "--path", "/"]
+                         + (["--name", name] if name else [])
+                         + ["--json"])
         nodes = [n.strip() for n in
                  (p.get("nodes") or p.get("node", "")).split(",")
                  if n.strip()]
