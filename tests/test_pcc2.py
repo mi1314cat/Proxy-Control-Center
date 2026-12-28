@@ -58,6 +58,33 @@ class TestCore(unittest.TestCase):
         self.assertTrue(server.verify_password("user-changed-pw", stored))
         self.assertFalse(server.verify_password("wrong", stored))
 
+    def test_old_state_normalized_and_corrupt_backed_up(self):
+        import json
+        import tempfile
+        old_dir = server.STATE_DIR
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                server.STATE_DIR = td
+                path = os.path.join(td, "pcc2.json")
+                # non-dict / incomplete admin / malformed sessions / unknown field
+                with open(path, "w") as fh:
+                    json.dump({"admin": {"username": "a"},
+                               "sessions": {"x": {}, "y": {"exp": 9999999999}},
+                               "future_field": 1}, fh)
+                st = server.load_state()
+                self.assertNotIn("admin", st)
+                self.assertEqual(list(st["sessions"]), ["y"])
+                self.assertEqual(st["future_field"], 1)
+                with open(path, "w") as fh:
+                    fh.write("[1,2]")
+                self.assertEqual(server.load_state(), {})
+                with open(path, "w") as fh:
+                    fh.write("{corrupt")
+                self.assertEqual(server.load_state(), {})
+                self.assertTrue(os.path.exists(path + ".bak-corrupt"))
+        finally:
+            server.STATE_DIR = old_dir
+
 
 if __name__ == "__main__":
     unittest.main()

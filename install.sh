@@ -15,30 +15,70 @@ fi
 case "$ROLE" in server) PORT=8788; ROOT=/opt/proxy-control-center; UNIT=pcc-server;;
   client) PORT=8789; ROOT=/opt/proxy-control-center-client; UNIT=pcc-client;;
   *) echo "角色只能 server|client" >&2; exit 2;; esac
+# 隔离/测试覆盖（默认与生产一致）
+PORT="${PCC_INSTALL_PORT:-$PORT}"
+ROOT="${PCC_INSTALL_ROOT:-$ROOT}"
+UNIT="${PCC_INSTALL_UNIT:-$UNIT}"
+STATE_DIR="${PCC_STATE_DIR:-/var/lib/proxy-control-center}"
+ETC_DIR="${PCC_ETC_DIR:-/etc/proxy-control-center}"
+UNIT_DIR="${PCC_UNIT_DIR:-/etc/systemd/system}"
+BIN_PATH="${PCC_BIN_PATH:-/usr/local/bin/pcc}"
 [ "$(id -u)" = 0 ] || { echo "需要 root" >&2; exit 1; }
 
+# 下载先尊重代理、失败直连重试：失效的 http_proxy 不能让一键装不上。
+dl_tarball() { # <dest-dir>
+  local url="https://codeload.github.com/mi1314cat/Proxy-Control-Center/tar.gz/refs/heads/main"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 180 "$url" 2>/dev/null | tar -xz -C "$1" --strip-components=1 2>/dev/null && return 0
+    curl -fsSL --noproxy '*' --max-time 180 "$url" 2>/dev/null | tar -xz -C "$1" --strip-components=1 2>/dev/null && return 0
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    wget -qO- --timeout=180 "$url" 2>/dev/null | tar -xz -C "$1" --strip-components=1 2>/dev/null && return 0
+    wget -qO- --no-proxy --timeout=180 "$url" 2>/dev/null | tar -xz -C "$1" --strip-components=1 2>/dev/null && return 0
+  fi
+  return 1
+}
+
 SRC="$(cd "$(dirname "$0")" && pwd)"
-if [ ! -d "$SRC/pcc2" ]; then
+# 从已安装目录运行 = 旧缓存，照装只会装回旧文件；强制拉远端。
+if [ ! -d "$SRC/pcc2" ] || [ "$SRC" = "$ROOT" ]; then
   TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-  curl -fsSL https://codeload.github.com/mi1314cat/Proxy-Control-Center/tar.gz/refs/heads/main \
-    | tar -xz -C "$TMP" --strip-components=1
+  dl_tarball "$TMP" || { echo "下载 PCC 仓库失败" >&2; exit 1; }
   SRC="$TMP"
 fi
-mkdir -p "$ROOT" /var/lib/proxy-control-center /etc/proxy-control-center
+# 启动前校验：源完整且语法过关才动现网。
+for f in pcc2/server.py pcc2/core.py pcc2/cli.py pcc2/web.html server/main.py; do
+  [ -s "$SRC/$f" ] || { echo "源文件缺失: $f，拒绝安装" >&2; exit 1; }
+done
+python3 -m py_compile "$SRC/pcc2/server.py" "$SRC/pcc2/core.py" "$SRC/pcc2/cli.py" \
+  "$SRC/server/main.py" || { echo "源码语法校验失败，拒绝安装" >&2; exit 1; }
+
+mkdir -p "$ROOT" "$STATE_DIR" "$ETC_DIR" "$UNIT_DIR"
+# 备份旧代码，健康检查失败自动回滚（更新不重启/装坏无回滚是 SB 同类坑）。
+BACKUP=""
+if [ -d "$ROOT/pcc2" ]; then
+  BACKUP="$(mktemp -d)"
+  cp -r "$ROOT/pcc2" "$BACKUP/pcc2"
+  [ -d "$ROOT/server" ] && cp -r "$ROOT/server" "$BACKUP/server" || true
+fi
 rm -rf "$ROOT/pcc2" "$ROOT/server"
 cp -r "$SRC/pcc2" "$ROOT/pcc2"
 mkdir -p "$ROOT/server"; cp "$SRC/server/main.py" "$ROOT/server/main.py"
 cp "$SRC/install.sh" "$ROOT/install.sh" 2>/dev/null || true
-cp "$SRC/VERSION" "$ROOT/VERSION" 2>/dev/null || echo 2.0.0 > "$ROOT/VERSION"
-printf 'role=%s\nversion=2.0.0\n' "$ROLE" > "$ROOT/BUILD_INFO"
-cat > /etc/proxy-control-center/$ROLE.env <<EOF
+cp "$SRC/VERSION" "$ROOT/VERSION" 2>/dev/null || echo 2.0.1 > "$ROOT/VERSION"
+printf 'role=%s\nversion=%s\n' "$ROLE" "$(cat "$ROOT/VERSION")" > "$ROOT/BUILD_INFO"
+# 保留旧 env 里的未知键（如 PCC_TELEGRAM_TOKEN），不静默丢配置。
+OLD_ENV=""
+[ -f "$ETC_DIR/$ROLE.env" ] && OLD_ENV="$(grep -Ev '^(PCC_ROLE|PCC_PORT|PCC_BIND|PCC_STATE_DIR)=' "$ETC_DIR/$ROLE.env" || true)"
+cat > "$ETC_DIR/$ROLE.env" <<EOF
 PCC_ROLE=$ROLE
 PCC_PORT=$PORT
 PCC_BIND=0.0.0.0
-PCC_STATE_DIR=/var/lib/proxy-control-center
+PCC_STATE_DIR=$STATE_DIR
 EOF
-chmod 600 /etc/proxy-control-center/$ROLE.env
-cat > /etc/systemd/system/$UNIT.service <<EOF
+[ -n "$OLD_ENV" ] && printf '%s\n' "$OLD_ENV" >> "$ETC_DIR/$ROLE.env"
+chmod 600 "$ETC_DIR/$ROLE.env"
+cat > "$UNIT_DIR/$UNIT.service" <<EOF
 [Unit]
 Description=PCC 统一管理 v2 ($ROLE)
 After=network-online.target
@@ -46,30 +86,45 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 $ROOT/server/main.py serve
-EnvironmentFile=/etc/proxy-control-center/$ROLE.env
+EnvironmentFile=$ETC_DIR/$ROLE.env
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
-cat > /usr/local/bin/pcc <<EOF
+cat > "$BIN_PATH" <<EOF
 #!/usr/bin/env bash
-export PCC_ROLE=$ROLE PCC_PORT=$PORT PCC_STATE_DIR=/var/lib/proxy-control-center
+export PCC_ROLE=$ROLE PCC_PORT=$PORT PCC_STATE_DIR=$STATE_DIR
 exec python3 $ROOT/server/main.py "\$@"
 EOF
-chmod +x /usr/local/bin/pcc
+chmod +x "$BIN_PATH"
 systemctl daemon-reload
 systemctl enable "$UNIT" >/dev/null 2>&1 || true
-INIT_OUT="$(PCC_ROLE=$ROLE PCC_PORT=$PORT PCC_STATE_DIR=/var/lib/proxy-control-center \
+INIT_OUT="$(PCC_ROLE=$ROLE PCC_PORT=$PORT PCC_STATE_DIR=$STATE_DIR \
   python3 "$ROOT/server/main.py" init)"
 systemctl restart "$UNIT"
+HEALTH=""
 for i in $(seq 1 20); do
-  curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break
+  HEALTH="$(curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:$PORT/api/health" 2>/dev/null)" && break
   sleep 0.5
 done
-curl -fsS "http://127.0.0.1:$PORT/api/health"; echo
-IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+if [ -z "$HEALTH" ]; then
+  echo "PCC 健康检查失败" >&2
+  if [ -n "$BACKUP" ]; then
+    echo "回滚旧版代码并重启" >&2
+    rm -rf "$ROOT/pcc2" "$ROOT/server"
+    cp -r "$BACKUP/pcc2" "$ROOT/pcc2"
+    [ -d "$BACKUP/server" ] && cp -r "$BACKUP/server" "$ROOT/server" || true
+    systemctl restart "$UNIT" || true
+  fi
+  exit 1
+fi
+[ -n "$BACKUP" ] && rm -rf "$BACKUP"
+echo "$HEALTH"
+IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
+  || curl -fsS --noproxy '*' --max-time 5 https://api.ipify.org 2>/dev/null \
+  || hostname -I | awk '{print $1}')"
 echo "PCC v2 $ROLE 已启动: http://$IP:$PORT  用户名 admin"
 echo "$INIT_OUT"
 echo "终端面板: pcc    非交互: pcc projects|status <项目>|four install --dry-run"

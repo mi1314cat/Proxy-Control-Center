@@ -17,7 +17,24 @@ from . import core
 
 STATE_DIR = os.environ.get("PCC_STATE_DIR", "/var/lib/proxy-control-center")
 ROLE = os.environ.get("PCC_ROLE", "server")
-PORT = int(os.environ.get("PCC_PORT", "8788" if ROLE == "server" else "8789"))
+
+
+def _env_port() -> int:
+    default = 8788 if ROLE == "server" else 8789
+    raw = (os.environ.get("PCC_PORT") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 0
+    if not 1 <= val <= 65535:
+        print(f"warning: PCC_PORT={raw!r} 非法，回落 {default}", flush=True)
+        return default
+    return val
+
+
+PORT = _env_port()
 BIND = os.environ.get("PCC_BIND", "0.0.0.0")
 _lock = threading.Lock()
 
@@ -26,11 +43,39 @@ def _state_path():
     return os.path.join(STATE_DIR, "pcc2.json")
 
 
+def _normalize_state(state) -> dict:
+    """旧/损坏状态自愈：非 dict、admin 缺字段、session 残缺都不能拖垮服务，
+    未知字段原样保留（向前兼容）。admin 不完整时视为无 admin，由
+    ensure_admin 走 v1 迁移或生成初始密码。"""
+    if not isinstance(state, dict):
+        return {}
+    admin = state.get("admin")
+    if not (isinstance(admin, dict) and admin.get("username")
+            and isinstance(admin.get("password"), str) and admin["password"]):
+        state.pop("admin", None)
+    sessions = state.get("sessions")
+    if not isinstance(sessions, dict):
+        state["sessions"] = {}
+    else:
+        state["sessions"] = {
+            k: v for k, v in sessions.items()
+            if isinstance(v, dict) and isinstance(v.get("exp"), (int, float))}
+    return state
+
+
 def load_state() -> dict:
     try:
         with open(_state_path(), encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, json.JSONDecodeError):
+            return _normalize_state(json.load(fh))
+    except json.JSONDecodeError:
+        # 损坏文件先备份再回落空状态：绝不静默覆盖丢掉原管理员/令牌，
+        # 备份留给人工恢复（.bak-corrupt 只留一份最新）。
+        try:
+            os.replace(_state_path(), _state_path() + ".bak-corrupt")
+        except OSError:
+            pass
+        return {}
+    except OSError:
         return {}
 
 
@@ -118,7 +163,7 @@ def _session_user(handler):
     digest = hashlib.sha256(token.encode()).hexdigest()
     state = load_state()
     sess = state.get("sessions", {}).get(digest)
-    if not sess or sess["exp"] < time.time():
+    if not sess or sess.get("exp", 0) < time.time():
         return None
     return sess
 

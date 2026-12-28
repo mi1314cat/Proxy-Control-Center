@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 
 # Unified action -> argv of the owning project's real CLI (verified live).
@@ -165,7 +165,12 @@ def run_argv(argv, timeout=180):
         return {"ok": False, "installed": False, "argv": argv,
                 "reason": f"{argv[1]} 不存在，该项目未安装"}
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        env = dict(os.environ)
+        for k in ("NO_PROXY", "no_proxy"):
+            cur = env.get(k, "")
+            env[k] = (cur + ",127.0.0.1,localhost").strip(",")
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout, env=env)
     except FileNotFoundError:
         return {"ok": False, "installed": False, "argv": argv,
                 "reason": f"{argv[0]} 不存在，该项目未安装"}
@@ -211,10 +216,31 @@ def install(project, role="server", dry_run=False):
                 "source": url}
     with tempfile.TemporaryDirectory() as td:
         path = os.path.join(td, "install.sh")
+        # 先尊重代理、失败直连重试：失效的 http_proxy 不能让面板装不上。
+        last_err = None
+        for opener in (None, urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))):
+            try:
+                if opener is None:
+                    urllib.request.urlretrieve(url, path)
+                else:
+                    with opener.open(url, timeout=60) as resp, \
+                            open(path, "wb") as fh:
+                        fh.write(resp.read())
+                last_err = None
+                break
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+        if last_err is not None:
+            return {"ok": False,
+                    "reason": f"下载 {p['repo']} install.sh 失败: {last_err}"}
+        # 启动前校验：下载到的必须是脚本，不是错误页/截断文件。
         try:
-            urllib.request.urlretrieve(url, path)
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "reason": f"下载 {p['repo']} install.sh 失败: {e}"}
+            head = open(path, encoding="utf-8", errors="strict").read(4096)
+        except (OSError, UnicodeDecodeError):
+            head = ""
+        if not head.startswith("#!") or "install" not in head.lower():
+            return {"ok": False, "reason": f"{p['repo']} install.sh 内容校验失败，拒绝执行"}
         return run_argv(["bash", path, *args], timeout=900)
 
 
