@@ -173,9 +173,17 @@ async function argo(kind,dry){const p={kernel:val('a_kernel'),mode:val('a_mode')
  if(kind==='deploy'&&!p.nodes){show({ok:false,reason:'请先填节点名（多个逗号分隔）'});return}
  if(!dry&&kind!=='tunnels'&&!confirm(`确认 ARGO ${kind}？`))return;show('执行中…');
  show(await api('/api/argo',{kind,dry_run:!!dry,confirm:!dry,params:p}))}
+function fmtDetail(l){if(l.reason)return String(l.reason);const d=l.detail;
+ if(!d)return'';if(typeof d==='string')return d;
+ const head=d.reason||d.error||d.message||'';const rest={...d};
+ delete rest.reason;delete rest.error;delete rest.message;
+ const extra=Object.keys(rest).length?JSON.stringify(rest):'';
+ const text=[head,extra].filter(Boolean).join(' ');
+ return text.length>300?text.slice(0,300)+'…':text}
 async function loadLogs(){const d=await api('/api/logs?n='+(val('logN')||'50'));
- $('logs').innerHTML='<table><tr><th>时间</th><th>来源</th><th>动作</th><th>结果</th></tr>'+
- (d.logs||[]).map(l=>`<tr><td>${esc(l.time||l.ts||'')}</td><td>${esc(l.source||'')}</td><td>${esc(l.action||'')}</td><td><span class="badge ${l.ok?'on':'off'}">${l.ok?'OK':'FAIL'}</span> <span class="note">${esc(l.reason||l.detail||'')}</span></td></tr>`).join('')+'</table>';show(d)}
+ const rows=[...(d.logs||[])].reverse();
+ $('logs').innerHTML='<table><tr><th>时间</th><th>来源</th><th>动作</th><th>结果</th><th>耗时</th></tr>'+
+ rows.map(l=>`<tr><td>${esc(l.time||l.ts||'')}</td><td>${esc([l.role,l.source].filter(Boolean).join('/'))}</td><td>${esc(l.action||'')}</td><td><span class="badge ${l.ok?'on':'off'}">${l.ok?'OK':'FAIL'}</span> <span class="note">${esc(fmtDetail(l))}</span></td><td>${l.ms!=null?esc(l.ms)+'ms':''}</td></tr>`).join('')+'</table>';show(d)}
 async function changePw(){show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}))}
 async function mcpToggle(on){show(await api('/api/mcp-toggle',{enabled:on}));init()}
 function navTo(v){document.querySelectorAll('.view').forEach(s=>s.classList.add('hide'));

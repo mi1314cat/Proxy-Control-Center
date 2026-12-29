@@ -253,7 +253,9 @@ class TestVerifyFixes(unittest.TestCase):
 
 class TestAllProtocols(unittest.TestCase):
     def test_version_241(self):
-        self.assertEqual(core.VERSION, "2.8.0")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "VERSION")) as fh:
+            self.assertEqual(core.VERSION, fh.read().strip())
 
     def test_each_kernel_all_protocols_write(self):
         for k in core.KERNELS:
@@ -656,9 +658,86 @@ class LogoutSessionTest(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         server = open(os.path.join(root, "pcc2/server.py")).read()
         self.assertIn('path != "/api/logout"', server)
-        self.assertIn("pcc_session=; Max-Age=0; Path=/", server)
+        self.assertIn("pcc_session=; Max-Age=0; HttpOnly; Path=/", server)
         web = open(os.path.join(root, "pcc2/web.html")).read()
         self.assertIn("api('api/logout',{})", web)
         login = open(os.path.join(root, "pcc2/login.html")).read()
         self.assertIn("api/login", login)
         self.assertNotIn("'/api/login'", login)
+
+
+class LoginSecurityTest(unittest.TestCase):
+    """2.8.2 登录限流 + cookie Secure + 日志 fmtDetail。"""
+
+    def setUp(self):
+        server._login_failures.clear()
+        self._env = {k: os.environ.get(k) for k in
+                     ("PCC_TRUST_PROXY", "PCC_COOKIE_SECURE")}
+        for k in self._env:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        server._login_failures.clear()
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _handler(self, headers=None, ip="203.0.113.9"):
+        class H:
+            pass
+        h = H()
+        h.headers = headers or {}
+        h.client_address = (ip, 12345)
+        return h
+
+    def test_pair_limit_and_normalization(self):
+        for i in range(5):
+            server._record_login_failure(
+                "203.0.113.9", " Admin " if i % 2 else "admin", now=1000 + i)
+        self.assertGreater(
+            server._login_retry_after("203.0.113.9", "ADMIN", now=1010), 0)
+        # 窗口过期放行；成功清 pair 计数
+        self.assertEqual(
+            server._login_retry_after("203.0.113.9", "admin", now=1400), 0)
+        server._clear_login_failures("203.0.113.9", "admin")
+        self.assertEqual(
+            server._login_retry_after("203.0.113.9", "admin", now=1010), 0)
+
+    def test_ip_limit_and_username_no_hard_lock(self):
+        for i in range(20):
+            server._record_login_failure("203.0.113.9", f"user{i}", now=1000 + i)
+        self.assertGreater(
+            server._login_retry_after("203.0.113.9", "admin", now=1030), 0)
+        # 换 IP 不受 per-username 硬锁（防管理员被喷洒锁死）
+        self.assertEqual(
+            server._login_retry_after("198.51.100.7", "admin", now=1030), 0)
+
+    def test_forwarded_headers_only_when_trusted(self):
+        h = self._handler({"X-Forwarded-For": "198.51.100.7",
+                           "X-Forwarded-Proto": "https"})
+        self.assertEqual(server._client_ip(h), "203.0.113.9")
+        self.assertFalse(server._cookie_secure(h))
+        os.environ["PCC_TRUST_PROXY"] = "1"
+        self.assertEqual(server._client_ip(h), "198.51.100.7")
+        self.assertTrue(server._cookie_secure(h))
+        bad = self._handler({"X-Forwarded-For": "not-an-ip"})
+        self.assertEqual(server._client_ip(bad), "203.0.113.9")
+
+    def test_cookie_secure_and_logout_mirror(self):
+        plain = self._handler()
+        self.assertNotIn("Secure", server._session_cookie(plain, "tok"))
+        os.environ["PCC_COOKIE_SECURE"] = "1"
+        self.assertIn("; Secure", server._session_cookie(plain, "tok"))
+        clear = server._session_cookie(plain, "")
+        for frag in ("Max-Age=0", "HttpOnly", "Path=/", "SameSite=Lax",
+                     "Secure"):
+            self.assertIn(frag, clear)
+
+    def test_logs_fmt_detail(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        web = open(os.path.join(root, "pcc2/web.html")).read()
+        self.assertIn("function fmtDetail(l)", web)
+        self.assertIn("esc(fmtDetail(l))", web)
+        self.assertNotIn("esc(l.reason||l.detail", web)

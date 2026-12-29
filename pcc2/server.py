@@ -4,7 +4,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -167,6 +169,98 @@ def ensure_admin() -> str | None:
         return pw
 
 
+# Login rate limiting: in-memory sliding windows (restart clears them).
+# per-IP+username 5 failures/5min and per-IP 20/15min return 429;
+# per-username alone only adds delay, never a hard lock, so an attacker
+# cannot lock the real admin out by spraying failures.
+_login_failures: dict = {}
+_login_lock = threading.Lock()
+_LOGIN_PAIR_LIMIT, _LOGIN_PAIR_WINDOW = 5, 300
+_LOGIN_IP_LIMIT, _LOGIN_IP_WINDOW = 20, 900
+_LOGIN_MAX_KEYS = 4096
+
+
+def _truthy_env(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes")
+
+
+def _client_ip(handler) -> str:
+    # Forwarded headers are only trusted behind an explicit opt-in:
+    # the panel is also reachable directly, where XFF is forgeable.
+    if _truthy_env("PCC_TRUST_PROXY"):
+        xff = handler.headers.get("X-Forwarded-For", "")
+        candidate = xff.rsplit(",", 1)[-1].strip() if xff else ""
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            pass  # malformed header: fail closed to the socket address
+    return handler.client_address[0]
+
+
+def _cookie_secure(handler) -> bool:
+    if _truthy_env("PCC_COOKIE_SECURE"):
+        return True
+    if _truthy_env("PCC_TRUST_PROXY"):
+        proto = handler.headers.get("X-Forwarded-Proto", "")
+        return proto.rsplit(",", 1)[-1].strip().lower() == "https"
+    return False
+
+
+def _session_cookie(handler, token: str) -> str:
+    secure = "; Secure" if _cookie_secure(handler) else ""
+    if token:
+        return f"pcc_session={token}; HttpOnly; Path=/; SameSite=Lax{secure}"
+    # Clearing cookie mirrors the attributes it was set with.
+    return f"pcc_session=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax{secure}"
+
+
+def _prune_login_failures(now: float) -> None:
+    for key in list(_login_failures):
+        kept = [t for t in _login_failures[key]
+                if now - t < _LOGIN_IP_WINDOW]
+        if kept:
+            _login_failures[key] = kept
+        else:
+            del _login_failures[key]
+    while len(_login_failures) > _LOGIN_MAX_KEYS:
+        oldest = min(_login_failures, key=lambda k: _login_failures[k][-1])
+        del _login_failures[oldest]
+
+
+def _login_retry_after(ip: str, username: str, now=None) -> int:
+    """Seconds to wait before another login attempt, 0 if allowed."""
+    now = time.time() if now is None else now
+    user = (username or "").strip().casefold()
+    with _login_lock:
+        _prune_login_failures(now)
+        retry = 0
+        pair = [t for t in _login_failures.get((ip, user), [])
+                if now - t < _LOGIN_PAIR_WINDOW]
+        if len(pair) >= _LOGIN_PAIR_LIMIT:
+            retry = max(retry, math.ceil(pair[0] + _LOGIN_PAIR_WINDOW - now))
+        by_ip = _login_failures.get((ip, ""), [])
+        if len(by_ip) >= _LOGIN_IP_LIMIT:
+            retry = max(retry, math.ceil(by_ip[0] + _LOGIN_IP_WINDOW - now))
+        return retry
+
+
+def _record_login_failure(ip: str, username: str, now=None) -> None:
+    now = time.time() if now is None else now
+    user = (username or "").strip().casefold()
+    with _login_lock:
+        _prune_login_failures(now)
+        _login_failures.setdefault((ip, user), []).append(now)
+        _login_failures.setdefault((ip, ""), []).append(now)
+        _login_failures.setdefault(("", user), []).append(now)
+        _prune_login_failures(now)
+
+
+def _clear_login_failures(ip: str, username: str) -> None:
+    user = (username or "").strip().casefold()
+    with _login_lock:
+        _login_failures.pop((ip, user), None)
+
+
 def _session_user(handler):
     cookie = handler.headers.get("Cookie", "")
     token = ""
@@ -318,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
                             hashlib.sha256(tok.encode()).hexdigest(), None)
                 save_state(state)
             return self._send(200, {"ok": True},
-                              extra={"Set-Cookie": "pcc_session=; Max-Age=0; Path=/"})
+                              extra={"Set-Cookie": _session_cookie(self, "")})
         if path == "/api/password":
             return self._password(body)
         if path == "/api/action":
@@ -382,12 +476,25 @@ class Handler(BaseHTTPRequestHandler):
     def _login(self, body):
         state = load_state()
         admin = state.get("admin") or {}
-        if (body.get("username") != admin.get("username")
-                or not verify_password(body.get("password", ""), admin.get("password", ""))):
+        username = body.get("username", "")
+        if not isinstance(username, str):
+            username = ""
+        ip = _client_ip(self)
+        retry = _login_retry_after(ip, username)
+        if retry:
             oplog.record(STATE_DIR, "web", "login", False,
-                         {"username": body.get("username", "")})
+                         {"username": username, "reason": "登录尝试过于频繁"})
+            return self._send(429, {"ok": False,
+                                    "reason": "登录尝试过于频繁，请稍后再试"},
+                              extra={"Retry-After": str(retry)})
+        if (username.strip() != admin.get("username")
+                or not verify_password(body.get("password", ""), admin.get("password", ""))):
+            _record_login_failure(ip, username)
+            oplog.record(STATE_DIR, "web", "login", False,
+                         {"username": username})
             time.sleep(0.5)
             return self._send(401, {"ok": False, "reason": "用户名或密码错误"})
+        _clear_login_failures(ip, username)
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         with _lock:
             state = load_state()
@@ -400,8 +507,7 @@ class Handler(BaseHTTPRequestHandler):
                       "must_change": admin.get("must_change", False)})
         return self._send(200, {"ok": True, "csrf": csrf,
                                 "must_change": admin.get("must_change", False)},
-                          extra={"Set-Cookie":
-                                 f"pcc_session={token}; HttpOnly; Path=/; SameSite=Lax"})
+                          extra={"Set-Cookie": _session_cookie(self, token)})
 
     def _password(self, body):
         state = load_state()
