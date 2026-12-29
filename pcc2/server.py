@@ -349,14 +349,19 @@ class Handler(BaseHTTPRequestHandler):
             html = os.path.join(os.path.dirname(__file__), page)
             with open(html, encoding="utf-8") as fh:
                 return self._send(200, fh.read(), "text/html")
-        if not _session_user(self):
+        sess = _session_user(self)
+        if not sess:
             return self._send(401, {"ok": False, "reason": "未登录"})
         if path == "/api/me":
             st = load_state()
             if not st.get("admin"):
                 return self._send(401, {"ok": False, "reason": "未登录"})
+            # 回带会话 csrf：cookie 24h 有效但 csrf 只存 sessionStorage，
+            # 浏览器重启/新标签恢复会话时前端靠这里把 csrf 存回去，
+            # 否则工作台能进、所有 POST 都 403 CSRF 校验失败。
             return self._send(200, {"ok": True, "role": ROLE, "version": core.VERSION,
                                     "username": st["admin"]["username"],
+                                    "csrf": sess.get("csrf", ""),
                                     "must_change": st["admin"].get("must_change", False)})
         if path == "/api/projects":
             return self._send(200, core.describe(ROLE))

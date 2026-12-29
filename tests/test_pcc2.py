@@ -666,6 +666,22 @@ class LogoutSessionTest(unittest.TestCase):
         self.assertNotIn("'/api/login'", login)
 
 
+class CsrfRecoveryTest(unittest.TestCase):
+    """2.8.4 会话恢复：me 回带 csrf，普通登录卡默认隐藏。"""
+
+    def test_me_returns_session_csrf_and_card_hidden(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        server_src = open(os.path.join(root, "pcc2/server.py")).read()
+        self.assertIn('"csrf": sess.get("csrf", "")', server_src)
+        web = open(os.path.join(root, "pcc2/web.html")).read()
+        self.assertIn('<section id="login" class="hide">', web)
+        self.assertIn("if(me.csrf){csrf=me.csrf;"
+                      "sessionStorage.setItem('csrf',csrf)}", web)
+        # me 失败 reload 回动态页，且有防循环 guard
+        self.assertIn("pcc_reload_at", web)
+        self.assertIn("if(!me.ok){showLogin();return}", web)
+
+
 class LoginSecurityTest(unittest.TestCase):
     """2.8.2 登录限流 + cookie Secure + 日志 fmtDetail。"""
 
