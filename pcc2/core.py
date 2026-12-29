@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.8.2"
+VERSION = "2.8.3"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
@@ -745,12 +745,37 @@ def run_action(project, action, params=None, dry_run=False):
         # four all 公共参数透传：cdn-domain/domain/cert 等按各内核
         # batch 真实 flag 翻译后追加（无参数时 argv 不变）。
         argv += _batch_params(project, params)
-    if action == "share_create" and _norm_params(params).get("nodes"):
-        sel = _norm_params(params)["nodes"]
-        if project == "xray":
-            argv += ["--nodes", sel]
-        elif project == "mihomo":
-            argv += ["--tag", sel]
+    if action == "share_create":
+        # ttl(秒)/max_uses 透传各内核真实 flag，不再是死字段：
+        # xray/sb 收 --ttl-hours，mihomo 收 --ttl(秒)，HY2 已在
+        # _hy2_share_create 处理。SB create-all 无节点选择，填了
+        # nodes 如实拒绝，不静默全量分享。
+        sp = _norm_params(params)
+        if sp.get("nodes") and project == "sing-box":
+            return {"ok": False, "reason": "sing-box share create-all "
+                    "不支持只分享指定节点（全量）；请清空 nodes 或换内核"}
+        ttl = sp.get("ttl"); uses = sp.get("max_uses")
+        try:
+            ttl_i = int(ttl) if ttl not in (None, "") else None
+            uses_i = int(uses) if uses not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "ttl/max_uses 必须是整数"}
+        if (ttl_i is not None and ttl_i <= 0) or \
+                (uses_i is not None and uses_i <= 0):
+            return {"ok": False, "reason": "ttl/max_uses 必须为正数"}
+        if ttl_i is not None:
+            if project in ("xray", "sing-box"):
+                argv += ["--ttl-hours", str(ttl_i / 3600)]
+            elif project == "mihomo":
+                argv += ["--ttl", str(ttl_i)]
+        if uses_i is not None and project in ("xray", "sing-box", "mihomo"):
+            argv += ["--max-uses", str(uses_i)]
+        if sp.get("nodes"):
+            sel = sp["nodes"]
+            if project == "xray":
+                argv += ["--nodes", sel]
+            elif project == "mihomo":
+                argv += ["--tag", sel]
     if project == "mihomo" and action == "import" and \
             _norm_params(params).get("name"):
         argv += ["--name", _norm_params(params)["name"]]

@@ -209,7 +209,8 @@ def _cookie_secure(handler) -> bool:
 def _session_cookie(handler, token: str) -> str:
     secure = "; Secure" if _cookie_secure(handler) else ""
     if token:
-        return f"pcc_session={token}; HttpOnly; Path=/; SameSite=Lax{secure}"
+        return (f"pcc_session={token}; Max-Age=86400; HttpOnly; "
+                f"Path=/; SameSite=Lax{secure}")
     # Clearing cookie mirrors the attributes it was set with.
     return f"pcc_session=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax{secure}"
 
@@ -432,7 +433,11 @@ class Handler(BaseHTTPRequestHandler):
                           "params": body.get("params") or {},
                           "reason": result.get("reason", "")},
                          (time.time() - t0) * 1000)
-            return self._send(200 if result.get("ok") else 502, result)
+            # 未安装是可预期状态不是网关故障：409+友好 JSON，
+            # 不再 502（catSafety 未装点状态曾报 502）。
+            status = 200 if result.get("ok") else \
+                (409 if result.get("installed") is False else 502)
+            return self._send(status, result)
         if path == "/api/four":
             if not body.get("dry_run") and not body.get("confirm"):
                 return self._send(400, {"ok": False, "reason": "写操作需 confirm=true"})

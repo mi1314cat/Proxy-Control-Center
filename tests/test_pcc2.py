@@ -728,6 +728,8 @@ class LoginSecurityTest(unittest.TestCase):
     def test_cookie_secure_and_logout_mirror(self):
         plain = self._handler()
         self.assertNotIn("Secure", server._session_cookie(plain, "tok"))
+        # Cookie lifetime mirrors the 24h server-side session expiry.
+        self.assertIn("Max-Age=86400", server._session_cookie(plain, "tok"))
         os.environ["PCC_COOKIE_SECURE"] = "1"
         self.assertIn("; Secure", server._session_cookie(plain, "tok"))
         clear = server._session_cookie(plain, "")
@@ -741,3 +743,33 @@ class LoginSecurityTest(unittest.TestCase):
         self.assertIn("function fmtDetail(l)", web)
         self.assertIn("esc(fmtDetail(l))", web)
         self.assertNotIn("esc(l.reason||l.detail", web)
+
+
+class TestShareDeadFields283(unittest.TestCase):
+    def test_ttl_uses_forwarded_all_kernels(self):
+        cases = {"xray": ["--ttl-hours", "1.0", "--max-uses", "1"],
+                 "sing-box": ["--ttl-hours", "1.0", "--max-uses", "1"],
+                 "mihomo": ["--ttl", "3600", "--max-uses", "1"]}
+        for proj, frag in cases.items():
+            r = core.run_action(proj, "share_create",
+                                {"ttl": "3600", "max_uses": "1"},
+                                dry_run=True)
+            self.assertTrue(r["ok"], r)
+            joined = " ".join(r["argv"])
+            for f in frag:
+                self.assertIn(f, joined, (proj, r["argv"]))
+
+    def test_sb_nodes_rejected_not_silent_full(self):
+        r = core.run_action("sing-box", "share_create",
+                            {"nodes": "a"}, dry_run=True)
+        self.assertFalse(r["ok"]); self.assertIn("不支持", r["reason"])
+
+    def test_bad_ttl_rejected(self):
+        r = core.run_action("xray", "share_create", {"ttl": "x"},
+                            dry_run=True)
+        self.assertFalse(r["ok"])
+
+    def test_uninstalled_409_not_502(self):
+        src = open(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "pcc2/server.py")).read()
+        self.assertIn('409 if result.get("installed") is False', src)
