@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from . import core
+from . import core, oplog
 
 ROLE = os.environ.get("PCC_ROLE", "server")
 CATMI_ROOT = os.environ.get("CATMI_ROOT", "/root/catmi")
@@ -267,6 +267,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "matrix": core.ARGO_MATRIX})
         if path == "/api/integrations":
             return self._send(200, integrations_status())
+        if path == "/api/logs":
+            from urllib.parse import parse_qs
+            n = (parse_qs(urlparse(self.path).query).get("n") or ["50"])[0]
+            return self._send(200, {"ok": True,
+                                    "logs": oplog.read(STATE_DIR, n)})
         return self._send(404, {"ok": False, "reason": "not found"})
 
     def do_POST(self):
@@ -280,12 +285,16 @@ class Handler(BaseHTTPRequestHandler):
         if not sess:
             return self._send(401, {"ok": False, "reason": "未登录"})
         if self.headers.get("X-PCC-CSRF") != sess.get("csrf"):
+            oplog.record(STATE_DIR, "web", f"POST {path}", False,
+                         {"reason": "CSRF 校验失败"})
             return self._send(403, {"ok": False, "reason": "CSRF 校验失败"})
         # First-login initial password must be changed before any
         # write action; reads stay available so the UI can load.
         admin = load_state().get("admin") or {}
         if admin.get("must_change") and path not in (
                 "/api/logout", "/api/password"):
+            oplog.record(STATE_DIR, "web", f"POST {path}", False,
+                         {"reason": "首次登录请先改密码"})
             return self._send(403, {"ok": False,
                                     "reason": "首次登录请先改密码"})
         if path == "/api/logout":
@@ -308,24 +317,46 @@ class Handler(BaseHTTPRequestHandler):
             action = body.get("action", "")
             if action in core.WRITE_ACTIONS and not body.get("confirm"):
                 return self._send(400, {"ok": False, "reason": "写操作需 confirm=true"})
+            t0 = time.time()
             result = core.run_action(body.get("project", ""), action,
                                      body.get("params") or {},
                                      dry_run=bool(body.get("dry_run")))
+            oplog.record(STATE_DIR, "web",
+                         f"action {body.get('project','')} {action}",
+                         result.get("ok"),
+                         {"dry_run": bool(body.get("dry_run")),
+                          "params": body.get("params") or {},
+                          "reason": result.get("reason", "")},
+                         (time.time() - t0) * 1000)
             return self._send(200 if result.get("ok") else 502, result)
         if path == "/api/four":
             if not body.get("dry_run") and not body.get("confirm"):
                 return self._send(400, {"ok": False, "reason": "写操作需 confirm=true"})
+            t0 = time.time()
             result = core.four_in_one(body.get("kind", ""), body.get("role", ROLE),
                                       body.get("url", ""),
                                       dry_run=bool(body.get("dry_run")),
                                       params=body.get("params") or {})
+            oplog.record(STATE_DIR, "web", f"four {body.get('kind','')}",
+                         result.get("ok"),
+                         {"dry_run": bool(body.get("dry_run")),
+                          "params": body.get("params") or {},
+                          "reason": result.get("reason", "")},
+                         (time.time() - t0) * 1000)
             return self._send(200 if result.get("ok") else 502, result)
         if path == "/api/argo":
             if not body.get("dry_run") and not body.get("confirm"):
                 return self._send(400, {"ok": False, "reason": "写操作需 confirm=true"})
+            t0 = time.time()
             result = core.argo_flow(body.get("kind", "deploy"),
                                     body.get("params") or {},
                                     dry_run=bool(body.get("dry_run")))
+            oplog.record(STATE_DIR, "web", f"argo {body.get('kind','deploy')}",
+                         result.get("ok"),
+                         {"dry_run": bool(body.get("dry_run")),
+                          "params": body.get("params") or {},
+                          "reason": result.get("reason", "")},
+                         (time.time() - t0) * 1000)
             return self._send(200 if result.get("ok") else 502, result)
         if path == "/api/mcp-toggle":
             with _lock:
@@ -343,6 +374,8 @@ class Handler(BaseHTTPRequestHandler):
         admin = state.get("admin") or {}
         if (body.get("username") != admin.get("username")
                 or not verify_password(body.get("password", ""), admin.get("password", ""))):
+            oplog.record(STATE_DIR, "web", "login", False,
+                         {"username": body.get("username", "")})
             time.sleep(0.5)
             return self._send(401, {"ok": False, "reason": "用户名或密码错误"})
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
@@ -352,6 +385,9 @@ class Handler(BaseHTTPRequestHandler):
                 hashlib.sha256(token.encode()).hexdigest()] = {
                 "user": admin["username"], "csrf": csrf, "exp": time.time() + 86400}
             save_state(state)
+        oplog.record(STATE_DIR, "web", "login", True,
+                     {"username": admin["username"],
+                      "must_change": admin.get("must_change", False)})
         return self._send(200, {"ok": True, "csrf": csrf,
                                 "must_change": admin.get("must_change", False)},
                           extra={"Set-Cookie":

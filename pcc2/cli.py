@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import sys
 
-from . import core, proxy_switch, server
+from . import core, oplog, proxy_switch, server
+import time
 
 
 def _print(obj):
@@ -49,8 +50,14 @@ def main(argv=None) -> int:
         except ValueError as e:
             print(e)
             return 2
+        oplog.record(server.STATE_DIR, "terminal", f"proxy {sub}",
+                     r.get("ok"), {"reason": r.get("reason", "")})
         _print(r)
         return 0 if r.get("ok") else 1
+    if cmd == "logs":
+        n = rest[0] if rest else 50
+        _print({"ok": True, "logs": oplog.read(server.STATE_DIR, n)})
+        return 0
     if cmd == "projects":
         _print(core.describe())
         return 0
@@ -62,29 +69,49 @@ def main(argv=None) -> int:
         return 0
     if cmd == "status" and rest:
         r = core.run_action(rest[0], "status")
+        oplog.record(server.STATE_DIR, "terminal", f"status {rest[0]}",
+                     r.get("ok"), {"reason": r.get("reason", "")})
         _print(r)
         return 0 if r.get("ok") else 1
     if cmd == "action" and len(rest) >= 2:
         params = dict(a.split("=", 1) for a in rest[2:] if "=" in a)
+        t0 = time.time()
         r = core.run_action(rest[0], rest[1], params,
                             dry_run="--dry-run" in rest)
+        oplog.record(server.STATE_DIR, "terminal",
+                     f"action {rest[0]} {rest[1]}", r.get("ok"),
+                     {"dry_run": "--dry-run" in rest, "params": params,
+                      "reason": r.get("reason", "")},
+                     (time.time() - t0) * 1000)
         _print(r)
         return 0 if r.get("ok") else 1
     if cmd == "argo" and rest:
         params = dict(a.split("=", 1) for a in rest[1:] if "=" in a)
+        t0 = time.time()
         r = core.argo_flow(rest[0], params, dry_run="--dry-run" in rest)
+        oplog.record(server.STATE_DIR, "terminal", f"argo {rest[0]}",
+                     r.get("ok"),
+                     {"dry_run": "--dry-run" in rest, "params": params,
+                      "reason": r.get("reason", "")},
+                     (time.time() - t0) * 1000)
         _print(r)
         return 0 if r.get("ok") else 1
     if cmd == "four" and rest:
         url = next((a[4:] for a in rest if a.startswith("url=")), "")
         params = dict(a.split("=", 1) for a in rest[1:] if "=" in a)
+        t0 = time.time()
         r = core.four_in_one(rest[0], server.ROLE, url,
                              dry_run="--dry-run" in rest, params=params)
+        oplog.record(server.STATE_DIR, "terminal", f"four {rest[0]}",
+                     r.get("ok"),
+                     {"dry_run": "--dry-run" in rest, "params": params,
+                      "reason": r.get("reason", "")},
+                     (time.time() - t0) * 1000)
         _print(r)
         return 0 if r.get("ok") else 1
     print("用法: pcc [projects|matrix|integrations|status <项目>|"
           "action <项目> <动作> [k=v] [--dry-run]|four install|share|import|all [--dry-run] [k=v]|"
-          "argo deploy|sync|keepalive|share [k=v] [--dry-run]|proxy use|off|status|doctor|speedtest|env|serve|init]  "
+          "argo deploy|sync|keepalive|share [k=v] [--dry-run]|logs [n]|proxy use|off|status|doctor|speedtest|env|serve|init]  "
           "无参数进终端面板")
     return 2
 
@@ -124,7 +151,11 @@ def menu() -> int:
                 return 0
             params = dict(a.split("=", 1) for a in raw.split(",")
                           if "=" in a)
-            _print(core.four_in_one("all", server.ROLE, params=params))
+            r = core.four_in_one("all", server.ROLE, params=params)
+            oplog.record(server.STATE_DIR, "menu", "four all",
+                         r.get("ok"), {"params": params,
+                                       "reason": r.get("reason", "")})
+            _print(r)
             continue
         ids = list(core.PROJECTS)
         if choice.isdigit() and 1 <= int(choice) <= len(ids):
@@ -165,6 +196,11 @@ def menu() -> int:
                             if "=" in a))
                 except (EOFError, KeyboardInterrupt):
                     return 0
-                _print(core.run_action(pid, action, params))
+                r = core.run_action(pid, action, params)
+                oplog.record(server.STATE_DIR, "menu",
+                             f"action {pid} {action}", r.get("ok"),
+                             {"params": params,
+                              "reason": r.get("reason", "")})
+                _print(r)
             continue
         print("无效选择")

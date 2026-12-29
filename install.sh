@@ -83,11 +83,11 @@ else
   fi
 fi
 # 启动前校验：源完整且语法过关才动现网。
-for f in pcc2/server.py pcc2/core.py pcc2/cli.py pcc2/proxy_switch.py pcc2/web.html server/main.py; do
+for f in pcc2/server.py pcc2/core.py pcc2/cli.py pcc2/proxy_switch.py pcc2/oplog.py pcc2/web.html server/main.py; do
   [ -s "$SRC/$f" ] || { echo "源文件缺失: $f，拒绝安装" >&2; exit 1; }
 done
 python3 -m py_compile "$SRC/pcc2/server.py" "$SRC/pcc2/core.py" "$SRC/pcc2/cli.py" \
-  "$SRC/pcc2/proxy_switch.py" "$SRC/server/main.py" \
+  "$SRC/pcc2/proxy_switch.py" "$SRC/pcc2/oplog.py" "$SRC/server/main.py" \
   || { echo "源码语法校验失败，拒绝安装" >&2; exit 1; }
 
 # ============================================================

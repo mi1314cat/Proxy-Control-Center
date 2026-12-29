@@ -22,7 +22,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
 
 - 终端：`pcc` 进面板；`pcc projects|matrix|integrations`、
   `pcc status <项目>`、`pcc action <项目> <动作> [k=v] [--dry-run]`、
-  `pcc four install|share|import|all [--dry-run] [url=...] [k=v]`（all=一键全协议，k=v 公共参数透传）。
+  `pcc four install|share|import|all [--dry-run] [url=...] [k=v]`（all=一键全协议，k=v 公共参数透传）、
+  `pcc argo deploy|sync|keepalive|share|tunnels [k=v] [--dry-run]`、`pcc logs [n]`（操作日志）。
   退出码 0 成功、1 失败、2 用法。
 - 出网代理：`pcc proxy use <端口> [--force]|off|status|doctor|
   speedtest <端口>|env <端口|off>`。切换模块 `pcc2.proxy_switch`
@@ -31,8 +32,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Proxy-Control-Cent
   死端口默认拒绝不改配置，force 才预置；已开终端用
   `eval "$(pcc proxy env <端口>)"` 修复。status 一致性只看持久来源，
   当前进程环境单独报告。
-- Web API：`GET /api/health|me|projects|matrix|integrations`，
-  `POST /api/login|logout|password|action|four|mcp-toggle`；
+- Web API：`GET /api/health|me|projects|matrix|integrations|logs?n=`，
+  `POST /api/login|logout|password|action|four|argo|mcp-toggle`；
   写操作需 `confirm=true` + CSRF 头，未登录 401，未改初始密码 403；
   登出服务端失效会话。
 - MCP：`POST /mcp` JSON-RPC，只读工具 `pcc.projects|pcc.status|pcc.matrix|
@@ -79,3 +80,8 @@ HTTP 入站，Reality/UDP 直连不进隧道。
 权限：catmi/pcc/角色根 0750，etc/state 0700，env/状态文件 0600。
 Argo 接口路径 `/root/catmi/argo/kctl.sh`（未迁移机器自动回退旧 `/opt/argo`）；
 HY2 接口路径 `/root/catmi/hy2/kctl.sh`（未迁移自动回退旧 `/opt/hy2-panel/kctl.sh`）。
+
+- 操作日志：终端/菜单/Web 动作记入 `<state>/oplog.jsonl`（0600、512KB 轮转），
+  含时间/来源/动作/成败/耗时/脱敏参数与失败原因；密码/token/URL 不记录。
+  查看：`pcc logs [n]` 或 Web「操作日志」卡 / `GET /api/logs?n=`。
+  逐功能验证记录见 `docs/verification-log.md`。

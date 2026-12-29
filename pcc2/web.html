@@ -63,6 +63,10 @@ h2{font-size:17px;margin:30px 0 12px}.note{color:var(--muted);font-size:13px}
 
 <h2>接入</h2><div class="card" id="integrations"></div>
 
+<h2>操作日志</h2><div class="card">
+<p class="note">终端与 Web 操作记录（脱敏），出问题先看这里定位。</p>
+<button onclick="loadLogs()">查看最近 50 条</button><pre id="logs"></pre></div>
+
 <h2>改密码</h2><div class="card">
 <input id="oldPw" type="password" placeholder="旧密码">
 <input id="newPw" type="password" placeholder="新密码（至少 10 位）">
@@ -154,4 +158,9 @@ async function init(){
     <p>电报：${i.telegram.configured?'已配置':'未配置'}<span class="note">（${i.telegram.note}）</span></p>`;
 }
 init();
+async function loadLogs(){
+  const r=await fetch('/api/logs?n=50');const d=await r.json();
+  $('logs').textContent=(d.logs||[]).map(e=>
+    `${e.ts} [${e.source}] ${e.action} ${e.ok?'OK':'FAIL'}${e.ms!=null?' '+e.ms+'ms':''} ${e.detail&&e.detail.reason?e.detail.reason:''}`).join('\n')||'暂无日志';
+}
 </script></body></html>
