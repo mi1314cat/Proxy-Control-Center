@@ -3,164 +3,171 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PCC 统一管理</title>
 <style>
-:root{--bg:#0b1020;--card:#151b31;--line:#26304f;--text:#e8ecf8;--muted:#93a0c2;
---accent:#6d7cff;--ok:#2ecc71;--bad:#ff6b6b;--warn:#ffb84d}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(1000px 500px at 80% -10%,#22306b,var(--bg));
-color:var(--text);font:15px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
-header{display:flex;align-items:center;gap:14px;padding:18px 26px;border-bottom:1px solid var(--line)}
-header h1{font-size:20px;margin:0}header .sub{color:var(--muted);font-size:13px}
-header .sp{flex:1}main{max-width:1180px;margin:0 auto;padding:22px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
-.card h3{margin:0 0 4px;font-size:16px}.repo{color:var(--muted);font-size:12px}
-.badge{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;margin-left:8px}
-.on{background:#123d26;color:var(--ok)}.off{background:#3d1a1a;color:var(--bad)}
-button{background:#1d2747;color:var(--text);border:1px solid var(--line);border-radius:9px;
-padding:7px 13px;cursor:pointer;margin:6px 6px 0 0}button:hover{border-color:var(--accent)}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-input{background:#0d1327;color:var(--text);border:1px solid var(--line);border-radius:9px;
-padding:9px 12px;width:100%;margin:6px 0}
-pre{background:#0d1327;border:1px solid var(--line);border-radius:10px;padding:12px;
-overflow:auto;max-height:340px;font-size:12.5px;white-space:pre-wrap;word-break:break-all}
+:root{--bg:#0b1020;--side:#10172e;--card:#151b31;--line:#26304f;--text:#e8ecf8;--muted:#93a0c2;--accent:#6d7cff;--ok:#2ecc71;--bad:#ff6b6b;--warn:#ffb84d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+a{color:var(--accent)}button{background:#1d2747;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:7px 13px;cursor:pointer;margin:6px 6px 0 0}button:hover{border-color:var(--accent)}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.45;cursor:not-allowed}
+input,select{background:#0d1327;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:9px 12px;width:100%;margin:4px 0 10px}
+label{font-size:13px;color:var(--muted)}pre{background:#0d1327;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;max-height:380px;font-size:12.5px;white-space:pre-wrap;word-break:break-all}
 table{width:100%;border-collapse:collapse}td,th{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left}
-h2{font-size:17px;margin:30px 0 12px}.note{color:var(--muted);font-size:13px}
-#login{max-width:380px;margin:12vh auto}.hide{display:none}
+.badge{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px}.on{background:#123d26;color:var(--ok)}.off{background:#3d1a1a;color:var(--bad)}.warn{background:#3d2c12;color:var(--warn)}
+.note{color:var(--muted);font-size:13px}.hide{display:none!important}
+#login{max-width:380px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px}
+#shell{display:flex;min-height:100vh}
+aside{width:220px;background:var(--side);border-right:1px solid var(--line);padding:18px 12px;position:sticky;top:0;height:100vh}
+aside h1{font-size:18px;margin:0 8px 2px}aside .sub{color:var(--muted);font-size:12px;margin:0 8px 16px}
+nav button{display:block;width:100%;text-align:left;background:none;border:none;padding:10px 12px;margin:2px 0;border-radius:9px}
+nav button.active{background:#1d2747;border:1px solid var(--line)}
+main{flex:1;padding:22px;max-width:1080px}h2{font-size:19px;margin:4px 0 6px}h3{margin:0 0 6px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}.grid .card{margin:0}
+.steps{display:flex;gap:8px;flex-wrap:wrap}.step{flex:1;min-width:150px;background:#0d1327;border:1px solid var(--line);border-radius:10px;padding:10px}.step b{color:var(--accent)}
+.tabs button.active{background:var(--accent);color:#fff}.form2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+@media(max-width:760px){#shell{flex-direction:column}aside{width:auto;height:auto;position:static}nav{display:flex;flex-wrap:wrap}nav button{width:auto}.form2{grid-template-columns:1fr}}
 </style></head><body>
-<header><h1>PCC 统一管理</h1><span class="sub" id="meta">Proxy Control Center v2</span>
-<span class="sp"></span><button id="logout" class="hide">退出</button></header>
-<main>
-<section id="login" class="card"><h3>登录</h3>
+<section id="login"><h3>PCC 统一管理</h3><p class="note">Proxy Control Center</p>
 <input id="u" placeholder="用户名" value="admin" autocomplete="username">
 <input id="p" type="password" placeholder="密码" autocomplete="current-password">
 <button class="primary" onclick="login()">登录</button><p class="note" id="loginErr"></p></section>
 
-<section id="app" class="hide">
-<h2>项目</h2><div class="grid" id="projects"></div>
+<div id="shell" class="hide">
+<aside><h1>PCC 统一管理</h1><p class="sub" id="meta"></p><nav id="nav"></nav>
+<button onclick="logout()">退出登录</button></aside>
+<main>
+<section class="view" id="v-home"><h2 id="homeTitle">总览</h2><p class="note" id="homeNote"></p>
+<div class="card"><h3>联动流程</h3><div class="steps" id="steps"></div></div>
+<div class="card"><h3>项目状态</h3><table id="projTable"></table></div></section>
 
-<h2>四合一</h2><div class="card">
-<p class="note">逐个调用四内核自己的接口，汇总结果，失败如实报。</p>
-<button onclick="four('install',true)">安装预览</button>
-<button class="primary" onclick="four('install')">四合一安装</button>
-<button onclick="four('share',true)">分享预览</button>
-<button class="primary" onclick="four('share')">四合一分享</button>
-<input id="importUrl" placeholder="导入链接（客户端）">
-<button onclick="four('import')">四合一导入</button>
-<input id="allParams" placeholder="全协议可选参数 k=v,k=v（如 domain=example.com,cert_file=/path/cert.pem）">
-<button onclick="four('all',true)">全协议预览</button>
-<button class="primary" onclick="four('all')">四合一全协议（一键全协议）</button></div>
+<section class="view hide" id="v-kernels"><h2>内核工作台</h2>
+<p class="note">每个内核只调它自己的接口；先看状态，再生成/导入，最后分享。</p>
+<div class="tabs" id="kernelTabs"></div><div id="kernelCard"></div></section>
 
-<h2>ARGO 隧道联动</h2><div class="card">
-<p class="note">一隧道多节点同域名：nodes 填 a,b,c；多隧道多域名：name 填隧道名、hostname 填各自域名。部署=起隧道→挂节点→建分享；同步=域名变更回写+刷新分享；保活=健康检查。</p>
-<input id="argoParams" placeholder="参数 k=v,k=v（如 kernel=xray,nodes=n1,n2,origin_port=30001,mode=quick,landing_port=18080 或 name=t2,mode=named,hostname=a.example.com,nodes=n3）">
+<section class="view hide" id="v-deploy"><h2 id="deployTitle">一键部署</h2>
+<div class="card" id="deployServer">
+<p class="note">四内核逐个调用自己的安装/生成/分享接口，汇总结果，失败如实报。TLS 档需要域名与证书，留空则只建不需要的档并如实报错。</p>
+<div class="form2"><div><label>域名 domain</label><input id="d_domain" placeholder="example.com"></div>
+<div><label>CDN 域名 cdn_domain</label><input id="d_cdn" placeholder="cdn.example.com"></div>
+<div><label>证书 cert_file</label><input id="d_cert" placeholder="/path/cert.pem"></div>
+<div><label>私钥 key_file</label><input id="d_key" placeholder="/path/key.pem"></div></div>
+<button onclick="four('install',true)">安装预览</button><button class="primary" onclick="four('install')">四合一安装</button>
+<button onclick="four('all',true)">全协议预览</button><button class="primary" onclick="four('all')">一键全协议</button>
+<button onclick="four('share',true)">分享预览</button><button class="primary" onclick="four('share')">四合一分享</button></div>
+<div class="card hide" id="deployClient">
+<p class="note">把服务端分享链接粘进来，四内核逐个导入；HY2 无机器导入接口会如实标注。</p>
+<label>分享/订阅链接</label><input id="importUrl" placeholder="https://…/share/…">
+<button onclick="four('install',true)">安装预览</button><button class="primary" onclick="four('install')">四合一安装</button>
+<button class="primary" onclick="four('import')">四合一导入</button></div></section>
+
+<section class="view hide" id="v-argo"><h2>Argo 隧道联动</h2>
+<div class="card"><h3>部署：起隧道 → 挂节点 → 建分享</h3>
+<p class="note">一隧道多节点同域名：节点填 a,b,c；多隧道多域名：每条隧道填各自名称+域名分别部署。landing 挡页挂根路径、节点走 WS 路径，与 Nginx 无关。VLESS 节点默认 ENC(ML-KEM)，分享自动携带。</p>
+<div class="form2">
+<div><label>内核</label><select id="a_kernel"><option>xray</option><option>sing-box</option><option>mihomo</option></select></div>
+<div><label>模式</label><select id="a_mode"><option value="quick">quick 临时域名</option><option value="named">named 固定域名</option></select></div>
+<div><label>节点名（多个逗号分隔）</label><input id="a_nodes" placeholder="node-a,node-b"></div>
+<div><label>节点 WS 路径 node_path</label><input id="a_path" placeholder="/argo-ws"></div>
+<div><label>隧道名 name（多隧道时填）</label><input id="a_name" placeholder="tunnel-1"></div>
+<div><label>固定域名 hostname（named）</label><input id="a_host" placeholder="argo.example.com"></div>
+<div><label>节点回环端口 origin_port</label><input id="a_port" placeholder="19111"></div>
+<div><label>landing 挡页端口（可选）</label><input id="a_landing" placeholder="18080"></div></div>
 <button onclick="argo('deploy',true)">部署预览</button>
 <button class="primary" onclick="argo('deploy')">一键部署+分享</button>
 <button onclick="argo('tunnels',true)">隧道/挂载列表</button>
 <button onclick="argo('sync')">域名同步+刷新分享</button>
 <button onclick="argo('keepalive')">保活检查</button>
 <button onclick="argo('share')">重新分享</button></div>
+<div class="card"><h3>ARGO × 内核协议矩阵</h3><table id="matrix"></table></div></section>
 
-<h2>ARGO × 内核协议矩阵</h2><div class="card"><table id="matrix"></table></div>
+<section class="view hide" id="v-extra"><h2 id="extraTitle">安全门</h2><div id="extraCards" class="grid"></div></section>
 
-<h2>接入</h2><div class="card" id="integrations"></div>
+<section class="view hide" id="v-logs"><h2>操作日志</h2>
+<div class="card"><p class="note">终端与 Web 的每次操作都记在这里，失败原因可直接定位。</p>
+<button onclick="loadLogs()">查看最近 50 条</button><div id="logs"></div></div></section>
 
-<h2>操作日志</h2><div class="card">
-<p class="note">终端与 Web 操作记录（脱敏），出问题先看这里定位。</p>
-<button onclick="loadLogs()">查看最近 50 条</button><pre id="logs"></pre></div>
-
-<h2>改密码</h2><div class="card">
+<section class="view hide" id="v-settings"><h2>设置与接入</h2>
+<div class="card" id="integrations"></div>
+<div class="card"><h3>改密码</h3>
 <input id="oldPw" type="password" placeholder="旧密码">
 <input id="newPw" type="password" placeholder="新密码（至少 10 位）">
-<button onclick="changePw()">修改</button></div>
+<button onclick="changePw()">修改</button></div></section>
 
-<h2>结果</h2><pre id="out">就绪</pre>
-</section></main>
+<div class="card"><h3>结果 <span id="outBadge"></span></h3><pre id="out">就绪</pre></div>
+</main></div>
 <script>
-let csrf=sessionStorage.getItem('csrf')||'';
+let csrf=sessionStorage.getItem('csrf')||'',ROLE='server',PROJECTS=[],KERNEL='xray';
 const $=id=>document.getElementById(id);
-const show=o=>{$('out').textContent=typeof o==='string'?o:JSON.stringify(o,null,2)};
-async function api(path,body){
-  const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-PCC-CSRF':csrf},body:JSON.stringify(body)}:{});
-  const d=await r.json().catch(()=>({ok:false,reason:'响应非 JSON'}));
-  if(r.status===401&&path!=='/api/login'){showLogin()}
-  return d;
-}
-async function login(){
-  const d=await api('/api/login',{username:$('u').value,password:$('p').value});
-  if(!d.ok){$('loginErr').textContent=d.reason;return}
-  csrf=d.csrf;sessionStorage.setItem('csrf',csrf);init();
-  if(d.must_change)show('首次登录，请在下方改密码');
-}
-function showLogin(){$('app').classList.add('hide');$('logout').classList.add('hide');$('login').classList.remove('hide')}
-$('logout').onclick=async()=>{await api('/api/logout',{});sessionStorage.clear();csrf='';showLogin()};
-const WRITE=new Set(['recommended','all_protocols','share_create','import','set_endpoint','attach','ssh_unlock','install','scan','use','off']);
-const LABEL={status:'状态',capabilities:'能力',recommended:'推荐配置',share_create:'建分享',share_list:'分享列表',
-all_protocols:'一键全协议',import:'导入',set_endpoint:'改端点',login_status:'登录状态',tunnels:'隧道列表',attach:'挂 Argo',
-ssh_status:'SSH 状态',ssh_unlock:'SSH 解封',test:'全量测速',doctor:'体检',scan:'重新扫描',use:'切换代理',
-off:'关闭代理',env:'当前终端片段',switch_status:'切换状态',switch_doctor:'切换体检',speedtest:'代理测速',install:'安装/更新'};
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function act(project,action){
-  const write=WRITE.has(action);const params={};
-  if(['use','env','speedtest','set_endpoint','attach'].includes(action)){
-    const node=prompt(action==='attach'||action==='set_endpoint'?'节点名/端点':'代理端口或 host:port（如 7890）');
-    if(!node)return;params.node=node;
-  }
-  if(action==='import'){const url=prompt('导入链接');if(!url)return;params.url=url;}
-  if(['recommended','all_protocols'].includes(action)){
-    const raw=prompt('可选参数 k=v,k=v（留空用默认）','');if(raw===null)return;
-    raw.split(',').forEach(a=>{const i=a.indexOf('=');if(i>0)params[a.slice(0,i).trim()]=a.slice(i+1).trim();});
-  }
-  if(action==='attach'){const pr=prompt('目标项目（xray/sing-box/mihomo）','xray');if(!pr)return;params.project=pr;}
-  if(write&&!confirm(`确认对 ${project} 执行 ${LABEL[action]||action}？`))return;
-  show('执行中…');show(await api('/api/action',{project,action,confirm:write,params}));
-}
-async function four(kind,dry){
-  const label={install:'安装',share:'分享',import:'导入',all:'全协议（一键全协议）'}[kind]||kind;
-  if(!dry&&!confirm(`确认四合一${label}？`))return;
-  const params={};
-  if(kind==='all')$('allParams').value.split(',').forEach(a=>{
-    const i=a.indexOf('=');if(i>0)params[a.slice(0,i).trim()]=a.slice(i+1).trim();});
-  show('执行中…');
-  show(await api('/api/four',{kind,dry_run:!!dry,confirm:!dry,url:$('importUrl').value,params}));
-}
-async function argo(kind,dry){
-  const params={};$('argoParams').value.split(',').forEach(a=>{
-    const i=a.indexOf('=');if(i>0)params[a.slice(0,i).trim()]=a.slice(i+1).trim();});
-  if(!dry&&kind!=='tunnels'&&!confirm(`确认 ARGO ${kind}？`))return;
-  show('执行中…');show(await api('/api/argo',{kind,dry_run:!!dry,confirm:!dry,params}));
-}
-async function changePw(){
-  show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}));
-}
-async function mcpToggle(on){
-  const d=await api('/api/mcp-toggle',{enabled:on});show(d);init();
-}
-async function init(){
-  const me=await api('/api/me');if(!me.ok)return;
-  $('login').classList.add('hide');$('app').classList.remove('hide');
-  $('logout').classList.remove('hide');
-  $('meta').textContent=`v${me.version} · ${me.role==='server'?'服务端':'客户端'} · ${me.username}`;
-  const d=await api('/api/projects');
-  $('projects').innerHTML=d.projects.map(p=>`<div class="card"><h3>${esc(p.name)}
-    <span class="badge ${p.installed?(p.missing_files&&p.missing_files.length?'off':'on'):'off'}">${p.installed?(p.missing_files&&p.missing_files.length?'部分缺失':'已安装'):'未安装'}</span></h3>
-    <div class="repo">${esc(p.repo)}</div><p class="note">${esc(p.notes||'')}</p>
-    ${p.missing_files&&p.missing_files.length?`<p class="note">缺失: ${esc(p.missing_files.join(', '))}</p>`:''}
-    ${p.actions.map(a=>`<button class="${a==='install'?'primary':''}" onclick="act('${esc(p.id)}','${esc(a)}')">${esc(LABEL[a]||a)}</button>`).join('')}
-    </div>`).join('');
-  const m=await api('/api/matrix');
+function show(o){$('out').textContent=typeof o==='string'?o:JSON.stringify(o,null,2);
+ $('outBadge').innerHTML=o&&typeof o==='object'?`<span class="badge ${o.ok?'on':'off'}">${o.ok?'成功':'失败'}</span>`:''}
+async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-PCC-CSRF':csrf},body:JSON.stringify(body)}:{});
+ const d=await r.json().catch(()=>({ok:false,reason:'响应非 JSON（HTTP '+r.status+'）'}));
+ if(r.status===401&&path!=='/api/login')showLogin();return d}
+async function login(){const d=await api('/api/login',{username:$('u').value,password:$('p').value});
+ if(!d.ok){$('loginErr').textContent=d.reason;return}csrf=d.csrf;sessionStorage.setItem('csrf',csrf);init();
+ if(d.must_change)show('首次登录，请到「设置与接入」改密码')}
+function showLogin(){$('shell').classList.add('hide');$('login').classList.remove('hide')}
+async function logout(){await api('/api/logout',{});sessionStorage.clear();csrf='';showLogin()}
+const WRITE=new Set(['recommended','all_protocols','share_create','import','set_endpoint','attach','ssh_unlock','install','scan','use','off','start','sync']);
+const LABEL={status:'状态',capabilities:'能力',recommended:'推荐配置',share_create:'建分享',share_list:'分享列表',all_protocols:'一键全协议',import:'导入订阅',set_endpoint:'改端点',login_status:'登录状态',tunnels:'隧道列表',attach:'挂 Argo',start:'启动隧道',sync:'域名同步',health:'健康检查',ssh_status:'SSH 状态',ssh_unlock:'SSH 解封',test:'全量测速',doctor:'体检',scan:'重新扫描',use:'切换代理',off:'关闭代理',env:'终端片段',switch_status:'切换状态',switch_doctor:'切换体检',speedtest:'代理测速',install:'安装/更新'};
+async function act(project,action){const write=WRITE.has(action),params={};
+ if(['use','env','speedtest','set_endpoint','attach'].includes(action)){const n=prompt(action==='attach'||action==='set_endpoint'?'节点名/端点':'代理端口或 host:port（如 7890）');if(!n)return;params.node=n}
+ if(action==='import'){const u=prompt('导入链接');if(!u)return;params.url=u}
+ if(action==='share_create'){const n=prompt('只分享这些节点（逗号分隔，留空全量）','');if(n===null)return;if(n)params.nodes=n}
+ if(action==='attach'){const pr=prompt('目标项目（xray/sing-box/mihomo）','xray');if(!pr)return;params.project=pr}
+ if(write&&!confirm(`确认对 ${project} 执行 ${LABEL[action]||action}？`))return;
+ show('执行中…');show(await api('/api/action',{project,action,confirm:write,params}));refreshProjects()}
+function deployParams(){const p={};[['domain','d_domain'],['cdn_domain','d_cdn'],['cert_file','d_cert'],['key_file','d_key']].forEach(([k,id])=>{const v=$(id).value.trim();if(v)p[k]=v});return p}
+async function four(kind,dry){const label={install:'安装',share:'分享',import:'导入',all:'全协议'}[kind];
+ if(!dry&&!confirm(`确认四合一${label}？`))return;show('执行中…');
+ show(await api('/api/four',{kind,dry_run:!!dry,confirm:!dry,url:$('importUrl').value,params:deployParams()}));refreshProjects()}
+async function argo(kind,dry){const p={kernel:$('a_kernel').value,mode:$('a_mode').value};
+ [['nodes','a_nodes'],['node_path','a_path'],['name','a_name'],['hostname','a_host'],['origin_port','a_port'],['landing_port','a_landing']].forEach(([k,id])=>{const v=$(id).value.trim();if(v)p[k]=v});
+ if(kind==='deploy'&&!p.nodes){show({ok:false,reason:'请先填节点名（多个逗号分隔）'});return}
+ if(!dry&&kind!=='tunnels'&&!confirm(`确认 ARGO ${kind}？`))return;show('执行中…');
+ show(await api('/api/argo',{kind,dry_run:!!dry,confirm:!dry,params:p}))}
+async function loadLogs(){const d=await api('/api/logs?n=50');
+ $('logs').innerHTML='<table><tr><th>时间</th><th>来源</th><th>动作</th><th>结果</th></tr>'+
+ (d.logs||[]).map(l=>`<tr><td>${esc(l.time||l.ts||'')}</td><td>${esc(l.source||'')}</td><td>${esc(l.action||'')}</td><td><span class="badge ${l.ok?'on':'off'}">${l.ok?'OK':'FAIL'}</span> <span class="note">${esc(l.reason||l.detail||'')}</span></td></tr>`).join('')+'</table>';show(d)}
+async function changePw(){show(await api('/api/password',{old:$('oldPw').value,new:$('newPw').value}))}
+async function mcpToggle(on){show(await api('/api/mcp-toggle',{enabled:on}));init()}
+function navTo(v){document.querySelectorAll('.view').forEach(s=>s.classList.add('hide'));
+ $('v-'+v).classList.remove('hide');
+ document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('active',b.dataset.v===v))}
+function projBadge(p){return p.installed?(p.missing_files.length?'<span class="badge warn">部分缺失</span>':'<span class="badge on">已安装</span>'):'<span class="badge off">未安装</span>'}
+function actionBtns(p){return p.actions.map(a=>`<button class="${a==='install'?'primary':''}" onclick="act('${esc(p.id)}','${esc(a)}')">${esc(LABEL[a]||a)}</button>`).join('')}
+function renderKernel(){const p=PROJECTS.find(x=>x.id===KERNEL);if(!p)return;
+ $('kernelTabs').innerHTML=PROJECTS.filter(x=>x.kind==='kernel').map(x=>`<button class="${x.id===KERNEL?'active':''}" onclick="KERNEL='${esc(x.id)}';renderKernel()">${esc(x.name)} ${x.installed?'●':'○'}</button>`).join('');
+ $('kernelCard').innerHTML=`<div class="card"><h3>${esc(p.name)} ${projBadge(p)}</h3>
+ <p class="note">${esc(p.repo)}${p.notes?' · '+esc(p.notes):''}</p>
+ ${p.missing_files.length?`<p class="note">缺失: ${esc(p.missing_files.join(', '))}</p>`:''}
+ ${p.installed?'':'<p class="note">未安装：先点「安装/更新」，装好后这里的生成/分享/导入按钮才可用。</p>'}
+ ${actionBtns(p)}</div>`}
+async function refreshProjects(){const d=await api('/api/projects');PROJECTS=d.projects||[];
+ $('projTable').innerHTML='<tr><th>项目</th><th>类型</th><th>状态</th></tr>'+PROJECTS.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.kind)}</td><td>${projBadge(p)}</td></tr>`).join('');
+ renderKernel();
+ const extra=PROJECTS.filter(p=>p.kind!=='kernel');
+ $('extraCards').innerHTML=extra.map(p=>`<div class="card"><h3>${esc(p.name)} ${projBadge(p)}</h3><p class="note">${esc(p.notes||p.repo)}</p>${actionBtns(p)}</div>`).join('')}
+async function init(){const me=await api('/api/me');if(!me.ok)return;ROLE=me.role;
+ $('login').classList.add('hide');$('shell').classList.remove('hide');
+ $('meta').textContent=`v${me.version} · ${ROLE==='server'?'服务端工作台':'客户端工作台'} · ${me.username}`;
+ const nav=ROLE==='server'
+  ?[['home','总览'],['kernels','内核工作台'],['deploy','一键部署'],['argo','Argo 联动'],['extra','分享与安全'],['logs','操作日志'],['settings','设置与接入']]
+  :[['home','总览'],['kernels','内核工作台'],['deploy','导入订阅'],['extra','出网代理'],['logs','操作日志'],['settings','设置与接入']];
+ $('nav').innerHTML=nav.map(([v,t])=>`<button data-v="${v}" onclick="navTo('${v}')">${t}</button>`).join('');
+ $('homeTitle').textContent=ROLE==='server'?'服务端总览':'客户端总览';
+ $('homeNote').textContent=ROLE==='server'?'这里只做服务端的事：装内核、生成节点、分享、Argo、安全门。客户端导入在客户端面板做。':'这里只做客户端的事：导入分享、出网代理切换。生成节点与分享在服务端面板做。';
+ $('steps').innerHTML=(ROLE==='server'
+  ?['<b>1 安装</b><br>一键部署装四内核','<b>2 生成</b><br>推荐配置或一键全协议','<b>3 分享</b><br>建分享链接给客户端','<b>4 联动</b><br>Argo 挂节点/landing 挡页']
+  :['<b>1 安装</b><br>四合一安装客户端','<b>2 导入</b><br>粘贴服务端分享链接','<b>3 切换</b><br>出网代理测速切换','<b>4 日志</b><br>出问题看操作日志定位'])
+  .map(s=>`<div class="step">${s}</div>`).join('');
+ $('deployTitle').textContent=ROLE==='server'?'一键部署（服务端）':'导入订阅（客户端）';
+ $('deployServer').classList.toggle('hide',ROLE!=='server');
+ $('deployClient').classList.toggle('hide',ROLE==='server');
+ $('extraTitle').textContent=ROLE==='server'?'分享与安全':'出网代理';
+ navTo('home');await refreshProjects();
+ if(ROLE==='server'){const m=await api('/api/matrix');
   $('matrix').innerHTML='<tr><th>内核</th><th>协议</th><th>进 Argo</th><th>说明</th></tr>'+
-    m.matrix.map(r=>`<tr><td>${r.kernel}</td><td>${r.protocol}</td>
-    <td>${r.argo?'<span class="badge on">可以</span>':'<span class="badge off">不行</span>'}</td>
-    <td class="note">${r.note}</td></tr>`).join('');
-  const i=await api('/api/integrations');
-  $('integrations').innerHTML=`<p>MCP：${i.mcp.enabled?'已启用（只读工具）':'未启用'}
-    <button onclick="mcpToggle(${!i.mcp.enabled})">${i.mcp.enabled?'关闭':'启用'}</button></p>
-    <p class="note">${i.mcp.note}；工具 ${i.mcp.tools.join(', ')}</p>
-    <p>电报：${i.telegram.configured?'已配置':'未配置'}<span class="note">（${i.telegram.note}）</span></p>`;
-}
+  m.matrix.map(r=>`<tr><td>${esc(r.kernel)}</td><td>${esc(r.protocol)}</td><td>${r.argo?'<span class="badge on">可以</span>':'<span class="badge off">不行</span>'}</td><td class="note">${esc(r.note)}</td></tr>`).join('')}
+ const i=await api('/api/integrations');
+ $('integrations').innerHTML=`<h3>接入</h3><p>MCP：${i.mcp.enabled?'已启用（只读工具）':'未启用'} <button onclick="mcpToggle(${!i.mcp.enabled})">${i.mcp.enabled?'关闭':'启用'}</button></p><p class="note">${esc(i.mcp.note)}；工具 ${esc(i.mcp.tools.join(', '))}</p><p>电报：${i.telegram.configured?'已配置':'未配置'}<span class="note">（${esc(i.telegram.note)}）</span></p>`}
 init();
-async function loadLogs(){
-  const r=await fetch('/api/logs?n=50');const d=await r.json();
-  $('logs').textContent=(d.logs||[]).map(e=>
-    `${e.ts} [${e.source}] ${e.action} ${e.ok?'OK':'FAIL'}${e.ms!=null?' '+e.ms+'ms':''} ${e.detail&&e.detail.reason?e.detail.reason:''}`).join('\n')||'暂无日志';
-}
 </script></body></html>

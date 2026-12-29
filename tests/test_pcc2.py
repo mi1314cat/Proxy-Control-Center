@@ -253,7 +253,7 @@ class TestVerifyFixes(unittest.TestCase):
 
 class TestAllProtocols(unittest.TestCase):
     def test_version_241(self):
-        self.assertEqual(core.VERSION, "2.5.6")
+        self.assertEqual(core.VERSION, "2.6.0")
 
     def test_each_kernel_all_protocols_write(self):
         for k in core.KERNELS:
@@ -324,7 +324,7 @@ class TestAllProtocols(unittest.TestCase):
         def fake_run(argv, timeout=180):
             calls.append(list(argv))
             return {"ok": True, "exit_code": 0, "argv": core._redact_argv(argv)}
-        with mock.patch.object(core, "run_argv", fake_run):
+        with mock.patch.object(core, "run_argv", fake_run), mock.patch.object(core, "installed", return_value=True):
             r = core.run_action("hysteria2", "all_protocols",
                                 {"port": "24443"})
         self.assertTrue(r["ok"], r)
@@ -339,7 +339,7 @@ class TestAllProtocols(unittest.TestCase):
             ok = "create" in argv
             return {"ok": ok, "exit_code": 0 if ok else 1,
                     "argv": core._redact_argv(argv)}
-        with mock.patch.object(core, "run_argv", fake_fail):
+        with mock.patch.object(core, "run_argv", fake_fail), mock.patch.object(core, "installed", return_value=True):
             r = core.run_action("hysteria2", "all_protocols",
                                 {"port": "24443"})
         self.assertFalse(r["ok"])
@@ -371,7 +371,7 @@ class TestAllProtocols(unittest.TestCase):
         self.assertIn('"kind": "all"', out.getvalue())
         # 终端菜单：四合一全协议预览（8 项目 +3）后退出
         import builtins
-        answers = iter([str(len(core.PROJECTS) + 3), "0"])
+        answers = iter([str(len(core.role_projects("server")) + 3), "0"])
         orig = builtins.input
         builtins.input = lambda prompt="": next(answers)
         try:
@@ -450,7 +450,7 @@ class TestAcceptanceFixes241(unittest.TestCase):
             seen["content"] = open(path).read()
             seen["argv"] = list(argv)
             return {"ok": True, "argv": core._redact_argv(argv)}
-        with mock.patch.object(core, "run_argv", fake_run):
+        with mock.patch.object(core, "run_argv", fake_run), mock.patch.object(core, "installed", return_value=True):
             r = core.run_action(
                 "xray", "import",
                 {"url": "https://example.com/share/SECRET", "name": "sub1"})
@@ -485,7 +485,7 @@ class TestAcceptanceFixes241(unittest.TestCase):
             return {"ok": True, "argv": core._redact_argv(argv),
                     "data": {"ok": True, "url": "***"}}
         with mock.patch.object(core, "_run_argv_raw", fake_raw), \
-                mock.patch.object(core, "run_argv", fake_run):
+                mock.patch.object(core, "run_argv", fake_run), mock.patch.object(core, "installed", return_value=True):
             r = core.run_action("hysteria2", "share_create",
                                 {"name": "pcc-all", "ttl": "3600"})
         self.assertTrue(r["ok"], r)
@@ -498,7 +498,7 @@ class TestAcceptanceFixes241(unittest.TestCase):
         def fake_raw_fail(argv, timeout=180):
             return {"ok": False, "exit_code": 4,
                     "argv": core._redact_argv(argv), "data": None}
-        with mock.patch.object(core, "_run_argv_raw", fake_raw_fail):
+        with mock.patch.object(core, "_run_argv_raw", fake_raw_fail), mock.patch.object(core, "installed", return_value=True):
             r = core.run_action("hysteria2", "share_create",
                                 {"name": "pcc-all"})
         self.assertFalse(r["ok"])
@@ -573,3 +573,22 @@ class ArgoFlowTest(unittest.TestCase):
     def test_sync_keepalive_dry(self):
         for k in ("sync", "keepalive", "share"):
             self.assertTrue(core.argo_flow(k, {}, dry_run=True)["ok"], k)
+
+
+class TestRoleWorkspaces260(unittest.TestCase):
+    def test_server_client_separate(self):
+        srv = [p["id"] for p in core.describe("server")["projects"]]
+        cli_ = [p["id"] for p in core.describe("client")["projects"]]
+        self.assertIn("catsafety", srv); self.assertNotIn("proxy-panel", srv)
+        self.assertIn("proxy-panel", cli_); self.assertNotIn("catsafety", cli_)
+        self.assertNotIn("argo", cli_)
+        ka = core.describe("client")["projects"][0]["actions"]
+        self.assertIn("import", ka); self.assertNotIn("share_create", ka)
+        sa = core.describe("server")["projects"][0]["actions"]
+        self.assertIn("share_create", sa); self.assertNotIn("import", sa)
+
+    def test_uninstalled_friendly(self):
+        from unittest import mock
+        with mock.patch.object(core, "installed", return_value=False):
+            r = core.run_action("catsafety", "ssh_status")
+        self.assertFalse(r["ok"]); self.assertIn("未安装", r["reason"])

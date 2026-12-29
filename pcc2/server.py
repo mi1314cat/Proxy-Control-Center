@@ -262,7 +262,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "username": st["admin"]["username"],
                                     "must_change": st["admin"].get("must_change", False)})
         if path == "/api/projects":
-            return self._send(200, core.describe())
+            return self._send(200, core.describe(ROLE))
         if path == "/api/matrix":
             return self._send(200, {"ok": True, "matrix": core.ARGO_MATRIX})
         if path == "/api/integrations":
@@ -318,8 +318,10 @@ class Handler(BaseHTTPRequestHandler):
             if action in core.WRITE_ACTIONS and not body.get("confirm"):
                 return self._send(400, {"ok": False, "reason": "写操作需 confirm=true"})
             t0 = time.time()
+            params = dict(body.get("params") or {})
+            params.setdefault("role", ROLE)
             result = core.run_action(body.get("project", ""), action,
-                                     body.get("params") or {},
+                                     params,
                                      dry_run=bool(body.get("dry_run")))
             oplog.record(STATE_DIR, "web",
                          f"action {body.get('project','')} {action}",

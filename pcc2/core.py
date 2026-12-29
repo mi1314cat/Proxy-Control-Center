@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-VERSION = "2.5.6"
+VERSION = "2.6.0"
 KERNELS = ("xray", "sing-box", "mihomo", "hysteria2")
 # 统一布局：默认根 CATMI_ROOT=/root/catmi，各项目在 $CATMI_ROOT/<项目>；
 # PCC 自身在 $CATMI_ROOT/pcc/{server,client}（角色分工、状态互不串）。
@@ -159,6 +159,31 @@ PROJECTS = {
                  "其他项目可直接 import 调用）",
     },
 }
+
+
+# 角色分工（旧仓习惯：服务端/客户端是两个工作台，不混排）：
+# 服务端=装内核/生成节点/分享/Argo/安全门；客户端=导入订阅/出网代理。
+ROLE_PROJECTS = {
+    "server": ("xray", "sing-box", "mihomo", "hysteria2",
+               "share-service", "argo", "catsafety"),
+    "client": ("xray", "sing-box", "mihomo", "hysteria2", "proxy-panel"),
+}
+ROLE_KERNEL_ACTIONS = {
+    "server": ("status", "capabilities", "recommended", "all_protocols",
+               "share_create", "share_list", "set_endpoint"),
+    "client": ("status", "capabilities", "import"),
+}
+
+
+def role_projects(role=None):
+    return ROLE_PROJECTS.get(role or "server", ROLE_PROJECTS["server"])
+
+
+def role_actions(pid, role=None):
+    acts = list(PROJECTS[pid]["actions"])
+    if PROJECTS[pid]["kind"] == "kernel" and role in ROLE_KERNEL_ACTIONS:
+        acts = [a for a in ROLE_KERNEL_ACTIONS[role] if a in acts]
+    return acts + ["install"]
 
 WRITE_ACTIONS = {"recommended", "all_protocols", "share_create", "import", "set_endpoint",
                  "attach", "ssh_unlock", "install", "scan", "use", "off", "start", "sync"}
@@ -370,13 +395,15 @@ def missing_files(project: str) -> list:
     return out
 
 
-def describe() -> dict:
-    return {"ok": True, "version": VERSION, "projects": [
-        {"id": pid, "name": p["name"], "repo": p["repo"], "kind": p["kind"],
+def describe(role=None) -> dict:
+    return {"ok": True, "version": VERSION, "role": role or "server",
+            "projects": [
+        {"id": pid, "name": PROJECTS[pid]["name"],
+         "repo": PROJECTS[pid]["repo"], "kind": PROJECTS[pid]["kind"],
          "installed": installed(pid), "missing_files": missing_files(pid),
-         "actions": sorted(p["actions"]) + ["install"],
-         "notes": p.get("notes", "")}
-        for pid, p in PROJECTS.items()]}
+         "actions": role_actions(pid, role),
+         "notes": PROJECTS[pid].get("notes", "")}
+        for pid in role_projects(role)]}
 
 
 def _fill(argv, params):
@@ -690,6 +717,13 @@ def run_action(project, action, params=None, dry_run=False):
         return install(project, params.get("role", "server"), dry_run)
     if action not in PROJECTS[project]["actions"]:
         return {"ok": False, "reason": f"{project} 不支持动作 {action}"}
+    if not dry_run and not installed(project) and not (
+            project == "proxy-panel" and action in (
+                "use", "off", "env", "switch_status", "switch_doctor",
+                "speedtest")):
+        return {"ok": False, "installed": False,
+                "reason": f"未安装 {PROJECTS[project]['name']}，"
+                          "请先点该卡片的「安装/更新」"}
     if project == "proxy-panel" and action in (
             "use", "off", "env", "switch_status", "switch_doctor",
             "speedtest"):

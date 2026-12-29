@@ -59,7 +59,7 @@ def main(argv=None) -> int:
         _print({"ok": True, "logs": oplog.read(server.STATE_DIR, n)})
         return 0
     if cmd == "projects":
-        _print(core.describe())
+        _print(core.describe(server.ROLE))
         return 0
     if cmd == "matrix":
         _print({"ok": True, "matrix": core.ARGO_MATRIX})
@@ -119,10 +119,11 @@ def main(argv=None) -> int:
 def menu() -> int:
     while True:
         print(f"\n=== PCC 统一管理 v{core.VERSION}（{server.ROLE}）===")
-        for i, (pid, p) in enumerate(core.PROJECTS.items(), 1):
+        for i, pid in enumerate(core.role_projects(server.ROLE), 1):
+            p = core.PROJECTS[pid]
             mark = "已安装" if core.installed(pid) else "未安装"
             print(f" {i}. {p['name']} [{mark}]")
-        n = len(core.PROJECTS)
+        n = len(core.role_projects(server.ROLE))
         print(f" {n + 1}. ARGO×内核矩阵   {n + 2}. 四合一安装预览")
         print(f" {n + 3}. 四合一全协议预览   {n + 4}. 四合一全协议（一键全协议）   0. 退出")
         try:
@@ -131,16 +132,16 @@ def menu() -> int:
             return 0
         if choice == "0":
             return 0
-        if choice == str(len(core.PROJECTS) + 1):
+        if choice == str(n + 1):
             _print(core.ARGO_MATRIX)
             continue
-        if choice == str(len(core.PROJECTS) + 2):
+        if choice == str(n + 2):
             _print(core.four_in_one("install", server.ROLE, dry_run=True))
             continue
-        if choice == str(len(core.PROJECTS) + 3):
+        if choice == str(n + 3):
             _print(core.four_in_one("all", server.ROLE, dry_run=True))
             continue
-        if choice == str(len(core.PROJECTS) + 4):
+        if choice == str(n + 4):
             try:
                 if input("确认四内核一键全协议（写操作）？[y/N] "
                          ).strip().lower() != "y":
@@ -157,10 +158,10 @@ def menu() -> int:
                                        "reason": r.get("reason", "")})
             _print(r)
             continue
-        ids = list(core.PROJECTS)
+        ids = list(core.role_projects(server.ROLE))
         if choice.isdigit() and 1 <= int(choice) <= len(ids):
             pid = ids[int(choice) - 1]
-            actions = sorted(core.PROJECTS[pid]["actions"]) + ["install"]
+            actions = core.role_actions(pid, server.ROLE)
             for i, a in enumerate(actions, 1):
                 print(f"  {i}. {a}")
             try:
