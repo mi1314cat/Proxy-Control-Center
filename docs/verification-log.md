@@ -16,3 +16,19 @@
 - 操作日志：终端/Web 动作落 oplog.jsonl，pcc logs 与
   GET /api/logs 可查，脱敏单测过（实测，见本轮记录）。
 - 客户端逐功能点验：见下节。
+
+### 客户端逐功能点验（2.5.6 更新后，保留登录 must_change=true）
+
+- 终端实测：projects/matrix/integrations rc0；status 四内核
+  （xray/sing-box/mihomo/hysteria2）rc0；share-service/argo/
+  catsafety/proxy-panel 未安装如实 rc1 + 原因；four install/share/all
+  --dry-run rc0；argo tunnels/deploy --dry-run rc0；proxy status/doctor
+  rc0；未知命令 rc2；菜单矩阵+退出 rc0；logs rc0。
+- Web 实测：health 200（2.5.6/client/8789）、首页 200 含操作日志卡、
+  未登录 me/logs 401、错误密码登录 401。
+- 未测：客户端 Web 登录后写操作（初始密码在用户处，未改密门禁下
+  本就禁止写）；proxy 真切换（避免动现网出口）；four/argo 真执行
+  （本轮 dry-run 预览）。
+- 服务端登录后实测：me/projects/matrix/integrations/logs 200，
+  操作日志含 web login 成败、未改密拦截、terminal status，
+  登出后 me 401。
