@@ -137,14 +137,14 @@ const $=id=>document.getElementById(id);
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function show(o){$('out').textContent=typeof o==='string'?o:JSON.stringify(o,null,2);
  $('outBadge').innerHTML=o&&typeof o==='object'?`<span class="badge ${o.ok?'on':'off'}">${o.ok?'成功':'失败'}</span>`:''}
-async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-PCC-CSRF':csrf},body:JSON.stringify(body)}:{});
+async function api(path,body){path=path.replace(/^\//,'');const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-PCC-CSRF':csrf},body:JSON.stringify(body)}:{});
  const d=await r.json().catch(()=>({ok:false,reason:'响应非 JSON（HTTP '+r.status+'）'}));
- if(r.status===401&&path!=='/api/login')showLogin();return d}
+ if(r.status===401&&path!=='api/login')showLogin();return d}
 async function login(){const d=await api('/api/login',{username:$('u').value,password:$('p').value});
  if(!d.ok){$('loginErr').textContent=d.reason;return}csrf=d.csrf;sessionStorage.setItem('csrf',csrf);init();
  if(d.must_change)show('首次登录，请到「设置与接入」改密码')}
 function showLogin(){location.reload()}
-async function logout(){await api('/api/logout',{});sessionStorage.clear();csrf='';location.reload()}
+async function logout(){try{await api('api/logout',{})}catch(e){}sessionStorage.clear();csrf='';document.cookie='pcc_session=; Max-Age=0; Path=/';location.reload()}
 const WRITE=new Set(['recommended','all_protocols','share_create','import','set_endpoint','attach','ssh_unlock','install','scan','use','off','start','sync']);
 const LABEL={status:'状态',capabilities:'能力',recommended:'推荐配置',share_create:'建分享',share_list:'分享列表',all_protocols:'一键全协议',import:'导入订阅',set_endpoint:'改端点',login_status:'登录状态',tunnels:'隧道列表',attach:'挂 Argo',start:'启动隧道',sync:'域名同步',health:'健康检查',ssh_status:'SSH 状态',ssh_unlock:'SSH 解封',test:'全量测速',doctor:'体检',scan:'重新扫描',use:'切换代理',off:'关闭代理',env:'终端片段',switch_status:'切换状态',switch_doctor:'切换体检',speedtest:'代理测速',install:'安装/更新'};
 const val=id=>{const e=$(id);return e?e.value.trim():''};

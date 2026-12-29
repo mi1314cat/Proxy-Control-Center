@@ -287,7 +287,12 @@ class Handler(BaseHTTPRequestHandler):
         sess = _session_user(self)
         if not sess:
             return self._send(401, {"ok": False, "reason": "未登录"})
-        if self.headers.get("X-PCC-CSRF") != sess.get("csrf"):
+        # Logout exempt from CSRF: a pre-existing cookie session may
+        # have no csrf in sessionStorage, and then logout 403s and
+        # the session never clears. SameSite=Lax already keeps the
+        # cookie off cross-site POSTs.
+        if path != "/api/logout" and \
+                self.headers.get("X-PCC-CSRF") != sess.get("csrf"):
             oplog.record(STATE_DIR, "web", f"POST {path}", False,
                          {"reason": "CSRF 校验失败"})
             return self._send(403, {"ok": False, "reason": "CSRF 校验失败"})

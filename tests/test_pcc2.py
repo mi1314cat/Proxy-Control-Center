@@ -647,3 +647,18 @@ class DynamicLoginTest(unittest.TestCase):
         self.assertNotIn("exportBtn", html)
         server = open(os.path.join(root, "pcc2/server.py")).read()
         self.assertIn('"web.html" if _session_user(self) else "login.html"', server)
+
+
+class LogoutSessionTest(unittest.TestCase):
+    """退出必须清会话：无 CSRF（旧 cookie 会话）也能登出。"""
+
+    def test_logout_csrf_exempt_and_relative_paths(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        server = open(os.path.join(root, "pcc2/server.py")).read()
+        self.assertIn('path != "/api/logout"', server)
+        self.assertIn("pcc_session=; Max-Age=0; Path=/", server)
+        web = open(os.path.join(root, "pcc2/web.html")).read()
+        self.assertIn("api('api/logout',{})", web)
+        login = open(os.path.join(root, "pcc2/login.html")).read()
+        self.assertIn("api/login", login)
+        self.assertNotIn("'/api/login'", login)
