@@ -253,7 +253,7 @@ class TestVerifyFixes(unittest.TestCase):
 
 class TestAllProtocols(unittest.TestCase):
     def test_version_241(self):
-        self.assertEqual(core.VERSION, "2.7.0")
+        self.assertEqual(core.VERSION, "2.8.0")
 
     def test_each_kernel_all_protocols_write(self):
         for k in core.KERNELS:
@@ -595,7 +595,7 @@ class TestRoleWorkspaces260(unittest.TestCase):
 
 
 class TestWorkspace270(unittest.TestCase):
-    """2.7.0 工作区重构：旧分区、字段默认值、终端功能全入 Web。"""
+    """2.8.0 工作区重构：旧分区、字段默认值、终端功能全入 Web。"""
 
     def _html(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -631,3 +631,19 @@ class TestWorkspace270(unittest.TestCase):
                      "argo('keepalive')", "argo('share')",
                      "loadLogs()", "mcpToggle"):
             self.assertIn(frag, html)
+
+
+class DynamicLoginTest(unittest.TestCase):
+    """2.8.0 动态登录：手动切换、无自动轮换、无第三方请求。"""
+
+    def test_login_page(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        html = open(os.path.join(root, "pcc2/login.html")).read()
+        self.assertIn("manual character switching (no auto rotation)", html)
+        self.assertIn('data-set-theme="deepseek"', html)
+        self.assertIn('data-set-theme="chatgpt"', html)
+        self.assertIn("pcc-login-character", html)
+        self.assertNotIn("fonts.googleapis", html)
+        self.assertNotIn("exportBtn", html)
+        server = open(os.path.join(root, "pcc2/server.py")).read()
+        self.assertIn('"web.html" if _session_user(self) else "login.html"', server)

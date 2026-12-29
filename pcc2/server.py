@@ -211,7 +211,8 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_HEAD(self):
-        if urlparse(self.path).path == "/api/health":
+        path = urlparse(self.path).path
+        if path == "/api/health":
             return self._send(200, b"")
         return self._send(404, b"")
 
@@ -249,7 +250,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "version": core.VERSION,
                                     "role": ROLE, "port": PORT})
         if path == "/":
-            html = os.path.join(os.path.dirname(__file__), "web.html")
+            page = "web.html" if _session_user(self) else "login.html"
+            html = os.path.join(os.path.dirname(__file__), page)
             with open(html, encoding="utf-8") as fh:
                 return self._send(200, fh.read(), "text/html")
         if not _session_user(self):
@@ -273,6 +275,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True,
                                     "logs": oplog.read(STATE_DIR, n)})
         return self._send(404, {"ok": False, "reason": "not found"})
+
 
     def do_POST(self):
         path = urlparse(self.path).path
