@@ -253,7 +253,7 @@ class TestVerifyFixes(unittest.TestCase):
 
 class TestAllProtocols(unittest.TestCase):
     def test_version_241(self):
-        self.assertEqual(core.VERSION, "2.6.0")
+        self.assertEqual(core.VERSION, "2.7.0")
 
     def test_each_kernel_all_protocols_write(self):
         for k in core.KERNELS:
@@ -592,3 +592,42 @@ class TestRoleWorkspaces260(unittest.TestCase):
         with mock.patch.object(core, "installed", return_value=False):
             r = core.run_action("catsafety", "ssh_status")
         self.assertFalse(r["ok"]); self.assertIn("未安装", r["reason"])
+
+
+class TestWorkspace270(unittest.TestCase):
+    """2.7.0 工作区重构：旧分区、字段默认值、终端功能全入 Web。"""
+
+    def _html(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return open(os.path.join(root, "pcc2/web.html")).read()
+
+    def test_old_workspace_partitions(self):
+        html = self._html()
+        for label in ("总览", "内核工作台", "一键部署", "Argo 工作区",
+                      "分享工作区", "安全门", "出网代理", "操作日志",
+                      "设置与接入"):
+            self.assertIn(label, html)
+
+    def test_no_prompt_inline_forms_with_defaults(self):
+        html = self._html()
+        self.assertNotIn("prompt(", html)
+        for default in ('value="www.microsoft.com:443"',
+                        'value="www.microsoft.com"', 'value="::"',
+                        'value="20000"', 'value="/argo-ws"',
+                        'value="19111"', 'value="18080"',
+                        'value="7890"', 'value="3600"',
+                        'value="pcc-import"', 'value="bing.com"'):
+            self.assertIn(default, html)
+
+    def test_terminal_actions_all_in_web(self):
+        # 终端每个项目动作在 Web 都有标签/按钮入口（LABEL 全覆盖）
+        html = self._html()
+        for pid, proj in core.PROJECTS.items():
+            for action in proj["actions"]:
+                self.assertIn(action + ":", html, (pid, action))
+        for frag in ("four('install')", "four('share')",
+                     "four('import')", "four('all')",
+                     "argo('deploy')", "argo('sync')",
+                     "argo('keepalive')", "argo('share')",
+                     "loadLogs()", "mcpToggle"):
+            self.assertIn(frag, html)
